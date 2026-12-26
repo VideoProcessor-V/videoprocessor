@@ -10,12 +10,20 @@
 
 void VpvHostAccess::RendererState::SetQueueDelayBudget(int totalMs)
 {
-	const int clamped = totalMs > 0 ? totalMs : 0;
-	const bool wasConfigured = m_queueDelayBudgetConfigured.exchange(true, std::memory_order_acq_rel);
+	// A5 / F100: signed tri-state (-1 = not set / mode default, 0 = explicit off, > 0 = ms).
+	int clamped = 0;
+	bool configured = false;
+	VpQueueTiming::DecodeQueueDelayBudgetSetting(totalMs, clamped, configured);
+	const bool wasConfigured = m_queueDelayBudgetConfigured.exchange(configured, std::memory_order_acq_rel);
 	const int previous = m_queueDelayBudgetMs.exchange(clamped, std::memory_order_acq_rel);
-	if (!wasConfigured || previous != totalMs)
-		// VPV-FALLBACK info-only: user delay-budget setting change log (0 = frame-count mode), not a runtime fallback
-		DebugLog::Log("Delay budget: %d ms total (0 = frame-count queue)", clamped);
+	if (wasConfigured != configured || previous != clamped)
+	{
+		// VPV-FALLBACK info-only: user delay-budget setting change log (-1 = unset/default, 0 = frame-count mode), not a runtime fallback
+		if (!configured)
+			DebugLog::Log("Delay budget: unset (mode default)");
+		else
+			DebugLog::Log("Delay budget: %d ms total (0 = frame-count queue)", clamped);
+	}
 	m_queueChanged.notify_all();
 }
 
@@ -285,23 +293,36 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		return wakeOnCalibrationPattern &&
 			CalibrationLutHost::IsTakingOver(m_calibrationPatternActive);
 	};
+	const auto idleRepaintPending = [this, wakeOnCalibrationPattern, &calibrationActive]()
+	{
+		return wakeOnCalibrationPattern && !calibrationActive() &&
+			m_idleRepaintBridge &&
+			m_idleRepaintBridge->pending.load(std::memory_order_acquire);
+	};
 	uint64_t lastArrivalWalkedSeq = 0;
 	size_t lastArrivalWalkedReady = 0;
 	for (;;)
 	{
-		m_queueChanged.wait(lock, [this, &calibrationActive]()
+		m_queueChanged.wait(lock, [this, &calibrationActive, &idleRepaintPending]()
 		{
-			return m_stopRequested || bill.CanDequeueLocked() || calibrationActive();
+			return m_stopRequested || bill.CanDequeueLocked() || calibrationActive() || idleRepaintPending();
 		});
-		if (m_stopRequested || calibrationActive())
+		if (m_stopRequested || calibrationActive() || idleRepaintPending())
 			return;
 		const int64_t fileTicks = FileHeadTicksUntilDueLocked();
 		const int64_t ticks = fileTicks > 0 ? fileTicks : HoldTicksUntilDueLocked();
 		if (ticks <= 0)
 			return;
-		// Owner 2026-12-25 (F34 point 4): While waiting for the head frame's delay hold, start motion
-		// work as soon as a newer frame arrives or finishes conversion instead of waiting until the
-		// previous frame is taken. Runs on the render thread under the same lock contract.
+		LARGE_INTEGER frequency{};
+		QueryPerformanceFrequency(&frequency);
+		const int64_t micros = frequency.QuadPart > 0
+			? static_cast<int64_t>(
+				static_cast<double>(ticks) * 1000000.0 /
+				static_cast<double>(frequency.QuadPart))
+			: 1000;
+		// Owner 2026-12-25 (F34 point 4) + D-S7: While waiting for the head frame's delay hold, start motion
+		// work as soon as a newer frame arrives or finishes conversion — ONLY when time remaining until due
+		// (micros) exceeds the measured motion/walk time so the render thread is never made late.
 		if (!m_frameQueue.empty())
 		{
 			if (const std::shared_ptr<ImplState> implHold = FindImplShared())
@@ -309,8 +330,15 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 				ImplState* const impl = implHold.get();
 				if (impl && !impl->pipelineSlots.OriginalPathway())
 				{
+					const unsigned long long walkCount =
+						impl->motionHandoffCount.load(std::memory_order_relaxed);
+					const double meanWalkMs = walkCount > 0
+						? (impl->motionHandoffTotalMs.load(std::memory_order_relaxed) /
+							static_cast<double>(walkCount))
+						: 0.0;
 					const auto producer = std::atomic_load(&impl->vectorEngine.motionProducer);
-					if (producer && producer->Running())
+					if (producer && producer->Running() &&
+						VpQueueTiming::ArrivalWalkHasTimeMargin(micros, meanWalkMs, walkCount))
 					{
 						uint64_t newestSeq = 0;
 						size_t convertedReadyCount = 0;
@@ -360,15 +388,32 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 				}
 			}
 		}
-		LARGE_INTEGER frequency{};
-		QueryPerformanceFrequency(&frequency);
-		const int64_t micros = frequency.QuadPart > 0
-			? static_cast<int64_t>(
-				static_cast<double>(ticks) * 1000000.0 /
-				static_cast<double>(frequency.QuadPart))
-			: 1000;
 		const int64_t waitMicros =
 			(std::max)(int64_t{ 1 }, (std::min)(micros, kDueWaitRecheckMicros));
 		m_queueChanged.wait_for(lock, std::chrono::microseconds(waitMicros));
+	}
+}
+
+// GRANT-CONVERSION-WINDOW (AUDIT-3-8-C-PROD1.md:75): called under r.m_queueMutex from
+// LibplaceboVideoRenderer::HasConversionWorkLocked and ConversionLoop. Never throws.
+size_t VpvHostAccess::ConversionWindowTarget( // VPV-GATED
+	const LibplaceboVideoRenderer& r,
+	size_t billTarget) noexcept
+{
+	try
+	{
+		const RendererState* const rs = VpvHostStore::FindRenderer(&r);
+		if (!rs || OriginalPathwayOf(r))
+			return billTarget;
+		const RendererState::QueueHold hold = rs->CurrentQueueHold();
+		return VpQueueTiming::ConversionWindowTargetFor(
+			false,
+			hold.active,
+			billTarget,
+			r.m_frameQueue.size());
+	}
+	catch (...)
+	{
+		return billTarget;
 	}
 }

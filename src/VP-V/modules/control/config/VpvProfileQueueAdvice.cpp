@@ -6,6 +6,7 @@
 #include "VpvSidecarConfig.h"
 #include "VpvStartupSchema.h"
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <RendererConfigView.h>
 
@@ -420,6 +421,40 @@ namespace Vpv
 
 		namespace
 		{
+			void ReportCleanedRuntimeIssues(
+				const ConfigFile& rawCfg,
+				const std::vector<Vpv::Schema::RuntimeConfigIssue>& issues)
+			{
+				for (size_t i = 0; i < issues.size(); ++i)
+				{
+					const Vpv::Schema::RuntimeConfigIssue& issue = issues[i];
+					if (issue.key.empty())
+						continue;
+					std::string rawVal;
+					if (!issue.section.empty())
+						rawCfg.TryGetString(issue.section, issue.key, rawVal);
+					if (RetiredChoice::Find(issue.key, rawVal) != nullptr)
+					{
+						RetiredChoice::Report(issue.section, issue.key, rawVal);
+						continue;
+					}
+					if (issue.isWarningOnly)
+						continue;
+					const std::string normKey = ConfigFile::NormalizeName(issue.key);
+					if (normKey == "active_picture_lookahead_frames")
+					{
+						DebugLog::Log(
+							"vpv.cfg [%s]: invalid active_picture_lookahead_frames='%s' (expected auto, -1, or 0..%zu); ignoring value",
+							issue.section.c_str(), rawVal.c_str(), QueueLookahead::kMaxActivePictureLookahead);
+						InvalidChoice::Report(issue.section, issue.key, rawVal, "auto");
+					}
+					else
+					{
+						InvalidChoice::Report(issue.section, issue.key, rawVal, "default");
+					}
+				}
+			}
+
 			bool LoadAndCleanSidecar(
 				const ConfigFile& hostConfig,
 				ConfigFile& outVpvCfg,
@@ -452,6 +487,8 @@ namespace Vpv
 					ConfigFile cleaned;
 					std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
 					const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+					if (!issues.empty())
+						ReportCleanedRuntimeIssues(rawCfg, issues);
 					if (!valid)
 					{
 						bool acceptedLegacy = false;

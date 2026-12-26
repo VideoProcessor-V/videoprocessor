@@ -204,6 +204,8 @@ namespace AppBootstrap
 		const std::string& defaultQueueSection, bool hasDefaultQueue,
 		std::vector<std::wstring>& arguments)
 	{
+		if (!config.GetLoadedPath().empty())
+			Vpv::SidecarConfig::RegisterActiveHostConfigPath(config.GetLoadedPath());
 		ConfigFile effectiveCfg;
 		std::string sidecarErr;
 		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg, nullptr, &sidecarErr);
@@ -265,6 +267,8 @@ namespace AppBootstrap
 	void AppendConfiguredHdrAndTunnelOptions(const ConfigFile& config,
 		bool hasGeneralOrCommandLine, std::vector<std::wstring>& arguments)
 	{
+		if (!config.GetLoadedPath().empty())
+			Vpv::SidecarConfig::RegisterActiveHostConfigPath(config.GetLoadedPath());
 		ConfigFile effectiveCfg;
 		std::string sidecarErr;
 		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg, nullptr, &sidecarErr);

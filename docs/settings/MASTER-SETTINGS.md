@@ -12,11 +12,11 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 472 |
-| VP-V keys in code (outside Bill's schema lists) | 461 |
-| of which documented | 461 |
-| of which undocumented (appendix A) | 0 |
-| Documented keys with no code entry (appendix B) | 0 |
+| Documented rows | 476 |
+| VP-V keys in code (outside Bill's schema lists) | 469 |
+| of which documented | 462 |
+| of which undocumented (appendix A) | 7 |
+| Documented keys with no code entry (appendix B) | 3 |
 
 ## Modules index
 
@@ -25,7 +25,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.capture` | built | [README](../../src/VP-V/modules/input/capture/README.md) | 10 | 3 | 3/3 |
 | Input | `input.signal` | built | [README](../../src/VP-V/modules/input/signal/README.md) | 8 | 8 | 7/8 |
 | Input | `input.queue_timing` | built | [README](../../src/VP-V/modules/input/queue_timing/README.md) | 12 | 15 | 9/15 |
-| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 20 | 24 | 17/24 |
+| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 21 | 24 | 17/24 |
 | Input | `input.light_level` | draft | [README](../../src/VP-V/modules/input/source_analysis/light_level/README.md) | 4 | 33 | 4/33 |
 | Input | `input.source_analysis.identity.chain` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/chain/README.md) | 1 | 0 | 0/0 |
 | Input | `input.source_analysis.face` | partial | [README](../../src/VP-V/modules/input/source_analysis/face/README.md) | 1 | 1 | 0/1 |
@@ -39,7 +39,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Repair | `repair.encoding` | placeholder | [README](../../src/VP-V/modules/repair/encoding/README.md) | 0 | 1 | 0/1 |
 | Repair | `repair.temporal_detail` | placeholder | [README](../../src/VP-V/modules/repair/temporal_detail/README.md) | 24 | 24 | 24/24 |
 | Repair | `repair.deband` | built | [README](../../src/VP-V/modules/repair/deband/README.md) | 5 | 7 | 5/7 |
-| Repair | `repair.grain_split` | draft | [README](../../src/VP-V/modules/repair/grain_split/README.md) | 3 | 0 | 0/0 |
+| Repair | `repair.grain_split` | draft | [README](../../src/VP-V/modules/repair/grain_split/README.md) | 6 | 0 | 0/0 |
 | Repair | `repair.grain_split.shared.band_from_base` | draft | [README](../../src/VP-V/modules/repair/grain_split/shared/README.md) | 0 | 0 | 0/0 |
 | Repair | `repair.texture_restore` | built | [README](../../src/VP-V/modules/repair/texture_restore/README.md) | 6 | 6 | 6/6 |
 | Repair | `repair.temporal_detail.products` | draft | [README](../../src/VP-V/modules/repair/temporal_detail/products/README.md) | 1 | 0 | 0/0 |
@@ -115,6 +115,7 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `source_coding_fixes` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | Coding readings (effective bits, blocking, banding) made robust to upscales, dither and noise; off = the fixed 8/16-px grid and one-pixel occupancy. proposed for retirement (group A) | same on all (not tiered) |
 | `source_geometry_detect` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | string | `all`, `conventional` or a list of SourceGeometrySet ids (hdv_1440x1080, dvcprohd_1280x1080, dvcprohd_960x720, 2560x1440, 1920x1080, 1280x720, 960x540, dci_2048x1080, dci_1998x1080, sd_720x576, sd_720x480) | `all` | all | VP-V > Scaling > Advanced > Re-base timing | n/a (VP-only; the Original pathway recognises nothing) | `source geometry detect`: unknown ids ignored and shown; named holds: `held: <name>` note, log line and `convention_held` history row | not tiered |
 | `source_id_evidence` | `input.source_analysis.identity.chain` | profile (VP-owned key lists, plumbing with P3) | enum | off, log, log+lines, log+lines+frames | log+lines (only active in shadow / on; until P3 the setter default is off) |  | VP-V > Input > Source identity | forced off | planned (setter only until P3: `ChainEstimator::SetEvidence` / `Monitor::SetChainEvidence`); Config status row "evidence: <level>, <size> in sid-evidence (cap 2048 MB), <n> dumps"; one-time notice "Source identity: evidence logging on (shadow)"; a failing disk is a visible notice once per episode; a level with no history folder reads "evidence: <level> requested, no folder (set the history folder)" plus one notice (never silently off); a refused hotkey press is a notice | storage-budgeted (2 GB FIFO cap), never GPU-dependent |
+| `source_id_save_suspicious_clips` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off |  | Config file only (diagnostic; not shown in Config UI) | Original pathway sets `off` (ADR-0019) | Saves short suspicious source-resolution clips locally under a size cap for offline inspection; off by default | not tiered |
 | `source_range` | `input.signal` | profile ([vprenderer.Default] and matching profiles) | enum | auto, full, limited | auto | auto | VP-V > Input > Main > Signal and content | Original pathway sets `auto` (ADR-0019) | The captured signal's range: auto = from the capture format (YCbCr and 10-bit RGB limited, 8- and 12-bit RGB full); full / limited override it for a source that sends otherwise. The picture and the LED drive follow it. status line: Dolby Vision GPU unpack: CPU unpack for the session: <error> | same on all (not tiered) |
 | `source_resolution` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | string | native, auto, a height in lines 144 - 8640, or WIDTHxHEIGHT (width 144 - 17280, height 144 - 8640) | auto | auto | VP-V > Scaling > Main > Re-base (your picture slider) | Original pathway sets `native` (ADR-0019) | Re-base: many 4K streams are lower resolution underneath, upscaled by the player. auto detects it, native = as captured, a height (or WIDTHxHEIGHT, a source upscaled per axis) forces it; VP shrinks the picture back to its real size and upscales with its own path | Scaling Classic=native; Scaling Low=auto; Scaling Mid=auto |
 | `source_resolution_auto_min_confidence` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.8 | 0.8 | VP-V > Scaling > Advanced > Re-base evidence | n/a (VP-only): unchanged by the Original pathway | Confidence auto needs before it re-bases | same on all (not tiered) |
@@ -134,7 +135,7 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `target_latency_ms` | `input.queue_timing` | queue profile (queue.<name>) | int | 0 - 1000 (0 = off) | 250 ms standard on VP-V when unset (Off on Original) |  | VP-V page > Input > Queue target and low latency (DIV-D-10; off on the Original pathway) | n/a (VP-only): unchanged by the Original pathway | The queue target as a time (ms): VP turns it into target frames for each source rate so the delay (and the audio offset) stays about the same at 24p, 30p and 60p; one total delay; standard 250 ms (VP-V default), AVR-safe 200 ms (4/5 of the standard) for AVRs that cap audio delay at 200 ms; an explicit 0 is Off; a non-default queue with its own target_frames, and the low-latency path, keep it off | same on all (not tiered) |
 | `td_games_mode` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | off, on | off | off | VP-V > Input > Main > Latency mode | Original pathway sets `off` (ADR-0019) | Optional backward-only Temporal detail while `latency_mode` is `games` (no look-ahead frames added); locked unless `latency_mode = games`, always ignored/refused in `competitive` | not tiered |
 | `timing_continuity_fixes` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | A capture timestamp break is a gap, the dequeue checks a pair's times, the film clock re-bases on a signal-rate change and the timeline holds the last measured display rate; off = the earlier behaviour. proposed for retirement (group A) | same on all (not tiered) |
-| `use_frame_queue` | `input.queue_timing` | general (startup) | bool | true, false | true |  | VP-V > System > Capture & Signal Bridges > Use the frame queue | Bill has the main-window use-queue check only; acts on both pathways | The renderer's frame queue (the main window's use-queue check); on is the normal setting. Applies live on Apply and at start. | not tiered |
+| `use_frame_queue` | `input.queue_timing` | general (startup) | bool | true, false | true |  | VP-V > System > Capture & Signal Bridges > Use the frame queue | Bill has the main-window use-queue check only; acts on both pathways | The renderer's frame queue (the main window's use-queue check); on is the normal setting. Restarts the renderer on Apply and applies at start. | not tiered |
 | `vpv.skeleton.face_detect` | `input.source_analysis.face` | [vpv.skeleton] | enum | off, on | off |  | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached or evicted; stopping); `skeleton status` / Ctrl+Alt+D `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
 
 ## Motion
@@ -250,6 +251,9 @@ Modules: `repair.encoding`, `repair.temporal_detail`, `repair.deband`, `repair.g
 | `detail_pulse_cap` | `repair.texture_restore` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 1.5 | 1.35 | 1.35 | VP-V > Repair > Advanced > Texture restore and detail pulse: limits | n/a (VP-only): unchanged by the Original pathway | The most a frame's detail is raised (safety limit) | same on all (not tiered) |
 | `detail_pulse_fast` | `repair.texture_restore` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP Renderer > Rendering > Experimental content-adaptive settings; also VP-V > Proposed retirement > VP-V switches proposed for retirement (retirement-C toggle) | n/a (VP-only): unchanged by the Original pathway | The same pulse in about half the GPU time (fewer passes); off = the original passes, for A/B. proposed for retirement (group C); status line: Texture restore: inactive (<reason>) | same on all (not tiered) |
 | `detail_pulse_stabilise` | `repair.texture_restore` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | off | VP-V > Repair > Main > Detail pulse and texture restore | Original pathway sets `off` (ADR-0019) | Fine detail and grain "breathe" with the encoder's group of pictures: scales each frame's own detail towards its best-coded recent neighbour (never beyond it, capped by detail_pulse_cap); runs after VP's debander before scaling | Repair Classic=off; Repair Low=off; Repair Mid=off; Repair Upper=off |
+| `grain_sep_dct_shifts` | `repair.grain_split` | profile ([vprenderer.Default] and matching profiles) | enum | 4, 2 | 4 |  | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `4` | Selects 4 or 2 shifted 8x8 DCT passes for standalone multi-frame grain separation; locked when `grain_separation = off` | not tiered |
+| `grain_sep_kappa` | `repair.grain_split` | profile ([vprenderer.Default] and matching profiles) | float | 0.5 - 3.0 | 1.0 |  | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `1.0` | Threshold multiplier (step 0.25) for standalone multi-frame grain separation DCT shrinkage; locked when `grain_separation = off` | not tiered |
+| `grain_sep_neighbours` | `repair.grain_split` | profile ([vprenderer.Default] and matching profiles) | enum | auto, 6, 8, 12 | auto |  | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `auto` | Overrides the neighbour frame budget used by standalone multi-frame grain separation (`auto` follows the active tier; `6`, `8`, or `12` pins the neighbour count); locked when `grain_separation = off` | not tiered |
 | `grain_sep_repeat_gate` | `repair.grain_split` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off | auto | auto | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `auto` | Filters repeated cadence frames out of the temporal grain window (`auto`); turning `off` engages visible fallback `grain_sep_repeat_gate`; locked when `grain_separation = off` | not tiered |
 | `grain_separation` | `repair.grain_split` | profile ([vprenderer.Default] and matching profiles) | enum | off, auto, full, lean, minimal (aliases: 8+4, 8, 6) | off | off | VP-V > Repair > Main > Grain separation | Original pathway sets `off` (ADR-0019) | Live multi-frame temporal grain separation (up to 8 back + 4 ahead neighbours); `auto` starts at Full and steps down visibly (`grain_separation_stepdown`: Full -> Lean -> Minimal -> Off) under GPU overload, clamping ahead depth visibly (`grain_separation_queue_clamp`) on shallow/low-latency queues; `off` uses the single-frame path with zero extra GPU passes | not tiered |
 | `grain_separation_stepdown_share` | `repair.grain_split` | profile ([vprenderer.Default] and matching profiles) | int | 1 - 50 (%) | 12 | 12 | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `12` | Auto-mode GPU budget share threshold (percent of measured source period) sustained for 2 s before stepping down one tier, returning after 10 s below 10/12 of the threshold; locked when `grain_separation = off` | not tiered |
@@ -308,7 +312,7 @@ Modules: `scaling.rebase`, `scaling.chroma_upscale`, `scaling.chroma_upscale.bas
 | `adaptive_upscale` | `scaling.output` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | 0 | VP-V > Scaling > Main > Grain-aware upscale | Original pathway sets `off` (ADR-0019) | Adaptive upscale for sources smaller than the output: blends the CNN upscale with a faithful upscale by the grain term (CNN upscalers sharpen grain). status line: output scaling: libplacebo downscaler (SSimDownscaler not in the shader list) | same on all (not tiered) |
 | `adaptive_upscale_superres_scale` | `scaling.output` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on |  | VP-V > Developer > Grain-aware scaler thresholds (measured, leave alone) | n/a (VP-only): unchanged by the Original pathway | Scales SSimSuperRes's strength by the grain term in the adaptive upscale | same on all (not tiered) |
 | `adaptive_upscale_w_base` | `scaling.output` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 1.0 |  | VP-V > Developer > Grain-aware scaler thresholds (measured, leave alone) | n/a (VP-only): unchanged by the Original pathway | Base weight of the sharp branch (CNN prescaler or main scaler) in the adaptive upscale: w_base in the CF-2 B1 law w = clamp(w_base x (1 - e) x g) x m (e the edge ramp, g the grain term, m the motion term); at a strong edge (e = 1) the output is the alias-safe branch | same on all (not tiered) |
-| `adaptive_w_base` | `scaling.output` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.2 | 0.2 | VP-V > Scaling > Main > Grain-aware downscale | n/a (VP-only): unchanged by the Original pathway | Base weight of the SSIM branch in the adaptive downscale where nothing argues against it (design value 0.2; the Scaling tier Mid writes it) | Scaling Mid=0.2 |
+| `adaptive_w_base` | `scaling.output` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.2 | 0.2 | VP-V > Scaling > Main > Grain-aware downscale | n/a (VP-only): unchanged by the Original pathway | Base weight of the SSIM branch in the adaptive downscale where nothing argues against it (design value 0.2, F118; the Scaling tier Mid writes it) | Scaling Mid=0.2 |
 | `blank_bottom` | `scaling.geometry` | profile ([vprenderer.Default] and matching profiles; viewport group) | int | 0 - 4000 | 0 |  | VP-V > Scaling > Advanced > Edge blanking (Screen) (with Screen profile picker) | n/a (VP-only): unchanged by the Original pathway | Output pixels at the panel's bottom edge that are always black: the picture is laid out inside what remains and the strip stays part of the black matte (insets that would leave less than half of either axis are ignored) | same on all (not tiered) |
 | `blank_left` | `scaling.geometry` | profile ([vprenderer.Default] and matching profiles; viewport group) | int | 0 - 4000 | 0 |  | VP-V > Scaling > Advanced > Edge blanking (Screen) (with Screen profile picker) | n/a (VP-only): unchanged by the Original pathway | Output pixels at the panel's left edge that are always black: the picture is laid out inside what remains and the strip stays part of the black matte (insets that would leave less than half of either axis are ignored) | same on all (not tiered) |
 | `blank_right` | `scaling.geometry` | profile ([vprenderer.Default] and matching profiles; viewport group) | int | 0 - 4000 | 0 |  | VP-V > Scaling > Advanced > Edge blanking (Screen) (with Screen profile picker) | n/a (VP-only): unchanged by the Original pathway | Output pixels at the panel's right edge that are always black: the picture is laid out inside what remains and the strip stays part of the black matte (insets that would leave less than half of either axis are ignored) | same on all (not tiered) |
@@ -614,13 +618,21 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
-| (none) | | | | |
+| `command_line.queue_auto_reset` | unassigned |  |  | VpvGuiHost.cpp |
+| `command_line.stats_overlay` | unassigned |  |  | VpvDialogConfig.cpp |
+| `command_line.use_frame_queue` | unassigned |  |  | VpvGuiHost.cpp |
+| `general.bounded_invalid_capture_recovery` | unassigned |  |  | VpvGuiHost.cpp |
+| `general.queue_auto_reset` | unassigned |  |  | VpvGuiHost.cpp |
+| `general.stats_overlay` | unassigned |  |  | VpvDialogConfig.cpp |
+| `general.use_frame_queue` | unassigned |  |  | VpvGuiHost.cpp |
 
 ## Appendix B: documented keys with no entry in code
 
 | Key | Module | Row |
 |---|---|---|
-| (none) | | |
+| `queue_auto_reset` | `input.queue_timing` | src/VP-V/modules/input/queue_timing/README.md:110 |
+| `stats_overlay` | `control.diagnostics` | src/VP-V/modules/control/diagnostics/README.md:183 |
+| `use_frame_queue` | `input.queue_timing` | src/VP-V/modules/input/queue_timing/README.md:109 |
 
 ## Appendix C: Original (Bill) keys
 

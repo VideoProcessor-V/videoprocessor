@@ -213,6 +213,47 @@ namespace LedDrive
 		return led ? led->WantedLookaheadFrames() : 0;
 	}
 
+	std::shared_ptr<QueuedFrameStatistics::IObserver> DynamicDriveShared::WalkObserver() const
+	{
+		return std::atomic_load(&walkObserver);
+	}
+
+	size_t DynamicDriveShared::RunLookaheadWalk(const AheadWalkEntry* entries, size_t count) const
+	{
+		const std::shared_ptr<QueuedFrameStatistics::IObserver> observer = std::atomic_load(&walkObserver);
+		if (!observer)
+			return 0;
+		const size_t wanted = WantedLookaheadFrames();
+		if (wanted == 0)
+		{
+			observer->BeginWalk(0);
+			return 0;
+		}
+		const size_t available = entries ? count : 0;
+		const size_t visitCount = (wanted == LedDriveModule::WHOLE_QUEUE)
+			? available
+			: (std::min)(available, wanted);
+		observer->BeginWalk(visitCount);
+		for (size_t i = 0; i < visitCount; ++i)
+		{
+			const AheadWalkEntry& e = entries[i];
+			if (!e.luma)
+				continue;
+			if (!observer->WantsFrame(e.sourceSequence))
+				continue;
+			QueuedFrameStatistics::PictureRect rect = e.activePicture;
+			if (rect.right <= rect.left || rect.bottom <= rect.top)
+			{
+				rect.left = 0;
+				rect.top = 0;
+				rect.right = e.luma->width;
+				rect.bottom = e.luma->height;
+			}
+			observer->ObserveFrame(e.sourceSequence, i + 1u, *e.luma, rect);
+		}
+		return visitCount;
+	}
+
 	DynamicDriveParams DynamicDriveShared::PublishedParams() const
 	{
 		DynamicDriveParams p;
@@ -488,6 +529,20 @@ namespace LedDrive
 		portFactoryForTest = std::move(factory);
 	}
 
+	void DynamicDriveHost::SetIdleRepaintCallback(std::function<void()> callback)
+	{
+		std::shared_ptr<LedDriveModule> current;
+		std::function<void()> cbCopy;
+		{
+			std::lock_guard<std::mutex> guard(stateMutex);
+			idleRepaintCallback = std::move(callback);
+			cbCopy = idleRepaintCallback;
+			current = std::atomic_load(&module);
+		}
+		if (current)
+			current->SetIdleRepaintCallback(std::move(cbCopy));
+	}
+
 	std::shared_ptr<LedDriveModule> DynamicDriveHost::Module() const
 	{
 		return std::atomic_load(&module);
@@ -496,6 +551,11 @@ namespace LedDrive
 	void DynamicDriveHost::ApplySnapshot(const std::shared_ptr<const ConfigFile>& snapshotConfiguration,
 		const std::string& sourceKind, const HostContext& context, bool deferUntilAttach)
 	{
+		if (context.requestIdleNeutralRepaint)
+		{
+			std::lock_guard<std::mutex> guard(stateMutex);
+			idleRepaintCallback = context.requestIdleNeutralRepaint;
+		}
 		if (!snapshotConfiguration)
 			return;
 		ConfigFile effectiveCfg;
@@ -637,6 +697,8 @@ namespace LedDrive
 		bool allowPublish = false;
 		{
 			std::lock_guard<std::mutex> guard(stateMutex);
+			if (context.requestIdleNeutralRepaint)
+				idleRepaintCallback = context.requestIdleNeutralRepaint;
 			const bool isOriginal = explicitOriginal.load(std::memory_order_acquire) || Vpv::RunningPathway::Original();
 			const bool allowAttach = context.projectorAllowed && candidateProjectorAllowed.load(std::memory_order_acquire) && !isOriginal;
 			allowPublish = allowAttach;
@@ -684,6 +746,8 @@ namespace LedDrive
 			publishedParams = params;
 			publishedRejection = rejection;
 			publishedProfileProblem = profileProblem;
+			if (attached && idleRepaintCallback)
+				attached->SetIdleRepaintCallback(idleRepaintCallback);
 		}
 		if (stopped)
 		{
@@ -728,12 +792,17 @@ namespace LedDrive
 			}
 		}
 		if (held)
+		{
+			held->SetIdleRepaintCallback({});
 			ProcessLedDriveHoldover().Park(held, heldSignature, heldMs);
+		}
 	}
 
 	std::shared_ptr<LedDriveModule> DynamicDriveHost::DetachLocked(const HostContext& context)
 	{
 		std::shared_ptr<LedDriveModule> previous = std::atomic_load(&module);
+		if (previous)
+			previous->SetIdleRepaintCallback({});
 		std::atomic_store(&module, std::shared_ptr<LedDriveModule>());
 		signature.clear();
 		if (context.frame)
@@ -743,6 +812,11 @@ namespace LedDrive
 
 	void DynamicDriveHost::Update(const ConfigFile& hostConfig, const HostContext& context)
 	{
+		if (context.requestIdleNeutralRepaint)
+		{
+			std::lock_guard<std::mutex> guard(stateMutex);
+			idleRepaintCallback = context.requestIdleNeutralRepaint;
+		}
 		ConfigFile effectiveConfig;
 		std::string sidecarErr;
 		const bool sidecarOk = LoadAndCleanSidecarForDrive(
@@ -933,7 +1007,10 @@ namespace LedDrive
 		// observe a window where `previous` is absent from both module/frame and lifecycleWorker.
 		// Copy `previous` to keep it alive across EnqueueStop() until published references clear.
 		if (previous)
+		{
+			previous->SetIdleRepaintCallback({});
 			lifecycleWorker->EnqueueStop(previous);
+		}
 		std::atomic_store(&module, std::shared_ptr<LedDriveModule>());
 		if (context.frame)
 			context.frame->Clear();
@@ -960,11 +1037,17 @@ namespace LedDrive
 			// filter never drive the projector at the same time.
 			const SerialPortFactory portFactory = portFactoryForTest ? portFactoryForTest : ArbitratedSerialPortFactory();
 			nextModule = std::make_shared<LedDriveModule>(ReadProjectorConfig(config), led, portFactory);
+			if (idleRepaintCallback)
+				nextModule->SetIdleRepaintCallback(idleRepaintCallback);
 			// GEM-190: if a prior Stop() is still in flight on lifecycleWorker, queue Start()
 			// behind it so the previous module closes the port before nextModule opens it;
 			// otherwise start synchronously (cold start).
 			if (!lifecycleWorker->EnqueueStartIfBusy(nextModule))
 				nextModule->Start();
+		}
+		else if (idleRepaintCallback)
+		{
+			nextModule->SetIdleRepaintCallback(idleRepaintCallback);
 		}
 		std::atomic_store(&module, nextModule);
 		if (context.frame)
@@ -1141,9 +1224,23 @@ namespace LedDrive
 			driver.lastSentLight, driver.lastLight, driver.lastSentContrast, driver.commands, driver.timeouts,
 			gain.active ? "on" : "off", gain.gain);
 		std::string out(text);
+		// F132: truthfully report startup port retry with exponential back-off while not yet driving.
+		if (!led->DrivingProjector() && led->RetryingPortOpen())
+			out += ", retrying port with back-off";
 		// F129: read-back OFF reports "unverified light" in status only (no permanent on-screen fallback notice).
 		if (led->DrivingProjector() && !led->ReadBackEnabled())
 			out += ", unverified light (read-back off)";
+		// LE-06 / Audit B S8: surface look-ahead warning/reactive notice on the Ctrl+I status line.
+		const std::string lookaheadNotice = led->LookaheadWarning();
+		if (!lookaheadNotice.empty())
+		{
+			const char* const kPrefix = "Dynamic Drive: ";
+			const size_t kPrefixLen = 15;
+			if (lookaheadNotice.rfind(kPrefix, 0) == 0)
+				out += ", " + lookaheadNotice.substr(kPrefixLen);
+			else
+				out += ", " + lookaheadNotice;
+		}
 		const double panDamp = led->LastPanDamping();
 		if (panDamp < 1.0)
 		{

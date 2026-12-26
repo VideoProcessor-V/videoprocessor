@@ -621,6 +621,12 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 						? VpRebase::OwnerFills::RebasedStage()
 						: uint8_t(0));
 				const bool wave2MemoVariants = params.enableMemoCropAndPackedChroma || effStage != 0;
+				// A1 / S7 / F34 Review Point 2: ONE unified range stamp and ONE FrameSplitFormOf helper for luma;
+				// chroma stays kSplitLawSingle by design (kP10cGrainSplitChroma serves single-frame splits only).
+				const uint8_t sourceRange = GrainSplit::Gpu::RangeStampOf(source.repr.levels);
+				const VpSkeleton::FrameSplitForm lumaLatchedForm = (params.memo != nullptr)
+					? GrainSplit::Gpu::FrameSplitFormOf(*params.memo, params.seq)
+					: VpSkeleton::FrameSplitForm{};
 				auto acquireSingle = [&](int planeW, int planeH, const GrainSplit::Gpu::ActiveRect& planeRect,
 					int comp, double cu, double ln, VpSkeleton::ProductId productId, int chromaPlane,
 					VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& outF) -> bool {
@@ -644,9 +650,12 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
 						return fail("grain split unavailable: variant not served by the owner (Scale not a whole number of eighths)");
 					}
+					// Luma uses the frame's latched split form; chroma stays Single by design.
 					const VpSkeleton::VariantKey vk = (chromaPlane == 0)
-						? GrainSplit::Gpu::VariantFor(planeW, planeH, sc, params.colorDepth, planeRect, effStage)
-						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, planeW, planeH, sc, params.colorDepth, planeRect, effStage);
+						? GrainSplit::Gpu::VariantFor(planeW, planeH, sc, params.colorDepth, planeRect, effStage,
+							sourceRange, VpSkeleton::kPlaneFormDefault, lumaLatchedForm.splitLaw)
+						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, planeW, planeH, sc, params.colorDepth, planeRect, effStage,
+							sourceRange, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 					pin = params.memo->Acquire(productId, params.seq, VpSkeleton::AcquireForm::Gpu, vk);
 					m_acquireCause = pin.cause;
 					m_acquireStatus = pin.status;
@@ -701,8 +710,10 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					bool pairServed = false;
 					if (canPair)
 					{
+						// Chroma stays kSplitLawSingle by design.
 						const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(
-							cw, ch, scC, params.colorDepth, gsChromaRect, effStage);
+							cw, ch, scC, params.colorDepth, gsChromaRect, effStage,
+							sourceRange, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 						VpSkeleton::AcquireResult pairPin = params.memo->Acquire(
 							VpSkeleton::kP10cGrainSplitChroma, params.seq, VpSkeleton::AcquireForm::Gpu, pairKey);
 						if (pairPin.Ok() && pairPin.gpu.resource != nullptr)

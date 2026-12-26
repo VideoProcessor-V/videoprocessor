@@ -13,6 +13,7 @@
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
+#include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <UnifiedProfileRuntime.h>
 #include <VP-V/abi/VpvHostCalls.h>
 
@@ -43,18 +44,19 @@ void ApplyUnifiedQueueTargetAndLookahead(
 	s.queueTargetDecision = QueueLatency::ClampToCapacity(
 		s.queueTargetDecision, request.queueCapacity);
 
-	// VP-V delay budget (ADR-0020, barrier B2): a time target is ONE total
-	// delay, the same at every frame rate; none in the low-latency path.
+	// VP-V delay budget (ADR-0020, barrier B2, A5/F100): signed tri-state across every sender:
+	//   -1 = not set (renderer applies LatencyMode default: 250 ms Standard / 200 ms AvrSafe)
+	//    0 = explicit off (low-latency path, explicit target_latency_ms = 0, or explicit target_frames)
+	//  > 0 = explicit total delay in ms (same at every frame rate)
+	// Original pathway sends -1 (never poisons the renderer with explicit 0).
 	{
-		const bool ownLatency =
-			request.hasTargetLatencyMs && request.targetLatencyMs > 0;
-		const bool inherited =
-			!request.hasTargetLatencyMs && !snapshot.queue.hasTargetFrames &&
-			s.profileBaseTargetLatencyMs > 0;
-		const int delayBudgetMs = request.lowLatencyPath
-			? 0
-			: (ownLatency ? request.targetLatencyMs
-				: (inherited ? s.profileBaseTargetLatencyMs : 0));
+		const int delayBudgetMs = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(
+			Vpv::RunningPathway::Original(),
+			request.lowLatencyPath,
+			request.hasTargetLatencyMs,
+			request.targetLatencyMs,
+			snapshot.queue.hasTargetFrames,
+			s.profileBaseTargetLatencyMs);
 		VpvCalls::SetQueueDelayBudget(renderer, delayBudgetMs);
 	}
 	{

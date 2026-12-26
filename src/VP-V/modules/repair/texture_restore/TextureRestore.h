@@ -57,10 +57,16 @@ namespace TextureRestore
 	constexpr double kLowChangeNoise = 4.0;    // ... plus this many mid-band grain levels (the low band's grain, noisy)
 	constexpr double kEnergyEps = 1e-6;        // codes^2
 
-	constexpr double kMaxScale = 2.5;
+	// A4 / F120: 4.0 fits cleanly under 32 KB shared memory across all passes (2.3 KB H, 18.9 KB V, 11.4 KB apply);
+	// same 1080p-relative scale law as DetailPulse::Scale and GrainSplit::LevelGpu::ScaleForHeight (1.0 at <=1080p, 2.0 at 4K, 4.0 at 8K).
+	constexpr double kMaxScale = 4.0;
 	inline double Clamp(double v, double lo, double hi) { return !(v >= lo) ? lo : (v > hi ? hi : v); }
-	// Grain-sized distances grow with the plane's height above 2160 lines (GrainPreserve::GrainScale).
-	inline double Scale(double planeLines) { return !(std::isfinite(planeLines) && planeLines > 2160.0) ? 1.0 : (std::min)(kMaxScale, planeLines / 2160.0); } // VPV-FALLBACK not-a-fallback: shmem tap ceiling
+	inline double Scale(double planeLines)
+	{
+		if (!std::isfinite(planeLines) || planeLines <= 0.0)
+			return 1.0;
+		return Clamp(planeLines / 1080.0, 1.0, kMaxScale);
+	}
 	// The tile in plane px: a multiple of kSubBlocks.
 	inline int TilePx(double scale)
 	{

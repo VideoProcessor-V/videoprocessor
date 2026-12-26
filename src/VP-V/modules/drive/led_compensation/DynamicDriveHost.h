@@ -86,6 +86,18 @@ namespace LedDrive
 		uint64_t ModuleGeneration() const { return moduleGeneration.load(std::memory_order_acquire); }
 		// led_lookahead_ms: the LED's own walk depth (0 without a module or an observer).
 		size_t WantedLookaheadFrames() const;
+		// F20: read-only access to the published queued-frame look-ahead observer (atomic load).
+		std::shared_ptr<QueuedFrameStatistics::IObserver> WalkObserver() const;
+		// F20: Feeds a host snapshot of queued ahead frames into the published look-ahead observer
+		// (BeginWalk -> WantsFrame -> ObserveFrame, oldest-first, capped by WantedLookaheadFrames()).
+		// Returns the future frame count reported to BeginWalk (0 when no observer is active).
+		struct AheadWalkEntry
+		{
+			uint64_t sourceSequence = 0;
+			const VpvAnalysisLumaSource* luma = nullptr;
+			QueuedFrameStatistics::PictureRect activePicture{};
+		};
+		size_t RunLookaheadWalk(const AheadWalkEntry* entries, size_t count) const;
 
 	protected:
 		std::shared_ptr<QueuedFrameStatistics::IObserver>& walkObserver;
@@ -122,6 +134,9 @@ namespace LedDrive
 		uint64_t lastRenderStartedTick = 0;
 		// Keeps the owning ImplState alive while `frame` is accessed across threads.
 		std::shared_ptr<const void> ownerKeepAlive;
+		// F131: optional host callback invoked when the idle-restore timer fires so the host
+		// renders one neutral non-video repaint BEFORE the projector light is raised.
+		std::function<void()> requestIdleNeutralRepaint;
 	};
 
 	class DynamicDriveHost
@@ -167,6 +182,11 @@ namespace LedDrive
 
 		// The "Dynamic Drive" status line (IVideoRenderer::GetLedDriveStatus): "off" without a module.
 		std::string StatusText() const;
+
+		// F131: registers the host callback that requests one neutral non-video repaint when
+		// led_idle_restore_s expires so the projector light raises strictly AFTER neutral output is shown.
+		// Takes stateMutex; persists across module recreations.
+		void SetIdleRepaintCallback(std::function<void()> callback);
 
 		// Tests.
 		// Overrides the serial-port factory used when Update() constructs a new LedDriveModule
@@ -219,5 +239,7 @@ namespace LedDrive
 		std::unique_ptr<LifecycleWorker> lifecycleWorker;
 		// Test-only serial-port factory override (empty in production -> ArbitratedSerialPortFactory()).
 		std::function<std::unique_ptr<ISerialPort>()> portFactoryForTest;
+		// F131: host callback requesting one neutral non-video repaint before idle light restore.
+		std::function<void()> idleRepaintCallback;
 	};
 }

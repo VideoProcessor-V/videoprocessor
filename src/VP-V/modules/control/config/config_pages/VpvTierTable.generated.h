@@ -94,6 +94,9 @@ namespace Vpv
             t.defaults.push_back({ "grain_separation", "off" });
             t.defaults.push_back({ "grain_separation_stepdown_share", "12" });
             t.defaults.push_back({ "grain_sep_repeat_gate", "auto" });
+            t.defaults.push_back({ "grain_sep_neighbours", "auto" });
+            t.defaults.push_back({ "grain_sep_dct_shifts", "4" });
+            t.defaults.push_back({ "grain_sep_kappa", "1.0" });
             t.defaults.push_back({ "output_depth", "auto" });
             t.defaults.push_back({ "hdr10_plus", "off" });
             t.defaults.push_back({ "td_limit_kappa", "1.0" });
@@ -207,6 +210,8 @@ namespace Vpv
                 u.toggles.push_back({ "td_lookahead_frames", "Temporal detail: look-ahead depth", { "4", "6" }, "repair.temporal_detail" });
                 u.toggles.push_back({ "grain_separation", "Temporal grain separation (single-frame law)", { "off", "auto", "full", "lean", "minimal" }, "repair.texture_restore" });
                 u.toggles.push_back({ "grain_sep_repeat_gate", "Grain separation: repeat-frame filter", { "auto", "off" }, "repair.texture_restore" });
+                u.toggles.push_back({ "grain_sep_neighbours", "Grain separation: neighbour frames", { "auto", "6", "8", "12" }, "repair.texture_restore" });
+                u.toggles.push_back({ "grain_sep_dct_shifts", "Grain separation: DCT shifts", { "4", "2" }, "repair.texture_restore" });
                 u.toggles.push_back({ "td_limit_kappa", "Temporal detail: output limit strictness (kappa)", { "1.0", "1.5", "2.0", "2.5", "3.0" }, "repair.temporal_detail" });
                 u.toggles.push_back({ "td_mode", "Temporal detail: 8x8 residual mode (inactive when transform unknown)", { "cell", "strict" }, "repair.temporal_detail" });
                 u.toggles.push_back({ "td_overlay", "Temporal detail: diagnostic overlay", { "off", "weights", "maps", "focus", "motion" }, "repair.temporal_detail" });

@@ -252,6 +252,116 @@ inline ValidatedActivePicture ActivePictureFromStats(const Record& rec, int rast
     return out;
 }
 
+// Audit C S1: Temporal-settling tracker for active picture rectangles (steady measurement rect).
+// Keeps projector light measurement steady across dark night scenes and transient single-frame
+// bar-edge jitter instead of following raw per-frame brightness rects:
+//   - Switching to a different valid rectangle requires kDefaultSettleFrames (3: minimum odd-majority
+//     temporal window 2*1 + 1 rejecting 1..2-frame glitches) consecutive agreeing frames within
+//     kDefaultEdgeTolPx (4 full-raster px = 2 half-plane samples for +/-1 sample boundary hysteresis),
+//     OR an immediate confirmed scene cut (sceneCut == true).
+//   - Unreadable / dark frames (candidateValid == false) hold the last settled valid rectangle for
+//     the same raster dimensions without resetting or pumping the measurement region.
+//   - Raster dimension changes (format / resolution changes) reset settled state immediately.
+class ActiveRectSettler {
+public:
+    static constexpr int kDefaultSettleFrames = 3; // minimum odd-majority window (2*1 + 1)
+    static constexpr int kDefaultEdgeTolPx = 4;    // 2 half-plane samples (2x2 pitch with +/-1 hysteresis)
+
+    explicit ActiveRectSettler(int settleFrames = kDefaultSettleFrames, int edgeTolPx = kDefaultEdgeTolPx)
+        : settleFrames_(settleFrames > 0 ? settleFrames : 1)
+        , edgeTolPx_(edgeTolPx >= 0 ? edgeTolPx : 0)
+    {}
+
+    void Reset()
+    {
+        settled_ = ValidatedActivePicture{};
+        settledW_ = 0;
+        settledH_ = 0;
+        pending_ = ValidatedActivePicture{};
+        pendingCount_ = 0;
+    }
+
+    ValidatedActivePicture Update(
+        bool candidateValid, int left, int top, int right, int bottom,
+        int rasterW, int rasterH, bool sceneCut = false, bool forceImmediate = false)
+    {
+        if (rasterW <= 0 || rasterH <= 0) {
+            Reset();
+            return settled_;
+        }
+        if ((settledW_ != 0 && settledW_ != rasterW) || (settledH_ != 0 && settledH_ != rasterH))
+            Reset();
+        settledW_ = rasterW;
+        settledH_ = rasterH;
+
+        const bool geomOk = candidateValid &&
+            left >= 0 && top >= 0 && right <= rasterW && bottom <= rasterH &&
+            right > left && bottom > top;
+        if (!geomOk) {
+            // Unreadable / dark frame: hold last valid settled rectangle untouched and discard any
+            // half-formed candidate run so a dark frame cannot stitch unrelated rectangles together.
+            pending_ = ValidatedActivePicture{};
+            pendingCount_ = 0;
+            return settled_;
+        }
+
+        ValidatedActivePicture cand;
+        cand.valid = true;
+        cand.left = left;
+        cand.top = top;
+        cand.right = right;
+        cand.bottom = bottom;
+
+        if (sceneCut || forceImmediate) {
+            settled_ = cand;
+            pending_ = ValidatedActivePicture{};
+            pendingCount_ = 0;
+            return settled_;
+        }
+
+        if (settled_.valid && RectsAgree(settled_, cand, edgeTolPx_)) {
+            pending_ = ValidatedActivePicture{};
+            pendingCount_ = 0;
+            return settled_;
+        }
+
+        if (pending_.valid && RectsAgree(pending_, cand, edgeTolPx_)) {
+            ++pendingCount_;
+            pending_ = cand;
+        } else {
+            pending_ = cand;
+            pendingCount_ = 1;
+        }
+
+        if (pendingCount_ >= settleFrames_) {
+            settled_ = pending_;
+            pending_ = ValidatedActivePicture{};
+            pendingCount_ = 0;
+        }
+        return settled_;
+    }
+
+    const ValidatedActivePicture& Settled() const { return settled_; }
+
+    static bool RectsAgree(const ValidatedActivePicture& a, const ValidatedActivePicture& b, int tolPx)
+    {
+        if (!a.valid || !b.valid)
+            return false;
+        auto close = [tolPx](int u, int v) -> bool { return (u > v ? u - v : v - u) <= tolPx; };
+        return close(a.left, b.left) && close(a.top, b.top) &&
+               close(a.right, b.right) && close(a.bottom, b.bottom);
+    }
+
+private:
+    int settleFrames_ = kDefaultSettleFrames;
+    int edgeTolPx_ = kDefaultEdgeTolPx;
+    ValidatedActivePicture settled_{};
+    int settledW_ = 0;
+    int settledH_ = 0;
+    ValidatedActivePicture pending_{};
+    int pendingCount_ = 0;
+};
+
 inline uint32_t Isqrt64(uint64_t v)
 {
     uint64_t r = 0;

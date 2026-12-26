@@ -179,6 +179,9 @@ namespace TdV2
 				effective = static_cast<TdTier>(clamped);
 			}
 		}
+		// Audit C S5: if UnifiedHorizonLadder expired past kMaxLateCarryFrames (or cut during overload),
+		// step down to LocalPeaksOnly immediately rather than waiting ~6 s for OverloadArbiter steps.
+		effective = ResolveEffectiveHorizonTier(effective, horizonDecision_);
 		effectiveTier_ = effective;
 		if (effective != TdTier::Full)
 			standIns_.Engage(StandInKind::TierSteppedDown, TdTierName(effective));

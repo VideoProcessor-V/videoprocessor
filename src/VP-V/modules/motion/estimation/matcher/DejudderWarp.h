@@ -1079,6 +1079,23 @@ namespace Dejudder
 		const FallbackCatalog::Decision& LastPairGlobalFallback() const;
 		// U10 C3: optional skeleton memo + sequence for kP2VectorPair / kP7CameraFit PairGlobal Acquire (null = standalone).
 		void SetSkeletonMemo(VpSkeleton::SkeletonMemo* memo, uint64_t seq);
+		// F85: optional shared grain level for grain-compensated sub-pixel scoring and SMOOTH_BODY noise margin.
+		// SetGrainSigmaHalf: half-res per-sample grain std in 8-bit matcher code units (0 = unknown -> exact plain SAD).
+		void SetGrainSigmaHalf(float sigmaHalfCodes)
+		{
+			grainSigmaHalf = (sigmaHalfCodes > 0.0f && sigmaHalfCodes < 1e6f) ? sigmaHalfCodes : 0.0f;
+		}
+		float GrainSigmaHalf() const { return grainSigmaHalf; }
+		// Explicit per-block kP10gGrainLevel texture override for the next Estimate (cleared on Estimate return;
+		// when unset, Estimate peeks kP10gGrainLevel from SkeletonMemo via TryReadPublishedGpu if bound).
+		void SetGrainLevel(pl_tex levelTex, float codeToEightBit = 255.0f / 1023.0f, int blockPx = 16, int originX = 0, int originY = 0)
+		{
+			givenGrainTex = levelTex;
+			givenGrainCodeToEightBit = (codeToEightBit > 0.0f && codeToEightBit < 1e6f) ? codeToEightBit : (255.0f / 1023.0f);
+			givenGrainBlockPx = blockPx > 0 ? blockPx : 16;
+			givenGrainOrigin[0] = originX;
+			givenGrainOrigin[1] = originY;
+		}
 		// U7ACC: shared U7 scene verdict reader seam + diagnostics (propagated to lowRes inner).
 		using SceneVerdictFn = bool (*)(uint64_t seq, bool& cutOut, bool& fadeOut, const char** whyOut);
 		void SetSceneVerdictReader(SceneVerdictFn reader);
@@ -1172,5 +1189,23 @@ namespace Dejudder
 		bool externalFlowUsed = false;
 		uint64_t engineWeightUploadDrops = 0, lookAheadTrustDrops = 0;
 		bool warmUpEstimate = false, fadeMatchApplied = false;
+		// F85 / Audit D S8 + S9: shared grain level for sub-pixel scoring and SMOOTH_BODY noise margin.
+		float grainSigmaHalf = 0.0f;
+		pl_tex givenGrainTex = nullptr;
+		float givenGrainCodeToEightBit = 255.0f / 1023.0f;
+		int givenGrainBlockPx = 16;
+		int givenGrainOrigin[2] = { 0, 0 };
+		pl_tex activeGrainTex = nullptr;
+		float activeGrainCodeToEightBit = 255.0f / 1023.0f;
+		int activeGrainBlockPxInt = 16;
+		int activeGrainOriginInt[2] = { 0, 0 };
+		float activeGrainVarScale = 0.0f;
+		float activeGrainBlockPx = 16.0f;
+		float activeGrainOrigin[2] = { 0.0f, 0.0f };
+		float activeGrainBlockToSrc = 16.0f;
+		float activeGrainS2 = 0.0f;
+		uint32_t ActiveGrainMode() const;
+		const char* ActiveGrainDefine() const;
+		void AppendGrainBindings(pl_shader_desc* descs, int& numDescs, pl_shader_var* vars, int& numVars) const;
 	};
 }

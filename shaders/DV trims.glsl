@@ -694,10 +694,24 @@ vec4 dv_hook_ext(vec4 color)
                     gain = min(gain, max(limit, 1.0));
             }
         }
+        // F57: brightening trim peak-channel guard (constant luminance & hue, never pushes in-range channel above peak).
+        float peak_nits = max(dv_peak_nits, 1e-6);
+        float head = max(peak_nits - Y2, 0.0);
+        for (int c = 0; c < 3; c++) {
+            if (L[c] <= peak_nits && C[c] > 0.0)
+                gain = min(gain, head / C[c]);
+        }
     }
     vec3 outn = vec3(Y2) + gain * C;
-    if (t > 1.0)
+    if (t > 1.0) {
         outn += c_ex;
+    } else {
+        float peak_nits = max(dv_peak_nits, 1e-6);
+        for (int c = 0; c < 3; c++) {
+            if (L[c] <= peak_nits)
+                outn[c] = min(outn[c], peak_nits);
+        }
+    }
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
     return dv_sanitize_rgba(color);
 }
@@ -731,13 +745,15 @@ vec3 dv_from_ictcp(vec3 ictcp)
                        vec3(dv_ilms20, dv_ilms21, dv_ilms22), lms) * 10000.0;
 }
 
-// A channel below the tolerance, or not finite (negated comparison), is out of gamut (GEM-W1B V1 MUST-2).
-bool dv_out_of_gamut(vec3 o, float tolerance)
+// A channel below the tolerance, above peak_nits when peak_cap is active (F57), or not finite is out of gamut.
+bool dv_out_of_gamut(vec3 o, float tolerance, bool peak_cap, float peak_nits)
 {
     for (int c = 0; c < 3; c++) {
         if ((floatBitsToUint(o[c]) & 0x7f800000u) == 0x7f800000u)
             return true;
         if (!(o[c] >= tolerance))
+            return true;
+        if (peak_cap && !(o[c] <= peak_nits))
             return true;
     }
     return false;
@@ -778,12 +794,14 @@ float dv_ictcp_u_from_ctcp(float ct, float cp)
     return 0.0;
 }
 
-bool dv_out_of_gamut_ext(vec3 o, vec3 chan_floor)
+bool dv_out_of_gamut_ext(vec3 o, vec3 chan_floor, bool peak_cap, float peak_nits)
 {
     for (int c = 0; c < 3; c++) {
         if ((floatBitsToUint(o[c]) & 0x7f800000u) == 0x7f800000u)
             return true;
         if (!(o[c] >= chan_floor[c]))
+            return true;
+        if (peak_cap && !(o[c] <= peak_nits))
             return true;
     }
     return false;
@@ -882,14 +900,16 @@ vec4 dv_hook_ictcp(vec4 color)
         float tolerance = -1e-4 * (pos_clamped.r + pos_clamped.g + pos_clamped.b);
         vec3 floor_nits = min(pos_rgb, vec3(0.0)) * lum_scale;
         vec3 chan_floor = floor_nits + vec3(tolerance);
-        if (dv_out_of_gamut_ext(outn, chan_floor)) {
+        float peak_nits_ext = max(dv_peak_nits, 1e-6);
+        bool peak_cap_ext = !(t > 1.0) && pos_rgb.r <= peak_nits_ext && pos_rgb.g <= peak_nits_ext && pos_rgb.b <= peak_nits_ext;
+        if (dv_out_of_gamut_ext(outn, chan_floor, peak_cap_ext, peak_nits_ext)) {
             float lo = 0.0;
             float hi = gain;
             vec3 best = dv_from_ictcp(t > 1.0 ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
             for (int iter = 0; iter < 10; iter++) {
                 float mid = 0.5 * (lo + hi);
                 vec3 cand = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
-                if (!dv_out_of_gamut_ext(cand, chan_floor)) {
+                if (!dv_out_of_gamut_ext(cand, chan_floor, peak_cap_ext, peak_nits_ext)) {
                     lo = mid;
                     best = cand;
                 } else {
@@ -900,7 +920,10 @@ vec4 dv_hook_ictcp(vec4 color)
         }
         vec3 carry_rgb = dv_mul_rows(ir0, ir1, ir2, lms_carry) * 10000.0;
         float carry_scale = (I2 < ictcp.x && i1_nits > 1e-6) ? (i2_nits / i1_nits) : 1.0;
-        vec3 final_nits = max(outn, floor_nits) + carry_rgb * carry_scale;
+        vec3 base_out = max(outn, floor_nits);
+        if (peak_cap_ext)
+            base_out = min(base_out, vec3(peak_nits_ext));
+        vec3 final_nits = base_out + carry_rgb * carry_scale;
         color.rgb = vec3(from_nits(final_nits.r), from_nits(final_nits.g), from_nits(final_nits.b));
         return dv_sanitize_rgba(color);
     }
@@ -988,16 +1011,18 @@ vec4 dv_hook_ictcp(vec4 color)
     float k = gain;
     vec3 outn = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * k + ex.x, cp * k + ex.y) : vec3(I2, ct * k, cp * k));
     float tolerance = -1e-4 * (pos.r + pos.g + pos.b);   // DvDolbyStyle::kBelowTolerance
-    // GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2: bisection on k in [0, gain] (10 steps) keeping the last in-gamut
-    // result, the grey the floor; non-finite counts as out of gamut. Bit-for-bit DvDolbyStyle::ApplyPixelIctcp.
-    if (dv_out_of_gamut(outn, tolerance)) {
+    float peak_nits_ic = max(dv_peak_nits, 1e-6);
+    bool peak_cap_ic = !(t > 1.0) && pos.r <= peak_nits_ic && pos.g <= peak_nits_ic && pos.b <= peak_nits_ic;
+    // GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2 + F57: bisection on k in [0, gain] (10 steps) keeping the last in-gamut
+    // result, the grey the floor; non-finite or > peak_nits (when in-range) counts as out of gamut.
+    if (dv_out_of_gamut(outn, tolerance, peak_cap_ic, peak_nits_ic)) {
         float lo = 0.0;
         float hi = k;
         vec3 best = dv_from_ictcp(t > 1.0 ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
         for (int iter = 0; iter < 10; iter++) {
             float mid = 0.5 * (lo + hi);
             vec3 cand = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
-            if (!dv_out_of_gamut(cand, tolerance)) {
+            if (!dv_out_of_gamut(cand, tolerance, peak_cap_ic, peak_nits_ic)) {
                 lo = mid;
                 best = cand;
             } else {
@@ -1007,6 +1032,8 @@ vec4 dv_hook_ictcp(vec4 color)
         outn = best;
     }
     outn = max(outn, vec3(0.0)) + carry;
+    if (peak_cap_ic)
+        outn = min(outn, vec3(peak_nits_ic));
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
     return dv_sanitize_rgba(color);
 }
@@ -1071,10 +1098,24 @@ vec4 hook()
             if (gain > 1.0 && L[c] >= 0.0 && c_in[c] < 0.0)
                 gain = min(gain, max(Y2 / -c_in[c], 1.0));
         }
+        // F57: brightening trim peak-channel guard (constant luminance & hue, never pushes in-range channel above peak).
+        float peak_nits = max(dv_peak_nits, 1e-6);
+        float head = max(peak_nits - Y2, 0.0);
+        for (int c = 0; c < 3; c++) {
+            if (L[c] <= peak_nits && c_in[c] > 0.0)
+                gain = min(gain, head / c_in[c]);
+        }
     }
     vec3 outn = vec3(Y2) + gain * c_in;
-    if (t > 1.0)
+    if (t > 1.0) {
         outn += c_ex;
+    } else {
+        float peak_nits = max(dv_peak_nits, 1e-6);
+        for (int c = 0; c < 3; c++) {
+            if (L[c] <= peak_nits)
+                outn[c] = min(outn[c], peak_nits);
+        }
+    }
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
     return dv_sanitize_rgba(color);
 }

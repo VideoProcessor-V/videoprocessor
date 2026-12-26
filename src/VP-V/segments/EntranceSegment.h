@@ -328,6 +328,7 @@ namespace EntranceSegment
 		uint64_t BAsAFor() const { return entranceOnceBAsAFor; }
 		void OnceFallback(const std::string& why);
 		void OnceWorking();
+		bool OnceFallbackActiveFor(uint64_t sequence) const noexcept { return sequence != 0 && entranceOnceFallbackFor == sequence; }
 		bool ForcedFallback();   // test only: VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY
 		void OnceSwitchedOff();  // settings: B3 off (the note cleared; the textures go on the render thread)
 		// The host restarted every stateful stage's history ON PURPOSE (a re-base factor change: the debander's

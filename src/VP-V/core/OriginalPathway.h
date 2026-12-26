@@ -129,6 +129,7 @@ namespace OriginalPathway
 			{ "preserve_extended_range", "off", "colour.extended_range" },
 			{ "extended_range_more_cases", "off", "colour.extended_range" },
 			{ "sdr_tone_shape", "off", "colour.sdr_tone_shape" },
+			{ "sdr_white_headroom", "0", "colour.sdr_tone_shape" },
 			{ "intent_content", "off", "control.config" },
 			{ "intent_motion", "off", "control.config" },
 			{ "intent_display", "off", "control.config" },

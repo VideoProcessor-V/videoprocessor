@@ -30,6 +30,7 @@
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <vprenderer/HdrPeakAnalysisCrop.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
@@ -93,6 +94,12 @@ namespace LedDrive
 		bool compensationSlotRuns = false;
 		// T2.3: DV L5 active-area metadata for frame-0 cold-start bar exclusion before automatic_crop settles.
 		const VpvDolbyVisionMetadata* dvMetadata = nullptr;
+		// F131: true when the host is redrawing a paused/menu/idle-restore frame rather than a new video frame.
+		// Non-video redraws do NOT reset the led_idle_restore_s timer; during an idle-restore neutral repaint
+		// they emit gain = 1.0 and trigger the deferred projector light raise once presented.
+		bool nonVideoRedraw = false;
+		// Audit C S1: true on a confirmed scene cut so ActiveRectSettler adopts a new valid bar rect immediately.
+		bool sceneCut = false;
 	};
 
 	class DynamicDriveFrame : public DynamicDriveShared
@@ -140,6 +147,11 @@ namespace LedDrive
 		const pl_hook* MeasurementHookPointer() const { return measurement.Hook(); }
 		// True when DecideFrame used DV L5 cold-start bounds for LED measurement on this frame.
 		bool LastFrameUsedL5() const { return frameUsedL5; }
+		// Audit C S1: most recent temporally settled active picture rectangle used for LED measurement.
+		const VpUnit::SourceStats::ValidatedActivePicture& SettledActivePicture() const { return activeRectSettler.Settled(); }
+		// F131: call after a neutral non-video repaint has been rendered/shown (also called automatically at
+		// the end of CollectMeasurements) to complete a deferred idle-restore light raise.
+		void NotifyNeutralRedrawShown();
 		// Renderer teardown / GPU reset: hooks released, the chain reconfigured on next use.
 		void Release();
 
@@ -197,6 +209,8 @@ namespace LedDrive
 		bool frameCompensationIdentity = false;
 		bool frameBlock = false;             // the gamma boost entry is engaged (audit N1)
 		bool frameUsedL5 = false;            // T2.3: L5 cold-start bounds actually seeded LED measurement this frame
+		bool frameCompletesIdleNeutralRedraw = false; // F131: current non-video redraw completes deferred idle light raise
+		VpUnit::SourceStats::ActiveRectSettler activeRectSettler; // Audit C S1: steady measurement picture rect
 		std::vector<std::string> mergedModuleFallbackIds; // module entry ids engaged last frame (audit N1; GEM-185)
 		std::vector<FallbackStatus::Entry> scratchModuleEntries;
 		std::vector<std::string> scratchModuleIds;

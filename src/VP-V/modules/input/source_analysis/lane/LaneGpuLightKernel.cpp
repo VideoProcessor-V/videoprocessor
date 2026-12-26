@@ -277,10 +277,12 @@ namespace VpLaneProducts
 		const float alpha = float(LB::TemporalAlpha(p));
 
 		// The one-pole state: the product's own frame seq - 1, only when it was made in the full mode and is another texture.
+		// F184: reset cleanly on a confirmed scene cut (m_cutFn -> ll_reset = 1) without raising light_level_smoothing.
 		pl_tex prev = c.OwnPrev(0);
-		const bool usePrev = full && c.seq > 0 && prev != nullptr && prev != c.out[0] && prev->params.w == g.gw &&
+		const bool cutOrStart = m_cutFn && m_cutFn(c.epoch, c.seq);
+		const bool usePrev = full && !cutOrStart && c.seq > 0 && prev != nullptr && prev != c.out[0] && prev->params.w == g.gw &&
 			prev->params.h == g.gh && FullRecorded(c.epoch, c.seq - 1);
-		m_resetUnexpected = full && !usePrev && !m_history.empty();
+		m_resetUnexpected = full && !usePrev && !cutOrStart && !m_history.empty();
 		m_lastFull = full;
 		m_lastUsedPrev = usePrev;
 		m_lastFrameJ = frameJ;

@@ -16,6 +16,7 @@
 #include <VP-V/modules/motion/estimation/global_model/MatcherGlobalD1.h>
 #include <VP-V/modules/motion/estimation/global_model/PairGlobalGpu.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/core/RobustStatsShaders.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/ShaderHeaderCache.h>
@@ -392,23 +393,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
             if (s < best_sad || (s == best_sad && d2 < best_d2)) { best_sad = s; best_d2 = d2; best = v; }
         }
 
-    // Half-pixel refinement (bilinear samples of `to`).
-    vec2 fbest = vec2(best);
-    float int_sad = best_sad;
+    // Half-pixel refinement (bilinear samples of `to`) using the shared F85 grain-compensated score.
+    float g_s2 = vpm_block_grain_s2(b);
+    vec2 base_v = vec2(best);
+    float base_mean = best_sad / 144.0;
+    vec2 fbest = base_v;
     bool moved_half = false;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0)
                 continue;
-            vec2 v = vec2(best) + 0.5 * vec2(dx, dy);
+            vec2 v = base_v + 0.5 * vec2(dx, dy);
             float s = sad_sub(o, v);
-            // F85: bilinear half-sample interpolation lowers uncorrelated grain std by
-            // rho_c = sqrt(3/4) (cardinal) and rho_d = sqrt(5/8) (diagonal). Over N = 144 samples
-            // (half-normal CV = sqrt(pi/2 - 1), Corr(|U|,|V|) ~ rho^2), a 2.5-SE Bonferroni margin
-            // across 8 half-pel candidates yields rho_c*(1 - 2.5*0.0445) = 0.7696 (cardinal) and
-            // rho_d*(1 - 2.5*0.0545) = 0.6828 (diagonal); gate against int_sad (no compounding).
-            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
-            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+            if (vpm_subpel_beats(base_mean, base_v, best_sad / 144.0, fbest, moved_half, s / 144.0, v, g_s2)) {
                 best_sad = s;
                 fbest = v;
                 moved_half = true;
@@ -887,19 +884,20 @@ if (run && li < 8) {
 }
 sync_group();
 if (run && lead) {
-    vec2 fbest = vec2(best);
-    float int_sad = best_sad;
+    float g_s2 = vpm_block_grain_s2(b);
+    vec2 base_v = vec2(best);
+    float base_mean = best_sad / 144.0;
+    vec2 fbest = base_v;
     bool moved_half = false;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0)
                 continue;
+            vec2 v = base_v + 0.5 * vec2(dx, dy);
             float s = sub_sads[(dy + 1) * 3 + dx + 1];
-            // F85: mirror SEARCH_BODY_SERIAL bit-identically (2.5-SE Bonferroni below sqrt(3/4) / sqrt(5/8), no compounding).
-            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
-            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+            if (vpm_subpel_beats(base_mean, base_v, best_sad / 144.0, fbest, moved_half, s / 144.0, v, g_s2)) {
                 best_sad = s;
-                fbest = vec2(best) + 0.5 * vec2(dx, dy);
+                fbest = v;
                 moved_half = true;
             }
         }
@@ -994,16 +992,17 @@ if (b.x < blocks.x && b.y < blocks.y) {
     }
     if (use_of != 0)
         cand[nc++] = texelFetch(of_vec, b, 0).xy;
+    float g_s2 = vpm_block_grain_s2(b);
     vec2 med = nn > 0 ? vec2(vpu_median_upper(xs, nn), vpu_median_upper(ys, nn)) : cand[0];
     vec2 best = cand[0];
     float best_sad = sad_sub(o, best);
-    float best_score = best_sad / 144.0 + lambda * 2.0 * length(best - med);
+    float best_score = vpm_subpel_equiv_sad(best_sad / 144.0, best, g_s2) + lambda * 2.0 * length(best - med);
     float gv_sad = best_sad;
     for (int k = 1; k < 12; k++) {
         if (k >= nc) break;
         float s = sad_sub(o, cand[k]);
         if (k == gvIdx) gv_sad = s;
-        float score = s / 144.0 + lambda * 2.0 * length(cand[k] - med);
+        float score = vpm_subpel_equiv_sad(s / 144.0, cand[k], g_s2) + lambda * 2.0 * length(cand[k] - med);
         if (score < best_score) { best_score = score; best_sad = s; best = cand[k]; }
     }
     if (gvIdx >= 0 && gv_sad <= best_sad) {
@@ -1032,20 +1031,14 @@ if (b.x < blocks.x && b.y < blocks.y) {
         }
     }
     vec2 fbest = best;
-    float int_sad = best_sad;
+    float base_mean = best_sad / 144.0;
     bool moved_half = false;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             vec2 v = best + 0.5 * vec2(dx, dy);
             float s = sad_sub(o, v);
-            // F85: bilinear half-sample interpolation lowers uncorrelated grain std by
-            // rho_c = sqrt(3/4) (cardinal) and rho_d = sqrt(5/8) (diagonal). Over N = 144 samples
-            // (half-normal CV = sqrt(pi/2 - 1), Corr(|U|,|V|) ~ rho^2), a 2.5-SE Bonferroni margin
-            // across 8 half-pel candidates yields rho_c*(1 - 2.5*0.0445) = 0.7696 (cardinal) and
-            // rho_d*(1 - 2.5*0.0545) = 0.6828 (diagonal); gate against int_sad (no compounding).
-            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
-            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+            if (vpm_subpel_beats(base_mean, best, best_sad / 144.0, fbest, moved_half, s / 144.0, v, g_s2)) {
                 best_sad = s;
                 fbest = v;
                 moved_half = true;
@@ -1071,15 +1064,22 @@ if (b.x < blocks.x && b.y < blocks.y) {
     if (f.z > 0.5) {
         half_size_ = textureSize(from_half, 0);
         ivec2 o = b * 8;
+        float g_s2 = vpm_block_grain_s2(b);
         vec2 v0 = f.xy * 0.5;
         vec2 best = v0;
-        float best_sad = sad_sub(o, v0);
+        float base_sad = sad_sub(o, v0);
+        float best_sad = base_sad;
+        bool moved_qpel = false;
         for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dy == 0) continue;
                 vec2 v = v0 + 0.25 * vec2(dx, dy);
                 float s = sad_sub(o, v);
-                if (s < best_sad) { best_sad = s; best = v; }
+                if (vpm_subpel_beats(base_sad / 144.0, v0, best_sad / 144.0, best, moved_qpel, s / 144.0, v, g_s2)) {
+                    best_sad = s;
+                    best = v;
+                    moved_qpel = true;
+                }
             }
         f.xy = best * 2.0;
     }
@@ -1224,16 +1224,17 @@ if (run && li < rf_nc[sub] && rf_dup[sub][li] < 0)
     rf_sads[sub * 16 + li] = rf_sad_sub(sub, o, rf_cand[sub][li]);
 pb_sync();
 if (run && lead) {
+    float g_s2 = vpm_block_grain_s2(b);
     int nc = rf_nc[sub];
     vec2 med = rf_med[sub];
     vec2 best = rf_cand[sub][0];
     float best_sad = rf_sads[sub * 16];
-    float best_score = best_sad / 144.0 + lambda * 2.0 * length(best - med);
+    float best_score = vpm_subpel_equiv_sad(best_sad / 144.0, best, g_s2) + lambda * 2.0 * length(best - med);
     for (int k = 1; k < 12; k++) {
         if (k >= nc) break;
         int dup = rf_dup[sub][k];
         float s = dup >= 0 ? rf_sads[sub * 16 + dup] : rf_sads[sub * 16 + k];
-        float score = s / 144.0 + lambda * 2.0 * length(rf_cand[sub][k] - med);
+        float score = vpm_subpel_equiv_sad(s / 144.0, rf_cand[sub][k], g_s2) + lambda * 2.0 * length(rf_cand[sub][k] - med);
         if (score < best_score) { best_score = score; best_sad = s; best = rf_cand[sub][k]; }
     }
     int gvIdx = rf_gv_idx[sub];
@@ -1275,19 +1276,19 @@ if (run && li < 9 && li != 4)
     rf_sads[sub * 16 + li] = rf_sad_sub(sub, o, best + 0.5 * vec2(li % 3 - 1, li / 3 - 1));
 pb_sync();
 if (run && lead) {
+    float g_s2 = vpm_block_grain_s2(b);
     float best_sad = rf_best_sad[sub];
-    float int_sad = best_sad;
+    float base_mean = best_sad / 144.0;
     bool moved_half = false;
     vec2 fbest = best;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
+            vec2 v = best + 0.5 * vec2(dx, dy);
             float s = rf_sads[sub * 16 + (dy + 1) * 3 + dx + 1];
-            // F85: mirror REFINE_BODY_SERIAL bit-identically (2.5-SE Bonferroni below sqrt(3/4) / sqrt(5/8), no compounding).
-            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
-            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+            if (vpm_subpel_beats(base_mean, best, best_sad / 144.0, fbest, moved_half, s / 144.0, v, g_s2)) {
                 best_sad = s;
-                fbest = best + 0.5 * vec2(dx, dy);
+                fbest = v;
                 moved_half = true;
             }
         }
@@ -1350,13 +1351,21 @@ memoryBarrierShared();
 barrier();
 if (inside && lead) {
     if (run) {
+        float g_s2 = vpm_block_grain_s2(b);
         vec2 best = v0;
-        float best_sad = qp_sads[4];
+        float base_sad = qp_sads[4];
+        float best_sad = base_sad;
+        bool moved_qpel = false;
         for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dy == 0) continue;
+                vec2 v = v0 + 0.25 * vec2(dx, dy);
                 float s = qp_sads[(dy + 1) * 3 + dx + 1];
-                if (s < best_sad) { best_sad = s; best = v0 + 0.25 * vec2(dx, dy); }
+                if (vpm_subpel_beats(base_sad / 144.0, v0, best_sad / 144.0, best, moved_qpel, s / 144.0, v, g_s2)) {
+                    best_sad = s;
+                    best = v;
+                    moved_qpel = true;
+                }
             }
         f.xy = best * 2.0;
     }
@@ -1645,10 +1654,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
         vec2 med = vec2(vpu_median_upper(xs, n), vpu_median_upper(ys, n));
         if (f.z > 0.5) {
             if (length(f.xy - med) > 1.0) {
-                // F83: replace only when the neighbour median matches at least as well photometrically.
+                // F83 + Audit D S9: accept the neighbour median when it matches within the derived 3-SE
+                // comparison noise margin (keeping the block's own vector only when clearly better beyond noise).
+                float g_s2 = vpm_block_grain_s2(b);
                 float e_cur = sad_sub(b * 8, f.xy * 0.5) / 144.0;
                 float e_med = sad_sub(b * 8, med * 0.5) / 144.0;
-                if (e_med <= e_cur) {
+                float e_cur_eq = vpm_subpel_equiv_sad(e_cur, f.xy * 0.5, g_s2);
+                float e_med_eq = vpm_subpel_equiv_sad(e_med, med * 0.5, g_s2);
+                float noise_margin = vpm_smooth_noise_margin(e_cur_eq, tolerance, g_s2);
+                if (e_med_eq <= e_cur_eq + noise_margin) {
                     o.xy = med;
                     o.w = e_med;
                 }
@@ -1987,7 +2001,7 @@ float picture_texels_(ivec2 ls, float scale)
     return float(ls.x * ls.y);
 #endif
 }
-#ifdef REGIONAL
+#if defined(REGIONAL) && !defined(U7_SCENE)
 )GLSL";
 
 		const char* const FRAME_TRUST_HEADER_B = R"GLSL(#endif
@@ -2056,7 +2070,7 @@ for (uint stride = 128u; stride > 0u; stride >>= 1) {
     barrier();
 }
 #endif
-#ifdef REGIONAL
+#if defined(REGIONAL) && !defined(U7_SCENE)
 )GLSL";
 
 		const char* const FRAME_TRUST_BODY_B = R"GLSL(#endif
@@ -2444,12 +2458,15 @@ void main_split()
         for (int y = 0; y < 4; y++)
             for (int x = 0; x < 4; x++)
                 sp_fq_[y * 4 + x] = from_at(o + ivec2(x, y));
+        float g_s2 = vpm_block_grain_s2(b);
         vec2 best = cand[0];
         float best_sad = sad_q(o, best);
+        float best_eq = vpm_subpel_equiv_sad(best_sad / 16.0, best, g_s2);
         for (int k = 1; k < 9; k++) {
             if (k >= nc) break;
             float s = sad_q(o, cand[k]);
-            if (s < best_sad) { best_sad = s; best = cand[k]; }
+            float eq = vpm_subpel_equiv_sad(s / 16.0, cand[k], g_s2);
+            if (eq < best_eq) { best_eq = eq; best_sad = s; best = cand[k]; }
         }
         vec2 centre = round(best);
         for (int dy = -1; dy <= 1; dy++)
@@ -2461,9 +2478,12 @@ void main_split()
                 }
                 if (seen) continue;
                 float s = sad_q(o, v);
-                if (s < best_sad) { best_sad = s; best = v; }
+                float eq = vpm_subpel_equiv_sad(s / 16.0, v, g_s2);
+                if (eq < best_eq) { best_eq = eq; best_sad = s; best = v; }
             }
         vec2 fbest = best;
+        float base_mean = best_sad / 16.0;
+        bool moved_half = false;
         for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dy == 0) continue;
@@ -2476,7 +2496,11 @@ void main_split()
                 }
                 if (seen) continue;
                 float s = sad_q(o, v);
-                if (s < best_sad) { best_sad = s; fbest = v; }
+                if (vpm_subpel_beats(base_mean, best, best_sad / 16.0, fbest, moved_half, s / 16.0, v, g_s2)) {
+                    best_sad = s;
+                    fbest = v;
+                    moved_half = true;
+                }
             }
         imageStore(dst, sb, vec4(fbest, best_sad / 16.0, 1.0));
     }
@@ -3559,11 +3583,48 @@ if (q.x < size.x && q.y < size.y) {
 		keptInK = true;
 	}
 
+	uint32_t MotionWarp::ActiveGrainMode() const
+	{
+		if (activeGrainTex != nullptr && activeGrainVarScale > 0.0f)
+			return 2u;
+		if (activeGrainS2 > 0.0f)
+			return 1u;
+		return 0u;
+	}
+
+	const char* MotionWarp::ActiveGrainDefine() const
+	{
+		const uint32_t mode = ActiveGrainMode();
+		if (mode == 2u)
+			return "#define VPM_GRAIN_LEVEL_TEX 1\n";
+		if (mode == 1u)
+			return "#define VPM_GRAIN_S2 1\n";
+		return "";
+	}
+
+	void MotionWarp::AppendGrainBindings(pl_shader_desc* descs, int& numDescs, pl_shader_var* vars, int& numVars) const
+	{
+		const uint32_t mode = ActiveGrainMode();
+		if (mode == 2u)
+		{
+			descs[numDescs++] = Sampled("vpm_grain_level", activeGrainTex, false);
+			vars[numVars++] = { pl_var_float("vpm_grain_var_scale"), &activeGrainVarScale, true };
+			vars[numVars++] = { pl_var_float("vpm_grain_block_px"), &activeGrainBlockPx, true };
+			vars[numVars++] = { pl_var_vec2("vpm_grain_origin"), activeGrainOrigin, true };
+			vars[numVars++] = { pl_var_float("vpm_grain_block_to_src"), &activeGrainBlockToSrc, true };
+			vars[numVars++] = { pl_var_float("vpm_grain_s2"), &activeGrainS2, true };
+		}
+		else if (mode == 1u)
+		{
+			vars[numVars++] = { pl_var_float("vpm_grain_s2"), &activeGrainS2, true };
+		}
+	}
+
 	bool MotionWarp::Search(pl_tex fromHalf, pl_tex toHalf, pl_tex fromL1, pl_tex toL1,
 		pl_tex fromL2, pl_tex toL2, pl_tex global, pl_tex previous, pl_tex out, pl_tex globalTwo,
 		pl_tex cameraKeep, bool cameraStatic)
 	{
-		const pl_shader_desc descriptors[11] = {
+		const pl_shader_desc baseDescriptors[11] = {
 			// One binding per texture (libplacebo rejects the same texture bound
 			// twice in a pass): `to_half` is linear for the half-pixel samples;
 			// texelFetch ignores the filter.
@@ -3579,47 +3640,40 @@ if (q.x < size.x && q.y < size.y) {
 		const int useTemporal = settings.estCandidates && previousValid ? 1 : 0;
 		const int useGate = settings.estGate && settings.globalPrior && previousValid ? 1 : 0;
 		const float motionLo = settings.motionScaleLo;
-		const pl_shader_var variables[5] = { { pl_var_int("coarse_range"), &range, false },
-			{ pl_var_int("use_global"), &useGlobal, false },
-			{ pl_var_int("use_temporal"), &useTemporal, false },
-			{ pl_var_int("use_gate"), &useGate, false },
-			{ pl_var_float("motion_lo"), &motionLo, true } };
-		// Plan 19 phase 2 (camera guidance): only with a guidance frame; otherwise the dispatch below as before.
+		pl_shader_var variables[10];
+		int numVars = 0;
+		variables[numVars++] = { pl_var_int("coarse_range"), &range, false };
+		variables[numVars++] = { pl_var_int("use_global"), &useGlobal, false };
+		variables[numVars++] = { pl_var_int("use_temporal"), &useTemporal, false };
+		variables[numVars++] = { pl_var_int("use_gate"), &useGate, false };
+		variables[numVars++] = { pl_var_float("motion_lo"), &motionLo, true };
 		const bool two = globalTwo && settings.globalPrior;
-		if (cameraKeep || cameraStatic)
-		{
-			pl_shader_desc d[12];
-			int numD = two && !serialSearchForTest ? 11 : 10;
-			for (int i = 0; i < numD; ++i) d[i] = descriptors[i];
-			if (cameraKeep)
-				d[numD++] = Sampled("camera_keep", cameraKeep, false);
-			static ShaderHeaderCache guidedSearchHeaders;
-			const uint32_t key = (serialSearchForTest ? 1u : 0u) | (two ? 2u : 0u) |
-				(cameraKeep ? 4u : 0u) | (cameraStatic ? 8u : 0u);
-			const char* h = guidedSearchHeaders.Get(key, [&]() {
-				const std::string defines = std::string(cameraKeep ? "#define CAMERA_KEEP 1\n" : "") +
-					(cameraStatic ? "#define CAMERA_STATIC 1\n" : "");
-				if (serialSearchForTest)
-					return defines + SEARCH_HEADER;
-				return std::string("#define SEARCH_NT 128\n") + (two ? "#define GLOBAL_TWO 1\n" : "") + defines +
-					SEARCH_HEADER + SEARCH_PARALLEL_HEADER;
-			});
+		pl_shader_desc d[13];
+		int numD = (two && !serialSearchForTest) ? 11 : 10;
+		for (int i = 0; i < numD; ++i) d[i] = baseDescriptors[i];
+		if (cameraKeep)
+			d[numD++] = Sampled("camera_keep", cameraKeep, false);
+		AppendGrainBindings(d, numD, variables, numVars);
+		const uint32_t grainMode = ActiveGrainMode();
+		static ShaderHeaderCache searchHeaders;
+		const uint32_t key = (serialSearchForTest ? 1u : 0u) | (two ? 2u : 0u) |
+			(cameraKeep ? 4u : 0u) | (cameraStatic ? 8u : 0u) | (grainMode << 4u);
+		const char* h = searchHeaders.Get(key, [&]() {
+			const std::string defines = std::string(ActiveGrainDefine()) +
+				(cameraKeep ? "#define CAMERA_KEEP 1\n" : "") +
+				(cameraStatic ? "#define CAMERA_STATIC 1\n" : "");
 			if (serialSearchForTest)
-				return Dispatch("VideoProcessor de-judder: block search (serial reference)", h,
-					SEARCH_BODY_SERIAL, d, numD, variables, 5, blocksX, blocksY, 8);
-			return DispatchPerBlock("VideoProcessor de-judder: block search", h, SEARCH_BODY,
-				d, numD, variables, 5, blocksX, blocksY, 16, 128 / 16);
-		}
+				return defines + VpMotion::SubpelGrainScoreGlsl() + SEARCH_HEADER;
+			return std::string("#define SEARCH_NT 128\n") + (two ? "#define GLOBAL_TWO 1\n" : "") + defines +
+				VpMotion::SubpelGrainScoreGlsl() + SEARCH_HEADER + SEARCH_PARALLEL_HEADER;
+		});
 		if (serialSearchForTest)
-			return Dispatch("VideoProcessor de-judder: block search (serial reference)", SEARCH_HEADER,
-				SEARCH_BODY_SERIAL, descriptors, 10, variables, 5, blocksX, blocksY, 8);
+			return Dispatch("VideoProcessor de-judder: block search (serial reference)", h,
+				SEARCH_BODY_SERIAL, d, numD, variables, numVars, blocksX, blocksY, 8);
 		// 128 threads per block (2026-10-15, laptop 3050 Ti 4K, alternating runs: block search 5.36/6.31/5.43 ms
 		// against 5.86/5.84/5.96 ms with 256 and 6.02 ms with 64; matcher 8.3-8.8 against 9.1-9.2 ms).
-		const int nt = 128;
-		static const std::string header = std::string("#define SEARCH_NT 128\n") + SEARCH_HEADER + SEARCH_PARALLEL_HEADER;
-		static const std::string twoHeader = std::string("#define SEARCH_NT 128\n#define GLOBAL_TWO 1\n") + SEARCH_HEADER + SEARCH_PARALLEL_HEADER;
-		return DispatchPerBlock("VideoProcessor de-judder: block search", two ? twoHeader.c_str() : header.c_str(), SEARCH_BODY,
-			descriptors, two ? 11 : 10, variables, 5, blocksX, blocksY, 16, nt / 16);
+		return DispatchPerBlock("VideoProcessor de-judder: block search", h, SEARCH_BODY,
+			d, numD, variables, numVars, blocksX, blocksY, 16, 128 / 16);
 	}
 
 	bool MotionWarp::Refine(pl_tex fromHalf, pl_tex toHalf, pl_tex sweepIn, pl_tex previous, pl_tex global, pl_tex out,
@@ -3627,65 +3681,53 @@ if (q.x < size.x && q.y < size.y) {
 	{
 		// The engine's vectors as one more candidate (each texture is bound once: a
 		// separate 1x1 texture stands in when there are none).
-		const pl_shader_desc descriptors[8] = {
-			Sampled("from_half", fromHalf, false), Sampled("to_half", toHalf, true),
-			Sampled("sweep", sweepIn, false), Sampled("previous", previous, false),
-			Sampled("global_vec", global, false), Sampled("prev_trust", frameTrust, false),
-			Sampled("of_vec", opticalFlowVectors ? opticalFlowVectors : ofNone, false),
-			Storage("dst", out) };
+		pl_shader_desc d[10];
+		int numD = 0;
+		d[numD++] = Sampled("from_half", fromHalf, false);
+		d[numD++] = Sampled("to_half", toHalf, true);
+		d[numD++] = Sampled("sweep", sweepIn, false);
+		d[numD++] = Sampled("previous", previous, false);
+		d[numD++] = Sampled("global_vec", global, false);
+		d[numD++] = Sampled("prev_trust", frameTrust, false);
+		d[numD++] = Sampled("of_vec", opticalFlowVectors ? opticalFlowVectors : ofNone, false);
+		d[numD++] = Storage("dst", out);
+		if (cameraKeep)
+			d[numD++] = Sampled("camera_keep", cameraKeep, false);
 		const int useGlobal = settings.globalPrior ? 1 : 0;
 		const int useTemporal = previousValid ? 1 : 0;
 		const int useGate = settings.estGate && settings.globalPrior && previousValid ? 1 : 0;
 		const int useOf = opticalFlowVectors ? 1 : 0;
 		const float motionLo = settings.motionScaleLo;
 		const float lambda = std::max(0.0f, settings.estLambda);
-		const pl_shader_var variables[6] = {
-			{ pl_var_int("use_global"), &useGlobal, false },
-			{ pl_var_int("use_temporal"), &useTemporal, false },
-			{ pl_var_int("use_gate"), &useGate, false },
-			{ pl_var_int("use_of"), &useOf, false },
-			{ pl_var_float("motion_lo"), &motionLo, true },
-			{ pl_var_float("lambda"), &lambda, true } };
+		pl_shader_var variables[11];
+		int numVars = 0;
+		variables[numVars++] = { pl_var_int("use_global"), &useGlobal, false };
+		variables[numVars++] = { pl_var_int("use_temporal"), &useTemporal, false };
+		variables[numVars++] = { pl_var_int("use_gate"), &useGate, false };
+		variables[numVars++] = { pl_var_int("use_of"), &useOf, false };
+		variables[numVars++] = { pl_var_float("motion_lo"), &motionLo, true };
+		variables[numVars++] = { pl_var_float("lambda"), &lambda, true };
+		AppendGrainBindings(d, numD, variables, numVars);
 		// The engine's trust weights ride in the seed's w (OF_WEIGHT): kept with the winner
 		// when it is the block's own engine vector.
 		const char* weightDefine = refineCarriesWeight ? "#define COST_W 1\n" : "";
-		// Plan 19 phase 2 (camera guidance): only with a guidance frame; otherwise the dispatch below as before.
-		if (cameraKeep || cameraStatic)
-		{
-			pl_shader_desc d[9];
-			int numD = 8;
-			for (int i = 0; i < 8; ++i) d[i] = descriptors[i];
-			if (cameraKeep)
-				d[numD++] = Sampled("camera_keep", cameraKeep, false);
-			static ShaderHeaderCache guidedRefineHeaders;
-			const uint32_t key = (serialSearchForTest ? 1u : 0u) | (refineCarriesWeight ? 2u : 0u) |
-				(cameraKeep ? 4u : 0u) | (cameraStatic ? 8u : 0u);
-			const char* h = guidedRefineHeaders.Get(key, [&]() {
-				const std::string defines = std::string(weightDefine) + (cameraKeep ? "#define CAMERA_KEEP 1\n" : "") +
-					(cameraStatic ? "#define CAMERA_STATIC 1\n" : "");
-				if (serialSearchForTest)
-					return defines + SUBPEL_HEADER + GATE_GLSL + MEDIAN_GLSL;
-				return defines + SUBPEL_HEADER + GATE_GLSL + MEDIAN_GLSL + PERBLOCK_HEADER + REFINE_PAIR_HEADER;
-			});
+		const uint32_t grainMode = ActiveGrainMode();
+		static ShaderHeaderCache refineHeaders;
+		const uint32_t key = (serialSearchForTest ? 1u : 0u) | (refineCarriesWeight ? 2u : 0u) |
+			(cameraKeep ? 4u : 0u) | (cameraStatic ? 8u : 0u) | (grainMode << 4u);
+		const char* h = refineHeaders.Get(key, [&]() {
+			const std::string defines = std::string(ActiveGrainDefine()) + weightDefine +
+				(cameraKeep ? "#define CAMERA_KEEP 1\n" : "") +
+				(cameraStatic ? "#define CAMERA_STATIC 1\n" : "");
 			if (serialSearchForTest)
-				return Dispatch("VideoProcessor de-judder: second sweep (11a E1, serial reference)",
-					h, REFINE_BODY_SERIAL, d, numD, variables, 6, blocksX, blocksY, 8);
-			return DispatchPerBlock("VideoProcessor de-judder: second sweep (11a E1)", h, REFINE_BODY,
-				d, numD, variables, 6, (blocksX + 1) / 2, blocksY, 16, 2);
-		}
+				return defines + VpMotion::SubpelGrainScoreGlsl() + SUBPEL_HEADER + GATE_GLSL + MEDIAN_GLSL;
+			return defines + VpMotion::SubpelGrainScoreGlsl() + SUBPEL_HEADER + GATE_GLSL + MEDIAN_GLSL + PERBLOCK_HEADER + REFINE_PAIR_HEADER;
+		});
 		if (serialSearchForTest)
-		{
-			static const std::string serialPlain = std::string(SUBPEL_HEADER) + GATE_GLSL + MEDIAN_GLSL;
-			static const std::string serialWeighted = std::string("#define COST_W 1\n") + serialPlain;
 			return Dispatch("VideoProcessor de-judder: second sweep (11a E1, serial reference)",
-				refineCarriesWeight ? serialWeighted.c_str() : serialPlain.c_str(),
-				REFINE_BODY_SERIAL, descriptors, 8, variables, 6, blocksX, blocksY, 8);
-		}
-		static const std::string parallel = std::string(SUBPEL_HEADER) + GATE_GLSL + MEDIAN_GLSL + PERBLOCK_HEADER + REFINE_PAIR_HEADER;
-		static const std::string parallelWeighted = std::string("#define COST_W 1\n") + parallel;
-		return DispatchPerBlock("VideoProcessor de-judder: second sweep (11a E1)",
-			refineCarriesWeight ? parallelWeighted.c_str() : parallel.c_str(), REFINE_BODY,
-			descriptors, 8, variables, 6, (blocksX + 1) / 2, blocksY, 16, 2);
+				h, REFINE_BODY_SERIAL, d, numD, variables, numVars, blocksX, blocksY, 8);
+		return DispatchPerBlock("VideoProcessor de-judder: second sweep (11a E1)", h, REFINE_BODY,
+			d, numD, variables, numVars, (blocksX + 1) / 2, blocksY, 16, 2);
 	}
 
 	// Plan 19 phase 2 (global_model/CameraGuidanceGpu.h): the guidance textures, uploaded once per pair.
@@ -3750,11 +3792,15 @@ if (q.x < size.x && q.y < size.y) {
 		const int radius = std::max(1, static_cast<int>(std::ceil(g.narrowRadiusPx * scale)));
 		const float tol = settings.matchTolerance;
 		const float agree = static_cast<float>(g.e1AgreePx * scale);
-		const pl_shader_var vars[6] = {
-			{ pl_var_float("cg_scale"), &scale, true }, { pl_var_float("cg_ratio"), &ratio, true },
-			{ pl_var_float("cg_sign"), &sign, true }, { pl_var_int("cg_radius"), &radius, false },
-			{ pl_var_float("cg_tol"), &tol, true }, { pl_var_float("cg_agree"), &agree, true } };
-		pl_shader_desc d[6];
+		pl_shader_var vars[11];
+		int numVars = 0;
+		vars[numVars++] = { pl_var_float("cg_scale"), &scale, true };
+		vars[numVars++] = { pl_var_float("cg_ratio"), &ratio, true };
+		vars[numVars++] = { pl_var_float("cg_sign"), &sign, true };
+		vars[numVars++] = { pl_var_int("cg_radius"), &radius, false };
+		vars[numVars++] = { pl_var_float("cg_tol"), &tol, true };
+		vars[numVars++] = { pl_var_float("cg_agree"), &agree, true };
+		pl_shader_desc d[7];
 		int numD = 0;
 		d[numD++] = Sampled("from_half", fromHalf, false);
 		d[numD++] = Sampled("to_half", toHalf, true);
@@ -3763,14 +3809,16 @@ if (q.x < size.x && q.y < size.y) {
 		d[numD++] = Storage("dst", cgKeep[dir]);
 		if (e1)
 			d[numD++] = Sampled("sweep", sweepIn, false);
+		AppendGrainBindings(d, numD, vars, numVars);
 		static ShaderHeaderCache guidedPassHeaders;
-		const uint32_t key = (e1 ? 1u : 0u) | (g.fadeNormalised ? 2u : 0u) | (e1 && refineCarriesWeight ? 4u : 0u);
+		const uint32_t grainMode = ActiveGrainMode();
+		const uint32_t key = (e1 ? 1u : 0u) | (g.fadeNormalised ? 2u : 0u) | (e1 && refineCarriesWeight ? 4u : 0u) | (grainMode << 3u);
 		const char* header = guidedPassHeaders.Get(key, [&]() {
-			return std::string(e1 ? "#define CG_E1 1\n" : "") + (g.fadeNormalised ? "#define CG_FADE 1\n" : "") +
+			return std::string(ActiveGrainDefine()) + (e1 ? "#define CG_E1 1\n" : "") + (g.fadeNormalised ? "#define CG_FADE 1\n" : "") +
 				(e1 && refineCarriesWeight ? "#define COST_W 1\n" : "") + CameraModel::GuidedPassHeaderGlsl();
 		});
 		return Dispatch(e1 ? "VideoProcessor de-judder: camera guided E1 check (plan 19)" : "VideoProcessor de-judder: camera guided narrow search (plan 19)",
-			header, CameraModel::GuidedPassBodyGlsl(), d, numD, vars, 6, blocksX, blocksY, 8);
+			header, CameraModel::GuidedPassBodyGlsl(), d, numD, vars, numVars, blocksX, blocksY, 8);
 	}
 
 	// The guided passes' accepted blocks, counted on the GPU into cgCounts (1x1): r/g = narrow accepted
@@ -4532,6 +4580,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// Plan 19 phase 2: the camera guidance belongs to the instance that searches (its pixels are half ours).
 		inner->SetCameraGuidance(cameraGuidance);
 		inner->cgInputScale = cgInputScale * 0.5f;
+		// F85: forward the shared grain level to the lowRes inner (an extra 2x2 average halves half-res white noise std).
+		inner->SetGrainSigmaHalf(grainSigmaHalf * 0.5f);
+		if (activeGrainTex != nullptr)
+			inner->SetGrainLevel(activeGrainTex, activeGrainCodeToEightBit, activeGrainBlockPxInt, activeGrainOriginInt[0], activeGrainOriginInt[1]);
+		else
+			inner->SetGrainLevel(nullptr);
 		// SK-MV hiccup gap seed: like the pair computed ahead, it belongs to the instance that searches. The shared pair's whole-frame motion
 		// was handed to that instance in its own input pixels (the same space as an engine global seed), so it is forwarded as given. The
 		// outer's "used" answer is the inner's: the host counts "seeded" from SearchSeedUsed().
@@ -5036,6 +5090,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			MotionWarp& self;
 			~SearchSeedClear() { self.ClearSearchSeed(); }
 		} seedClear{ *this };
+		// F85: keep any acquired kP10gGrainLevel GPU pin alive for the duration of Estimate and clear unpinned pointers on exit.
+		VpSkeleton::AcquireResult grainLevelPin;
+		struct GrainLevelClear
+		{
+			MotionWarp& self;
+			~GrainLevelClear()
+			{
+				self.givenGrainTex = nullptr;
+				self.activeGrainTex = nullptr;
+				self.activeGrainVarScale = 0.0f;
+			}
+		} grainLevelClear{ *this };
+		const uint64_t prevKeptSeq = keptSequence;
 		VpSkeleton::AcquireResult pairGlobalPin;   // U10: keeps any acquired kP7CameraFit memo GPU pin alive across Search/Refine/FrameTrust
 		ReleaseBorrowed();   // B3: last pair's product levels go back; this pair's are bound after EnsureTextures
 		estimated = false;
@@ -5234,6 +5301,71 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			pl_tex_destroy(gpu, &fadeState[0]);
 			pl_tex_destroy(gpu, &fadeState[1]);
 			fadeIndex = 0;
+		}
+		// F85: resolve shared grain level once per Estimate (explicit SetGrainLevel override -> published kP10gGrainLevel
+		// from SkeletonMemo via non-mutating TryReadPublishedGpu -> scalar grainSigmaHalf -> 0 when unknown).
+		{
+			activeGrainTex = nullptr;
+			activeGrainVarScale = 0.0f;
+			activeGrainCodeToEightBit = 255.0f / 1023.0f;
+			activeGrainBlockPxInt = 16;
+			activeGrainOriginInt[0] = activeGrainOriginInt[1] = 0;
+			activeGrainS2 = (std::isfinite(grainSigmaHalf) && grainSigmaHalf > 0.0f) ? (grainSigmaHalf * grainSigmaHalf) : 0.0f;
+			pl_tex resolvedGrainTex = givenGrainTex;
+			float resolvedCodeTo8 = givenGrainCodeToEightBit;
+			int resolvedBlockPx = givenGrainBlockPx;
+			int resolvedOriginX = givenGrainOrigin[0];
+			int resolvedOriginY = givenGrainOrigin[1];
+			if (!resolvedGrainTex && skeletonMemo != nullptr && !warmUpEstimate)
+			{
+				auto trySeq = [&](uint64_t seq) -> bool {
+					if (seq == 0)
+						return false;
+					VpSkeleton::AcquireResult r = skeletonMemo->TryReadPublishedGpu(VpSkeleton::kP10gGrainLevel, seq);
+					if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
+						return false;
+					grainLevelPin = std::move(r);
+					resolvedGrainTex = static_cast<pl_tex>(grainLevelPin.gpu.resource);
+					resolvedCodeTo8 = 255.0f / 1023.0f;
+					resolvedBlockPx = 16;
+					resolvedOriginX = 0;
+					resolvedOriginY = 0;
+					if (const auto* gf = GrainSplit::LevelGpu::FactsOf(grainLevelPin))
+					{
+						if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
+							resolvedCodeTo8 = static_cast<float>(gf->codeToEightBit);
+						if (gf->blockPx > 0)
+							resolvedBlockPx = gf->blockPx;
+						resolvedOriginX = gf->originPx[0];
+						resolvedOriginY = gf->originPx[1];
+					}
+					return true;
+				};
+				if (!trySeq(a.sequence) && !trySeq(b.sequence) &&
+					!u7Cut && prevKeptSeq != 0 && prevKeptSeq == a.sequence && a.sequence > 1)
+				{
+					(void)trySeq(a.sequence - 1);
+				}
+			}
+			if (resolvedGrainTex != nullptr)
+			{
+				// Units match halfA/halfB (8-bit matcher codes: 255 limited, 219 full range):
+				// N_b is full-res variance in native analysis codes^2 -> * codeToEightBit^2 -> full-res 8-bit^2
+				// -> * (rangeScale)^2 -> matcher code domain -> * 0.25 * cgInputScale^2 for 2x2 half-res (and any lowRes halvings).
+				const float rangeScale = a.fullRange ? (219.0f / 255.0f) : 1.0f;
+				const float inputScale = cgInputScale > 0.0f ? cgInputScale : 1.0f;
+				const float sScale = inputScale * rangeScale * resolvedCodeTo8;
+				activeGrainTex = resolvedGrainTex;
+				activeGrainCodeToEightBit = resolvedCodeTo8;
+				activeGrainBlockPxInt = resolvedBlockPx > 0 ? resolvedBlockPx : 16;
+				activeGrainOriginInt[0] = resolvedOriginX;
+				activeGrainOriginInt[1] = resolvedOriginY;
+				activeGrainVarScale = 0.25f * sScale * sScale;
+				activeGrainBlockPx = static_cast<float>(activeGrainBlockPxInt);
+				activeGrainOrigin[0] = static_cast<float>(activeGrainOriginInt[0]);
+				activeGrainOrigin[1] = static_cast<float>(activeGrainOriginInt[1]);
+				activeGrainBlockToSrc = 16.0f / inputScale;
+			}
 		}
 		if (!camSeedWanted && HasCameraSeedState())
 			ReleaseCameraSeed();   // the camera fit stopped consuming pairs (outer + any lowRes inner)
@@ -5592,15 +5724,28 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				return false;
 			if (settings.estQpel)
 			{
-				const pl_shader_desc qpelDesc[4] = {
-					Sampled("raw", rawField, false), Sampled("from_half", halfA, false),
-					Sampled("to_half", halfB, true), Storage("dst", settings.vectorSmooth ? qpelField : field) };
-				static const std::string qpelHeader = std::string(SUBPEL_HEADER) + QPEL_HEADER;
+				pl_shader_desc qpelDesc[5];
+				int numQpelDesc = 0;
+				qpelDesc[numQpelDesc++] = Sampled("raw", rawField, false);
+				qpelDesc[numQpelDesc++] = Sampled("from_half", halfA, false);
+				qpelDesc[numQpelDesc++] = Sampled("to_half", halfB, true);
+				qpelDesc[numQpelDesc++] = Storage("dst", settings.vectorSmooth ? qpelField : field);
+				pl_shader_var qpelVars[5];
+				int numQpelVars = 0;
+				AppendGrainBindings(qpelDesc, numQpelDesc, qpelVars, numQpelVars);
+				static ShaderHeaderCache qpelHeaders;
+				const uint32_t qKey = (serialSearchForTest ? 1u : 0u) | (ActiveGrainMode() << 1u);
+				const char* qpelHeader = qpelHeaders.Get(qKey, [&]() {
+					std::string h = std::string(ActiveGrainDefine()) + VpMotion::SubpelGrainScoreGlsl() + SUBPEL_HEADER;
+					if (!serialSearchForTest)
+						h += QPEL_HEADER;
+					return h;
+				});
 				if (serialSearchForTest ?
-					!Dispatch("VideoProcessor de-judder: quarter-pel (11a E3, serial reference)", SUBPEL_HEADER,
-						QPEL_BODY_SERIAL, qpelDesc, 4, nullptr, 0, blocksX, blocksY, 8) :
-					!DispatchPerBlock("VideoProcessor de-judder: quarter-pel (11a E3)", qpelHeader.c_str(), QPEL_BODY,
-						qpelDesc, 4, nullptr, 0, blocksX, blocksY, 8, 8))
+					!Dispatch("VideoProcessor de-judder: quarter-pel (11a E3, serial reference)", qpelHeader,
+						QPEL_BODY_SERIAL, qpelDesc, numQpelDesc, qpelVars, numQpelVars, blocksX, blocksY, 8) :
+					!DispatchPerBlock("VideoProcessor de-judder: quarter-pel (11a E3)", qpelHeader, QPEL_BODY,
+						qpelDesc, numQpelDesc, qpelVars, numQpelVars, blocksX, blocksY, 8, 8))
 					return false;
 			}
 			if (settings.vectorSmooth && !Smooth(settings.estQpel ? qpelField : rawField))
@@ -5638,16 +5783,24 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				// Both directions split (the sub-search, as a function: four
 				// texels per block), then A's sub-blocks are checked against B's.
 				const float splitSad = settings.estSplitSad > 0.0f ? settings.estSplitSad : settings.matchTolerance;
-				const pl_shader_var splitVars[1] = { { pl_var_float("split_sad"), &splitSad, true } };
-				static const std::string header = std::string(SUBPEL_HEADER) + SPLIT_SEARCH_BODY;
+				static ShaderHeaderCache splitHeaders;
+				const char* splitHeader = splitHeaders.Get(ActiveGrainMode(), [&]() {
+					return std::string(ActiveGrainDefine()) + VpMotion::SubpelGrainScoreGlsl() + SUBPEL_HEADER + SPLIT_SEARCH_BODY;
+				});
 				for (int dir = 0; dir < 2; ++dir)
 				{
-					const pl_shader_desc splitDesc[4] = {
-						Sampled("search", dir == 0 ? forward : backward, false),
-						Sampled("from_half", dir == 0 ? halfA : halfB, false), Sampled("to_half", dir == 0 ? halfB : halfA, true),
-						Storage("dst", subSearch[dir]) };
-					if (!Dispatch("VideoProcessor de-judder: block split (11a E2)", header.c_str(), "main_split();",
-						splitDesc, 4, splitVars, 1, blocksX, blocksY, 8))
+					pl_shader_desc splitDesc[5];
+					int numSplitDesc = 0;
+					splitDesc[numSplitDesc++] = Sampled("search", dir == 0 ? forward : backward, false);
+					splitDesc[numSplitDesc++] = Sampled("from_half", dir == 0 ? halfA : halfB, false);
+					splitDesc[numSplitDesc++] = Sampled("to_half", dir == 0 ? halfB : halfA, true);
+					splitDesc[numSplitDesc++] = Storage("dst", subSearch[dir]);
+					pl_shader_var splitVars[6];
+					int numSplitVars = 0;
+					splitVars[numSplitVars++] = { pl_var_float("split_sad"), &splitSad, true };
+					AppendGrainBindings(splitDesc, numSplitDesc, splitVars, numSplitVars);
+					if (!Dispatch("VideoProcessor de-judder: block split (11a E2)", splitHeader, "main_split();",
+						splitDesc, numSplitDesc, splitVars, numSplitVars, blocksX, blocksY, 8))
 						return false;
 				}
 				const bool fuseSubStillZero = settings.estStillZero && !matcherSkipped && a.luma && b.luma;
@@ -5721,7 +5874,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			trustDescs[numTrustDescs++] = Storage("dst", frameTrust);
 			trustDescs[numTrustDescs++] = Sampled("state_in", strengthState[strengthIndex], false);
 			trustDescs[numTrustDescs++] = Storage("state_out", strengthState[nextStrength]);
-			if (settings.regionalHold)
+			if (settings.regionalHold && !u7Known)
 			{
 				trustDescs[numTrustDescs++] = Sampled("hist_a", l2A, false);
 				trustDescs[numTrustDescs++] = Sampled("hist_b", l2B, false);
@@ -5742,7 +5895,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			int numTrustVars = 5;
 			for (int vi = 0; vi < 5; ++vi) trustVarList[vi] = trustVars[vi];
 			const float cutHist = settings.cutHistogram;
-			if (settings.regionalHold)
+			if (settings.regionalHold && !u7Known)
 				trustVarList[numTrustVars++] = { pl_var_float("cut_hist"), &cutHist, true };
 			const float fadeFloor = std::min(1.0f, std::max(0.0f, settings.fadeFloor));
 			if (fadeOn || u7Known)
@@ -5954,13 +6107,25 @@ if (b.x < blocks.x && b.y < blocks.y) {
 	bool MotionWarp::Smooth(pl_tex raw)
 	{
 		if (!raw || !field || !halfA || !halfB) { error = "Smooth without an Estimate"; return false; }
+		if (!activeGrainTex)
+			activeGrainS2 = (std::isfinite(grainSigmaHalf) && grainSigmaHalf > 0.0f) ? (grainSigmaHalf * grainSigmaHalf) : 0.0f;
 		const float tolerance = settings.matchTolerance;
-		const pl_shader_var variables[1] = { { pl_var_float("tolerance"), &tolerance, true } };
-		const pl_shader_desc smoothDesc[4] = {
-			Sampled("raw", raw, false), Sampled("from_half", halfA, false),
-			Sampled("to_half", halfB, true), Storage("dst", field) };
-		return Dispatch("VideoProcessor de-judder: vector smoothing (D3)", SMOOTH_HEADER.c_str(), SMOOTH_BODY,
-			smoothDesc, 4, variables, 1, blocksX, blocksY, 8);
+		pl_shader_var variables[6];
+		int numVars = 0;
+		variables[numVars++] = { pl_var_float("tolerance"), &tolerance, true };
+		pl_shader_desc smoothDesc[5];
+		int numDesc = 0;
+		smoothDesc[numDesc++] = Sampled("raw", raw, false);
+		smoothDesc[numDesc++] = Sampled("from_half", halfA, false);
+		smoothDesc[numDesc++] = Sampled("to_half", halfB, true);
+		smoothDesc[numDesc++] = Storage("dst", field);
+		AppendGrainBindings(smoothDesc, numDesc, variables, numVars);
+		static ShaderHeaderCache smoothHeaders;
+		const char* header = smoothHeaders.Get(ActiveGrainMode(), [&]() {
+			return std::string(ActiveGrainDefine()) + VpMotion::SubpelGrainScoreGlsl() + SMOOTH_HEADER;
+		});
+		return Dispatch("VideoProcessor de-judder: vector smoothing (D3)", header, SMOOTH_BODY,
+			smoothDesc, numDesc, variables, numVars, blocksX, blocksY, 8);
 	}
 
 	const char* FieldVectorGlsl()

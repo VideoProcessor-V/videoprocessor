@@ -851,9 +851,15 @@ if (p.x < sz.x && p.y < sz.y) {
 					(compDepth == 8 && sampleDepth == 8 && bitShift == 0))));
 			constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
 
+			// A1 / S7 / F34 Review Point 2: ONE shared range stamp and ONE FrameSplitFormOf helper across all P10 readers.
+			const uint8_t sourceRange = GrainSplit::Gpu::RangeStampOf(source.repr.levels);
+			const VpSkeleton::FrameSplitForm latchedForm = GrainSplit::Gpu::FrameSplitFormOf(*params.memo, params.sequence);
+
 			auto tryScale = [&](double candScale) -> bool {
 				const int candB = GrainSplit::Gpu::BlockFor(candScale);
-				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, safeDepth, picRect);
+				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(
+					w, h, candScale, safeDepth, picRect, uint8_t(0),
+					sourceRange, VpSkeleton::kPlaneFormDefault, latchedForm.splitLaw);
 				VpSkeleton::AcquireResult res = params.memo->Acquire(
 					VpSkeleton::kP10GrainSplit, params.sequence, VpSkeleton::AcquireForm::Gpu, key);
 				if (!res.Ok() || res.gpu.resource == nullptr)
@@ -875,7 +881,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				fromLaneQ6Out = laneQ6;
 				return true;
 			};
-			const double laneScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
+			// A2 / F17: ONE shared luma split-scale law (>= 1.0 at <= 1080p, 2.0 at 4K, 4.0 at 8K).
+			const double laneScale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
 			if (params.memo->LaneBound() && tryScale(laneScale))
 				return true;
 			if (tryScale(scale))

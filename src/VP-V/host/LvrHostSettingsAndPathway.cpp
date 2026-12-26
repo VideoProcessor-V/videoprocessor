@@ -90,6 +90,35 @@ namespace
 		Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(hostConfigPath, *cfg, usedLegacyFallback);
 	}
 
+	struct ReportedRuntimeIssue
+	{
+		Vpv::Schema::RuntimeConfigIssue issue;
+		std::string rawValue;
+	};
+
+	void ReportRuntimeIssuesToChoices(const std::vector<ReportedRuntimeIssue>& entries)
+	{
+		for (size_t i = 0; i < entries.size(); ++i)
+		{
+			const Vpv::Schema::RuntimeConfigIssue& issue = entries[i].issue;
+			const std::string& rawVal = entries[i].rawValue;
+			if (issue.key.empty())
+				continue;
+			if (RetiredChoice::Find(issue.key, rawVal) != nullptr)
+			{
+				RetiredChoice::Report(issue.section, issue.key, rawVal);
+				continue;
+			}
+			if (issue.isWarningOnly)
+				continue;
+			const std::string normKey = ConfigFile::NormalizeName(issue.key);
+			const std::string fallbackUsed = (normKey == "active_picture_lookahead_frames")
+				? std::string("auto")
+				: std::string("default");
+			InvalidChoice::Report(issue.section, issue.key, rawVal, fallbackUsed);
+		}
+	}
+
 	// M2/F71: Validate vpv.cfg via ValidateAndCleanVpvConfigForRuntime.
 	// - Startup (no prior accepted entry for this path): if syntax parses, keep cleanedVpvCfg
 	//   (bad keys removed, rest active), store it as last accepted, and surface every dropped/unknown
@@ -102,10 +131,12 @@ namespace
 		bool* usedLegacyOut,
 		std::string* errOut,
 		std::string* issueTextOut = nullptr,
-		bool* retainedOnErrorOut = nullptr)
+		bool* retainedOnErrorOut = nullptr,
+		std::vector<ReportedRuntimeIssue>* reportedIssuesOut = nullptr)
 	{
 		if (retainedOnErrorOut) *retainedOnErrorOut = false;
 		if (issueTextOut) issueTextOut->clear();
+		if (reportedIssuesOut) reportedIssuesOut->clear();
 		const std::string cfgKey = NormalizeVpvConfigStoreKey(hostConfig);
 		const AcceptedVpvConfigEntry existing = LoadLastAcceptedVpvConfigEntry(cfgKey);
 		const bool isLiveReload = existing.config != nullptr;
@@ -138,6 +169,17 @@ namespace
 		std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
 		const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(
 			rawVpvCfg, cleanedVpvCfg, issues);
+		if (reportedIssuesOut && !issues.empty())
+		{
+			reportedIssuesOut->reserve(issues.size());
+			for (size_t i = 0; i < issues.size(); ++i)
+			{
+				std::string rawVal;
+				if (!issues[i].section.empty() && !issues[i].key.empty())
+					rawVpvCfg.TryGetString(issues[i].section, issues[i].key, rawVal);
+				reportedIssuesOut->push_back(ReportedRuntimeIssue{ issues[i], std::move(rawVal) });
+			}
+		}
 		const std::string formatted = issues.empty()
 			? std::string()
 			: Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
@@ -832,12 +874,14 @@ namespace VpvLvrHelpers
 			result.usedInMemoryFallback = true;
 			if (!hostPath.empty())
 			{
+				// VPV-FALLBACK vpv-sidecar-load: host config disk read unavailable; checking explicit Bill overrides from in-memory config
 				DebugLog::Log(
 					"vpv.cfg: unable to open host config '%s' to check explicit Bill overrides; falling back to in-memory config",
 					hostPath.c_str());
 			}
 			else
 			{
+				// VPV-FALLBACK vpv-sidecar-load: host config has no loaded path; checking explicit Bill overrides from in-memory config
 				DebugLog::Log(
 					"vpv.cfg: host config has no loaded path to check explicit Bill overrides; falling back to in-memory config");
 			}
@@ -931,6 +975,10 @@ void VpvHostAccess::OnSettingsLoaded(
 		return;
 	}
 
+	// Rule 1 (A7): register the loaded host config path as active for unsplit mixed-config extraction.
+	if (!config.GetLoadedPath().empty())
+		Vpv::SidecarConfig::RegisterActiveHostConfigPath(config.GetLoadedPath());
+
 	// Clear stale process-wide invalid/retired choice notices on each settings load so fixed
 	// values release their fallback notices instead of persisting for the lifetime of the process.
 	InvalidChoice::ResetSession();
@@ -941,9 +989,12 @@ void VpvHostAccess::OnSettingsLoaded(
 	std::string sidecarErr;
 	std::string sidecarIssueText;
 	bool usedRetainedOnError = false;
+	std::vector<ReportedRuntimeIssue> sidecarReportedIssues;
 	const std::string settingsCfgKey = NormalizeVpvConfigStoreKey(config);
 	bool sidecarOk = LoadAndValidateSidecar(
-		config, vpvConfig, &usedLegacyFallback, &sidecarErr, &sidecarIssueText, &usedRetainedOnError);
+		config, vpvConfig, &usedLegacyFallback, &sidecarErr, &sidecarIssueText, &usedRetainedOnError, &sidecarReportedIssues);
+	if (!sidecarReportedIssues.empty())
+		ReportRuntimeIssuesToChoices(sidecarReportedIssues);
 	if (sidecarOk)
 	{
 		StoreLastAcceptedVpvConfig(
@@ -2294,18 +2345,20 @@ void VpvHostAccess::OnApplyApplicationState(
 	std::string sourceSidecarErr;
 	std::string sourceIssueText;
 	bool sourceRetainedOnError = false;
+	std::vector<ReportedRuntimeIssue> sourceReportedIssues;
 	std::shared_ptr<const ConfigFile> effectiveCandidateConfig;
 	bool candidateSidecarFailed = false;
 	std::string candidateSidecarErr;
 	std::string candidateIssueText;
 	bool candidateRetainedOnError = false;
+	std::vector<ReportedRuntimeIssue> candidateReportedIssues;
 	if (!unattachedLocked)
 	{
 		if (sourceHostConfig)
 		{
 			const std::string sourceCfgKey = NormalizeVpvConfigStoreKey(*sourceHostConfig);
 			auto vpvCfg = std::make_shared<ConfigFile>();
-			if (LoadAndValidateSidecar(*sourceHostConfig, *vpvCfg, &sourceUsedLegacy, &sourceSidecarErr, &sourceIssueText, &sourceRetainedOnError))
+			if (LoadAndValidateSidecar(*sourceHostConfig, *vpvCfg, &sourceUsedLegacy, &sourceSidecarErr, &sourceIssueText, &sourceRetainedOnError, &sourceReportedIssues))
 			{
 				effectiveSourceConfig = std::move(vpvCfg);
 				StoreLastAcceptedVpvConfig(sourceCfgKey, effectiveSourceConfig, sourceUsedLegacy);
@@ -2330,13 +2383,14 @@ void VpvHostAccess::OnApplyApplicationState(
 				candidateSidecarErr = sourceSidecarErr;
 				candidateIssueText = sourceIssueText;
 				candidateRetainedOnError = sourceRetainedOnError;
+				candidateReportedIssues = sourceReportedIssues;
 			}
 			else
 			{
 				const std::string candidateCfgKey = NormalizeVpvConfigStoreKey(*candidateConfig);
 				auto vpvCfg = std::make_shared<ConfigFile>();
 				bool usedLegacy = false;
-				if (LoadAndValidateSidecar(*candidateConfig, *vpvCfg, &usedLegacy, &candidateSidecarErr, &candidateIssueText, &candidateRetainedOnError))
+				if (LoadAndValidateSidecar(*candidateConfig, *vpvCfg, &usedLegacy, &candidateSidecarErr, &candidateIssueText, &candidateRetainedOnError, &candidateReportedIssues))
 				{
 					effectiveCandidateConfig = std::move(vpvCfg);
 					StoreLastAcceptedVpvConfig(candidateCfgKey, effectiveCandidateConfig, usedLegacy);
@@ -2491,6 +2545,9 @@ void VpvHostAccess::OnApplyApplicationState(
 	{
 		InvalidChoice::ResetSession();
 		RetiredChoice::ResetSession();
+		ReportRuntimeIssuesToChoices(sourceReportedIssues);
+		if (candidateConfig.get() != sourceHostConfig.get())
+			ReportRuntimeIssuesToChoices(candidateReportedIssues);
 		// M2/M3/F6/F71 (Owner 2026-12-24): damaged/invalid vpv.cfg STAYS IN VP-V. Keep last accepted
 		// VP-V settings from this renderer or the process-wide cache (survives renderer rebuilds),
 		// else VP-V defaults, and run PostLoad so every restart-fingerprint field matches identically.
@@ -2561,6 +2618,9 @@ void VpvHostAccess::OnApplyApplicationState(
 	{
 		InvalidChoice::ResetSession();
 		RetiredChoice::ResetSession();
+		ReportRuntimeIssuesToChoices(sourceReportedIssues);
+		if (candidateConfig.get() != sourceHostConfig.get())
+			ReportRuntimeIssuesToChoices(candidateReportedIssues);
 		readCandidateFromSidecar(*effectiveSourceConfig, sourceUsedLegacy, /*forceStayVpv=*/false);
 		if (!sourceIssueText.empty())
 			candidateVpv.pipelineSettingsProblems += sourceIssueText + "; ";

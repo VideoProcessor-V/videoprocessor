@@ -2298,18 +2298,21 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 		}
 
-		// F183 + F87 (X-grain-td X-18): key extra splits (fast objects ahead, crop beside whole frame) by
-		// dims, component, chroma/pair flags, B, scales, active rect, range, planeForm, and splitLaw (no raw pl_tex pointer).
+		// F183 + F87 (X-grain-td X-18) + Audit C S8: key extra splits (fast objects ahead, crop beside whole frame) by
+		// dims, component, chroma/pair flags, B, scales, active rect, and splitLaw (no raw pl_tex pointer).
+		// Leave range and planeForm stamps that do not change split pixels OUT of the U1 duplicate-alarm key
+		// so two identical splits with different stamps are still caught by U1!
 		uint64_t U1ComputeOnceVariant(pl_tex plane, int component, bool isChroma, bool isPair, int B,
 			double scale, double scaleX, const ActiveRect& rect,
 			uint8_t range, uint8_t planeForm, uint8_t splitLaw)
 		{
+			(void)range;
+			(void)planeForm;
 			const int w = plane ? plane->params.w : 0;
 			const int h = plane ? plane->params.h : 0;
 			const int64_t dims = (static_cast<int64_t>(static_cast<uint32_t>(w)) << 32) |
 				static_cast<int64_t>(static_cast<uint32_t>(h));
-			const int64_t keyAxes = (static_cast<int64_t>(range) << 16) |
-				(static_cast<int64_t>(planeForm) << 8) | static_cast<int64_t>(splitLaw);
+			const int64_t keyAxes = static_cast<int64_t>(splitLaw);
 			const int64_t flags = (static_cast<int64_t>(static_cast<uint32_t>(B)) << 16) |
 				(static_cast<int64_t>(component & 0xff) << 4) |
 				(isChroma ? 2ll : 0ll) | (isPair ? 1ll : 0ll);

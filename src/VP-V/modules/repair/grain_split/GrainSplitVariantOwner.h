@@ -32,6 +32,7 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
@@ -81,13 +82,42 @@ namespace GrainSplit
 		// The block edge of the law at a scale (Params::blockPx at <= 2160 lines, x Scale): the same law the readers use.
 		inline int BlockFor(double scale) { const int b = static_cast<int>(std::floor(DefaultParams().blockPx * scale + 0.5)); return b < 1 ? 1 : b; }
 
+		// A2 / F17: ONE shared luma split-scale law across P10g and all luma P10 readers (P11CropFill, VpDebander,
+		// TdHostPassSetup, TextureRestore): floored at 1.0 at <= 1080p (including 720p so soft grain is never lost
+		// into the low band), matching BlockSizeFor(h) / 16.0 at >= 1080p (1.0 at 1080p, 2.0 at 4K, 4.0 at 8K).
+		inline double LumaSplitScaleForHeight(int h)
+		{
+			return (std::max)(1.0, static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0);
+		}
+
+		// S7 / A1: ONE unified range-stamping helper across P10g and every P10/P10c reader.
+		// PL_COLOR_LEVELS_FULL -> kRangeFull; PL_COLOR_LEVELS_LIMITED -> kRangeLimited;
+		// PL_COLOR_LEVELS_UNKNOWN -> kRangeFull only if fullRangeFallback is explicitly true, else kRangeUnstamped
+		// (visibly refused as range_unstamped by VariantOwner rather than silently assumed limited).
+		inline uint8_t RangeStampOf(pl_color_levels levels, bool fullRangeFallback = false)
+		{
+			if (levels == PL_COLOR_LEVELS_FULL)
+				return VpSkeleton::kRangeFull;
+			if (levels == PL_COLOR_LEVELS_LIMITED)
+				return VpSkeleton::kRangeLimited;
+			return fullRangeFallback ? VpSkeleton::kRangeFull : VpSkeleton::kRangeUnstamped;
+		}
+
+		// A1: "Clean" equals the default plane form so readers asking for clean never split the memo spot on cropped frames.
+		inline uint8_t CanonicalPlaneForm(uint8_t planeForm)
+		{
+			return (planeForm == VpSkeleton::kPlaneFormClean) ? VpSkeleton::kPlaneFormDefault : planeForm;
+		}
+
 		// The variant key of a luma split of w x h at `scale` for a signal of `colorDepth` bits. A scale that is not a whole
 		// number of eighths >= 1 gets kScaleAxisUnrepresentable, which the owner refuses (a structural guard, rule 5).
 		// `rect` (E3a) is the active picture rect in the plane's own pixels; the key's crop is set only when it is not the
 		// full plane, so a full-plane rect never makes a second spot.
 		// `stage` (CF-D D2): 0 = the source planes, StageAfter(scaling.rebase) = the re-based slot planes (the plane's own size at that stage).
+		// `range`, `planeForm`, `splitLaw` (A1 / S7 / F34): stamped ONCE here ("Clean" = default form) so every reader agrees.
 		inline VpSkeleton::VariantKey VariantFor(int w, int h, double scale, int colorDepth, const ActiveRect& rect = ActiveRect{},
-			uint8_t stage = 0)
+			uint8_t stage = 0, uint8_t range = VpSkeleton::kRangeLimited,
+			uint8_t planeForm = VpSkeleton::kPlaneFormDefault, uint8_t splitLaw = VpSkeleton::kSplitLawSingle)
 		{
 			VpSkeleton::VariantKey k;
 			k.stage = stage;
@@ -106,15 +136,20 @@ namespace GrainSplit
 				k.cropW = static_cast<uint32_t>((std::max)(0, x1 - x0));
 				k.cropH = static_cast<uint32_t>((std::max)(0, y1 - y0));
 			}
+			k.range = range;
+			k.planeForm = CanonicalPlaneForm(planeForm);
+			k.splitLaw = splitLaw;
 			return k;
 		}
 
 		// The variant key of a chroma split (kP10cGrainSplitChroma) for chroma plane `plane` (1 = Cb, 2 = Cr; any other value
 		// is rejected visibly by ChromaReserveFor / FillChroma). Negative values map to 255 so they never wrap into 1 or 2.
+		// Chroma stays kSplitLawSingle by design (VariantOwner::FillChroma declines kSplitLawMulti visibly).
 		inline VpSkeleton::VariantKey ChromaVariantFor(int plane, int w, int h, double scale, int colorDepth,
-			const ActiveRect& rect = ActiveRect{}, uint8_t stage = 0)
+			const ActiveRect& rect = ActiveRect{}, uint8_t stage = 0, uint8_t range = VpSkeleton::kRangeLimited,
+			uint8_t planeForm = VpSkeleton::kPlaneFormDefault, uint8_t splitLaw = VpSkeleton::kSplitLawSingle)
 		{
-			VpSkeleton::VariantKey k = VariantFor(w, h, scale, colorDepth, rect, stage);
+			VpSkeleton::VariantKey k = VariantFor(w, h, scale, colorDepth, rect, stage, range, planeForm, splitLaw);
 			k.plane = static_cast<uint8_t>(plane >= 0 && plane < 256 ? plane : 255);
 			return k;
 		}
@@ -131,9 +166,10 @@ namespace GrainSplit
 		};
 
 		inline VpSkeleton::VariantKey ChromaPairVariantFor(int w, int h, double scale, int colorDepth, const ActiveRect& rect = ActiveRect{},
-			uint8_t stage = 0)
+			uint8_t stage = 0, uint8_t range = VpSkeleton::kRangeLimited,
+			uint8_t planeForm = VpSkeleton::kPlaneFormDefault, uint8_t splitLaw = VpSkeleton::kSplitLawSingle)
 		{
-			VpSkeleton::VariantKey k = ChromaVariantFor(1, w, h, scale, colorDepth, rect, stage);
+			VpSkeleton::VariantKey k = ChromaVariantFor(1, w, h, scale, colorDepth, rect, stage, range, planeForm, splitLaw);
 			k.param0 = kChromaPairParam;
 			return k;
 		}
@@ -162,6 +198,27 @@ namespace GrainSplit
 		{
 			static std::atomic<MultiFrameOfferActiveFn> hook{ nullptr };
 			return hook;
+		}
+
+		// F34 Review Point 2 (One Form Per Frame): ONE shared helper used by EVERY luma P10 reader
+		// (VpDebander, TdHostPassSetup, TextureRestore, ChromaCflGpu, P11CropFill) so every reader of frame `seq`
+		// requests the EXACT same latched split form (Single vs Multi).
+		inline VpSkeleton::FrameSplitForm FrameSplitFormOf(VpSkeleton::SkeletonMemo& memo, uint64_t seq)
+		{
+			bool latched = false;
+			VpSkeleton::FrameSplitForm form = memo.FrameSplitFormOf(seq, &latched);
+			if (latched)
+				return form;
+			const MultiFrameOfferActiveFn offerActive = MultiFrameOfferActiveHook().load(std::memory_order_acquire);
+			if (offerActive != nullptr && offerActive(memo.Host(), seq)
+				&& memo.HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu))
+			{
+				(void)memo.Acquire(VpSkeleton::kP10gGrainLevel, seq, VpSkeleton::AcquireForm::Gpu);
+				form = memo.FrameSplitFormOf(seq, &latched);
+			}
+			if (!latched)
+				form = memo.LatchFrameSplitForm(seq, VpSkeleton::kSplitLawSingle, "single_frame_default");
+			return form;
 		}
 
 		// The owner of the kP10GrainSplit and kP10cGrainSplitChroma GPU variants. Its fill runs on the render thread (the memo's
@@ -240,6 +297,7 @@ namespace GrainSplit
 			{
 				VpSkeleton::OwnerFill f;
 				f.frameScoped = true;
+				f.requireRangeStamp = true;
 				f.variantAxes = ServedAxes();
 				f.reserveBytes = maxWidth > 0 && maxHeight > 0
 					? (std::max)(ReserveFor(VariantFor(maxWidth, maxHeight, 1.0, 10)),
@@ -256,6 +314,7 @@ namespace GrainSplit
 			{
 				VpSkeleton::OwnerFill f;
 				f.frameScoped = true;
+				f.requireRangeStamp = true;
 				f.variantAxes = ChromaServedAxes();
 				f.reserveBytes = maxChromaWidth > 0 && maxChromaHeight > 0
 					? (std::max)(ChromaReserveFor(ChromaPairVariantFor(maxChromaWidth, maxChromaHeight, 1.0, 10)),
@@ -347,9 +406,8 @@ namespace GrainSplit
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "grain split variant: no GPU context");
-				// F183 Review Point 4: refuse unstamped range visibly when F183 planeForm/splitLaw axes are requested.
-				if ((v.planeForm != VpSkeleton::kPlaneFormDefault || v.splitLaw != VpSkeleton::kSplitLawSingle)
-					&& v.range == VpSkeleton::kRangeUnstamped)
+				// F183 Review Point 4 + A1/S7: refuse unstamped range visibly on every P10 variant fill.
+				if (v.range == VpSkeleton::kRangeUnstamped)
 					return Decline(out, "grain split variant: range_unstamped");
 				if (v.width == 0 || v.height == 0 || v.plane > 3) return Decline(out, "grain split variant: a luma size is required");
 				if (!ScaleAxisServed(v.scale)) return Decline(out, "grain split variant: Scale not a whole number of eighths (not served)");
@@ -487,10 +545,10 @@ namespace GrainSplit
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return DeclineChroma(out, "grain split chroma variant: no GPU context");
-				// F34 HIGH #5: chroma does not have a multi-frame split law and must refuse unstamped range when F183 axes are set.
+				// F34 HIGH #5 + A1/S7: chroma stays Single by design and refuses unstamped range visibly.
 				if (v.splitLaw != VpSkeleton::kSplitLawSingle)
 					return DeclineChroma(out, "grain split chroma variant: chroma_multi_split_unsupported");
-				if (v.planeForm != VpSkeleton::kPlaneFormDefault && v.range == VpSkeleton::kRangeUnstamped)
+				if (v.range == VpSkeleton::kRangeUnstamped)
 					return DeclineChroma(out, "grain split chroma variant: range_unstamped");
 				if (v.param0 != 0 && v.param0 != kChromaPairParam)
 					return DeclineChroma(out, "grain split chroma variant: unsupported param0 (only 0 = single plane or 1 = packed CbCr pair served)");

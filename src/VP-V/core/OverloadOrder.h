@@ -119,10 +119,12 @@ public:
             if (m_overSince < 0.0) m_overSince = nowMs;
             if (nowMs - m_overSince >= kOverloadDownAfterMs) { Deeper(extrasActive); m_overSince = nowMs; }
         } else if (under) {
+            m_exhaustedOverBudget = false;
             m_overSince = -1.0;
             if (m_underSince < 0.0) m_underSince = nowMs;
             if (nowMs - m_underSince >= kOverloadUpAfterMs) { Shallower(); m_underSince = nowMs; }
         } else {
+            m_exhaustedOverBudget = false;
             m_overSince = -1.0;
             m_underSince = -1.0;
         }
@@ -152,12 +154,15 @@ public:
         m_noticeArmed = true;
         m_noticeRepeats = 0;
         m_noneSince = -1.0;
+        m_exhaustedOverBudget = false;
+        m_exhaustedLine.clear();
     }
 
     // The slot reports a deferred core job (counted on the state while CoreDeferred or deeper is engaged, else only in the total).
     void NoteCoreDeferred(uint32_t n) { m_deferredTotal += n; if (uint8_t(m_state.step) >= uint8_t(OverloadStep::CoreDeferred)) m_state.deferredCore += n; }
 
     const OverloadState& State() const { return m_state; }
+    bool ExhaustedOverBudget() const { return m_exhaustedOverBudget; }
     unsigned long long StepsDown() const { return m_down; }
     unsigned long long StepsUp() const { return m_up; }
     unsigned long long DeferredTotal() const { return m_deferredTotal; }
@@ -184,7 +189,13 @@ private:
             m_engagedFills.clear();
             m_engagedBase.clear();
         }
-        m_state.line = m_state.step == OverloadStep::FillOff ? m_fillStateLine.c_str() : OverloadStepLine(m_state.step);
+        const char* baseLine = m_state.step == OverloadStep::FillOff ? m_fillStateLine.c_str() : OverloadStepLine(m_state.step);
+        if (m_exhaustedOverBudget) {
+            m_exhaustedLine = std::string(baseLine) + " (still over budget, nothing left to reduce)";
+            m_state.line = m_exhaustedLine.c_str();
+        } else {
+            m_state.line = baseLine;
+        }
     }
 
     void Deeper(bool extrasActive)
@@ -211,8 +222,11 @@ private:
                 m_state.step = OverloadStep::ExtrasStepDown;
                 m_state.extrasLevel = -1;
             }
-            else
-                return;   // F25/F66: never shed core or switch Temporal Detail off (OD:391, OD:1196)
+            else {
+                // Audit C S9 / F25: already at lowest step and load is still over budget; surface visibly.
+                m_exhaustedOverBudget = true;
+                return;
+            }
             break;
         case OverloadStep::TdStepDown:
             if (m_tdFull > 1u && m_tdSteps < static_cast<uint8_t>(m_tdFull - 1u))
@@ -221,19 +235,26 @@ private:
                 m_state.step = OverloadStep::ExtrasStepDown;
                 m_state.extrasLevel = -1;
             }
-            else
-                return;   // F25/F66: never shed core or switch Temporal Detail off (OD:391, OD:1196)
+            else {
+                // Audit C S9 / F25: already at lowest step and load is still over budget; surface visibly.
+                m_exhaustedOverBudget = true;
+                return;
+            }
             break;
         case OverloadStep::ExtrasStepDown:
         case OverloadStep::CoreDeferred:
         case OverloadStep::FeatureOff:
-            return;   // F25/F66: never shed core or switch Temporal Detail off (OD:391, OD:1196)
+            // Audit C S9 / F25: already at lowest step and load is still over budget; surface visibly.
+            m_exhaustedOverBudget = true;
+            return;
         }
+        m_exhaustedOverBudget = false;
         ++m_down;
     }
 
     void Shallower()
     {
+        m_exhaustedOverBudget = false;
         switch (m_state.step) {
         case OverloadStep::None:
             return;
@@ -265,9 +286,9 @@ private:
     OverloadState m_state;
     std::vector<std::string> m_fills;
     std::string m_fillLine = "optional fill off: no optional fill running", m_fillStateLine = "overload: optional fill off: no optional fill running";
-    std::string m_engagedFills, m_engagedBase;
+    std::string m_engagedFills, m_engagedBase, m_exhaustedLine;
     uint64_t m_engagedRepeats = 0, m_noticeRepeats = 0;
-    bool m_noticePending = false, m_noticeArmed = true;
+    bool m_noticePending = false, m_noticeArmed = true, m_exhaustedOverBudget = false;
     double m_noneSince = -1.0;
     double m_overSince = -1.0, m_underSince = -1.0, m_lastMs = 0.0;
     uint8_t m_tdSteps = 0, m_tdFull = 0;

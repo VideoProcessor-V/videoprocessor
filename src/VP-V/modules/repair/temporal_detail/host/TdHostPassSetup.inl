@@ -385,9 +385,9 @@
 			? demand->MemoFor(effHost, seq)
 			: Vpv::Skeleton::FrameMemo();
 
-		// PROD-18: Combine cached host input_.sceneCut (even when SceneOf is absent/unknown) with U7 SceneOf (cut, flash, fadeKeep).
-		bool isCut = (horizonDecision_.lateStreak > kMaxLateCarryFrames) ||
-			(!perPictureOnly && seq == input_.seq && input_.sceneCut);
+		// PROD-18 + F25: Combine cached host input_.sceneCut (even when SceneOf is absent/unknown) with U7 SceneOf (cut, flash, fadeKeep).
+		// Expired late carry (> kMaxLateCarryFrames) runs reduced-strength BackwardOnlyH3 (LocalPeaksOnly), NOT a scene cut.
+		bool isCut = (!perPictureOnly && seq == input_.seq && input_.sceneCut);
 		bool isFlash = false;
 		double fadeKeep = 1.0;
 		if (demand != nullptr && effHost != nullptr)
@@ -417,7 +417,8 @@
 			: uint8_t(0);
 		// Use RegionEvidence::BlockSizeFor(h) / 16.0 (matching SkeletonModule / LaneGpuGrainKernel: {0.5, 1.0, 2.0, 4.0})
 		// so splitScale is always GrainSplit::Gpu::ScaleRepresentable across 360p/480p/576p/720p/1080p/1440p/2160p.
-		const double splitScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
+		// A2 / F17: ONE shared luma split-scale law (>= 1.0 at <= 1080p, 2.0 at 4K, 4.0 at 8K).
+		const double splitScale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
 		const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
 		GrainSplit::Gpu::ActiveRect gsRect;
 		if (!activeAr.Empty() && (activeAr.x0 > 0 || activeAr.y0 > 0 || activeAr.x1 < w || activeAr.y1 < h))
@@ -475,8 +476,13 @@
 		const char* p10Diag = "ok";
 		if (!perPictureOnly && curMemo.Valid() && seq != 0u)
 		{
+			// A1 / S7 / F34 Review Point 2: ONE shared range stamp and ONE FrameSplitFormOf helper so TD asks for
+			// the EXACT same split form per frame as VpDebander and every other P10 reader.
+			const uint8_t sourceRange = GrainSplit::Gpu::RangeStampOf(source.repr.levels);
+			const VpSkeleton::FrameSplitForm latchedForm = GrainSplit::Gpu::FrameSplitFormOf(*curMemo.memo, seq);
 			const VpSkeleton::VariantKey gKey = GrainSplit::Gpu::VariantFor(
-				w, h, splitScale, cfg.sourceBits, gsRect, planeStage);
+				w, h, splitScale, cfg.sourceBits, gsRect, planeStage,
+				sourceRange, VpSkeleton::kPlaneFormDefault, latchedForm.splitLaw);
 			p10Res = curMemo.memo->Acquire(VpSkeleton::kP10GrainSplit, seq, VpSkeleton::AcquireForm::Gpu, gKey);
 			if (p10Res.Ok() && p10Res.gpu.resource != nullptr)
 			{

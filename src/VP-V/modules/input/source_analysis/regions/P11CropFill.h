@@ -305,11 +305,17 @@ namespace Vpv
 				int p10B = 0, p10Gw = 0, p10Gh = 0, p10Depth = 10;
 				{
 					const int depth = (!rgb && !fastP13Tap) ? yDepth : GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
-					const double p10Scale = GrainSplit::LevelGpu::ScaleForHeight(h);
+					// A1 / A2 / S7 / F34: ONE shared scale law, ONE range rule, ONE FrameSplitFormOf helper across all P10 readers.
+					const double p10Scale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
 					const int p10Block = GrainSplit::Gpu::BlockFor(p10Scale);
+					const uint8_t p10Range = GrainSplit::Gpu::RangeStampOf(facts->repr.levels, facts->fullRange);
+					const VpSkeleton::FrameSplitForm latchedForm = rgb
+						? VpSkeleton::FrameSplitForm{}
+						: GrainSplit::Gpu::FrameSplitFormOf(memo, req.seq);
 					// An RGB frame has no luma split: its P10 serves the components (plane 1..3), not the Y' grid, so no bands are bound (said below).
 					const VpSkeleton::AcquireResult split = rgb ? VpSkeleton::AcquireResult() : memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq,
-						VpSkeleton::AcquireForm::Gpu, GrainSplit::Gpu::VariantFor(w, h, p10Scale, depth, rect, v.stage));
+						VpSkeleton::AcquireForm::Gpu, GrainSplit::Gpu::VariantFor(w, h, p10Scale, depth, rect, v.stage,
+							p10Range, VpSkeleton::kPlaneFormDefault, latchedForm.splitLaw));
 					const GrainSplit::Gpu::Frame* gs = GrainSplit::Gpu::FrameOf(split);
 					const double cu = VpvGpu::CodeUnit(luma, facts->repr.bits, depth);
 					const GrainSplit::Gpu::FitResult fit = split.Ok() ? GrainSplit::Gpu::CheckFit(gs, w, h, p10Block, p10Scale, cu, 0, req.seq, rect)

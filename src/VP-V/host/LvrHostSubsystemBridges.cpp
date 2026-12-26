@@ -29,6 +29,7 @@
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/core/Ramp.h>
 #include <VP-V/host/VpvPreparedAnalysisOwner.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 
 #include <cctype>
 #include <cmath>
@@ -637,19 +638,24 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 	{
 		(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
 	}
+	// Audit C S6: request Multi pixel outputs ONLY when a reader of Multi (VP deband grain split) actually runs,
+	// never unconditionally whenever TD is on (saves ~100-200 MB of 4K R32F VRAM when deband is off).
 	const bool wantPixelOutputs =
-		(vpvSettings.debandVp != "off" && vpvSettings.debandVpGrainGuard && vpvSettings.debandVpGrainSplit) ||
-		(vpvSettings.temporalDetail != "off");
+		pipelineSlots.Runs(PipelineSlots::Id::RepairDeband) &&
+		vpvSettings.debandVp != "off" &&
+		vpvSettings.debandVpGrainGuard &&
+		vpvSettings.debandVpGrainSplit;
 	const double nowMs = static_cast<double>(GetTickCount64());
 	const int queueAhead = queueAheadCapacity.load(std::memory_order_acquire);
 	const bool lowLatency = EffectiveLowLatency();
 	const int motionEpoch = static_cast<int>(motionValidity.Epoch());
 	const bool engineOn = MotionVectorsRun();
-	// Owner 2026-12-25 (F34 points 1-3, 5): pass live delay budget, exact QueueHold fixed costs
-	// (including render-ahead and locked-pulldown cadence lead), display/signal rates, and EMA upload + motion times.
+	// Owner 2026-12-25 (F34 points 1-3, 5) + Audit C S3: pass live delay budget, exact QueueHold fixed costs
+	// (including render-ahead and locked-pulldown cadence lead), display/signal rates, and measured conversion + upload + motion times.
 	double delayBudgetMs = 0.0;
 	double fixedCostsMsOverride = -1.0;
 	double signalHz = 0.0;
+	double conversionMs = 0.0;
 	if (ownerRenderer)
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(ownerRenderer))
@@ -662,6 +668,13 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 				if (hold.transferMs > 0.0)
 					signalHz = 1000.0 / hold.transferMs;
 			}
+		}
+		double convCurUs = 0.0, convAvg10sUs = 0.0, convMax10sUs = 0.0;
+		if (ownerRenderer->GetConversionPerformance(convCurUs, convAvg10sUs, convMax10sUs))
+		{
+			const double us = (std::isfinite(convAvg10sUs) && convAvg10sUs > 0.0) ? convAvg10sUs : convCurUs;
+			if (std::isfinite(us) && us > 0.0)
+				conversionMs = us / 1000.0;
 		}
 	}
 	const double displayHz = TimelineDisplayHz();
@@ -685,6 +698,47 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 			motionMs = ps.serviceEmaMs;
 		else if (std::isfinite(ps.lastPairMs) && ps.lastPairMs > 0.0)
 			motionMs = ps.lastPairMs;
+	}
+
+	// Must-Fix #1: preview the exact settled dynamic window and populate TemporalFrameOffer::neighbours through
+	// the real host path (P13 source planes, P10 single splits, kComposedVectors id 34 composed vectors).
+	const double sourcePeriodMs = (sourceRateHz > 0.0) ? (1000.0 / sourceRateHz) : 0.0;
+	GrainLevel::ResolvedWindow settledWindow;
+	bool hasSettledWindow = false;
+	if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
+	{
+		settledWindow = gm->PreviewSettledWindow(
+			this, nowMs, sourcePeriodMs, queueAhead, lowLatency,
+			delayBudgetMs, displayHz, signalHz, swapchainFrames,
+			conversionMs, uploadMs, motionMs, fixedCostsMsOverride,
+			pipelineSlots.OriginalPathway());
+		hasSettledWindow = (settledWindow.Total() > 0);
+	}
+	std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> hostNeighbours;
+	if (engineOn && wantPixelOutputs && hasSettledWindow && !discontinuity && !confirmedCut && !confirmedFade)
+	{
+		const pl_tex srcTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
+		const int srcW = srcTex ? srcTex->params.w : 0;
+		const int srcH = srcTex ? srcTex->params.h : 0;
+		const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(this, sourceSequence);
+		if (fm.Valid() && srcW > 0 && srcH > 0)
+		{
+			grainSeparationHost.PopulateNeighboursFromHost(
+				this,
+				fm.memo,
+				&vectorEngine,
+				[this](uint64_t a, uint64_t b) { return motionValidity.PairValidAt(a, b); },
+				sourceSequence,
+				srcW,
+				srcH,
+				renderImage.repr.levels,
+				motionEpoch,
+				discontinuity || confirmedCut || confirmedFade,
+				lowLatency,
+				vpvSettings.dejudderConsistencyPx,
+				settledWindow,
+				hostNeighbours);
+		}
 	}
 
 	if (engineOn && !discontinuity && !confirmedCut && !confirmedFade && sourceSequence >= 2u)
@@ -761,7 +815,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 						swapchainFrames,
 						uploadMs,
 						motionMs,
-						fixedCostsMsOverride);
+						fixedCostsMsOverride,
+						conversionMs,
+						std::move(hostNeighbours),
+						hasSettledWindow,
+						settledWindow);
 					return;
 				}
 			}
@@ -804,7 +862,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					swapchainFrames,
 					uploadMs,
 					motionMs,
-					fixedCostsMsOverride);
+					fixedCostsMsOverride,
+					conversionMs,
+					std::move(hostNeighbours),
+					hasSettledWindow,
+					settledWindow);
 				return;
 			}
 			if (vf.fwd != nullptr)
@@ -834,7 +896,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					swapchainFrames,
 					uploadMs,
 					motionMs,
-					fixedCostsMsOverride);
+					fixedCostsMsOverride,
+					conversionMs,
+					std::move(hostNeighbours),
+					hasSettledWindow,
+					settledWindow);
 				return;
 			}
 		}
@@ -865,7 +931,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 		swapchainFrames,
 		uploadMs,
 		motionMs,
-		fixedCostsMsOverride);
+		fixedCostsMsOverride,
+		conversionMs,
+		std::move(hostNeighbours),
+		hasSettledWindow,
+		settledWindow);
 }
 
 void VpvHostAccess::ImplState::SyncGrainSeparationStatusAndFallbacks()
@@ -1456,6 +1526,64 @@ bool VpvHostAccess::ImplState::PresentCalibrationPattern()
 			return ReadR10Texture(b, px, d, err);
 		},
 		fallbacks);
+}
+
+bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
+{
+	const std::shared_ptr<LedDrive::LedDriveModule> led = dynamicDrive.Module();
+	if (!led || !led->IdleRestoreAwaitingNeutralRedraw())
+		return false;
+	// F131: non-video redraw does not reset the idle timer; show a neutral frame BEFORE raising projector light.
+	(void)led->BeginNonVideoRedraw();
+	bool presented = false;
+	if (!outputResourcesRetired && d3d11 && d3d11->gpu)
+	{
+		const float black[3] = { 0.0f, 0.0f, 0.0f };
+		if (vpOwnedSwapchain)
+		{
+			CComPtr<ID3D11Texture2D> backbuffer;
+			if (SUCCEEDED(vpOwnedSwapchain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) && backbuffer)
+			{
+				pl_d3d11_wrap_params wrapParams{};
+				wrapParams.tex = static_cast<ID3D11Resource*>(backbuffer.p);
+				pl_tex targetTexture = pl_d3d11_wrap(d3d11->gpu, &wrapParams);
+				if (targetTexture && targetTexture->params.renderable && targetTexture->params.blit_dst)
+				{
+					pl_swapchain_frame frame{};
+					frame.fbo = targetTexture;
+					pl_frame target{};
+					pl_frame_from_swapchain(&target, &frame);
+					pl_frame_clear(d3d11->gpu, &target, black);
+					pl_gpu_flush(d3d11->gpu);
+					pl_tex_destroy(d3d11->gpu, &targetTexture);
+					backbuffer.Release();
+					presented = SUCCEEDED(vpOwnedSwapchain->Present(1, 0));
+				}
+				else if (targetTexture)
+				{
+					pl_tex_destroy(d3d11->gpu, &targetTexture);
+				}
+			}
+		}
+		else if (swapchain)
+		{
+			pl_swapchain_frame swapchainFrame{};
+			if (pl_swapchain_start_frame(swapchain, &swapchainFrame))
+			{
+				pl_frame target{};
+				pl_frame_from_swapchain(&target, &swapchainFrame);
+				pl_frame_clear(d3d11->gpu, &target, black);
+				if (pl_swapchain_submit_frame(swapchain))
+				{
+					pl_swapchain_swap_buffers(swapchain);
+					presented = true;
+				}
+			}
+		}
+	}
+	if (presented)
+		led->NotifyNeutralRedrawShown();
+	return presented;
 }
 
 bool VpvHostAccess::ImplState::IsSigmaDeltaRule(const ConfiguredShaderRule& rule)

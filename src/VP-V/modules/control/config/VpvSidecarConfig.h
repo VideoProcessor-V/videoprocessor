@@ -119,12 +119,29 @@ namespace Vpv
 			const std::string& normalizedKey,
 			const std::string& rawValue);
 
+		// Registers an active host configuration path (running VideoProcessor.cfg / vr_config)
+		// for in-memory unsplit mixed-config extraction (Rule 1). Arbitrary temp/snippet/test
+		// files are never altered by ExtractUnsplitVpvFromHostConfig.
+		void RegisterActiveHostConfigPath(const std::string& hostConfigPath);
+		void RegisterActiveHostConfigPathW(const std::wstring& hostConfigPathW);
+		void ClearActiveHostConfigPath();
+
+		struct ScopedActiveHostConfigPath
+		{
+			std::string previousKey;
+			explicit ScopedActiveHostConfigPath(const std::string& hostConfigPath);
+			~ScopedActiveHostConfigPath();
+			ScopedActiveHostConfigPath(const ScopedActiveHostConfigPath&) = delete;
+			ScopedActiveHostConfigPath& operator=(const ScopedActiveHostConfigPath&) = delete;
+		};
+
 		// F7 (GRANT-F7B): called from ConfigFile::Load immediately before m_loaded = true.
-		// For an unsplit mixed host file (both Bill-only and VP-V-only content, not vpv.cfg),
-		// strips VP-V sections and Bill-incompatible VP-V keys out of the in-memory copy so
+		// For a registered active host file that is unsplit mixed (both Bill-only and valid
+		// VP-V-only content, not vpv.cfg), strips VP-V sections, profile sections with VP-V
+		// `when:` variables, and Bill-incompatible valid VP-V keys out of the in-memory copy so
 		// Bill's strict validators pass without touching disk, and stashes them keyed by
 		// canonical host path + contentIdentity so LoadEffective provides them in both the
-		// host EXE and renderer DLL. Pure Bill and pure VP-V files are untouched no-ops.
+		// host EXE and renderer DLL. Pure Bill, pure VP-V, and unregistered files are untouched.
 		void ExtractUnsplitVpvFromHostConfig(
 			const std::string& loadedPath,
 			uint64_t& contentIdentity,

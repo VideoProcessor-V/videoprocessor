@@ -87,6 +87,8 @@ namespace GrainSplit
 			int offset = 0;                                        // signed frame offset (< 0 back, > 0 ahead; 0 ignored)
 			GrainLevel::RepeatFact repeatFact = GrainLevel::RepeatFact::Unknown;   // C8 producer repeat fact
 			int activeX0 = 0, activeY0 = 0, activeX1 = 0, activeY1 = 0;            // optional neighbour active rect (empty = inherit split/cur)
+			std::shared_ptr<const void> lumaPin;                                   // optional keep-alive pin for P13 source plane
+			std::shared_ptr<const void> splitPin;                                  // optional keep-alive pin for P10 single split
 		};
 
 		// Optional caller-supplied output textures (null = owned internally when requested, destroyed in Release).
@@ -126,6 +128,8 @@ namespace GrainSplit
 			GrainLevel::ActiveGrainTier activeTier = GrainLevel::ActiveGrainTier::Off;
 			int queueAhead = 4;                                    // available look-ahead frames in queue
 			bool lowLatency = false;                               // low-latency backward-only clamp
+			bool hasSettledWindow = false;                         // F34 Must-Fix #1: when true, use settledWindow verbatim instead of recomputing ResolveWindow
+			GrainLevel::ResolvedWindow settledWindow;              // settled dynamic window (8+4..8+0 or 10+0 low latency, capped by user sub-setting)
 			bool wantPixelOutputs = false;                         // true = allocate/produce cleanD, grainD, keff even when targets.* are null
 			bool readbackDiagnostics = false;                      // false = zero-stall async diag (live path); true = synchronous same-frame diag (tests)
 			GrainLevel::Params params;                             // complete v5 law parameters
@@ -147,6 +151,8 @@ namespace GrainSplit
 			GrainLevel::ResolvedWindow window;
 			int offered = 0;
 			int usedNeighbours = 0;
+			int usedBack = 0;
+			int usedAhead = 0;
 			int droppedCrossEpoch = 0;
 			int droppedRepeat = 0;
 			int droppedByFacts = 0;

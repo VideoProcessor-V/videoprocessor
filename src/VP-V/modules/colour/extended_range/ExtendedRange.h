@@ -263,6 +263,7 @@ namespace ExtendedRange
 		// late with the matrix; no SCALED restore.
 		bool libplaceboMapsPrimaries = false;
 		enum pl_color_primaries sourcePrimaries = PL_COLOR_PRIM_UNKNOWN;
+		enum pl_color_transfer sourceTransfer = PL_COLOR_TRC_UNKNOWN;
 		bool gamutClip = false;         // 2 with a LUT: the carry clips out-of-gamut colours
 		bool hdrPassthrough = false;    // 4
 		bool hdrToSdr = false;          // F53: HDR/DV-to-SDR BTB/WTW carry+restore (disjoint from F57 t <= 1.0 peak ceiling)

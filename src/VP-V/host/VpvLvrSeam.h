@@ -311,6 +311,11 @@ struct VpvHostAccess
 	// Original: false (Bill's own formula stands). VP-V: out = RendererExtension::ResolveQueueTarget over Bill's formula.
 	static bool TryResolveQueueTarget(const LibplaceboVideoRenderer& r, size_t& out);
 
+	// GRANT-CONVERSION-WINDOW: expands conversion preparation window by +1 while delay hold is active.
+	static size_t ConversionWindowTarget(
+		const LibplaceboVideoRenderer& r,
+		size_t billTarget) noexcept;
+
 	// ---- S3 / S4 / S5: RenderLocked upload, analysis, entrance, hooks, draw, present ----
 	static bool PrepareRawPayload(
 		void* h,

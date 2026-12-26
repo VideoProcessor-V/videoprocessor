@@ -523,6 +523,14 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 		ApplyHdrInferenceVetoEvent(s, static_cast<int>(update.event),
 			update.effectiveChanged, "picture", ctx, callbacks);
 		break;
+	case HdrInferenceEvent::NewEpoch:
+		// F94: sustained HDR shots cleared VetoedSdr back to InferredPq; push live renderer state.
+		if (update.effectiveChanged)
+		{
+			ApplyHdrInferenceVetoEvent(s, static_cast<int>(update.event),
+				update.effectiveChanged, "picture", ctx, callbacks);
+		}
+		break;
 	default:
 		if (message->switchedAtCut)
 		{
@@ -649,13 +657,25 @@ void ApplyHdrInferenceVetoEvent(VpvGuiInternal::DialogState& s,
 	const HdrInferenceContext& ctx,
 	const HdrVetoUiCallbacks& callbacks)
 {
-	DebugLog::Log(
-		"newlldv SDR veto: returning epoch %llu to SDR %s (source=%s); it stays SDR until the signal changes",
-		static_cast<unsigned long long>(s.hdrInference.Epoch()),
-		eventCode == static_cast<int>(HdrInferenceEvent::VetoAtCut)
-			? "at a cut"
-			: "without a cut (none within the fallback interval; switched in place, no crossfade)",
-		source ? source : "");
+	const bool restoredPq = eventCode == static_cast<int>(HdrInferenceEvent::NewEpoch) &&
+		s.hdrInference.IsInferredPq();
+	if (restoredPq)
+	{
+		DebugLog::Log(
+			"newlldv SDR veto: HDR evidence restored in epoch %llu (source=%s); returning to inferred PQ",
+			static_cast<unsigned long long>(s.hdrInference.Epoch()),
+			source ? source : "");
+	}
+	else
+	{
+		DebugLog::Log(
+			"newlldv SDR veto: returning epoch %llu to SDR %s (source=%s); it stays SDR until sustained HDR evidence or signal change",
+			static_cast<unsigned long long>(s.hdrInference.Epoch()),
+			eventCode == static_cast<int>(HdrInferenceEvent::VetoAtCut)
+				? "at a cut"
+				: "without a cut (none within the fallback interval; switched in place, no crossfade)",
+			source ? source : "");
+	}
 	s.newLldvCandidateConfirmed = s.hdrInference.IsInferredPq();
 	s.newLldvCandidateActive = s.hdrInference.IsCandidate();
 	UpdateHdrVetoMeasurement(s, ctx);
@@ -678,7 +698,8 @@ void ApplyHdrInferenceVetoEvent(VpvGuiInternal::DialogState& s,
 		(!callbacks.renderer->SupportsDynamicVideoState() || !rendererAcceptedState))
 	{
 		DebugLog::Log(
-			"newlldv SDR veto: renderer cannot take PQ -> SDR in place; restarting renderer");
+			"newlldv SDR veto: renderer cannot take %s in place; restarting renderer",
+			restoredPq ? "SDR -> PQ" : "PQ -> SDR");
 		if (callbacks.requestRendererRestart)
 			callbacks.requestRendererRestart();
 	}

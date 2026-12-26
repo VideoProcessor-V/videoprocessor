@@ -14,6 +14,7 @@
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidenceSummaryReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 #include <algorithm>
 #include <array>
@@ -770,7 +771,7 @@ if (col < re_reduce_cfg.x) {
 		return true;
 	}
 
-	bool RegionStatsKernel::WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims,
+	bool RegionStatsKernel::WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
 		const WarmUpScratch& scratch, std::string& error)
 	{
 		error.clear();
@@ -834,6 +835,31 @@ if (col < re_reduce_cfg.x) {
 				: "P11 warm-up: stats pass failed to build or dispatch";
 			return false;
 		}
+		// A2 / F17: at <=720p, lane P10 runs on a coarser integer-multiple block lattice (B=16 vs P11 B=8),
+		// so warm up the nested-bands shader variant on the same 1x1 scratch to avoid a Frame-1 compile hitch.
+		if (dims.height > 0u)
+		{
+			const int frameB = RegionEvidence::BlockSizeFor(int(dims.height));
+			const int frameP10B = GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(int(dims.height)));
+			if (frameP10B > frameB && (frameP10B % frameB) == 0)
+			{
+				const std::string nestedBody = RegionEvidence::GlslReplaceOnce(passBody,
+					"texelFetch(re_bands, blk, 0).zwyx",
+					"texelFetch(re_bands, min((blk * re_block) / re_band_block, textureSize(re_bands, 0) - ivec2(1)), 0).zwyx");
+				pl_shader_var nVars[11];
+				int nVarCount = 0;
+				for (int vi = 0; vi < passVars; ++vi)
+					nVars[nVarCount++] = vars[vi];
+				nVars[nVarCount++] = { pl_var_int("re_band_block"), &frameP10B, true };
+				if (!VpvGpu::Pass(dispatch, passName, passHeader, nestedBody.c_str(),
+					desc, passDescs, nVars, nVarCount, 1, 1, 0, 8, 8, nullptr))
+				{
+					error = withP16 ? "P11+P16 warm-up: nested-bands fused stats pass failed to build or dispatch"
+						: "P11 warm-up: nested-bands stats pass failed to build or dispatch";
+					return false;
+				}
+			}
+		}
 		if (withP16 && m_summaryDemand)
 		{
 			const int grid1[2] = { 1, 1 }, out1[2] = { 1, 1 }, red1[2] = { 1, 1 };
@@ -896,8 +922,11 @@ if (col < re_reduce_cfg.x) {
 			if (!c.out[t] || c.out[t]->params.w != g.gw || c.out[t]->params.h != g.gh)
 				return Fail(c, "P11: an output grid does not match the block grid");
 
-		// P10's blocks: usable when present in either Compact (term 2) or Full (term 1) storage on the same block grid.
+		// P10's blocks: usable when present in either Compact (term 2) or Full (term 1) storage on the same block grid
+		// or on a coarser integer-multiple nested P10 lattice (A2 / F17: at <=720p, lane P10 uses LumaSplitScaleForHeight >= 1.0
+		// -> B=16 while P11 keeps RegionEvidence::BlockSizeFor(h)=8, so p10B % B == 0).
 		pl_tex bands = nullptr;
+		int bandBlock = B;
 		std::string why;
 		const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);
 		if (p10 == nullptr || p10->missing)
@@ -907,11 +936,22 @@ if (col < re_reduce_cfg.x) {
 			pl_tex b = p10->Term(kBandsTermCompact);
 			if (b == nullptr)
 				b = p10->Term(kBandsTermFull);
+			const int p10B = GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(h));
+			const RegionEvidence::Grid p10Grid = RegionEvidence::MakeGrid(w, h, p10B);
 			if (b == nullptr)
 				why = "the grain split (P10) has no block energy texture";
-			else if (b->params.w == g.gw && b->params.h == g.gh
-				&& b->params.format != nullptr && b->params.format->num_components >= 4)
+			else if (b->params.format == nullptr || b->params.format->num_components < 4)
+				why = "the grain split (P10) is on another block grid";
+			else if (b->params.w == g.gw && b->params.h == g.gh)
+			{
 				bands = b;
+				bandBlock = B;
+			}
+			else if (p10B > B && (p10B % B) == 0 && b->params.w == p10Grid.gw && b->params.h == p10Grid.gh)
+			{
+				bands = b;
+				bandBlock = p10B;
+			}
 			else
 				why = "the grain split (P10) is on another block grid";
 		}
@@ -976,11 +1016,24 @@ if (col < re_reduce_cfg.x) {
 		const float dark = float(m_vis.darkNits);
 		const int p16Cfg[4] = { p16Law.codeMax, p16Law.axisScale, p16Law.minBandStep, p16Law.maxBandStep };
 		const float p16Scale = p16Law.scaleFromQ6;
-		const pl_shader_var vars[10] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
-			{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
-			{ pl_var_int("re_transfer"), &transfer, true }, { pl_var_int("re_have_split"), &haveSplit, true },
-			{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true },
-			{ pl_var_ivec4("re_p16_cfg"), p16Cfg, true }, { pl_var_float("re_p16_scale"), &p16Scale, true } };
+		const bool nestedBands = !m_noBands && bandBlock != B;
+		pl_shader_var vars[11];
+		int passVars = 0;
+		vars[passVars++] = { pl_var_ivec2("re_frame"), frame, true };
+		vars[passVars++] = { pl_var_ivec2("re_rect_lo"), lo, true };
+		vars[passVars++] = { pl_var_ivec2("re_rect_hi"), hi, true };
+		vars[passVars++] = { pl_var_int("re_block"), &block, true };
+		vars[passVars++] = { pl_var_int("re_transfer"), &transfer, true };
+		vars[passVars++] = { pl_var_int("re_have_split"), &haveSplit, true };
+		vars[passVars++] = { pl_var_vec4("re_vis"), vis, true };
+		vars[passVars++] = { pl_var_float("re_dark"), &dark, true };
+		if (withP16)
+		{
+			vars[passVars++] = { pl_var_ivec4("re_p16_cfg"), p16Cfg, true };
+			vars[passVars++] = { pl_var_float("re_p16_scale"), &p16Scale, true };
+		}
+		if (nestedBands)
+			vars[passVars++] = { pl_var_int("re_band_block"), &bandBlock, true };
 		// Strictly 2 SRVs + 8 UAVs (u0..u5 P11 bit-identical + u6..u7 P16) = exact D3D11 cs_5_0 8-UAV ceiling (P-09).
 		const pl_shader_desc desc[10] = { VpvGpu::Sampled("re_src", c.extended), VpvGpu::Sampled("re_bands", bands),
 			VpvGpu::Storage("re_s0", c.out[0]), VpvGpu::Storage("re_s1", c.out[1]), VpvGpu::Storage("re_s2", c.out[2]),
@@ -992,9 +1045,16 @@ if (col < re_reduce_cfg.x) {
 		const char* passName = withP16 ? "VideoProcessor P11+P16 region block statistics and coding evidence"
 			: "VideoProcessor P11 region block statistics";
 		const std::string& passHeader = withP16 ? m_header : p11Header;
-		const std::string& passBody = withP16 ? m_body : p11Body;
+		const std::string& baseBody = withP16 ? m_body : p11Body;
+		std::string nestedBody;
+		if (nestedBands)
+		{
+			nestedBody = RegionEvidence::GlslReplaceOnce(baseBody,
+				"texelFetch(re_bands, blk, 0).zwyx",
+				"texelFetch(re_bands, min((blk * re_block) / re_band_block, textureSize(re_bands, 0) - ivec2(1)), 0).zwyx");
+		}
+		const std::string& passBody = nestedBands ? nestedBody : baseBody;
 		const int passDescs = withP16 ? 10 : 8;
-		const int passVars = withP16 ? 10 : 8;
 		if (!VpvGpu::Pass(c.dispatch, passName, passHeader, passBody.c_str(),
 				desc, passDescs, vars, passVars, (g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
 		{

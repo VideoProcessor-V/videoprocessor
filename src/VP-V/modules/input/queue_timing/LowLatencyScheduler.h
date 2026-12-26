@@ -25,6 +25,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/input/queue_timing/LowLatencySlip.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -89,6 +90,16 @@ namespace LowLatency
 		// monotonic slip counters and visibly incrementing ResyncCount().
 		void OnDiscontinuity();
 
+		// F13: records that the host physically displayed the drop-triggering frame and dropped one
+		// following source frame (+1 sourcePeriodSeconds, +1 display refresh), advancing the active
+		// segment cleanly while preserving exact phase residual (never resets phase or increments ResyncCount).
+		void OnDroppedSourceFrame(double sourcePeriodSeconds);
+
+		// F13 (thread-safe Capture -> Render handoff for Competitive deferred drops): records a
+		// dropped arriving source frame without triggering OnDiscontinuity() or remapping PTS->QPC.
+		void NoteDeferredDrop() noexcept;
+		uint32_t ConsumeDeferredDrops(double sourcePeriodSeconds);
+
 		// Establishes an explicit (t_src0, t_vsync0) anchor prior to the first ScheduleFrame call.
 		// Returns false if either timestamp is non-finite.
 		bool SetAnchor(double sourceTimeSeconds, double vsyncTimeSeconds);
@@ -141,6 +152,7 @@ namespace LowLatency
 		double phaseResidualRefreshes_ = 0.0;
 		int64_t lastVsyncIndex_ = 0;
 		uint64_t resyncs_ = 0;
+		std::atomic<uint32_t> pendingDeferredDrops_{ 0u };
 		SlipPolicy slipPolicy_;
 	};
 }

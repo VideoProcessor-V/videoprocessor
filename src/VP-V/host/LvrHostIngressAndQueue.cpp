@@ -705,11 +705,11 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				ActivePictureDiscardReason::BacklogRecovery);
 			dropped.frame.SourceBufferRelease();
 			const uint64_t totalDropped = r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed) + 1u;
-			// F13: dropping newly arrived frame K+1 already consumed one source frame period; signal
-			// lowLatencyDiscontinuityPending atomically (cross-thread safe Capture -> Render thread
-			// PlanOutputs calls lowLatencyScheduler.OnDiscontinuity() before scheduling K+2) so
-			// Competitive drops are never paired with a spurious repeat on K+2.
-			sDrop->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+			// F13: dropping newly arrived frame K+1 consumed one source frame period; signal a
+			// phase-preserving deferred drop atomically (Capture -> Render thread PlanOutputs calls
+			// lowLatencyScheduler.ConsumeDeferredDrops before scheduling K+2) without resetting phase
+			// or remapping PTS->QPC.
+			sDrop->lowLatencyScheduler.NoteDeferredDrop();
 			// F61: record real low-latency slip drop (zero allocation).
 			VpDiagnostics::RecordRendererFrame(
 				DiagnosticHistory::StageDropped,
@@ -1273,12 +1273,14 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 	}
 	const size_t target = ResolveSteadyQueueTarget(
 		&r, billTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize);
-	// Owner 2026-12-25 (F34 point 4): When the delay hold is active, target IS the whole look-ahead hold
-	// frames remaining after dequeue (never target - 1); non-hold frame-count/low-latency paths keep target - 1.
-	const bool holdActive = rs.CurrentQueueHold().active;
-	s->queueAheadCapacity.store(
-		static_cast<int>(VpQueueRules::QueueAheadCapacityForTarget(target, holdActive, r.m_frameQueueMaxSize)),
-		std::memory_order_release);
+	// Owner 2026-12-25 (F34 point 4 + F8): When the delay hold is active, target IS the whole look-ahead hold
+	// frames remaining after dequeue (never target - 1), except 0-ahead padded holds (hold.targetFrames == 0)
+	// which report 0 look-ahead capacity while QueueTarget stays 1 for CanDequeueLocked.
+	const RendererState::QueueHold curHold = rs.CurrentQueueHold();
+	const int aheadCap = (curHold.active && curHold.targetFrames == 0)
+		? 0
+		: static_cast<int>(VpQueueRules::QueueAheadCapacityForTarget(target, curHold.active, r.m_frameQueueMaxSize));
+	s->queueAheadCapacity.store(aheadCap, std::memory_order_release);
 	if (recordQueueHistogram)
 	{
 		s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
@@ -1521,7 +1523,8 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			}
 		}
 	} previewAheadGuard{ rs };
-	s = rs->FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs->FindImplShared();
+	s = sHold.get();
 	if (!s)
 		return;
 
@@ -1591,6 +1594,104 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 		for (auto& ahead : rs->m_sourceAheadFrames)
 			ahead.frame.SourceBufferRelease();
 		rs->m_sourceAheadFrames.clear();
+	}
+	// F20: feed coming queued frames to the Dynamic Drive look-ahead observer (queuedFrameObserver)
+	// directly from the render-thread queue walk (outside m_queueMutex; zero header changes).
+	if (const std::shared_ptr<QueuedFrameStatistics::IObserver> ledObserver =
+		s->dynamicDrive.WalkObserver())
+	{
+		const size_t wantedFuture = s->dynamicDrive.WantedLookaheadFrames();
+		if (wantedFuture == 0)
+		{
+			ledObserver->BeginWalk(0);
+		}
+		else
+		{
+			struct LedWalkSnapshot
+			{
+				LibplaceboVideoRenderer::QueuedFrame qf;
+				int fileNominalRange = FileFrameTiming::kNominalRangeUnknown;
+			};
+			std::vector<LedWalkSnapshot> ledFrames;
+			struct LedFramesGuard
+			{
+				std::vector<LedWalkSnapshot>* items;
+				~LedFramesGuard() noexcept
+				{
+					for (auto& item : *items)
+						item.qf.frame.SourceBufferRelease();
+					items->clear();
+				}
+			} ledGuard{ &ledFrames };
+			{
+				std::lock_guard<std::mutex> queueLock(r.m_queueMutex);
+				for (const auto& qf : r.m_frameQueue)
+				{
+					if (qf.cadenceRepeat || !qf.state || !qf.state->displayMode)
+						continue;
+					if (!ledFrames.empty() && (ledFrames.size() - 1) >= wantedFuture)
+						break;
+					int nominalRange = FileFrameTiming::kNominalRangeUnknown;
+					if (qf.analysis)
+					{
+						const auto mIt = rs->m_queueFlight.frameMeta.find(qf.sourceSequence);
+						if (mIt != rs->m_queueFlight.frameMeta.end() && mIt->second.fileFrame)
+							nominalRange = mIt->second.fileNominalRange;
+					}
+					ledFrames.push_back(LedWalkSnapshot{ qf, nominalRange });
+					ledFrames.back().qf.frame.SourceBufferAddRef();
+				}
+			}
+			for (auto& item : ledFrames)
+			{
+				if (item.qf.analysis)
+					VpvTrackAnalysisCache(sHold, item.qf.analysis, item.fileNominalRange);
+			}
+			const size_t futureFrames = ledFrames.size() > 1 ? (ledFrames.size() - 1) : 0;
+			ledObserver->BeginWalk(futureFrames);
+			const int rawRangeOvr = s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+			const AnalysisLumaRange analysisRangeOvr =
+				rawRangeOvr == 2 ? AnalysisLumaRange::Full :
+				rawRangeOvr == 1 ? AnalysisLumaRange::Limited : AnalysisLumaRange::Unknown;
+			for (size_t i = 0; i < ledFrames.size(); ++i)
+			{
+				const auto& qf = ledFrames[i].qf;
+				if (qf.sourceSequence == 0 || !ledObserver->WantsFrame(qf.sourceSequence))
+					continue;
+				const VideoState& qfState = *qf.state;
+				const VpvPreparedAnalysisFrame prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
+					qf.frame,
+					qfState,
+					qf.converted,
+					qf.analysis,
+					AnalysisSourceProfile::QueuedCapture,
+					qf.activePictureIdentity.sourceFormatGeneration,
+					false,
+					qfState.dolbyVisionTunnel,
+					nullptr,
+					analysisRangeOvr);
+				if (!prepared.source.IsValid())
+					continue;
+				const FrameAnalysis::Rect arrivalRect = ResolveArrivalPictureRect(
+					s, qf, prepared.source.width, prepared.source.height);
+				QueuedFrameStatistics::PictureRect pictureRect;
+				if (arrivalRect.right > arrivalRect.left && arrivalRect.bottom > arrivalRect.top)
+				{
+					pictureRect.left = arrivalRect.left;
+					pictureRect.top = arrivalRect.top;
+					pictureRect.right = arrivalRect.right;
+					pictureRect.bottom = arrivalRect.bottom;
+				}
+				else
+				{
+					pictureRect.left = 0;
+					pictureRect.top = 0;
+					pictureRect.right = prepared.source.width;
+					pictureRect.bottom = prepared.source.height;
+				}
+				ledObserver->ObserveFrame(qf.sourceSequence, i, prepared.source, pictureRect);
+			}
+		}
 	}
 	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark
 	}

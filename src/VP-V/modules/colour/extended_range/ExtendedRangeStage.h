@@ -57,6 +57,14 @@ namespace ExtendedRangeStage
 	// The ExtendedRange::Settings today's host code builds from the two keys and the peak detection.
 	ExtendedRange::Settings SettingsFor(const Frame& frame);
 
+	// F53: populate HDR/DV-to-SDR remainder space & float-input facts directly from the live pl_frame + target color space.
+	void PopulateHdrToSdrFacts(Frame& frame, const pl_frame& sourceFrame, const pl_color_space& targetColor);
+
+	// F53: build the complete host Stage::Frame from live renderer state + pl_frame/target.
+	Frame BuildHostFrame(bool preserve, bool moreCases, bool hdrDynamicToneMapping,
+		bool temporalActive, bool temporalMixing,
+		const pl_frame& sourceFrame, const pl_frame& targetFrame, bool slotRuns);
+
 	class Stage
 	{
 	public:

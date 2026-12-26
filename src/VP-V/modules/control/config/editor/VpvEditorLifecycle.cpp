@@ -1835,6 +1835,23 @@ void VpvConfigDialog::loadSidecarDocument()
         loaded_ = true;
         // Non-destructive migration from raw on-disk VideoProcessor.cfg (falling back to in-memory
         // host document only when the file does not exist on disk yet). VideoProcessor.cfg is never touched.
+        auto docHasVpvOwnedContent = [](const ConfigEditorCore::ConfigDocument& src) -> bool
+        {
+            for (const std::string& sec : sectionNamesAllowingBom(src))
+            {
+                const std::string normSec = ConfigFile::NormalizeName(sec);
+                if (Vpv::SidecarConfig::IsVpvOwnedSection(normSec))
+                    return true;
+                for (const auto& kv : sectionSettingsAllowingEquals(src, sec))
+                {
+                    const std::string normKey = ConfigFile::NormalizeName(kv.first);
+                    if (Vpv::SidecarConfig::IsVpvOwnedKey(normSec, normKey, kv.second))
+                        return true;
+                }
+            }
+            return false;
+        };
+        bool hostHadVpvOwned = false;
         ConfigEditorCore::ConfigDocument rawHost;
         std::wstring rawErr;
         const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr;
@@ -1847,10 +1864,16 @@ void VpvConfigDialog::loadSidecarDocument()
             {
                 rawHost.lines[0].erase(0, 3);
             }
+            hostHadVpvOwned = docHasVpvOwnedContent(rawHost);
             Vpv::SidecarConfig::MigrateFromHostDocument(rawHost, *vpvDoc_);
         }
         else if (hostDoc)
+        {
+            hostHadVpvOwned = docHasVpvOwnedContent(*hostDoc);
             Vpv::SidecarConfig::MigrateFromHostDocument(*hostDoc, *vpvDoc_);
+        }
+        if (!hostHadVpvOwned)
+            savedSnapshot_ = captureLifecycleSnapshot(*vpvDoc_);
     }
 
     migrating_ = true;
@@ -1885,7 +1908,9 @@ void VpvConfigDialog::loadSidecarDocument()
     }
     else
     {
-        if (!sectionNamesAllowingBom(*vpvDoc_).empty() || providerMigrated)
+        // Only mark dirty on open when legacy VP-V-owned settings or a load migration actually need
+        // writing to vpv.cfg (never when F106 merely pre-seeded shared Bill defaults from a pure Bill file).
+        if (captureLifecycleSnapshot(*vpvDoc_) != savedSnapshot_ || after != before || providerMigrated)
             dirty_ = true;
     }
     updateDirtyUi();
@@ -4513,6 +4538,8 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
     auto& state = VpvEditorInternal::GetOrCreateState(win);
     const bool isRemote = win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
     const bool isRemoteOrNone = win.noTarget_ || isRemote;
+    if (!isRemoteOrNone && !win.configPath_.isEmpty())
+        Vpv::SidecarConfig::RegisterActiveHostConfigPathW(win.configPath_.toStdWString());
     if (!state.formApiBound)
         BindFormApi(win);
     else
@@ -4660,6 +4687,7 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
 
         // B10: preserve explicit dithering=auto across Bill's QualityProfileMigration on the VP-V pathway
         // using HideDitherAutoFromPlan / RestoreDitherAuto (Original pathway keeps Bill's rewrite).
+        bool b10RestoredAny = false;
         if (win.document_ && !VpvConfigEditorAccess::OriginalPathwayOn(win))
         {
             bool baselineHasDitherAuto = false;
@@ -4688,7 +4716,6 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
                 std::map<std::string, std::string> liveSectionNames;
                 for (const std::string& sec : sectionNamesAllowingBom(*win.document_))
                     liveSectionNames[ConfigFile::NormalizeName(sec)] = sec;
-                bool b10RestoredAny = false;
                 // Restore moved entries emitted by QualityProfileMigration::Build.
                 for (const auto& item : plan.sets)
                 {
@@ -4778,6 +4805,21 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
             win.hasPendingMigrations_ = true;
             if (win.document_->existedAtLoad)
                 win.document_->requiresMigrationBackup = true;
+        }
+        else if (b10RestoredAny && win.document_ && !queueStructureChanged)
+        {
+            // B10 restored dithering=auto back to its loaded value after Bill's migration rewrote it.
+            // If no other load migration actually changed the document, clear Bill's stale dirty state
+            // so reopening (e.g., remote Apply) does not open dirty on an unchanged file.
+            if (captureLifecycleSnapshot(*win.document_) == captureLifecycleSnapshot(baselineDoc))
+            {
+                win.dirty_ = false;
+                win.hasPendingMigrations_ = false;
+                win.document_->requiresMigrationBackup = false;
+                win.updateEffectSummary();
+                if (win.applyButton_)
+                    win.applyButton_->setEnabled(false);
+            }
         }
         if (queueStructureChanged && state.queueListController)
         {
@@ -4905,10 +4947,11 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
         if (!self) return;
         VpvEditorInternal::WindowState* st = VpvEditorInternal::FindState(*self);
         if (!st) return;
-        // B11: attach AddLiveToggle to each profile list widget in the host Config window.
+        // Never attach VP-V's live toggle to Bill's host Config window lists (keeps Bill's window
+        // untouched; VP-V's detached dialog manages its own profile lists).
         for (const ConfigEditorWindow::ProfileListBinding& binding : self->activeProfileLists_)
         {
-            if (!binding.list)
+            if (!binding.list || Vpv::QueueGreyDetail::BelongsToHostWindow(binding.list, self.data()))
                 continue;
             const auto found = st->liveToggles.find(binding.list);
             if (found != st->liveToggles.end())

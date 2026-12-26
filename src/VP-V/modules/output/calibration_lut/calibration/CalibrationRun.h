@@ -58,7 +58,7 @@ namespace Calibration
 
 	// The edits Apply makes (calibration_lut_enabled plus the slots written).
 	std::vector<ConfigEdit> CalibrationApplyEdits(const std::string& colorProfileSection, const RunFolder& folder,
-		const bool slotsWritten[3]);
+		const bool slotsWritten[3], double targetGamma = 0.0);
 
 	struct ApplyOutcome
 	{
@@ -72,10 +72,11 @@ namespace Calibration
 
 	// Backs up, edits only the calibration keys, validates and saves.
 	ApplyOutcome ApplyCalibrationToConfig(const std::string& configPath, const std::string& activeColorSection,
-		const RunFolder& folder, const bool slotsWritten[3], const RunTimestamp& stamp);
+		const RunFolder& folder, const bool slotsWritten[3], const RunTimestamp& stamp, double targetGamma = 0.0);
 	// The diff Apply would make, without writing anything (the review step).
 	ConfigDiff PreviewCalibrationEdits(const std::string& configPath, const std::string& activeColorSection,
-		const RunFolder& folder, const bool slotsWritten[3], std::string& section, std::string& error);
+		const RunFolder& folder, const bool slotsWritten[3], std::string& section, std::string& error,
+		double targetGamma = 0.0);
 
 	struct IndexEntry
 	{

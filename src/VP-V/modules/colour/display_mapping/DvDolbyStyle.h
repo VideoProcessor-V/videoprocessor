@@ -90,7 +90,8 @@ namespace DvDolbyStyle
 
 	// One pixel of the output signal (in place) in ICtCp.
 	void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is,
-		const Curve* toneCurve = nullptr, bool ictcpHue = false, bool coneSpaceExtendedCarry = true);
+		const Curve* toneCurve = nullptr, bool ictcpHue = false, bool coneSpaceExtendedCarry = true,
+		bool peakChannelGuard = true);
 
 	// ------------------------------------------------------------------ mode, status, conditions
 

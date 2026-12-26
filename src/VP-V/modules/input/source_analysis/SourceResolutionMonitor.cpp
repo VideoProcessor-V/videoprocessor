@@ -2723,8 +2723,8 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		// The dense grid while any tracker has a lower reading declared or in its window (from the
 		// next copy on); back to the base grid once all are native again.
-		denseGrid.store(tracker.Ratio() < 1.0 || tracker.Candidate() < 1.0 || trackerV.Ratio() < 1.0 || trackerV.Candidate() < 1.0 ||
-			trackerH.Ratio() < 1.0 || trackerH.Candidate() < 1.0, std::memory_order_release);
+		denseGrid.store(tracker.Ratio() < 1.0 || tracker.HasLowerInWindow() || trackerV.Ratio() < 1.0 || trackerV.HasLowerInWindow() ||
+			trackerH.Ratio() < 1.0 || trackerH.HasLowerInWindow(), std::memory_order_release);
 		// The live reading (spec 1a): ~2 s of informative frames, snapped on a cut or a completed fade boundary.
 		const bool trackerFadeBoundaryNow = tracker.FadeBoundariesCompleted() != lastFadeBoundaries;
 		if (spanFadeBoundaryCompleted && !trackerFadeBoundaryNow)
@@ -2752,7 +2752,7 @@ if (tile < int(tiles) && g.y < ts) {
 		if (fixes)
 		{
 			auto since = [](std::deque<std::pair<double, double>>& c, const SourceResolution::Tracker& t) {
-				if (t.Ratio() >= 1.0 && t.Candidate() >= 1.0) c.clear();
+				if (t.Ratio() >= 1.0 && !t.HasLowerInWindow()) c.clear();
 			};
 			since(coherence, tracker);
 			since(coherenceV, trackerV);

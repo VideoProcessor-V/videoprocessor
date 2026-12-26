@@ -448,13 +448,14 @@ namespace Vpv
 							return false;
 						if (v.splitLaw != VpSkeleton::kSplitLawSingle || v.planeForm == VpSkeleton::kPlaneFormRaw)
 							return false;   // F34 Point 1: multi-frame splitLaw / raw planeForm never aliases single-frame LaneSlot
-						const int B = RegionEvidence::BlockSizeFor(int(laneDims.height));
-						const double scale = double(B) / 16.0;
+						if (v.range == VpSkeleton::kRangeUnstamped)
+							return false;   // S7: unstamped range is visibly refused by VariantOwner, never aliases LaneSlot
+						const double scale = GrainSplit::Gpu::LumaSplitScaleForHeight(int(laneDims.height));
 						const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(
 							int(laneDims.width), int(laneDims.height), scale, int(v.codeUnit));
 						VpSkeleton::VariantKey vCheck = v;
-						vCheck.range = VpSkeleton::kRangeUnstamped;
-						vCheck.planeForm = VpSkeleton::kPlaneFormDefault;
+						vCheck.range = laneKey.range;
+						vCheck.planeForm = GrainSplit::Gpu::CanonicalPlaneForm(v.planeForm);
 						return vCheck == laneKey;
 					};
 				}
@@ -565,8 +566,28 @@ namespace Vpv
 		VpSkeleton::Registry Bundle::MakeRegistry(const GpuWiring& w, double periodMs, unsigned queueFrames, Dims dims)
 			{
 				VpSkeleton::Registry reg = VpSkeleton::SkeletonProducts(w.compactGrain, w.compactGrain, periodMs, queueFrames);
+				if (w.dispatcher == nullptr)
+					return reg;
 				const int blockPx = RegionEvidence::BlockSizeFor(int(dims.height));
-				return w.dispatcher != nullptr ? VpLaneProducts::TapFormProducts(reg, blockPx) : reg;
+				VpSkeleton::Registry tap = VpLaneProducts::TapFormProducts(reg, blockPx);
+				// A2 / F17: lane P10 uses LumaSplitScaleForHeight(h) >= 1.0 (B = BlockFor(scale) >= 16, shift 4)
+				// at <=720p as well, while P11/P12 keep the 8-px (shift 3) block grid from RegionEvidence::BlockSizeFor(h).
+				if (blockPx > 0 && blockPx <= 8)
+				{
+					std::vector<VpSkeleton::ProductDecl> decls = tap.All();
+					for (VpSkeleton::ProductDecl& p : decls)
+					{
+						if (p.id == VpSkeleton::kP10GrainSplit)
+						{
+							const size_t n = p.size.termCount < p.size.terms.size() ? size_t(p.size.termCount) : p.size.terms.size();
+							for (size_t i = 0; i < n; ++i)
+								if (p.size.terms[i].shift == 3u)
+									p.size.terms[i].shift = 4u;
+						}
+					}
+					return VpSkeleton::Registry(std::move(decls));
+				}
+				return tap;
 			}
 		void Bundle::AddGpuJob(VpSkeleton::ProductId id, std::unique_ptr<VpLaneProducts::GpuComputeLaneJob>& slot)
 			{
@@ -1084,7 +1105,20 @@ namespace Vpv
 				VpLaneProducts::RegionStatsKernel* region = new VpLaneProducts::RegionStatsKernel();
 				region->BindHost(st.host);
 				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(region));
-				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new VpLaneProducts::LightLevelKernel()));
+				VpLaneProducts::LightLevelKernel* light = new VpLaneProducts::LightLevelKernel();
+				const void* const lightHost = st.host;
+				// F184: wire P12 one-pole cut reset to the shared U7 scene verdict (with store fallback).
+				light->SetCutQuery([lightHost](uint64_t /*epoch*/, uint64_t seq) -> bool {
+					if (const IExternalDemand* dem = Demand())
+					{
+						const SceneAnswer a = dem->SceneOf(lightHost, seq);
+						if (a.known)
+							return a.cut || (a.confirmed && a.cutHere);
+					}
+					bool cut = false;
+					return VpSkeleton::SceneRecordReader::CutOfForOwner(lightHost, seq, cut) && cut;
+				});
+				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(light));
 				st.dispatcher = std::move(d);
 				st.dispatcherGpu = st.gpu;
 				st.dispatcherStorage = storage;

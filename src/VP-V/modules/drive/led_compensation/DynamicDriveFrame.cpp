@@ -208,6 +208,7 @@ namespace LedDrive
 		frameModule = led;
 		frameBoostExponent = boostExponent;
 		frameUsedL5 = false;
+		frameCompletesIdleNeutralRedraw = false;
 		// F137 (fix-answers-4.md:21): assumed projector HDR curve is ST 2084 PQ EOTF with
 		// 203-nit BT.2408 diffuse white (DvMath::NitsFromPq). Without a measured projector HDR
 		// curve, hold BOTH the physical projector LED at full light and picture gain at 1.0.
@@ -239,103 +240,126 @@ namespace LedDrive
 			// F137: engage/release physical LED full-light hold BEFORE BeginFrame steps the controller.
 			constexpr bool hasMeasuredProjectorHdrCurve = false;
 			led->SetHdrHold(hdrOutput && !hasMeasuredProjectorHdrCurve);
-			// The look-ahead reads the captured frame: its range as the picture's.
-			led->SetSourceRange(*in.sourceRange == "full" ? 1 : *in.sourceRange == "limited" ? 0 : -1);
-			// Integration 2026-10-17 (owner: measured, not nominal): the source rate the LED
-			// look-ahead converts led_lookahead_ms with is the measured one (the film rate when
-			// pulldown is locked, else the measured capture rate); nominal only when nothing is
-			// measured yet.
-			const double sourceRateHz = CaptureRateBounds::Accepts(in.captureRateHz) ?
-				in.captureRateHz : in.nominalSourceRateHz;
-			// Render-ahead (design step 6): this frame is rendered ahead of its display, so the
-			// gain and the projector drive use the planned refresh it lands on (the chain's next
-			// refresh) instead of the wall clock.
-			double aheadMs = 0.0;
-			if (in.renderAheadActive)
+			// F131: non-video redraws (pause menu redraw or idle-restore neutral repaint) must NOT
+			// call BeginFrame (so they never reset the led_idle_restore_s timer or step the controller)
+			// and do not measure or disturb the active picture settler. When an idle neutral repaint is
+			// awaiting presentation, this frame emits neutral gain = 1.0 and completes the deferred
+			// projector light raise strictly AFTER the neutral frame is shown (NotifyNeutralRedrawShown /
+			// CollectMeasurements). Real video frames (including resume after idle restore) never force
+			// a gain = 1.0 frame, so a restored level < ceiling resumes immediately at its real gain.
+			if (in.nonVideoRedraw)
 			{
-				LARGE_INTEGER qpcFrequency{};
-				LARGE_INTEGER qpcNow{};
-				if (QueryPerformanceFrequency(&qpcFrequency) && qpcFrequency.QuadPart > 0)
+				gain = led->BeginNonVideoRedraw();
+				frameCompletesIdleNeutralRedraw = led->IdleRestoreAwaitingNeutralRedraw();
+				colour.ledMeasure = false;
+			}
+			else
+			{
+				// The look-ahead reads the captured frame: its range as the picture's.
+				led->SetSourceRange(*in.sourceRange == "full" ? 1 : *in.sourceRange == "limited" ? 0 : -1);
+				// Integration 2026-10-17 (owner: measured, not nominal): the source rate the LED
+				// look-ahead converts led_lookahead_ms with is the measured one (the film rate when
+				// pulldown is locked, else the measured capture rate); nominal only when nothing is
+				// measured yet.
+				const double sourceRateHz = CaptureRateBounds::Accepts(in.captureRateHz) ?
+					in.captureRateHz : in.nominalSourceRateHz;
+				// Render-ahead (design step 6): this frame is rendered ahead of its display, so the
+				// gain and the projector drive use the planned refresh it lands on (the chain's next
+				// refresh) instead of the wall clock.
+				double aheadMs = 0.0;
+				if (in.renderAheadActive)
 				{
-					const int64_t now = QueryPerformanceCounter(&qpcNow) ? qpcNow.QuadPart : 0;
-					aheadMs = (in.renderAheadNextVsyncSeconds - static_cast<double>(now) /
-						static_cast<double>(qpcFrequency.QuadPart)) * 1000.0;
+					LARGE_INTEGER qpcFrequency{};
+					LARGE_INTEGER qpcNow{};
+					if (QueryPerformanceFrequency(&qpcFrequency) && qpcFrequency.QuadPart > 0)
+					{
+						const int64_t now = QueryPerformanceCounter(&qpcNow) ? qpcNow.QuadPart : 0;
+						aheadMs = (in.renderAheadNextVsyncSeconds - static_cast<double>(now) /
+							static_cast<double>(qpcFrequency.QuadPart)) * 1000.0;
+					}
 				}
-			}
-			gain = aheadMs > 0.0 && aheadMs < 1000.0 ?
-				led->BeginFrameAhead(in.sourceSequence, aheadMs, sourceRateHz) :
-				led->BeginFrame(in.sourceSequence, sourceRateHz);
-			// F131: after a 10 s idle pause restore, force one neutral non-video redraw at gain = 1.0.
-			if (led->ConsumeIdleRestoreRedrawPending())
-			{
-				gain.active = false;
-				gain.gain = 1.0;
-			}
-			if (led->WantsPredictions())
-			{
-				// The look-ahead's raw-to-output transfer follows this frame's colour mapping;
-				// rebuilt only when that changes.
-				const pl_color_map_params* colorMap = in.params->color_map_params ?
-					in.params->color_map_params : &pl_color_map_default_params;
-				const uint64_t transferSignature = RawTransferSignature(image.color, target.color, colorMap);
-				if (transferSignature != rawTransferSignature)
+				gain = aheadMs > 0.0 && aheadMs < 1000.0 ?
+					led->BeginFrameAhead(in.sourceSequence, aheadMs, sourceRateHz) :
+					led->BeginFrame(in.sourceSequence, sourceRateHz);
+				if (led->WantsPredictions())
 				{
-					rawTransferSignature = transferSignature;
-					led->SetRawTransfer(std::make_shared<const RawTransfer>(
-						BuildRawTransfer(image.color, target.color, colorMap)));
+					// The look-ahead's raw-to-output transfer follows this frame's colour mapping;
+					// rebuilt only when that changes.
+					const pl_color_map_params* colorMap = in.params->color_map_params ?
+						in.params->color_map_params : &pl_color_map_default_params;
+					const uint64_t transferSignature = RawTransferSignature(image.color, target.color, colorMap);
+					if (transferSignature != rawTransferSignature)
+					{
+						rawTransferSignature = transferSignature;
+						led->SetRawTransfer(std::make_shared<const RawTransfer>(
+							BuildRawTransfer(image.color, target.color, colorMap)));
+					}
 				}
+				const HdrPeakAnalysisCrop::TrustedPicture& trusted = *in.trustedPicture;
+				// T2.3: seed cold-start / aspect-cut active picture bounds from DV L5 before optical crop settles.
+				int actL = trusted.left, actT = trusted.top, actR = trusted.right, actB = trusted.bottom;
+				const bool actValid = DvFidelity::ResolveActivePictureBounds(trusted.available,
+					trusted.left, trusted.top, trusted.right, trusted.bottom,
+					in.dvMetadata, in.sourceWidth, in.sourceHeight, actL, actT, actR, actB);
+				frameUsedL5 = actValid && !trusted.available && in.dvMetadata != nullptr
+					&& in.dvMetadata->valid && in.dvMetadata->hasActiveArea;
+				// Delta 8 R2 / POD1 HIGH-1: pass actual source luma raster dimensions so grainPitch never
+				// relies on the symmetric (crop.x0 + crop.x1) heuristic under asymmetric/zoomed crops.
+				const pl_tex srcPlane0 = image.num_planes > 0 ? image.planes[0].texture : nullptr;
+				// Audit C S1: settle the active measurement rectangle temporally (3 agreeing frames or
+				// confirmed cut; hold last valid rect through unreadable/dark frames) so dark night
+				// scenes never move the bar rect and pump projector light. DV L5 bitstream metadata
+				// adopts immediately on cold start (forceImmediate = frameUsedL5).
+				const int rasterW = trusted.rasterWidth > 0 ? trusted.rasterWidth
+					: (in.sourceWidth > 0 ? in.sourceWidth
+					: (srcPlane0 ? srcPlane0->params.w : static_cast<int>(std::lround(image.crop.x1 - image.crop.x0))));
+				const int rasterH = trusted.rasterHeight > 0 ? trusted.rasterHeight
+					: (in.sourceHeight > 0 ? in.sourceHeight
+					: (srcPlane0 ? srcPlane0->params.h : static_cast<int>(std::lround(image.crop.y1 - image.crop.y0))));
+				const VpUnit::SourceStats::ValidatedActivePicture settledPic = activeRectSettler.Update(
+					actValid, actL, actT, actR, actB, rasterW, rasterH, in.sceneCut, frameUsedL5);
+				// GEM-201 (PERF-4): POD measurement settings instead of deep-copying LedDriveConfig's vectors/strings every frame.
+				const LedDriveModule::MeasurementSettings config = led->MeasurementConfig();
+				measurement.SetFrame(ActivePictureRect(settledPic.valid, settledPic.left, settledPic.top,
+					settledPic.right, settledPic.bottom,
+					image.crop.x0, image.crop.y0, image.crop.x1, image.crop.y1), config.aplWeights,
+					boostExponent, in.sourceSequence,
+					boostKnee.load(std::memory_order_acquire),
+					boostKneeWidth.load(std::memory_order_acquire));
+				// Bug hunt 2 (owner 2026-10-17, led_peak_full_coverage): the peak over every pixel, in
+				// boxes the share of the screen of the script's full-screen downscale. The screen is
+				// the whole output (the script's screenshot).
+				const double screenW = screen.crop.x1 - screen.crop.x0;
+				const double screenH = screen.crop.y1 - screen.crop.y0;
+				measurement.SetPeak(config.peakFullCoverage, screenW, screenH);
+				MeasurementRect masks[MAX_MASK_RECTS];
+				PixelRect sourceMasks[MAX_MASK_RECTS];
+				const int maskCount = config.pictureOnly ? PictureOnlyMasks(in, masks, sourceMasks) : 0;
+				measurement.SetMask(masks, maskCount);
+				// The look-ahead measures queued raw frames (source raster): the screen in source
+				// pixels for the box size, and the current subtitle for their masks.
+				{
+					const double cropW = image.crop.x1 - image.crop.x0;
+					const double cropH = image.crop.y1 - image.crop.y0;
+					const double shownW = target.crop.x1 - target.crop.x0;
+					const double shownH = target.crop.y1 - target.crop.y0;
+					static_cast<LookaheadObserver&>(led->Lookahead()).SetPictureGeometry(
+						shownW > 0.0 && cropW > 0.0 ? screenW * cropW / shownW : 0.0,
+						shownH > 0.0 && cropH > 0.0 ? screenH * cropH / shownH : 0.0,
+						sourceMasks, maskCount);
+				}
+				// W4-SEAL-FIX (M-3): feed actual active/frame width to LedDriveModule so P7/P9 pan damping never assumes 1920.0.
+				const double srcCropW = image.crop.x1 - image.crop.x0;
+				const int activeW = (settledPic.valid && settledPic.right > settledPic.left) ? (settledPic.right - settledPic.left)
+					: (srcCropW > 0.0 ? static_cast<int>(std::lround(srcCropW)) : (srcPlane0 ? srcPlane0->params.w : 0));
+				led->SetSourceFrameWidth(activeW);
+				measurement.SetGrain(config.highlightGrainSuppress ? in.grainMap : nullptr, in.grainFloor, image.crop,
+					srcPlane0 ? srcPlane0->params.w : 0, srcPlane0 ? srcPlane0->params.h : 0);
+				if (config.highlightGrainSuppress && in.grainMap != nullptr && in.nlsSubmitted && in.nlsMapping)
+					ForwardGrainNls(measurement, in.nlsMapping(), 0);
+				// S2 pushes the measurement hook (and tags it) when its slot runs.
+				colour.ledMeasure = in.measureSlotRuns;
 			}
-			const HdrPeakAnalysisCrop::TrustedPicture& trusted = *in.trustedPicture;
-			// T2.3: seed cold-start / aspect-cut active picture bounds from DV L5 before optical crop settles.
-			int actL = trusted.left, actT = trusted.top, actR = trusted.right, actB = trusted.bottom;
-			const bool actValid = DvFidelity::ResolveActivePictureBounds(trusted.available,
-				trusted.left, trusted.top, trusted.right, trusted.bottom,
-				in.dvMetadata, in.sourceWidth, in.sourceHeight, actL, actT, actR, actB);
-			frameUsedL5 = actValid && !trusted.available && in.dvMetadata != nullptr
-				&& in.dvMetadata->valid && in.dvMetadata->hasActiveArea;
-			// GEM-201 (PERF-4): POD measurement settings instead of deep-copying LedDriveConfig's vectors/strings every frame.
-			const LedDriveModule::MeasurementSettings config = led->MeasurementConfig();
-			measurement.SetFrame(ActivePictureRect(actValid, actL, actT, actR, actB,
-				image.crop.x0, image.crop.y0, image.crop.x1, image.crop.y1), config.aplWeights,
-				boostExponent, in.sourceSequence,
-				boostKnee.load(std::memory_order_acquire),
-				boostKneeWidth.load(std::memory_order_acquire));
-			// Bug hunt 2 (owner 2026-10-17, led_peak_full_coverage): the peak over every pixel, in
-			// boxes the share of the screen of the script's full-screen downscale. The screen is
-			// the whole output (the script's screenshot).
-			const double screenW = screen.crop.x1 - screen.crop.x0;
-			const double screenH = screen.crop.y1 - screen.crop.y0;
-			measurement.SetPeak(config.peakFullCoverage, screenW, screenH);
-			MeasurementRect masks[MAX_MASK_RECTS];
-			PixelRect sourceMasks[MAX_MASK_RECTS];
-			const int maskCount = config.pictureOnly ? PictureOnlyMasks(in, masks, sourceMasks) : 0;
-			measurement.SetMask(masks, maskCount);
-			// The look-ahead measures queued raw frames (source raster): the screen in source
-			// pixels for the box size, and the current subtitle for their masks.
-			{
-				const double cropW = image.crop.x1 - image.crop.x0;
-				const double cropH = image.crop.y1 - image.crop.y0;
-				const double shownW = target.crop.x1 - target.crop.x0;
-				const double shownH = target.crop.y1 - target.crop.y0;
-				static_cast<LookaheadObserver&>(led->Lookahead()).SetPictureGeometry(
-					shownW > 0.0 && cropW > 0.0 ? screenW * cropW / shownW : 0.0,
-					shownH > 0.0 && cropH > 0.0 ? screenH * cropH / shownH : 0.0,
-					sourceMasks, maskCount);
-			}
-			// Delta 8 R2 / POD1 HIGH-1: pass actual source luma raster dimensions so grainPitch never
-			// relies on the symmetric (crop.x0 + crop.x1) heuristic under asymmetric/zoomed crops.
-			const pl_tex srcPlane0 = image.num_planes > 0 ? image.planes[0].texture : nullptr;
-			// W4-SEAL-FIX (M-3): feed actual active/frame width to LedDriveModule so P7/P9 pan damping never assumes 1920.0.
-			const double srcCropW = image.crop.x1 - image.crop.x0;
-			const int activeW = (trusted.available && trusted.right > trusted.left) ? (trusted.right - trusted.left)
-				: (srcCropW > 0.0 ? static_cast<int>(std::lround(srcCropW)) : (srcPlane0 ? srcPlane0->params.w : 0));
-			led->SetSourceFrameWidth(activeW);
-			measurement.SetGrain(config.highlightGrainSuppress ? in.grainMap : nullptr, in.grainFloor, image.crop,
-				srcPlane0 ? srcPlane0->params.w : 0, srcPlane0 ? srcPlane0->params.h : 0);
-			if (config.highlightGrainSuppress && in.grainMap != nullptr && in.nlsSubmitted && in.nlsMapping)
-				ForwardGrainNls(measurement, in.nlsMapping(), 0);
-			// S2 pushes the measurement hook (and tags it) when its slot runs.
-			colour.ledMeasure = in.measureSlotRuns;
 		}
 		// S2's compensation stage collects the chain (when its slot runs) with these parameters;
 		// it is the only emitter of both LED hooks (merge audit C1).
@@ -490,8 +514,21 @@ namespace LedDrive
 		static_cast<DynamicDriveFrame*>(self)->CollectMeasurementsNow();
 	}
 
+	void DynamicDriveFrame::NotifyNeutralRedrawShown()
+	{
+		if (!frameCompletesIdleNeutralRedraw)
+			return;
+		frameCompletesIdleNeutralRedraw = false;
+		const std::shared_ptr<LedDriveModule> led = std::atomic_load(&module);
+		if (led)
+			led->NotifyNeutralRedrawShown();
+	}
+
 	void DynamicDriveFrame::CollectMeasurementsNow()
 	{
+		// F131: runs after frame submit/present — complete any deferred idle light raise now that
+		// the neutral non-video repaint has been shown on screen.
+		NotifyNeutralRedrawShown();
 		const std::shared_ptr<LedDriveModule> led = std::atomic_load(&module);
 		if (!led)
 			return;
@@ -548,6 +585,8 @@ namespace LedDrive
 		readbackDowngraded = false;
 		lateNoteTick = 0;
 		readbacksEngagedReason.clear();
+		frameCompletesIdleNeutralRedraw = false;
+		activeRectSettler.Reset();
 		UpdateMeasurementFallback();
 		if (boostEngaged)
 		{
@@ -605,6 +644,8 @@ namespace LedDrive
 
 	bool DynamicDriveFrame::OnResync(bool full, bool timing, uint64_t sourceSequence, double sourceRateHz)
 	{
+		if (full)
+			activeRectSettler.Reset();
 		const std::shared_ptr<LedDriveModule> led = Module();
 		if (!led)
 			return false;

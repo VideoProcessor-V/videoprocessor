@@ -92,4 +92,13 @@ namespace VpMotion
 		// W1-C2a MUST 2: the `motion-history` reader the apply point takes from is VectorEngineState::motionResyncReaders
 		// (the readers the resync "motion" provider registers); the separate, never-registered copy here was removed.
 	};
+
+	// F142 (J1-3): When TD is active on main picture A and EntranceOnce fell back (e.g. P6 refused /
+	// processed B unavailable), skip the extra visibly rather than presenting a raw non-TD in-between
+	// picture that alternates sharpness against TD-processed A. Identity (no stage changed A or B;
+	// fallbackActive == false) is not a fallback and renders normally.
+	inline bool ShouldSkipExtraOnEntranceOnceFallback(bool temporalActive, bool entranceReady, bool fallbackActive) noexcept
+	{
+		return temporalActive && !entranceReady && fallbackActive;
+	}
 }

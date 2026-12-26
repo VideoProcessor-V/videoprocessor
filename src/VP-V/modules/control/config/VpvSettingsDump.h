@@ -375,6 +375,10 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "grainSeparation", e.grainSeparation);
 	Put(o, "grainSeparationStepdownShare", e.grainSeparationStepdownShare);
 	Put(o, "grainSepRepeatGate", e.grainSepRepeatGate);
+	Put(o, "grainSepNeighbours", e.grainSepNeighbours);
+	Put(o, "grainSepDctShifts", e.grainSepDctShifts);
+	Put(o, "grainSepKappa", e.grainSepKappa);
+	Put(o, "sourceIdSaveSuspiciousClips", e.sourceIdSaveSuspiciousClips);
 	Put(o, "outputDepth", e.outputDepth);
 	Put(o, "upscaleRoute", e.upscaleRoute);
 	Put(o, "upscaleSharp", e.upscaleSharp);

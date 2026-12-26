@@ -498,6 +498,8 @@ namespace TdV2
 		bool enableAnchoredCarry = true;
 		bool preferChromaReuseLuma = false;  // UPG-MED-3: ReducedAnchor may reuse luma weights on chroma for GPU headroom
 		bool enableChroma = true;
+		bool realTimeLmOnly = false;        // SC-11: L+M only in LocalPeaksOnly (skips H-band & Layer-4 guard passes)
+		bool preferBilinearWarp = false;    // SC-09: hardware bilinear warp in LocalPeaksOnly (1 tap vs 16 bicubic)
 		bool tdActive = true;
 		bool preservesCellIntegrity = true;  // Invariant: STRICT/CELL integrity preserved at EVERY tier
 		bool usesL3ClampForBudget = false;   // Invariant: NEVER uses L3 clamp to save GPU budget (Owner 2026-11-11 11:15)
@@ -518,6 +520,8 @@ namespace TdV2
 			s.enableAnchoredCarry = true;
 			s.preferChromaReuseLuma = false;
 			s.enableChroma = true;
+			s.realTimeLmOnly = false;
+			s.preferBilinearWarp = false;
 			s.tdActive = true;
 			break;
 		case TdTier::ReducedAnchor:
@@ -527,6 +531,8 @@ namespace TdV2
 			s.enableAnchoredCarry = false;
 			s.preferChromaReuseLuma = true;
 			s.enableChroma = true;
+			s.realTimeLmOnly = false;
+			s.preferBilinearWarp = false;
 			s.tdActive = true;
 			break;
 		case TdTier::LocalPeaksOnly:
@@ -535,7 +541,9 @@ namespace TdV2
 			s.enableCarryForward = false;
 			s.enableAnchoredCarry = false;
 			s.preferChromaReuseLuma = true;
-			s.enableChroma = false;      // Luma-only local peaks
+			s.enableChroma = false;      // Luma-only local peaks (0 chroma passes)
+			s.realTimeLmOnly = true;     // SC-11: L+M only (skips H-band + Layer-4 guard passes for cheapest working tier)
+			s.preferBilinearWarp = true; // SC-09: 1-tap hardware bilinear warp vs 16-tap bicubic
 			s.tdActive = true;
 			break;
 		case TdTier::OffBudget:
@@ -545,10 +553,33 @@ namespace TdV2
 			s.enableAnchoredCarry = false;
 			s.preferChromaReuseLuma = true;
 			s.enableChroma = false;
+			s.realTimeLmOnly = false;
+			s.preferBilinearWarp = false;
 			s.tdActive = false;
 			break;
 		}
 		return s;
+	}
+
+	// Derived relative GPU frame-cost ratio per TD tier directly from SpecForTier work units (Rule 1: zero magic numbers):
+	//   - Active luma ref streams: 1 base local-peak + 1 carry/forward + 1 anchor (3 Full, 2 ReducedAnchor, 1 LocalPeaksOnly)
+	//   - Band factor: 1.0 for full L+M+H+Layer4 vs 0.75 for L+M-only (realTimeLmOnly skips H-band & Layer-4 guard)
+	//   - Anchor/DPB write pass: 1.0 when enableAnchoredCarry, else 0.0
+	//   - Chroma passes: 1.0 full chroma, 0.5 lean reuse-luma chroma, 0.0 luma-only (LocalPeaksOnly)
+	// Normalized by Full (3*1.0 + 1.0 + 1.0 = 5.0 units): Full=1.00, ReducedAnchor=0.50, LocalPeaksOnly=0.15, OffBudget=0.00.
+	inline double EstimatedTierGpuCostRatio(TdTier tier) noexcept
+	{
+		const TierSpec s = SpecForTier(tier);
+		if (!s.tdActive)
+			return 0.0;
+		const double lumaRefs = 1.0
+			+ (s.enableCarryForward ? 1.0 : 0.0)
+			+ ((s.enableLongAnchor || s.enableAnchoredCarry) ? 1.0 : 0.0);
+		const double lumaBandFactor = s.realTimeLmOnly ? 0.75 : 1.0;
+		const double anchorWrite = s.enableAnchoredCarry ? 1.0 : 0.0;
+		const double chromaUnits = s.enableChroma ? (s.preferChromaReuseLuma ? 0.5 : 1.0) : 0.0;
+		constexpr double kFullUnits = 5.0;
+		return (lumaRefs * lumaBandFactor + anchorWrite + chromaUnits) / kFullUnits;
 	}
 
 	// Applies tier cleanly to Config as min(preset, tier) so Full tier NEVER overrides RealTime shortcuts SC-01/SC-02,
@@ -562,6 +593,8 @@ namespace TdV2
 		cfg.enableAnchoredCarry = cfg.enableAnchoredCarry && spec.enableAnchoredCarry;
 		cfg.enableDpbDetailBankV2 = cfg.enableDpbDetailBankV2 && spec.enableAnchoredCarry;
 		cfg.chromaReuseLumaWeights = cfg.chromaReuseLumaWeights || spec.preferChromaReuseLuma;
+		cfg.realTimeLmOnly = cfg.realTimeLmOnly || spec.realTimeLmOnly;
+		cfg.enableBilinearHardwareWarp = cfg.enableBilinearHardwareWarp || spec.preferBilinearWarp;
 		// ResidualMode (STRICT vs CELL) is NEVER weakened or substituted with L3 clamp under GPU budget pressure.
 		if (!spec.tdActive)
 			cfg.mode = Mode::Off;
@@ -1397,10 +1430,23 @@ namespace TdV2
 		bool allowRenderAssist = false;
 		bool allowLateCarry = false;
 		bool passthroughZero = false;
+		bool forceLowestTier = false; // Audit C S5: over budget past kMaxLateCarryFrames -> LocalPeaksOnly immediately
 		int lateStreak = 0;
 		FallbackCatalog::Decision fallback = FallbackCatalog::Released("product.temporal_detail");
 		std::string statusNote;
 	};
+
+	// Audit C S5: combine overload arbiter tier with immediate HorizonDecision::forceLowestTier so
+	// frames over budget past late carry drop to LocalPeaksOnly at once instead of waiting ~6 s at Full.
+	inline TdTier ResolveEffectiveHorizonTier(TdTier arbiterTier, const HorizonDecision& horizon) noexcept
+	{
+		if (horizon.forceLowestTier &&
+			static_cast<uint8_t>(arbiterTier) > static_cast<uint8_t>(TdTier::LocalPeaksOnly))
+		{
+			return TdTier::LocalPeaksOnly;
+		}
+		return arbiterTier;
+	}
 
 	class UnifiedHorizonLadder
 	{
@@ -1490,12 +1536,13 @@ namespace TdV2
 				if (in.sceneCut)
 				{
 					// Scene cut resets late-carry history cleanly (lateStreak_=0, lateExpired=false)
-					// while keeping Temporal Detail visibly weakened in backward-only H3 (never off).
+					// while stepping down immediately to lowest working tier LocalPeaksOnly in H3 (never off).
 					lateStreak_ = 0;
 					d.level = HorizonLevel::BackwardOnlyH3;
 					d.activeLeadE = 0;
 					d.backwardOnly = true;
 					d.passthroughZero = false;
+					d.forceLowestTier = true;
 					d.lateStreak = 0;
 					d.statusNote = "Temporal Detail horizon H3: scene cut during overload (reduced backward-only, E=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
@@ -1516,11 +1563,13 @@ namespace TdV2
 				}
 				else
 				{
-					// F25 (OD:1196): late carry expired after 2 frames; stay visibly weakened in backward-only
-					// H3 instead of passthrough delta=0 (both TierSteppedDown and LateCarryExpired visible).
+					// F25 (OD:1196) + Audit C S5: late carry expired after 2 frames; immediately drop to the
+					// lowest working tier (LocalPeaksOnly) in backward-only H3 instead of waiting ~6 s at Full tier
+					// or going to passthrough delta=0 (both TierSteppedDown and LateCarryExpired visibly ON).
 					d.level = HorizonLevel::BackwardOnlyH3;
 					d.passthroughZero = false;
-					d.statusNote = "Temporal Detail horizon H3: overload reduced strength (backward-only, E=0)";
+					d.forceLowestTier = true;
+					d.statusNote = "Temporal Detail horizon H3: overload reduced strength (backward-only, E=0; local peaks only)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
 					SyncHorizonStandIns(standIns, false, true, false, true, d.statusNote.c_str());
 				}

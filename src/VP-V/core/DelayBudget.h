@@ -76,8 +76,8 @@ namespace DelayBudget
 
 	struct Plan
 	{
-		int queueFrames = 0;       // frames to queue (0 when infeasible)
-		bool feasible = false;     // at least kMinimumDepth frames fit
+		int queueFrames = 0;       // frames to queue (0 when 0-ahead padded or infeasible)
+		bool feasible = false;     // budget > fixed costs (timed hold active with >= 0 look-ahead frames)
 		bool degraded = false;     // fewer than the design depth (a "Fallbacks engaged" entry)
 		double fixedMs = 0.0;      // the fixed costs subtracted
 		double queueMs = 0.0;      // queueFrames x source period
@@ -154,7 +154,10 @@ namespace DelayBudget
 				fit = fitRaw >= static_cast<double>(capDepth) ? capDepth : static_cast<int>(fitRaw);
 		}
 		plan.queueFrames = (std::min)(fit, capDepth);
-		plan.feasible = plan.queueFrames >= kMinimumDepth;
+		// F8 (Owner 2026-12-25): keep the timed hold active whenever budget > fixed costs,
+		// allowing 1 or 0 look-ahead frames (remainder as padding, marked degraded).
+		// kMinimumDepth (2) remains strictly the memory ladder's floor in NextLowerQueueFrames.
+		plan.feasible = available > kExactFitTolerance;
 		if (!plan.feasible)
 		{
 			plan.queueFrames = 0;
@@ -162,7 +165,7 @@ namespace DelayBudget
 		}
 		plan.degraded = plan.queueFrames < kDesignDepth;
 		plan.queueMs = plan.queueFrames * period;
-		plan.paddingMs = in.budgetMs - plan.fixedMs - plan.queueMs;
+		plan.paddingMs = (std::max)(0.0, in.budgetMs - plan.fixedMs - plan.queueMs);
 		plan.holdMs = in.budgetMs - plan.fixedMs;
 		const double holdFrames = plan.holdMs / period;
 		constexpr double kMaxTargetFrames = 65536.0;
@@ -186,7 +189,7 @@ namespace DelayBudget
 			return false;
 		in.maxDepth = currentFrames - 1;
 		const Plan p = Compute(in);
-		if (!p.feasible || p.queueFrames >= currentFrames)
+		if (!p.feasible || p.queueFrames < kMinimumDepth || p.queueFrames >= currentFrames)
 			return false;
 		if (lower != nullptr)
 			*lower = p;

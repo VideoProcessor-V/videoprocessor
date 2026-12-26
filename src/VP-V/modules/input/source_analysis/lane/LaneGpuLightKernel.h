@@ -152,6 +152,10 @@ namespace VpLaneProducts
 		// The frame confidence gate (1 = P11 was made for this LUT, 0 = another display context). The GPU P11 form carries
 		// no LUT fingerprint, so the integrator sets it when it knows better. Default 1.
 		void SetFrameGate(float gate) { m_gate = gate; }
+		// F184: shared U7 scene-cut query for (epoch, seq). When true, Step resets the one-pole
+		// immediately (ll_reset = 1) without raising the unexpected light_level_smoothing fallback.
+		// Persists across Release() / Prepare() (host binding, matching RegionStatsKernel::BindHost).
+		void SetCutQuery(std::function<bool(uint64_t /*epoch*/, uint64_t /*seq*/)> fn) { m_cutFn = std::move(fn); }
 
 		// E3b-2: the crop form (regions/P12CropFill.h). The SAME law and shader text as Step (one shared RunPass), over the grids of
 		// a P11 CROP product (rect-anchored, rectW x rectH picture): the LUT, stand-ins and settings are this kernel's own; the
@@ -233,5 +237,7 @@ namespace VpLaneProducts
 			bool full;
 		};
 		std::vector<HistoryEntry> m_history;   // (epoch, seq, made in the full mode), newest last, bounded
+		// F184: host-bound shared U7 cut query (true = confirmed scene cut at (epoch, seq) -> clean ll_reset = 1).
+		std::function<bool(uint64_t, uint64_t)> m_cutFn;
 	};
 }

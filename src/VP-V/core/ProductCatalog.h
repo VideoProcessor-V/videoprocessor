@@ -336,6 +336,10 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(9, "interpolator / hiccup repair", "VP-V/modules/motion/consumers", PathwayUnit::Motion, 40,
                             { kP3AnalysisField, kBandMemo }, own, "product.interpolator"));
         // Repair
+        // F34: standalone temporal grain separation reads kComposedVectors (id 34) via GrainSeparationHostConnection.
+        r.push_back(MakeRow(37, "grain separation (composed vectors)", "VP-V/modules/repair/grain_split", PathwayUnit::Repair, 8,
+                            { kComposedVectors }, own, "product.composed_vectors"));
+        r.back().family = "grain separation";
         r.push_back(MakeRow(10, "temporal detail", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 10,
                             { kP10GrainSplit, kP11RegionBlockStats, kP13SourceRing, kTdAnalysis, kTdRefstore, kTdAdmission, kBandMemo },
                             lower, "product.temporal_detail"));

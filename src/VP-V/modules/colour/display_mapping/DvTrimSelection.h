@@ -25,6 +25,8 @@ namespace DvTrimSelection
 	using Trim = VpvDolbyVisionMetadata::Trim;
 
 	enum class Level { None, L2, L8 };
+	// F59: per-scene trim placement latch (gamut table vs older trims pass when gamut table is late; NEVER "no trims").
+	enum class Placement { GamutTable, LegacyTrimsPass };
 
 	inline const char* LevelName(Level level)
 	{
@@ -93,7 +95,8 @@ namespace DvTrimSelection
 		int l8Unresolved = 0;        // ... of which the target is unknown (skipped)
 		int firstUnresolvedIndex = -1;
 		bool l8CoveredWorse = false; // usable L8 present, but L2's targets cover the display better
-		bool sceneStartedOnLateTableFallback = false; // F59 (B4-CRIT-01): latched per scene so trims never jump mid-scene
+		bool sceneStartedOnLateTableFallback = false; // F59: latched per scene so placement never jumps mid-scene
+		Placement placement = Placement::GamutTable;  // F59: GamutTable vs LegacyTrimsPass (never suppresses trims)
 		const char* reason = "";
 	};
 
@@ -149,7 +152,7 @@ namespace DvTrimSelection
 	bool HueOf(const double C[3], double& x, double& y, double& degrees);
 	double HueInterp(const double v[kHues], double degrees);
 	// One pixel of the output signal (r, g, b in place).
-	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s, bool wtwExcessGamutCap = true);
+	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s, bool wtwExcessGamutCap = true, bool peakChannelGuard = true);
 
 	// ------------------------------------------------------------------ status and shader
 

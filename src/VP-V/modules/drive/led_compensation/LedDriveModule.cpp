@@ -372,7 +372,7 @@ namespace LedDrive
 		const std::string why = available ? std::string() : reason;
 		if (available == compensationAvailable && why == compensationUnavailableReason)
 			return;
-		const bool wasHolding = holdingFull || hdrHold;
+		const bool wasHolding = holdingFull;
 		compensationAvailable = available;
 		compensationUnavailableReason = why;
 		ApplyIntentLimitsLocked();
@@ -381,9 +381,11 @@ namespace LedDrive
 
 	void LedDriveModule::StartHoldJumpLocked(bool wasHolding)
 	{
-		// The hold starts at once: straight to full drive (a jump), not up the ramp, so the
-		// uncompensated picture is dark for no longer than the LED's latency.
-		if ((holdingFull || hdrHold) && !wasHolding && started && driver && applyGain)
+		// The hold starts at once in Compensate mode: straight to full drive (a jump), not up the
+		// ramp, so the uncompensated picture is dark for no longer than the LED's latency.
+		// F137 / D-S1: in Script mode holdingFull is false so the script thread remains the single
+		// owner of serial commands (sending ceiling + CNTR 50 once on hdrHold engage).
+		if (holdingFull && !wasHolding && started && driver && applyGain)
 		{
 			compensator.Reset(led.ledCeiling);
 			RecordInFlightLightLocked(led.ledCeiling, nullptr, nullptr);
@@ -394,13 +396,16 @@ namespace LedDrive
 
 	void LedDriveModule::SetHdrHold(bool hold)
 	{
-		std::lock_guard<std::mutex> guard(mutex);
-		if (hdrHold == hold)
-			return;
-		const bool wasHolding = holdingFull || hdrHold;
-		hdrHold = hold;
-		ApplyIntentLimitsLocked();
-		StartHoldJumpLocked(wasHolding);
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			if (hdrHold == hold)
+				return;
+			const bool wasHolding = holdingFull;
+			hdrHold = hold;
+			ApplyIntentLimitsLocked();
+			StartHoldJumpLocked(wasHolding);
+		}
+		wake.notify_all();
 	}
 
 	bool LedDriveModule::HdrHoldActive() const
@@ -415,7 +420,7 @@ namespace LedDrive
 		const std::string why = available ? std::string() : reason;
 		if (available == measurementAvailable && why == measurementUnavailableReason)
 			return;
-		const bool wasHolding = holdingFull || hdrHold;
+		const bool wasHolding = holdingFull;
 		measurementAvailable = available;
 		measurementUnavailableReason = why;
 		ApplyIntentLimitsLocked();
@@ -731,6 +736,8 @@ namespace LedDrive
 				smoothing = false;
 				policy = ControllerOutput();
 				holding = false;
+				wasInFadeHold = false;
+				currentFrameFade = false;
 				// From script: compensate starts only once the script thread
 				// has put CNTR back to 50 (it wakes for the new settings).
 				// Meanwhile the picture is untouched: no smoothing gain either.
@@ -751,6 +758,8 @@ namespace LedDrive
 				lastConfirmedGain = 1.0;
 				inFlightGain = 1.0;
 				holding = false;
+				wasInFadeHold = false;
+				currentFrameFade = false;
 				// A CNTR still waiting for the port is compensate's; the
 				// script thread puts CNTR back to 50 (7c-1).
 				driver->SetContrastAsync(-1);
@@ -878,10 +887,32 @@ namespace LedDrive
 		// Owner 2026-10-17: no queue (Low Latency) or a short one is the reactive
 		// fallback, not a fault. A fault: the walk has queued frames ahead but no
 		// statistics come from them for a second.
-		const bool walking = LookaheadWantedLocked() && LookaheadDepthLocked() > 0;
-		const bool starved = walking && (lastPredictionWallMs < 0.0 || NowMs() - lastPredictionWallMs > 1000.0) &&
-			NowMs() - lastWalkWallMs <= 1000.0;
-		const int state = !LookaheadWantedLocked() ? -1 : starved ? 1 : walking ? 0 : 2;
+		if (!LookaheadWantedLocked())
+		{
+			lookaheadWaitStartWallMs = -1.0;
+			lookaheadWarnState = -1;
+			lastLookaheadWarning.clear();
+			return;
+		}
+		const double now = NowMs();
+		if (lastWalkWallMs >= 0.0)
+		{
+			lookaheadWaitStartWallMs = -1.0;
+		}
+		else
+		{
+			// LE-06 / D-S4: wait 1.0 s (same 1000 ms grace window as state 1 starvation) before
+			// raising "look-ahead never started" so normal startup before the first queue walk
+			// never triggers a false alarm.
+			if (lookaheadWaitStartWallMs < 0.0)
+				lookaheadWaitStartWallMs = now;
+			if (now - lookaheadWaitStartWallMs < 1000.0)
+				return;
+		}
+		const bool walking = LookaheadDepthLocked() > 0;
+		const bool starved = walking && (lastPredictionWallMs < 0.0 || now - lastPredictionWallMs > 1000.0) &&
+			now - lastWalkWallMs <= 1000.0;
+		const int state = starved ? 1 : walking ? 0 : 2;
 		if (state == lookaheadWarnState) return;
 		const char* who = led.mode == Mode::Script ? "the script copy" : "compensate";
 		if (state == 1)
@@ -891,7 +922,7 @@ namespace LedDrive
 		else if (state == 0)
 			pendingWarning = std::string("Dynamic Drive: look-ahead over ") + std::to_string(LookaheadDepthLocked()) +
 				" queued frame(s) (" + who + ")";
-		// LE-06: fire "reactive" notice in Low Latency, depth == 0, OR when look-ahead never started (lastWalkWallMs < 0).
+		// LE-06: fire "reactive" notice in Low Latency, depth == 0, OR when look-ahead never started after 1.0 s.
 		else if (state == 2)
 			pendingWarning = std::string(lastWalkWallMs < 0.0
 				? "Dynamic Drive: look-ahead never started (reactive): "
@@ -1147,6 +1178,7 @@ namespace LedDrive
 		walkAheadSeen = 0;   // GF-P3: a new stream re-measures the walk depth (the next walk re-declares only if the need moved)
 		walkLowSinceMs = -1.0;
 		walkLowMax = 0;
+		lookaheadWaitStartWallMs = -1.0;
 		lookaheadEpoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
@@ -1160,6 +1192,8 @@ namespace LedDrive
 		// source arrives; the controller does not step on the old source's statistics.
 		haveStats = false;
 		pendingCut = pendingFade = false;
+		currentFrameFade = false;
+		wasInFadeHold = false;
 		lastMeasuredSequence = 0;
 		if (!compensating)
 			return;
@@ -1281,9 +1315,13 @@ namespace LedDrive
 				ResetLookaheadLocked();
 			}
 		}
+		// F133: detect cadence/pause repeat draw of the same source frame before updating lastFrameSequence.
+		const bool isRepeatDraw = (sequence != 0 && sequence == lastFrameSequence);
 		lastFrameSequence = sequence;
 		lastFrameWallMs = NowMs();   // audit 2026-10-16
 		idleRestored = false;
+		idleRestoreAwaitingNeutralRedraw = false;
+		scriptIdleRestorePending = false;
 		// Levels the driver wrote since the last frame: they went out during
 		// that frame. Snapshot once and reuse across StepCompensateLocked / StepFadeToBlackLocked (GEM-201).
 		DriverStatus frameStatus;
@@ -1322,6 +1360,8 @@ namespace LedDrive
 				recoveryLimit = 1e9;
 				policy = ControllerOutput();
 				holding = false;
+				wasInFadeHold = false;
+				currentFrameFade = false;
 				const double recoveredGain = CompensationGainForLightLevelLocked(
 					status.lastLight >= 0 ? status.lastLight : liveLight);
 				lastConfirmedGain = recoveredGain;
@@ -1371,7 +1411,7 @@ namespace LedDrive
 		if (compensating && haveStats && !awaitingContrastReset)
 		{
 			const DriverStatus* statusPtr = haveFrameStatus ? &frameStatus : nullptr;
-			StepCompensateLocked(sequence, elapsed, statusPtr);
+			StepCompensateLocked(sequence, elapsed, statusPtr, isRepeatDraw);
 			StepFadeToBlackLocked(sequence, timeMs, statusPtr);
 		}
 		// Dead time: the LED reaches a commanded level led_latency_ms (in
@@ -1412,8 +1452,22 @@ namespace LedDrive
 		if (holding && !policy.holdGain) holding = false;
 		if (policy.holdGain && !holding)
 		{
-			heldGain = CompensationGainForLed(1.0 / SafeLedFractionValue(ledModel.Value(), led), policy, contrastModel.Value());
+			const double cLight = contrastModel.Value();
+			heldGain = CompensationGainForLed(1.0 / SafeLedFractionValue(ledModel.Value(), led), policy, cLight);
+			heldContrastLight = cLight;
+			heldGainProduct = (std::isfinite(cLight) && cLight > 0.0) ? (heldGain * cLight) : heldGain;
 			holding = true;
+		}
+		else if (holding)
+		{
+			// F138 / D-S2: when downward-only CNTR steps land during an ordinary fade hold, adjust
+			// heldGain so contrastModel * heldGain stays continuous instead of dipping on each step.
+			const double cLight = contrastModel.Value();
+			if (std::isfinite(cLight) && cLight > 0.0 && cLight != heldContrastLight)
+			{
+				heldGain = heldGainProduct / cLight;
+				heldContrastLight = cLight;
+			}
 		}
 		while (!predictions.empty() && predictions.begin()->first + PREDICTION_HISTORY < sequence)
 			predictions.erase(predictions.begin());
@@ -1439,7 +1493,7 @@ namespace LedDrive
 		return GainLocked();
 	}
 
-	void LedDriveModule::StepCompensateLocked(uint64_t sequence, double elapsedMs, const DriverStatus* frameStatus)
+	void LedDriveModule::StepCompensateLocked(uint64_t sequence, double elapsedMs, const DriverStatus* frameStatus, bool isRepeatDraw)
 	{
 		// The frame a command sent now is for: the one shown when the LED gets
 		// there. Its predicted statistics when the walk has seen it (or the
@@ -1467,7 +1521,10 @@ namespace LedDrive
 			: static_cast<uint64_t>((std::max)(0, cutLatency));
 		FrameStats target = latest;
 		target.cut = pendingCut;
-		target.fade = pendingFade;
+		// F133 / D-S3: preserve the current source frame's fade hold across cadence/pause repeat draws.
+		const bool effectiveFade = isRepeatDraw ? (currentFrameFade || pendingFade) : pendingFade;
+		currentFrameFade = effectiveFade;
+		target.fade = effectiveFade;
 		const auto first = predictions.upper_bound(sequence);
 		const auto forCommand = predictions.upper_bound(sequence + commandSpan);
 		const auto forCut = predictions.upper_bound(sequence + (std::max)(commandSpan, cutSpan));
@@ -1492,7 +1549,9 @@ namespace LedDrive
 				target.cut = target.cut || it->second.cut;
 			}
 		}
-		pendingCut = pendingFade = false;
+		pendingCut = false;
+		if (!isRepeatDraw)
+			pendingFade = false;
 		// The furthest queued frame, for early ramps.
 		LedDrive::Lookahead ahead;
 		bool haveAhead = false;
@@ -1516,9 +1575,19 @@ namespace LedDrive
 		// (never ahead of the LED; policy 3.4). Not during a fade's gain hold
 		// or the custom dim.
 		int contrastCommand = -1;
-		// F138: allow contrast to step DOWN during fade-to-black without pumping ("never above need").
-		const bool fadeDownAllowed = fadeToBlack != FadeToBlack::Normal && pairing.Contrast() > 50;
-		const bool allowed = applyGain && (fadeToBlack == FadeToBlack::Normal || fadeDownAllowed) && !out.holdGain;
+		// F138 / D-S2: allow downward-only contrast steps during BOTH ordinary default fade holds
+		// (out.holdGain) and custom-dim fade-to-black so CNTR never stays above need, while never
+		// pumping upward during a fade. On fade entry, drop any queued upward CNTR so it cannot land.
+		const bool inFadeHold = out.holdGain || fadeToBlack != FadeToBlack::Normal;
+		if (inFadeHold && !wasInFadeHold && driver)
+		{
+			const DriverStatus st = frameStatus ? *frameStatus : driver->Status();
+			if (st.contrastBusy && (st.lastSentContrast < 0 || pairing.Contrast() > st.lastSentContrast))
+				HoldContrastLocked();
+		}
+		wasInFadeHold = inFadeHold;
+		const bool fadeDownAllowed = inFadeHold && pairing.Contrast() > 50;
+		const bool allowed = applyGain && (!inFadeHold || fadeDownAllowed);
 		// A fade's gain hold (or the custom dim) begins: a CNTR still waiting
 		// for the port must not land during it (audit stage7-step7c1).
 		if (assistAllowed && !allowed) HoldContrastLocked();
@@ -1661,7 +1730,8 @@ namespace LedDrive
 			// descend, never staying above the need.
 			if (!newBrightCut && (out.cutLeadHold || pendingBrightCutSequence != 0))
 				limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
-			// F138: during fade-to-black custom dim, contrast may only step DOWN (never pump upward).
+			// F138 / D-S2: during an ordinary fade hold or custom-dim fade-to-black, contrast may only
+			// step DOWN (never pump upward).
 			if (fadeDownAllowed)
 				limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
 			// cntr_pair_predict (post-merge audit 2026-10-17, owner rule): paired against
@@ -1850,6 +1920,7 @@ namespace LedDrive
 		recoveryLimit = 1e9;
 		policy = ControllerOutput();
 		holding = false;
+		wasInFadeHold = false;
 		modelledLevel = restoreLevel;
 		commands.clear();
 		queuedLight = -1;
@@ -1858,12 +1929,11 @@ namespace LedDrive
 		contrastModel.Reset(1.0);
 		haveStats = false;
 		pendingCut = pendingFade = false;
-		// F131: redraw once at gain = 1.0 flagged non-video on 10 s idle pause restore.
+		currentFrameFade = false;
 		gain.active = false;
 		gain.gain = 1.0;
 		lastConfirmedGain = 1.0;
 		inFlightGain = 1.0;
-		idleRestoreRedrawPending = true;
 	}
 
 	double LedDriveModule::CompensationGainForLightLevelLocked(int level, const ControllerOutput& out) const
@@ -1898,12 +1968,53 @@ namespace LedDrive
 		inFlightGain = lightInFlight ? (std::min)(inFlightGain, candidateGain) : candidateGain;
 	}
 
-	bool LedDriveModule::ConsumeIdleRestoreRedrawPending()
+	void LedDriveModule::SetIdleRepaintCallback(IdleRepaintCallback callback)
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		const bool pending = idleRestoreRedrawPending;
-		idleRestoreRedrawPending = false;
-		return pending;
+		idleRepaintCallback = std::move(callback);
+	}
+
+	CompensationGain LedDriveModule::BeginNonVideoRedraw()
+	{
+		// F131: non-video redraws (pause menu or idle-restore neutral repaint) must NEVER update
+		// lastFrameWallMs (so menus do not reset the 10 s idle timer) and must never clear
+		// idleRestored or step the controller.
+		std::lock_guard<std::mutex> guard(mutex);
+		return GainLocked();
+	}
+
+	bool LedDriveModule::IdleRestoreAwaitingNeutralRedraw() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return idleRestoreAwaitingNeutralRedraw;
+	}
+
+	void LedDriveModule::NotifyNeutralRedrawShown()
+	{
+		bool wakeThread = false;
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			if (!idleRestoreAwaitingNeutralRedraw)
+				return;
+			idleRestoreAwaitingNeutralRedraw = false;
+			if (stopping || !live || !driver)
+				return;
+			idleRestored = true;
+			if (compensating && applyGain)
+			{
+				RestoreIdleCompensateLocked();
+				DebugLog::Log("Dynamic Drive: no video for %d s (neutral non-video redraw shown); LED back to %d, CNTR 50 (led_idle_restore_s)%s%s",
+					led.idleRestoreS, modelledLevel,
+					restoreStatus.empty() ? "" : "; ", restoreStatus.c_str());
+			}
+			else if (led.mode == Mode::Script && applyGain)
+			{
+				scriptIdleRestorePending = true;
+				wakeThread = true;
+			}
+		}
+		if (wakeThread)
+			wake.notify_all();
 	}
 
 	std::string LedDriveModule::LookaheadWarning() const
@@ -1948,7 +2059,7 @@ namespace LedDrive
 			current.gain = lowerGain;
 			return current;
 		}
-		if (hdrHold || idleRestored)
+		if (hdrHold || idleRestored || idleRestoreAwaitingNeutralRedraw)
 		{
 			current.active = false;
 			current.gain = 1.0;
@@ -2010,6 +2121,15 @@ namespace LedDrive
 		return !clock->WaitUntil(wake, lock, when, [this, generation] { return stopping || configGeneration != generation; });
 	}
 
+	bool LedDriveModule::WaitUntilScript(std::chrono::steady_clock::time_point when, uint64_t generation, bool expectedHdrHold)
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		return !clock->WaitUntil(wake, lock, when, [this, generation, expectedHdrHold] {
+			return stopping || configGeneration != generation ||
+				(led.mode == Mode::Script && hdrHold != expectedHdrHold) || scriptIdleRestorePending;
+		});
+	}
+
 	void LedDriveModule::Run()
 	{
 		// Bug hunt 2026-10-17: the start-up below (open, handshake, light
@@ -2053,6 +2173,14 @@ namespace LedDrive
 		};
 		std::string error;
 		bool driving = protocol != "none";
+		// F132: when the serial port is missing at startup, retry opening with the existing
+		// exponential reopen back-off schedule (2000 ms doubling to 30000 ms) and run normal
+		// startup baseline (BringToKnownState) once when it succeeds.
+		constexpr int kInitialStartupRetryBackoffMs = 2000;
+		constexpr int kMaxStartupRetryBackoffMs = 30000;
+		bool startupOpenPending = false;
+		int startupRetryBackoffMs = 0;
+		std::chrono::steady_clock::time_point startupRetryAt{};
 		{
 			OpeningDriverScope openScope(mutex, openingDriver, opened.get(), stopping);
 			if (!opened->Open(error))
@@ -2068,9 +2196,18 @@ namespace LedDrive
 					opened->Close();
 					return;
 				}
-				DebugLog::Log("Dynamic Drive: %s; startup port open failed, continuing as a dry run (no auto-reopen)", error.c_str());
-				// F132 / LE-02: keep dry-run fallback visible and truthful (startup open failure falls back to NoneDriver).
-				fallbacks.Engage(kDryRunFallbackId, "not connected: " + error + "; Dynamic Drive off (dry run; port open failed at startup)");
+				opened->Close();
+				startupOpenPending = (protocol != "none");
+				startupRetryBackoffMs = startupOpenPending ? kInitialStartupRetryBackoffMs : 0;
+				startupRetryAt = startupOpenPending
+					? (clock->Now() + std::chrono::milliseconds(startupRetryBackoffMs))
+					: std::chrono::steady_clock::time_point{};
+				startupRetryingPort.store(startupOpenPending, std::memory_order_release);
+				DebugLog::Log("Dynamic Drive: %s; startup port open failed, continuing as a dry run (retrying with back-off: %d ms)",
+					error.c_str(), startupRetryBackoffMs);
+				// F132 / LE-02: keep dry-run fallback visible and truthful (retrying port with back-off).
+				fallbacks.Engage(kDryRunFallbackId,
+					"not connected: " + error + "; Dynamic Drive in dry run (retrying port with back-off)");
 				opened = CreateProjectorDriver("none", startProjector, portFactory, clock);
 				opened->Open(error);
 				driving = false;
@@ -2091,6 +2228,7 @@ namespace LedDrive
 		// the custom dim with the setting later switched off left the
 		// projector in custom mode.
 		int takeoverLight = -1;
+		if (!startupOpenPending)
 		{
 			OpeningDriverScope knownStateScope(mutex, openingDriver, opened.get(), stopping);
 			// F128 (Owner 2026-12-24 20:51/20:57): always send CNTR 50 and starting light level once at startup
@@ -2160,6 +2298,8 @@ namespace LedDrive
 		bool cutShort = false;
 		// Bug hunt 2: idle-restore passes that found a write failed and tried again.
 		int idleRetries = 0;
+		// F137 / D-S1: single-owner HDR hold state tracked on the Script thread.
+		bool scriptHdrHolding = false;
 		// Bug hunt 2: in mode: script, the start-up's full light and CNTR 50
 		// (BringToKnownState) that failed to write are sent at the first tick
 		// like a failed script write (the controller starts from them).
@@ -2230,9 +2370,162 @@ namespace LedDrive
 		for (;;)
 		{
 			const auto tickStart = clock->Now();
+			// F132: retry opening a missing serial port at startup with exponential back-off
+			// (2 s doubling to 30 s); once open succeeds, run normal startup baseline once.
+			if (startupOpenPending && tickStart >= startupRetryAt)
+			{
+				ProjectorConfig retryProjector;
+				LedDriveConfig retryLed;
+				bool stopBeforeRetry = false;
+				{
+					std::lock_guard<std::mutex> guard(mutex);
+					stopBeforeRetry = stopping;
+					retryProjector = projector;
+					retryLed = led;
+				}
+				if (stopBeforeRetry)
+					break;
+				const std::string retryProtocol = EffectiveProtocol(retryProjector, retryLed);
+				if (retryProtocol == "none")
+				{
+					startupOpenPending = false;
+					startupRetryingPort.store(false, std::memory_order_release);
+				}
+				else
+				{
+					std::unique_ptr<IProjectorDriver> retryDriver =
+						CreateProjectorDriver(retryProtocol, retryProjector, portFactory, clock);
+					std::string retryError;
+					bool retryOpened = false;
+					{
+						OpeningDriverScope retryScope(mutex, openingDriver, retryDriver.get(), stopping);
+						retryOpened = retryDriver->Open(retryError);
+					}
+					bool stopAfterOpen = false;
+					{
+						std::lock_guard<std::mutex> guard(mutex);
+						stopAfterOpen = stopping;
+					}
+					if (stopAfterOpen)
+					{
+						retryDriver->Close();
+						break;
+					}
+					if (!retryOpened)
+					{
+						retryDriver->Close();
+						startupRetryBackoffMs = std::min(startupRetryBackoffMs * 2, kMaxStartupRetryBackoffMs);
+						startupRetryAt = clock->Now() + std::chrono::milliseconds(startupRetryBackoffMs);
+						DebugLog::Log("Dynamic Drive: %s; startup port retry failed, retrying in %d ms",
+							retryError.c_str(), startupRetryBackoffMs);
+						fallbacks.Engage(kDryRunFallbackId,
+							"not connected: " + retryError + "; Dynamic Drive in dry run (retrying port with back-off)");
+					}
+					else
+					{
+						{
+							std::lock_guard<std::mutex> guard(mutex);
+							retryLed = led;
+						}
+						int retryTakeoverLight = -1;
+						{
+							OpeningDriverScope knownStateScope(mutex, openingDriver, retryDriver.get(), stopping);
+							BringToKnownState(*retryDriver, retryLed.ledCeiling, true, true, &retryTakeoverLight);
+						}
+						bool stopAfterBaseline = false;
+						{
+							std::lock_guard<std::mutex> guard(mutex);
+							stopAfterBaseline = stopping;
+						}
+						if (stopAfterBaseline)
+						{
+							RestoreFullLight(*retryDriver, ChooseRestoreLevel(retryTakeoverLight, retryLed.ledCeiling).level,
+								true, true, nullptr);
+							retryDriver->Close();
+							break;
+						}
+						(void)retryDriver->QueryLightRange();
+						std::unique_ptr<IProjectorDriver> oldDriver;
+						bool retryFramingDowngraded = false;
+						{
+							std::lock_guard<std::mutex> guard(mutex);
+							oldDriver = std::move(driver);
+							driver = std::move(retryDriver);
+							preVpLight = retryTakeoverLight;
+							restoreStatus.clear();
+							const DriverStatus st = driver->Status();
+							seenSends = st.lightSends;
+							seenContrastSends = st.contrastSends;
+							retryFramingDowngraded = st.framingDowngraded;
+							modelledLevel = led.ledCeiling;
+							commands.clear();
+							queuedLight = -1;
+							ledModel.Reset(LedFractionLocked(modelledLevel));
+							contrastCommands.clear();
+							pairing.Reset(50);
+							pairing.SetCeiling(-1);
+							contrastModel.Reset(1.0);
+							compensator.Reset(led.ledCeiling);
+							recovery.Stop();
+							pendingRecovery = false;
+							pendingRecoverySequence = 0;
+							pendingBrightCutSequence = 0;
+							pendingBrightCutCeiling = 1e9;
+							recoveryLimit = 1e9;
+							policy = ControllerOutput();
+							holding = false;
+							wasInFadeHold = false;
+							currentFrameFade = false;
+							driverWasLinkLost = false;
+							lastConfirmedGain = 1.0;
+							inFlightGain = 1.0;
+							live = true;
+							compensating = led.mode == Mode::Compensate;
+							applyGain = led.mode != Mode::LogOnly && led.mode != Mode::PictureOnly;
+							ApplyIntentLimitsLocked();
+							current = led;
+							generation = configGeneration;
+						}
+						if (oldDriver)
+							oldDriver->Close();
+						driving = true;
+						startupOpenPending = false;
+						startupRetryingPort.store(false, std::memory_order_release);
+						fallbacks.Release(kDryRunFallbackId);
+						SyncDriverFallbacks(retryFramingDowngraded);
+						controller = ScriptController(current);
+						controller.Reset(current.ledCeiling, 50);
+						scriptHdrHolding = false;
+						if (current.mode == Mode::Script || current.mode == Mode::Compensate)
+						{
+							const DriverStatus status = driver->Status();
+							if (current.mode == Mode::Script)
+							{
+								if (status.lastSentLight < 0) resendLight = current.ledCeiling;
+								if (status.lastSentContrast != 50) resendContrast = 50;
+							}
+							else
+							{
+								if (status.lastSentLight < 0)
+								{
+									std::lock_guard<std::mutex> guard(mutex);
+									RecordInFlightLightLocked(current.ledCeiling, nullptr, &status);
+									driver->SetLightJump(current.ledCeiling);
+									queuedLight = current.ledCeiling;
+								}
+								if (status.lastSentContrast != 50) driver->SetContrastAsync(50);
+							}
+						}
+						DebugLog::Log("Dynamic Drive: port %s opened on retry; running mode=%s protocol=%s",
+							retryProjector.port.c_str(), ModeName(current.mode), retryProtocol.c_str());
+					}
+				}
+			}
 			FrameStats stats;
 			bool have = false;
 			bool restoreScriptIdle = false;   // audit 2026-10-16
+			bool hdrHoldNow = false;          // F137 / D-S1
+			IdleRepaintCallback repaintToInvoke;
 			// script_lookahead (owner 2026-10-17): this tick's queued frames.
 			bool scriptAhead = false;
 			ScriptLookaheadInput aheadInput;
@@ -2247,6 +2540,8 @@ namespace LedDrive
 					// (step 7b: CNTR is real, so it is not reset to 50 here).
 					generation = configGeneration;
 					current = led;
+					if (current.mode != Mode::Script)
+						scriptHdrHolding = false;
 					const DriverStatus status = driver->Status();
 					const int contrastNow = controller.Contrast();
 					const int lightNow = controller.Light();
@@ -2292,23 +2587,41 @@ namespace LedDrive
 						controller.Reset(controller.Light(), 50);
 					}
 				}
+				hdrHoldNow = hdrHold;
 				// audit 2026-10-16: led_idle_restore_s (0 = off) - no video for
 				// that long after frames had come (pause, stop): the projector
 				// goes back to full light once, and internal_script no longer
 				// acts on the last frame's statistics until frames return.
+				// F131: when a host repaint callback is wired, request one neutral
+				// non-video repaint FIRST and defer raising projector light until
+				// NotifyNeutralRedrawShown() confirms neutral output is on screen.
 				const bool idle = driving && current.idleRestoreS > 0 && lastFrameWallMs >= 0.0 &&
 					MsSinceLastFrameLocked() >= current.idleRestoreS * 1000.0;
-				if (idle && !idleRestored)
+				if (idle && !idleRestored && !idleRestoreAwaitingNeutralRedraw)
 				{
-					idleRestored = true;
-					if (compensating && applyGain)
+					if (idleRepaintCallback && ((compensating && applyGain) || (current.mode == Mode::Script && applyGain)))
 					{
-						RestoreIdleCompensateLocked();
-						DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d, CNTR 50 (led_idle_restore_s)%s%s",
-							current.idleRestoreS, modelledLevel,
-							restoreStatus.empty() ? "" : "; ", restoreStatus.c_str());
+						idleRestoreAwaitingNeutralRedraw = true;
+						repaintToInvoke = idleRepaintCallback;
 					}
-					else if (current.mode == Mode::Script && applyGain)
+					else
+					{
+						idleRestored = true;
+						if (compensating && applyGain)
+						{
+							RestoreIdleCompensateLocked();
+							DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d, CNTR 50 (led_idle_restore_s)%s%s",
+								current.idleRestoreS, modelledLevel,
+								restoreStatus.empty() ? "" : "; ", restoreStatus.c_str());
+						}
+						else if (current.mode == Mode::Script && applyGain)
+							restoreScriptIdle = true;
+					}
+				}
+				if (scriptIdleRestorePending)
+				{
+					scriptIdleRestorePending = false;
+					if (driving && current.mode == Mode::Script && applyGain)
 						restoreScriptIdle = true;
 				}
 				have = haveStats && !idle;
@@ -2350,6 +2663,9 @@ namespace LedDrive
 				}
 			}
 			if (!scriptWarning.empty()) DebugLog::Log("%s", scriptWarning.c_str());
+			// F131: invoke host neutral-repaint request strictly outside mutex (never lock-invert).
+			if (repaintToInvoke)
+				repaintToInvoke();
 			auto sendsDone = tickStart;
 			// The script's sleep after an LPW1 when no CNTR follows it.
 			auto scriptFloor = tickStart;
@@ -2478,8 +2794,47 @@ namespace LedDrive
 					lastLogTime = now;
 				}
 			}
+			else if (current.mode == Mode::Script && hdrHoldNow)
+			{
+				// F137 / D-S1: Script thread is the single owner of serial commands in Script mode.
+				// Send ceiling light + CNTR 50 once when hdrHold engages, then send nothing else until release.
+				if (!scriptHdrHolding)
+				{
+					scriptHdrHolding = true;
+					if (driving && applyGain)
+					{
+						const DriverStatus status = driver->Status();
+						const bool needLight = controller.Light() != current.ledCeiling ||
+							status.lastSentLight < 0 || status.lastSentLight != current.ledCeiling;
+						const bool needContrast = controller.Contrast() != 50 ||
+							status.lastSentContrast < 0 || status.lastSentContrast != 50;
+						if (needLight)
+							(void)scriptSend("LPW1", current.ledCeiling);
+						if (needContrast)
+							(void)scriptSend("CNTR", 50);
+						controller.Reset(current.ledCeiling, 50);
+						contrastDriven = false;
+						resendLight = -1;
+						resendContrast = -1;
+						completeLight = -1;
+						completeContrast = -1;
+						{
+							std::lock_guard<std::mutex> guard(mutex);
+							if (smoothing) smoother.Reset(50);
+						}
+						sendsDone = clock->Now();
+						DebugLog::Log("Dynamic Drive: HDR output hold engaged (script); LED at %d, CNTR 50",
+							current.ledCeiling);
+					}
+				}
+			}
 			else if (have)
 			{
+				if (current.mode == Mode::Script && scriptHdrHolding)
+				{
+					scriptHdrHolding = false;
+					DebugLog::Log("Dynamic Drive: HDR output hold released (script)");
+				}
 				// Intent limits (2026-10-17): the script's lowest light level.
 				{
 					std::lock_guard<std::mutex> guard(mutex);
@@ -2516,7 +2871,7 @@ namespace LedDrive
 						}
 						for (const ScriptTimedSend& send : plan.sends)
 						{
-							if (!WaitUntil(std::max(sendsDone, atClock(send.atMs)), generation))
+							if (!WaitUntilScript(std::max(sendsDone, atClock(send.atMs)), generation, false))
 								break;
 							if (send.light)
 							{
@@ -2550,8 +2905,8 @@ namespace LedDrive
 							std::lock_guard<std::mutex> guard(mutex);
 							++ticks;
 						}
-						WaitUntil(std::max(sendsDone, tickStart + std::chrono::milliseconds(
-							current.scriptPacing ? std::max(current.scriptMeasureMs, 10) : current.tickMs)), generation);
+						WaitUntilScript(std::max(sendsDone, tickStart + std::chrono::milliseconds(
+							current.scriptPacing ? std::max(current.scriptMeasureMs, 10) : current.tickMs)), generation, false);
 						continue;
 					}
 					else if (plan.kind == ScriptLookaheadPlan::Kind::PreLift && plan.preliftTarget >= 0 &&
@@ -2559,7 +2914,7 @@ namespace LedDrive
 					{
 						// Black until the bright scene: the light comes up to the
 						// pre-lift cap now, the rest lands with the cut.
-						if (!WaitUntil(std::max(sendsDone, atClock(aheadInput.nowMs + aheadInput.sendOffsetMs)), generation))
+						if (!WaitUntilScript(std::max(sendsDone, atClock(aheadInput.nowMs + aheadInput.sendOffsetMs)), generation, false))
 							continue;
 						resendLight = scriptSend("LPW1", plan.preliftTarget);
 						controller.Reset(plan.preliftTarget, controller.Contrast());
@@ -2606,7 +2961,12 @@ namespace LedDrive
 				auto settingsUnchanged = [&]
 				{
 					std::lock_guard<std::mutex> guard(mutex);
-					if (generation == configGeneration && !stopping) return true;
+					if (stopping)
+						return false;
+					if (current.mode == Mode::Script && hdrHold)
+						return false;
+					if (generation == configGeneration)
+						return true;
 					cutShort = true;
 					return false;
 				};
@@ -2674,9 +3034,11 @@ namespace LedDrive
 					}
 					for (const ScriptSend& send : sends)
 					{
-						if (!WaitUntil(std::max(sendsDone, tickStart + std::chrono::milliseconds(send.offsetMs)), generation))
+						if (!WaitUntilScript(std::max(sendsDone, tickStart + std::chrono::milliseconds(send.offsetMs)), generation, false))
 						{
-							cutShort = true;   // bug hunt 2
+							std::lock_guard<std::mutex> guard(mutex);
+							if (generation != configGeneration)
+								cutShort = true;   // bug hunt 2 (only on settings change, never on HDR hold)
 							break;
 						}
 						if (send.light)
@@ -2711,7 +3073,7 @@ namespace LedDrive
 						++ticks;
 					}
 					// No tick_ms floor: the script starts its next loop at once.
-					WaitUntil(std::max(sendsDone, scriptFloor), generation);
+					WaitUntilScript(std::max(sendsDone, scriptFloor), generation, false);
 					continue;
 				}
 				// Step 7b: the script's own commands, sent synchronously in its
@@ -2749,9 +3111,11 @@ namespace LedDrive
 				{
 					// New settings end the tick at once (Should fix 6): the
 					// rest of a schedule is not sent under the new mode.
-					if (!WaitUntil(sendsDone + std::chrono::milliseconds(step.offsetMs - previousOffset), generation))
+					if (!WaitUntilScript(sendsDone + std::chrono::milliseconds(step.offsetMs - previousOffset), generation, false))
 					{
-						cutShort = true;   // bug hunt 2
+						std::lock_guard<std::mutex> guard(mutex);
+						if (generation != configGeneration)
+							cutShort = true;   // bug hunt 2 (only on settings change, never on HDR hold)
 						break;
 					}
 					previousOffset = step.offsetMs;
@@ -2777,13 +3141,21 @@ namespace LedDrive
 				std::lock_guard<std::mutex> guard(mutex);
 				++ticks;
 			}
+			if (current.mode == Mode::Script && !hdrHoldNow && scriptHdrHolding)
+			{
+				scriptHdrHolding = false;
+				DebugLog::Log("Dynamic Drive: HDR output hold released (script)");
+			}
 			// The next tick: tick_ms after this one started, and never before
 			// this tick's last command went out (or the script's sleep after
-			// an LPW1). New settings end the wait; a stop ends the loop at its
-			// top.
-			WaitUntil(std::max({ tickStart + std::chrono::milliseconds(current.tickMs), sendsDone, scriptFloor }),
-				generation);
+			// an LPW1). New settings, HDR hold toggle, or startup retry wake early;
+			// a stop ends the loop at its top.
+			auto nextWake = std::max({ tickStart + std::chrono::milliseconds(current.tickMs), sendsDone, scriptFloor });
+			if (startupOpenPending && startupRetryAt < nextWake)
+				nextWake = std::max(tickStart, startupRetryAt);
+			WaitUntilScript(nextWake, generation, scriptHdrHolding);
 		}
+		startupRetryingPort.store(false, std::memory_order_release);
 
 		FadeToBlack fadeSnapshot = FadeToBlack::Normal;
 		int restoreTakeover = -1;

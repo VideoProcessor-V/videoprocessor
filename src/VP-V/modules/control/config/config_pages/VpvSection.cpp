@@ -1319,6 +1319,20 @@ namespace Vpv
 					shown = sv == "auto" ? QStringLiteral("Auto (filter repeated frames)")
 						: sv == "off" ? QStringLiteral("Off (do not filter repeats)") : Q(v);
 				}
+				else if (std::string(toggle.key) == "grain_sep_neighbours")
+				{
+					const std::string sv(v);
+					shown = sv == "auto" ? QStringLiteral("Auto (tier default)")
+						: sv == "6" ? QStringLiteral("6 frames")
+						: sv == "8" ? QStringLiteral("8 frames")
+						: sv == "12" ? QStringLiteral("12 frames") : Q(v);
+				}
+				else if (std::string(toggle.key) == "grain_sep_dct_shifts")
+				{
+					const std::string sv(v);
+					shown = sv == "4" ? QStringLiteral("4 shifts (full)")
+						: sv == "2" ? QStringLiteral("2 shifts (lean)") : Q(v);
+				}
 				else if (std::string(toggle.key) == "td_lookahead_frames")
 				{
 					const std::string sv(v);
@@ -1421,6 +1435,10 @@ namespace Vpv
 						"for forward compatibility. Original pathway forces off.\n\n");
 				if (k == "grain_sep_repeat_gate")
 					return QStringLiteral("Default auto. Filters repeated frames out of the multi-frame grain separation window so repeated cadence frames do not double-count the same grain pattern. Turning it off disables that filter and shows a visible notice under Fallbacks engaged.\n\n");
+				if (k == "grain_sep_neighbours")
+					return QStringLiteral("Default auto. Overrides how many neighbouring frames standalone grain separation uses (auto follows the active tier; 6, 8, or 12 pins the neighbour count).\n\n");
+				if (k == "grain_sep_dct_shifts")
+					return QStringLiteral("Default 4 shifts. Selects 4 or 2 shifted 8x8 DCT passes for standalone grain separation.\n\n");
 				if (k == "td_lookahead_frames")
 					return QStringLiteral("Default 4 frames. Chooses how many future queued frames Temporal detail may inspect when choosing cleaner reference peaks (4 standard or 6 extended). Games and Competitive latency modes override look-ahead to 0 ahead. Original pathway forces 4.\n\n");
 				if (k == "hdr10_plus")
@@ -1727,6 +1745,8 @@ namespace Vpv
 				{ "grain_separation_stepdown_share", "Step-down GPU budget share", 1.0, 50.0, 0, 1.0, 12.0, "%",
 					"Default 12%: in Auto grain separation mode, if grain separation stays above this share of the measured source frame time "
 					"for 2 seconds it steps down one tier (Full -> Lean -> Minimal -> Off) visibly, and steps back up after 10 calm seconds (1-50%)." },
+				{ "grain_sep_kappa", "Grain separation kappa", 0.5, 3.0, 2, 0.25, 1.0, "",
+					"Default 1.0: strictness multiplier for standalone temporal grain separation (0.5-3.0, step 0.25)." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;
@@ -6580,6 +6600,9 @@ bool IsVpvOnlyKey(const QString& key)
         "general_rate_fixes",
         "global_actions",
         "global_hotkeys",
+        "grain_sep_dct_shifts",
+        "grain_sep_kappa",
+        "grain_sep_neighbours",
         "grain_sep_repeat_gate",
         "grain_separation",
         "grain_separation_stepdown_share",
@@ -6831,6 +6854,7 @@ bool IsVpvOnlyKey(const QString& key)
         "source_class",
         "source_coding_fixes",
         "source_geometry_detect",
+        "source_id_save_suspicious_clips",
         "source_range",
         "source_resolution",
         "source_resolution_auto_min_confidence",
@@ -7012,6 +7036,8 @@ bool IsVpvChoiceKey(const QString& key)
         "fast_objects",
         "fbo_float32",
         "general_rate_fixes",
+        "grain_sep_dct_shifts",
+        "grain_sep_neighbours",
         "grain_sep_repeat_gate",
         "grain_separation",
         "hdr10_plus",
@@ -7092,6 +7118,9 @@ bool VpvRenderingDefault(const QString& key, QString& out)
     if (key == QStringLiteral("subtitle_hold_ms")) { out = QStringLiteral("250"); return true; }         // Hunt 2: 250 ms default
     if (key == QStringLiteral("subtitle_near_bar_px")) { out = QStringLiteral("20"); return true; }      // Hunt 2: 20 px default
     if (key == QStringLiteral("grain_sep_repeat_gate")) { out = QStringLiteral("auto"); return true; }   // Wave B (T-A4): auto default
+    if (key == QStringLiteral("grain_sep_neighbours")) { out = QStringLiteral("auto"); return true; }    // F34: auto default
+    if (key == QStringLiteral("grain_sep_dct_shifts")) { out = QStringLiteral("4"); return true; }       // F34: 4 shifts default
+    if (key == QStringLiteral("grain_sep_kappa")) { out = QStringLiteral("1.0"); return true; }          // F34: 1.0 default
     if (key == QStringLiteral("output_depth")) { out = QStringLiteral("auto"); return true; }            // Wave B (T-A5): auto default
     if (key == QStringLiteral("hdr10_plus")) { out = QStringLiteral("off"); return true; }               // Wave B (T-A6): off by default
     if (key == QStringLiteral("td_limit_kappa")) { out = QStringLiteral("1.0"); return true; }           // TD-U3: strict default 1.0

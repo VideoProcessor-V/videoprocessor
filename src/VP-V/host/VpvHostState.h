@@ -1432,6 +1432,8 @@ struct VpvHostAccess::ImplState
 	void EvaluateIntentBlackDisplay(const SceneDescriptor& scene, const DisplayProfile& display);
 	static double LedDisplayGamma(enum pl_color_transfer transfer);
 	bool PresentCalibrationPattern();
+	// F131: render one neutral non-video frame on the swapchain before raising projector light on idle restore.
+	bool PresentNeutralIdleFrame();
 	static double RenderAheadNow();
 	void RenderAheadBreak();
 	void ResetRenderAheadGate(const char* why);
@@ -1492,9 +1494,20 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	using QueuedFrame = LibplaceboVideoRenderer::QueuedFrame;
 	using QueueHold = QueueTimingPolicy::HoldPlan;
 
+	// F131: lifetime-safe bridge allowing LedDriveModule's idle worker thread to wake RenderLoop for
+	// one neutral non-video repaint without raw RendererState* UAF across ParkForHoldover / teardown.
+	struct IdleRepaintBridge
+	{
+		std::mutex mutex;
+		bool alive = true;
+		std::atomic_bool pending{ false };
+		std::condition_variable* queueChanged = nullptr;
+	};
+
 	explicit RendererState(LibplaceboVideoRenderer& billRenderer)
 		: bill(billRenderer)
 		, m_dynamicDrive(billRenderer.m_stateMutex)
+		, m_idleRepaintBridge(std::make_shared<IdleRepaintBridge>())
 		, m_ingressBinding(
 			&billRenderer,
 			&RendererState::IngressDecideThunk,
@@ -1502,6 +1515,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 			&RendererState::QueueTargetThunk,
 			&RendererState::IngressFaultThunk)
 	{
+		m_idleRepaintBridge->queueChanged = &billRenderer.m_queueChanged;
 	}
 
 	~RendererState();
@@ -1567,6 +1581,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool m_ingressClassifiedBeforeRate = false;
 	std::string m_requestedShaderFingerprint;
 	LedDrive::DynamicDriveHost m_dynamicDrive;
+	std::shared_ptr<IdleRepaintBridge> m_idleRepaintBridge;
 	std::atomic<bool> m_lowLatencyQueue{ false };
 	std::atomic<bool> m_unattachedOriginalLock{ false };
 	std::atomic_bool m_calibrationPatternActive{ false };

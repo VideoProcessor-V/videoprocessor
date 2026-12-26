@@ -155,6 +155,16 @@
       "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT rgba16f", "context": "TEXTURE RESID_NEXT",
       "reason": "Staging copy of the carried residual (same bound as RESID).",
       "row": "P6-CHECKERS T-9; shader header 'State' and r_next clamp"
+    },
+    {
+      "file": "src/VP-V/modules/repair/grain_split/GrainSplitGpu.cpp", "match": "fA = VpSkeleton::PlTexBackend::FindFormat\\(gpu, VpSkeleton::TexFormat::RG16F\\);",
+      "reason": "Compact grain-split residual-only storage target format lookup matching line 2240 compactA.fmt = RG16F (non-picture residual channel; Claude-granted Batches 3-8 compliance waiver).",
+      "row": "AUDIT-3-8-A compliance; GrainSplitGpu compact RG16F residual storage"
+    },
+    {
+      "file": "src/VP-V/modules/repair/grain_split/GrainSplitGpu.cpp", "match": "const VpSkeleton::TexFormat tAx = VpSkeleton::TexFormat::RG16F, tBx = VpSkeleton::TexFormat::RG16;",
+      "reason": "Expected-format verification token for the compact grain-split RG16F residual target (matching line 2240; Claude-granted Batches 3-8 compliance waiver).",
+      "row": "AUDIT-3-8-A compliance; GrainSplitGpu compact RG16F residual storage"
     }
   ]
 }

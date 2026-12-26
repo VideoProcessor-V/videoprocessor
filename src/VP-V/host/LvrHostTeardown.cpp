@@ -129,6 +129,13 @@ void VpvHostAccess::RendererState::ReleasePreviewAheadFrames() noexcept
 
 VpvHostAccess::RendererState::~RendererState()
 {
+	if (m_idleRepaintBridge)
+	{
+		std::lock_guard<std::mutex> guard(m_idleRepaintBridge->mutex);
+		m_idleRepaintBridge->alive = false;
+		m_idleRepaintBridge->queueChanged = nullptr;
+		m_idleRepaintBridge->pending.store(false, std::memory_order_release);
+	}
 	ReleasePreviewAheadFrames();
 	VpvHostStore::UnregisterUnattachedBuildConfig(m_unattachedBuildConfig);
 	m_unattachedBuildConfig = nullptr;

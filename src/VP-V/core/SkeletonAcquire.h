@@ -416,7 +416,8 @@ public:
     	std::lock_guard<std::mutex> g(mutex_);
     	return laneBinds_;
     }
-    // B6 H-1 / M-3: OverloadArbiter FillOff sheds JobClass::Fill owner fills (including P6 entrance-ahead) cleanly as RegulatorDropped.
+    // B6 H-1 / M-3 + F24/F142: OverloadArbiter FillOff sheds unprotected JobClass::Fill owner fills cleanly as
+    // RegulatorDropped, while never shedding views (kRebasedPlanes, kP13SourceRing) or fills protected by an active reader.
     void SetOptionalFillsAllowed(bool allowed) {
     	std::lock_guard<std::mutex> g(mutex_);
     	optionalFillsAllowed_ = allowed;
@@ -424,6 +425,16 @@ public:
     bool OptionalFillsAllowed() const {
     	std::lock_guard<std::mutex> g(mutex_);
     	return optionalFillsAllowed_;
+    }
+    void SetProtectedFillProducts(std::vector<ProductId> ids) {
+    	std::lock_guard<std::mutex> g(mutex_);
+    	protectedFillIds_.clear();
+    	for (ProductId id : ids)
+    		protectedFillIds_.insert(id);
+    }
+    bool IsProtectedFill(ProductId id) const {
+    	std::lock_guard<std::mutex> g(mutex_);
+    	return protectedFillIds_.count(id) != 0;
     }
 
     // The render thread (the skeleton, every Begin). Not declared: CPU lane reads treat every thread as the render thread
@@ -1115,6 +1126,7 @@ private:
     bool numberingMayRestart_ = false;   // a BumpEpoch since the last seal (the released numbering was reset)
     bool stalledAcrossBump_ = false;     // audit MUST 4: PresentsStalled latched across BumpEpoch until next seal/window/present
     bool optionalFillsAllowed_ = true;   // B6 H-1 / M-3: false when OverloadArbiter enters FillOff
+    std::set<ProductId> protectedFillIds_; // F24/F142: Fill-class products kept under FillOff (views + active reader inputs)
     std::set<Key> discardedInFlightKeys_; // B6 L-1: keys evicted while Entry::Filling stay refused as FrameReleased
     std::set<uint64_t> droppedSeqs_;      // Queue-dropped frames in this epoch refused atomically under mutex_
     std::map<uint64_t, FrameSplitForm> frameSplitForms_; // F34 Point 2: immutable per-frame latched splitLaw in current epoch

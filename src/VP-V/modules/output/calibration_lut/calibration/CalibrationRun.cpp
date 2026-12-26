@@ -262,18 +262,52 @@ namespace Calibration
 		return std::string();
 	}
 
+	namespace
+	{
+		// F18: hdr_tone_map_target_gamma is validated as a discrete choice in RendererProfileConfig.h
+		// ({ "bt1886", "srgb", "1.8", "2.0", "2.2", "2.4", "2.6", "2.8" }). Map a calibration run's
+		// positive finite targetGamma to the nearest valid numeric schema choice so ValidateCandidate
+		// and LibplaceboVideoRenderer::readChoice accept it, while non-positive or non-finite values
+		// omit the key (preserving Bill's global 2.2 default for external tables).
+		const char* FormatHdrToneMapTargetGammaChoice(double targetGamma)
+		{
+			if (!std::isfinite(targetGamma) || targetGamma <= 0.0)
+				return nullptr;
+			struct Choice { double value; const char* text; };
+			static const Choice kChoices[] = {
+				{ 1.8, "1.8" }, { 2.0, "2.0" }, { 2.2, "2.2" },
+				{ 2.4, "2.4" }, { 2.6, "2.6" }, { 2.8, "2.8" },
+			};
+			const Choice* best = &kChoices[0];
+			double bestDiff = std::fabs(targetGamma - best->value);
+			for (size_t i = 1; i < sizeof(kChoices) / sizeof(kChoices[0]); ++i)
+			{
+				const double d = std::fabs(targetGamma - kChoices[i].value);
+				if (d < bestDiff)
+				{
+					bestDiff = d;
+					best = &kChoices[i];
+				}
+			}
+			return best->text;
+		}
+	}
+
 	std::vector<ConfigEdit> CalibrationApplyEdits(const std::string& section, const RunFolder& folder,
-		const bool slotsWritten[3])
+		const bool slotsWritten[3], double targetGamma)
 	{
 		std::vector<ConfigEdit> edits;
 		edits.push_back({ section, "calibration_lut_enabled", "true" });
+		if (const char* gammaChoice = FormatHdrToneMapTargetGammaChoice(targetGamma))
+			edits.push_back({ section, "hdr_tone_map_target_gamma", gammaChoice });
 		for (const ConfigEdit& e : LutSlotEdits(section, folder, slotsWritten))
 			edits.push_back(e);
 		return edits;
 	}
 
 	ConfigDiff PreviewCalibrationEdits(const std::string& configPath, const std::string& active,
-		const RunFolder& folder, const bool slotsWritten[3], std::string& section, std::string& error)
+		const RunFolder& folder, const bool slotsWritten[3], std::string& section, std::string& error,
+		double targetGamma)
 	{
 		ConfigDiff diff;
 		ConfigEditorCore::ConfigDocument document;
@@ -291,11 +325,11 @@ namespace Calibration
 			diff.ok = false;
 			return diff;
 		}
-		return ApplyKeyOnlyEdits(document, CalibrationApplyEdits(section, folder, slotsWritten));
+		return ApplyKeyOnlyEdits(document, CalibrationApplyEdits(section, folder, slotsWritten, targetGamma));
 	}
 
 	ApplyOutcome ApplyCalibrationToConfig(const std::string& configPath, const std::string& active,
-		const RunFolder& folder, const bool slotsWritten[3], const RunTimestamp& stamp)
+		const RunFolder& folder, const bool slotsWritten[3], const RunTimestamp& stamp, double targetGamma)
 	{
 		ApplyOutcome o;
 		ConfigEditorCore::ConfigDocument document;
@@ -311,7 +345,7 @@ namespace Calibration
 			o.error = "the configuration has no Color / Output profile ([vprenderer.color.<name>]) to attach the LUT to";
 			return o;
 		}
-		o.diff = ApplyKeyOnlyEdits(document, CalibrationApplyEdits(o.section, folder, slotsWritten));
+		o.diff = ApplyKeyOnlyEdits(document, CalibrationApplyEdits(o.section, folder, slotsWritten, targetGamma));
 		if (!o.diff.ok)
 		{
 			o.error = "the calibration keys could not be set";

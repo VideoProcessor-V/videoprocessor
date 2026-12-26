@@ -104,7 +104,7 @@ namespace DolbyVisionTrims
 	double Curve(double t, const Params& p, double fadeT);
 
 	// One pixel of the output signal (r, g, b in place).
-	void ApplyPixel(double rgb[3], const Params& p, const Signal& s, bool wtwExcessGamutCap = true);
+	void ApplyPixel(double rgb[3], const Params& p, const Signal& s, bool wtwExcessGamutCap = true, bool peakChannelGuard = true);
 
 	std::string Describe(const Selection& s);
 }

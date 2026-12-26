@@ -332,6 +332,10 @@ then breathing reduction and texture restore. Grain is never removed or averaged
 | `grain_separation` | Standalone temporal grain separation preset (`off`, `auto`, `full`, `lean`, `minimal`). Original pathway forces `off`. | off |
 | `grain_separation_stepdown_share` | Maximum GPU-budget step-down share (`1`–`50` percent) for standalone grain separation. | 12 |
 | `grain_sep_repeat_gate` | Gates standalone grain separation on repeated/cadence frames (`auto`, `off`). | auto |
+| `grain_sep_neighbours` | Temporal neighbour count for standalone grain separation (`auto`, `6`, `8`, `12`). Original pathway keeps `auto`. | auto |
+| `grain_sep_dct_shifts` | Number of 8x8 DCT shift passes for standalone grain separation (`2` or `4`). Original pathway keeps `4`. | 4 |
+| `grain_sep_kappa` | Wiener/threshold strictness multiplier for standalone grain separation (`0.5`–`3.0`). Original pathway keeps `1.0`. | 1.0 |
+| `source_id_save_suspicious_clips` | Diagnostic-only switch to save suspicious source-resolution clips locally under the size cap (`on`, `off`). Original pathway forces `off`. | off |
 
 ---
 

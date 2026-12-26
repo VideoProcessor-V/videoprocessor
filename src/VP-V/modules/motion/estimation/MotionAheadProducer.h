@@ -23,6 +23,7 @@
 // GetHealth() and FallbackCatalog::VectorProducer show the state.
 
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/core/P1SourceInterface.h>
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
@@ -280,38 +281,130 @@ namespace MotionAhead
 		{
 			SetActivePicture(0, left, top, right, bottom, rasterW, rasterH);
 		}
+		// Audit C S2: optional explicit host owner / test seam for reading queued frame `toSeq`'s own P4 active picture rectangle.
+		using P4ActivePictureReaderFn = std::function<bool(uint64_t seq, int rasterW, int rasterH, VpSkeleton::SceneRecordReader::ActivePictureRect& out)>;
+		void SetP4ActivePictureReader(P4ActivePictureReaderFn fn)
+		{
+			std::lock_guard<std::mutex> lock(activePicMutex);
+			p4ActivePicReader = std::move(fn);
+		}
+		void SetActivePictureOwner(const void* owner)
+		{
+			std::lock_guard<std::mutex> lock(activePicMutex);
+			activePicOwner = owner;
+		}
 		void ApplyActivePictureToFlow(Flow& flow, uint64_t toSeq = 0) const
 		{
 			ActivePicEntry chosen{};
+			bool exactMatched = false;
+			ActivePicEntry unkeyedFallback{};
+			P4ActivePictureReaderFn readerCopy;
+			const void* ownerCopy = nullptr;
 			{
 				std::lock_guard<std::mutex> lock(activePicMutex);
-				if (toSeq != 0 && activePicCount > 0)
+				readerCopy = p4ActivePicReader;
+				ownerCopy = activePicOwner;
+				if (toSeq != 0)
 				{
-					bool matched = false;
-					uint64_t bestSeq = 0;
 					for (size_t i = 0; i < activePicCount; ++i)
 					{
 						const ActivePicEntry& e = activePicRing[i];
 						if (e.seq == toSeq)
 						{
 							chosen = e;
-							matched = true;
+							exactMatched = true;
 							break;
 						}
-						if (e.seq != 0 && e.seq < toSeq && (!matched || e.seq > bestSeq))
-						{
-							chosen = e;
-							bestSeq = e.seq;
-							matched = true;
-						}
 					}
-					if (!matched && activePicLatest.seq == 0)
-						chosen = activePicLatest;
+					if (!exactMatched && activePicLatest.seq == 0 && activePicLatest.valid)
+						unkeyedFallback = activePicLatest;
 				}
 				else
 				{
 					chosen = activePicLatest;
+					exactMatched = true;
 				}
+			}
+			// Audit C S2: when `toSeq` is a queued look-ahead frame with no exact drawn-frame entry yet,
+			// read `toSeq`'s OWN P4 / identity active picture rectangle (as CameraExtension does) instead of
+			// falling back to an older drawn frame's stale rectangle across format/cut changes.
+			if (toSeq != 0 && !exactMatched)
+			{
+				const int rasterW = flow.halfW > 0 ? flow.halfW * 2 : (flow.gridW > 0 ? flow.gridW * 8 : 0);
+				const int rasterH = flow.halfH > 0 ? flow.halfH * 2 : (flow.gridH > 0 ? flow.gridH * 8 : 0);
+				bool p4Resolved = false;
+				if (rasterW > 0 && rasterH > 0)
+				{
+					VpSkeleton::SceneRecordReader::ActivePictureRect p4Pic{};
+					if (readerCopy)
+					{
+						p4Resolved = true;
+						if (readerCopy(toSeq, rasterW, rasterH, p4Pic) && p4Pic.valid)
+						{
+							chosen.seq = toSeq;
+							chosen.valid = true;
+							chosen.left = p4Pic.left;
+							chosen.top = p4Pic.top;
+							chosen.right = p4Pic.right;
+							chosen.bottom = p4Pic.bottom;
+							chosen.rasterW = rasterW;
+							chosen.rasterH = rasterH;
+						}
+					}
+					else
+					{
+						const void* owner = ownerCopy;
+						if (!owner)
+						{
+							const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+							if (owners.size() == 1)
+								owner = owners[0];
+						}
+						if (owner)
+						{
+							p4Resolved = true;
+							bool gotIdentity = false;
+							if (FrameAnalysis::Store* store = VpFrameAnalysis::SourceFrameTap::StoreFor(owner))
+							{
+								FrameAnalysis::Record rec;
+								if (store->Read(toSeq, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kIdentity, rec) == FrameAnalysis::ReadStatus::Ok
+									&& !rec.id.picture.Empty())
+								{
+									const int idW = rec.id.width > 0 ? rec.id.width : rasterW;
+									const int idH = rec.id.height > 0 ? rec.id.height : rasterH;
+									if (rec.id.picture.left > 0 || rec.id.picture.top > 0 ||
+										rec.id.picture.right < idW || rec.id.picture.bottom < idH)
+									{
+										chosen.seq = toSeq;
+										chosen.valid = true;
+										chosen.left = rec.id.picture.left;
+										chosen.top = rec.id.picture.top;
+										chosen.right = rec.id.picture.right;
+										chosen.bottom = rec.id.picture.bottom;
+										chosen.rasterW = idW;
+										chosen.rasterH = idH;
+										gotIdentity = true;
+									}
+								}
+							}
+							if (!gotIdentity &&
+								VpSkeleton::SceneRecordReader::AcquireValidatedActivePictureForOwner(owner, toSeq, rasterW, rasterH, p4Pic) &&
+								p4Pic.valid)
+							{
+								chosen.seq = toSeq;
+								chosen.valid = true;
+								chosen.left = p4Pic.left;
+								chosen.top = p4Pic.top;
+								chosen.right = p4Pic.right;
+								chosen.bottom = p4Pic.bottom;
+								chosen.rasterW = rasterW;
+								chosen.rasterH = rasterH;
+							}
+						}
+					}
+				}
+				if (!chosen.valid && !p4Resolved && unkeyedFallback.valid)
+					chosen = unkeyedFallback;
 			}
 			if (chosen.valid &&
 				ComputeFlowActiveRect(chosen.left, chosen.top, chosen.right, chosen.bottom,
@@ -812,6 +905,8 @@ namespace MotionAhead
 		size_t activePicCount = 0;
 		size_t activePicHead = 0;
 		ActivePicEntry activePicLatest{};
+		P4ActivePictureReaderFn p4ActivePicReader;
+		const void* activePicOwner = nullptr;
 		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
 		// B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown

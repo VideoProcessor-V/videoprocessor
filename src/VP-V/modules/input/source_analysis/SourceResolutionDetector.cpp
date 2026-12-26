@@ -1973,6 +1973,16 @@ namespace SourceResolution
 		return anyConfirmed ? ratio : 1.0;
 	}
 
+	bool Tracker::HasLowerInWindow() const
+	{
+		for (const Sample& s : window)
+		{
+			if (s.ratio < settings.nativeAbove)
+				return true;
+		}
+		return false;
+	}
+
 	double Tracker::ReferenceDetail(double ratio) const
 	{
 		std::vector<double> levels;

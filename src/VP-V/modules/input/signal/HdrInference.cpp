@@ -133,6 +133,9 @@ void HdrInferenceTracker::ResetShots()
 	m_shotsWithEvidence = 0;
 	m_vetoArmed = false;
 	m_vetoArmedMs = 0;
+	m_hdrRecoveryEvidenceMs = 0;
+	m_hdrRecoveryShotCounted = false;
+	m_hdrRecoveryShots = 0;
 }
 
 void HdrInferenceTracker::StartEpoch(uint64_t nowMs, uint64_t signalKey, uint64_t colorKey)
@@ -156,6 +159,23 @@ HdrInferenceUpdate HdrInferenceTracker::Flip(HdrInferenceEvent event)
 		"SDR veto at a cut" : "SDR veto without a cut";
 	++m_epochFlips;
 	m_vetoArmed = false;
+	// F94: start HDR re-check timing cleanly on entering VetoedSdr.
+	m_havePicture = false;
+	m_hdrRecoveryEvidenceMs = 0;
+	m_hdrRecoveryShotCounted = false;
+	m_hdrRecoveryShots = 0;
+	return update;
+}
+
+HdrInferenceUpdate HdrInferenceTracker::ClearVetoToHdr()
+{
+	HdrInferenceUpdate update;
+	update.event = HdrInferenceEvent::NewEpoch;
+	update.effectiveChanged = m_state != HdrInferenceState::InferredPq;
+	m_state = HdrInferenceState::InferredPq;
+	m_reason = "HDR evidence restored after SDR veto";
+	++m_epochFlips;
+	ResetShots();
 	return update;
 }
 
@@ -316,7 +336,7 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 	const HdrPictureObservation& picture, uint64_t nowMs)
 {
 	HdrInferenceUpdate update;
-	if (m_state != HdrInferenceState::InferredPq || !VetoOn())
+	if ((m_state != HdrInferenceState::InferredPq && m_state != HdrInferenceState::VetoedSdr) || !VetoOn())
 	{
 		m_havePicture = false;
 		return update;
@@ -328,6 +348,50 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 		(std::min<uint64_t>)(nowMs - m_lastPictureMs, m_options.maxSampleGapMs) : 0;
 	m_lastPictureMs = nowMs;
 	m_havePicture = true;
+
+	if (m_state == HdrInferenceState::VetoedSdr)
+	{
+		if (picture.cut)
+		{
+			m_hdrRecoveryEvidenceMs = 0;
+			m_hdrRecoveryShotCounted = false;
+		}
+		// F94: PQ HDR keeps diffuse white (p95) below the BT.2408+headroom SDR cut (diffuseNeeded)
+		// while specular highlights (p99.9) extend above it, with no SDR evidence. Guard
+		// diffuseNeeded > 0 so uninitialized zero-code frames never trigger recovery; bright SDR
+		// (diffuseWhite >= diffuseNeeded) and dim SDR (p999 <= diffuseNeeded) never trigger either.
+		const bool hdrEvidence = picture.activePicture &&
+			!picture.sdrEvidence &&
+			picture.diffuseNeeded > 0 &&
+			picture.diffuseWhite < picture.diffuseNeeded &&
+			picture.p999 > picture.diffuseNeeded;
+		if (picture.activePicture && picture.sdrEvidence)
+		{
+			m_hdrRecoveryEvidenceMs = 0;
+			m_hdrRecoveryShotCounted = false;
+			m_hdrRecoveryShots = 0;
+		}
+		else if (hdrEvidence)
+		{
+			m_hdrRecoveryEvidenceMs += dt;
+		}
+
+		if (!m_hdrRecoveryShotCounted && m_hdrRecoveryEvidenceMs >= m_options.shotEvidenceMs)
+		{
+			m_hdrRecoveryShotCounted = true;
+			++m_hdrRecoveryShots;
+		}
+		else if (m_hdrRecoveryShotCounted &&
+			m_hdrRecoveryEvidenceMs >= m_options.shotEvidenceMs + m_options.noCutFallbackMs)
+		{
+			++m_hdrRecoveryShots;
+			m_hdrRecoveryEvidenceMs = m_options.shotEvidenceMs;
+		}
+
+		if (m_hdrRecoveryShots >= m_options.shotsRequired)
+			return ClearVetoToHdr();
+		return update;
+	}
 
 	if (picture.cut)
 	{

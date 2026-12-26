@@ -60,8 +60,9 @@ namespace DetailPulse
 	constexpr double kGrainGainBound = 0.10;
 	constexpr int kRingSlots = 128;      // per-frame history slots (the window is far shorter)
 	// The band passes keep their neighbourhoods in shared memory, sized for the sigmas at this
-	// scale (5400 lines); taller planes keep these sigmas.
-	constexpr double kMaxScale = 2.5;
+	// scale (4320 lines = 4.0: 23,808 B fast low-band / 21,492 B fast measure-apply, both < 32 KB;
+	// non-fast path steps down dynamically against gpu->glsl.max_shmem_size in Prepare()).
+	constexpr double kMaxScale = 4.0;
 
 	// F120: keep DetailPulse band scale consistent with ScaleForHeight at 4K (2.0 at 2160 lines).
 	inline double Scale(double planeLines)

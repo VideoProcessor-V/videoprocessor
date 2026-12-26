@@ -210,7 +210,7 @@ namespace DolbyVisionTrims
 		return t > 1.0 ? v + (t - 1.0) : v;
 	}
 
-	void ApplyPixel(double rgb[3], const Params& p, const Signal& s, bool wtwExcessGamutCap)
+	void ApplyPixel(double rgb[3], const Params& p, const Signal& s, bool wtwExcessGamutCap, bool peakChannelGuard)
 	{
 		double L[3];
 		for (int c = 0; c < 3; ++c)
@@ -279,9 +279,27 @@ namespace DolbyVisionTrims
 					const double limit = Y2 / -Cin[c];
 					gain = gain < limit ? gain : (limit > 1.0 ? limit : 1.0);
 				}
+			// F57: brightening trim peak-channel guard — scale chroma uniformly at constant luminance Y2
+			// and constant hue so no in-range channel is ever pushed above safePeak.
+			if (peakChannelGuard && t <= 1.0)
+			{
+				const double head = (safePeak > Y2) ? (safePeak - Y2) : 0.0;
+				for (int c = 0; c < 3; ++c)
+					if (L[c] <= safePeak && Cin[c] > 0.0)
+					{
+						const double limit = head / Cin[c];
+						if (limit < gain)
+							gain = limit;
+					}
+			}
 		}
 		for (int c = 0; c < 3; ++c)
-			rgb[c] = FromNits(t > 1.0 ? Y2 + gain * Cin[c] + Cex[c] : Y2 + gain * Cin[c], s);
+		{
+			double ch = t > 1.0 ? Y2 + gain * Cin[c] + Cex[c] : Y2 + gain * Cin[c];
+			if (peakChannelGuard && t <= 1.0 && L[c] <= safePeak && ch > safePeak)
+				ch = safePeak;
+			rgb[c] = FromNits(ch, s);
+		}
 	}
 
 	std::string Describe(const Selection& s)
@@ -579,15 +597,9 @@ namespace DvTrimSelection
 		const bool l8Ext = sw != nullptr && sw->l8Targets && ext != nullptr && ext->l8TrimCount > 0;
 		const CandidateList l8 = Candidates(dm, Level::L8, &s.l8Present, &s.l8Unresolved, &s.firstUnresolvedIndex, ext, sw);
 		const CandidateList l2 = Candidates(dm, Level::L2);
-		// F59 (fix-answers-4.md:14 / B4-CRIT-01): late-table fallback latch — if a scene starts on fallback,
-		// stay on fallback for the entire scene so trims never jump in mid-scene.
-		if (s.sceneStartedOnLateTableFallback)
-		{
-			s.apply = false;
-			s.level = Level::None;
-			s.reason = "late-table fallback latched for scene (no mid-scene trim jump)";
-			return s;
-		}
+		// F59: per-scene late-table fallback latch chooses placement (LegacyTrimsPass vs GamutTable)
+		// for the entire scene so placement never jumps mid-scene; NEVER suppresses trims ("no trims").
+		s.placement = s.sceneStartedOnLateTableFallback ? Placement::LegacyTrimsPass : Placement::GamutTable;
 		// F59 (Dolby order, approved): always prefer L8 whenever L8 trims exist and L2 is not explicitly forced.
 		if (!l8.empty() && !preferL2)
 		{
@@ -692,14 +704,14 @@ namespace DvTrimSelection
 		return v[i0] * (1.0 - f) + v[i1] * f;
 	}
 
-	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s, bool wtwExcessGamutCap)
+	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s, bool wtwExcessGamutCap, bool peakChannelGuard)
 	{
 		for (int c = 0; c < 3; ++c)
 			if (!std::isfinite(rgb[c]))
 				rgb[c] = 0.0;
 		if (ExtrasNeutral(p))
 		{
-			DolbyVisionTrims::ApplyPixel(rgb, p.base, s, wtwExcessGamutCap);
+			DolbyVisionTrims::ApplyPixel(rgb, p.base, s, wtwExcessGamutCap, peakChannelGuard);
 			return;
 		}
 		double L[3];
@@ -805,9 +817,27 @@ namespace DvTrimSelection
 					else if (gain > 1.0)
 						gain = gain < limit ? gain : (limit > 1.0 ? limit : 1.0);
 				}
+			// F57: brightening trim peak-channel guard — scale chroma uniformly at constant luminance Y2
+			// and constant hue so no in-range channel is ever pushed above safePeak.
+			if (peakChannelGuard && t <= 1.0)
+			{
+				const double head = (safePeak > Y2) ? (safePeak - Y2) : 0.0;
+				for (int c = 0; c < 3; ++c)
+					if (L[c] <= safePeak && C[c] > 0.0)
+					{
+						const double limit = head / C[c];
+						if (limit < gain)
+							gain = limit;
+					}
+			}
 		}
 		for (int c = 0; c < 3; ++c)
-			rgb[c] = DolbyVisionTrims::FromNits(t > 1.0 ? Y2 + gain * C[c] + Cex[c] : Y2 + gain * C[c], s);
+		{
+			double ch = t > 1.0 ? Y2 + gain * C[c] + Cex[c] : Y2 + gain * C[c];
+			if (peakChannelGuard && t <= 1.0 && L[c] <= safePeak && ch > safePeak)
+				ch = safePeak;
+			rgb[c] = DolbyVisionTrims::FromNits(ch, s);
+		}
 	}
 
 	std::string StatusText(bool enabled, const Selection& s)
@@ -1053,7 +1083,7 @@ namespace DvDolbyStyle
 	}
 
 	void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is,
-		const Curve* toneCurve, bool ictcpHue, bool coneSpaceExtendedCarry)
+		const Curve* toneCurve, bool ictcpHue, bool coneSpaceExtendedCarry, bool peakChannelGuard)
 	{
 		const DolbyVisionTrims::Signal& s = is.signal;
 		double L[3];
@@ -1135,11 +1165,13 @@ namespace DvDolbyStyle
 				floorNits[c] = (posRgb[c] < 0.0 ? posRgb[c] : 0.0) * lumScale;
 				chanFloor[c] = floorNits[c] + tolerance;
 			}
+			const bool peakCapExt = peakChannelGuard && !above &&
+				(posRgb[0] <= safePeak && posRgb[1] <= safePeak && posRgb[2] <= safePeak);
 			auto outOfGamutExt = [&](const double o[3])
 			{
 				for (int c = 0; c < 3; ++c)
 				{
-					if (!std::isfinite(o[c]) || !(o[c] >= chanFloor[c]))
+					if (!std::isfinite(o[c]) || !(o[c] >= chanFloor[c]) || (peakCapExt && !(o[c] <= safePeak)))
 						return true;
 				}
 				return false;
@@ -1181,7 +1213,9 @@ namespace DvDolbyStyle
 				? (i2Nits / i1Nits) : 1.0;
 			for (int c = 0; c < 3; ++c)
 			{
-				const double baseOut = out[c] > floorNits[c] ? out[c] : floorNits[c];
+				double baseOut = out[c] > floorNits[c] ? out[c] : floorNits[c];
+				if (peakCapExt && baseOut > safePeak)
+					baseOut = safePeak;
 				const double carryRgb = carryLin[c] * 10000.0 * carryScale;
 				rgb[c] = DolbyVisionTrims::FromNits(baseOut + carryRgb, s);
 			}
@@ -1245,10 +1279,12 @@ namespace DvDolbyStyle
 		// first step. A non-finite round trip counts as out of gamut (negated comparison). Mirrored in DV trims.glsl.
 		// Rounding of the round trip is not a gamut excursion: a relative tolerance.
 		const double tolerance = -kBelowTolerance * (pos[0] + pos[1] + pos[2]);
-		auto outOfGamut = [tolerance](const double* o)
+		const bool peakCap = peakChannelGuard && !above &&
+			(pos[0] <= safePeak && pos[1] <= safePeak && pos[2] <= safePeak);
+		auto outOfGamut = [tolerance, peakCap, safePeak](const double* o)
 		{
 			for (int c = 0; c < 3; ++c)
-				if (!std::isfinite(o[c]) || !(o[c] >= tolerance))
+				if (!std::isfinite(o[c]) || !(o[c] >= tolerance) || (peakCap && !(o[c] <= safePeak)))
 					return true;
 			return false;
 		};
@@ -1278,7 +1314,12 @@ namespace DvDolbyStyle
 			for (int c = 0; c < 3; ++c) out[c] = best[c];
 		}
 		for (int c = 0; c < 3; ++c)
-			rgb[c] = DolbyVisionTrims::FromNits((out[c] > 0.0 ? out[c] : 0.0) + carry[c], s);   // in-range part >= black
+		{
+			double ch = (out[c] > 0.0 ? out[c] : 0.0) + carry[c];
+			if (peakCap && ch > safePeak)
+				ch = safePeak;
+			rgb[c] = DolbyVisionTrims::FromNits(ch, s);   // in-range part in [0, safePeak]
+		}
 	}
 
 	Mode ParseMode(const std::string& value)
@@ -2135,15 +2176,15 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	bool sceneLateTableLatched = false;
 	if (dvTonePicture)
 	{
-		// F59 (fix-answers-4.md:14 / B4-CRIT-01): detect scene boundaries independently of !reusedPreviousDm
-		// so a new scene starting on reused/held DM fallback latches properly, and deduplicate repeat refreshes
-		// of the same source frame counter so scene-start signals never re-fire mid-scene.
+		// F59: detect scene boundaries from shared U7 sceneCut or DV scene_refresh_flag, and deduplicate repeat
+		// refreshes of the same source frame counter. Held DM packets (reusedPreviousDm / dmHoldPhase) KEEP
+		// their trims; only an actually late gamut table (f.gamutTableLate) latches LegacyTrimsPass placement.
 		const bool isFreshCounter = (f.counter == 0) || !m_fidelityFrame.hasSceneLatchCounter ||
 			(f.counter != m_fidelityFrame.lastSceneLatchCounter);
 		const bool rawSceneBoundary = f.sceneCut || m_fidelityFrame.lastFrameSceneRefresh ||
 			(f.dvFidelity != nullptr && f.dvFidelity->sceneRefreshFlag);
 		const bool newScene = isFreshCounter && rawSceneBoundary;
-		const bool onLateTableFallback = f.dm->reusedPreviousDm || f.dm->dmHoldPhase != 0;
+		const bool onLateTableFallback = f.gamutTableLate;
 		if (f.counter != 0)
 		{
 			m_fidelityFrame.hasSceneLatchCounter = true;

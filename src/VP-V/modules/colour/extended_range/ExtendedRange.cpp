@@ -1147,6 +1147,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 				d.hdrToSdr = true;
 				d.hdrRemainderSpace = settings.hdrRemainderSpace;
 				d.sourcePrimaries = sourceIn.primaries;
+				d.sourceTransfer = sourceIn.transfer;
 				if (settings.hdrRemainderSpace == HdrRemainderSpace::RgbFullRange && !settings.hdrSourceIsFloat)
 				{
 					// F53 Case 2: integer full-range RGB cannot hold < 0 or > 1; report float-only status and skip carry.
@@ -1583,7 +1584,8 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		// own exact inverse (including its SDR black handling).
 		if (color.transfer == PL_COLOR_TRC_LINEAR)
 		{
-			color.transfer = output.transfer;
+			color.transfer = (decision.hdrToSdr && decision.sourceTransfer != PL_COLOR_TRC_UNKNOWN)
+				? decision.sourceTransfer : output.transfer;
 			pl_shader_delinearize(sh, &color);
 		}
 		const float outRect[4] = { rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0 };

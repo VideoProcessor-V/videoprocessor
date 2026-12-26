@@ -951,6 +951,12 @@ void VpvHostAccess::PlanOutputs(
 			s->llPtsToQpcOffsetSec = 0.0;
 			rs.m_queueFlight.pendingLowLatencyDrop.store(false, std::memory_order_release);
 		}
+		else if (contentHz > 0.0)
+		{
+			// F13: consume any Competitive deferred drop recorded on the capture thread by advancing
+			// one source period + one vsync while preserving phase and the PTS->QPC offset.
+			s->lowLatencyScheduler.ConsumeDeferredDrops(1.0 / contentHz);
+		}
 		VpQueueTiming::LowLatency::FrameInput llin;
 		LARGE_INTEGER llFreq{};
 		const bool hasQpcFreq = QueryPerformanceFrequency(&llFreq) && llFreq.QuadPart > 0;
@@ -1018,9 +1024,11 @@ void VpvHostAccess::PlanOutputs(
 			if (droppedNow)
 			{
 				rs.m_fileSlotGate.Notify();
-				// F13: dropping queued frame K+1 already consumed one source frame period; advance
-				// the scheduler cleanly so K+2 does not pair this drop with a spurious repeat.
-				s->lowLatencyScheduler.OnDiscontinuity();
+				// F13: dropping queued frame K+1 consumed one source frame period while the drop-triggering
+				// frame K displays on the next vsync; advance the segment cleanly while preserving phase
+				// (exact 216 drops / 0 repeats over 1h at 60.000 on 59.94 instead of ~390 via OnDiscontinuity).
+				if (contentHz > 0.0)
+					s->lowLatencyScheduler.OnDroppedSourceFrame(1.0 / contentHz);
 			}
 			else
 			{
@@ -1093,6 +1101,18 @@ bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 		rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 	}
 	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	if (rs && !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive) &&
+		rs->m_idleRepaintBridge &&
+		rs->m_idleRepaintBridge->pending.exchange(false, std::memory_order_acq_rel))
+	{
+		if (s)
+		{
+			std::lock_guard<std::mutex> renderGuard(s->renderMutex);
+			s->PresentNeutralIdleFrame();
+			return true;
+		}
+		return false;
+	}
 	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))
 		return false;
 	const auto takeOver = CalibrationLutHost::TakeOverPresentation(
@@ -1401,9 +1421,14 @@ bool VpvHostAccess::TryResolveQueueTarget(
 					const bool shouldRecover = queueFixes
 						? VpQueueRules::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, evalHz, /*staleBeyondTarget=*/true)
 						: AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz);
+					// D-S5 (F45): single timer owner for driftDropCutWaitStartQpc:
+					// - Timed delay hold active: AfterPresent (EvaluateBacklog) is the SOLE owner.
+					// - Frame-count queue (!holdActive): TryResolveQueueTarget is the SOLE owner.
+					const bool holdOwnsCutTimer = rs->CurrentQueueHold().active;
 					if (!shouldRecover)
 					{
-						rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
+						if (!holdOwnsCutTimer)
+							rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 						const uint64_t overrides =
 							rs->m_queueFlight.startupSlackOverrideCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 						if (overrides == 1u || (overrides % 60u) == 0u)
@@ -1415,10 +1440,10 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						}
 						out = qSize;
 					}
-					else if (queueFixes && elapsedRenderMs < VpQueueRules::RenderStallThresholdMs(evalHz))
+					else if (!holdOwnsCutTimer && queueFixes && elapsedRenderMs < VpQueueRules::RenderStallThresholdMs(evalHz))
 					{
-						// F45: bounded cut-hide wait on non-stall stale/drift backlog drops (Standard / AvrSafe only;
-						// Original returned above and LowLatency is excluded by !m_lowLatencyQueue && !postRenderArm.lowLatency).
+						// F45: bounded cut-hide wait on non-stall stale/drift backlog drops (frame-count mode;
+						// Original returned above, LowLatency excluded, and timed-hold mode is owned by AfterPresent).
 						// Reads the lock-free lastPlannedSceneCut sampled outside m_queueMutex in PlanOutputs so
 						// m_queueMutex NEVER calls SkeletonModule::SceneOf / FillScene or acquires st.sceneMutex.
 						// Defers up to kMaxCutHideWaitSeconds (1.0 s) without stalling rendering, then proceeds visibly.
@@ -1451,19 +1476,19 @@ bool VpvHostAccess::TryResolveQueueTarget(
 							}
 						}
 					}
-					else
+					else if (!holdOwnsCutTimer)
 					{
 						rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 					}
 				}
 			}
 		}
-		else
+		else if (!rs->CurrentQueueHold().active)
 		{
 			rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 		}
 	}
-	else if (postRenderArm.matched && rs)
+	else if (postRenderArm.matched && rs && !rs->CurrentQueueHold().active)
 	{
 		rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 	}

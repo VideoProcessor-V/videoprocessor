@@ -850,6 +850,60 @@ namespace VpvRendererSettings
 				InvalidChoice::Report(rule.section, "grain_sep_repeat_gate", raw, kept);
 			}
 		}
+		if (tryChoice("grain_sep_neighbours", raw))
+		{
+			if (raw == "auto" || raw == "6" || raw == "8" || raw == "12")
+				settings.grainSepNeighbours = raw;
+			else
+			{
+				DebugLog::Log("profile '%s': invalid grain_sep_neighbours '%s' (expected auto|6|8|12); keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.grainSepNeighbours.c_str());
+				InvalidChoice::Report(rule.section, "grain_sep_neighbours", raw, settings.grainSepNeighbours);
+			}
+		}
+		if (tryChoice("grain_sep_dct_shifts", raw))
+		{
+			if (raw == "2" || raw == "4")
+				settings.grainSepDctShifts = (raw == "2") ? 2 : 4;
+			else
+			{
+				const std::string kept = std::to_string(settings.grainSepDctShifts);
+				DebugLog::Log("profile '%s': invalid grain_sep_dct_shifts '%s' (expected 2|4); keeping %s",
+					rule.section.c_str(), raw.c_str(), kept.c_str());
+				InvalidChoice::Report(rule.section, "grain_sep_dct_shifts", raw, kept);
+			}
+		}
+		if (config.TryGetString(rule.section, "grain_sep_kappa", raw))
+		{
+			const std::string trimmed = ConfigFile::Trim(raw);
+			double parsed = 0.0;
+			if (trimmed.find('/') == std::string::npos && TryParseDoubleClassic(trimmed, parsed) &&
+				parsed >= 0.5 && parsed <= 3.0)
+			{
+				settings.grainSepKappa = parsed;
+			}
+			else
+			{
+				std::ostringstream keptOs;
+				keptOs.imbue(std::locale::classic());
+				keptOs << settings.grainSepKappa;
+				DebugLog::Log("profile '%s': invalid grain_sep_kappa '%s' (expected 0.5..3.0); keeping %s",
+					rule.section.c_str(), raw.c_str(), keptOs.str().c_str());
+				InvalidChoice::Report(rule.section, "grain_sep_kappa", raw, keptOs.str());
+			}
+		}
+		if (tryChoice("source_id_save_suspicious_clips", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.sourceIdSaveSuspiciousClips = (raw == "on");
+			else
+			{
+				const char* kept = settings.sourceIdSaveSuspiciousClips ? "on" : "off";
+				DebugLog::Log("profile '%s': invalid source_id_save_suspicious_clips '%s' (expected on|off); keeping %s",
+					rule.section.c_str(), raw.c_str(), kept);
+				InvalidChoice::Report(rule.section, "source_id_save_suspicious_clips", raw, kept);
+			}
+		}
 		if (config.TryGetString(rule.section, "output_depth", raw))
 		{
 			const std::string trimmed = ConfigFile::Trim(raw);
@@ -1700,7 +1754,7 @@ namespace VpvRendererSettings
 		settings.preserveExtendedRange = false;            // key=preserve_extended_range
 		settings.extendedRangeMoreCases = false;           // key=extended_range_more_cases
 		settings.sdrTone.knee = false;                     // key=sdr_tone_shape
-		settings.sdrTone.headroom = 0.0;                   // key=sdr_tone_headroom
+		settings.sdrTone.headroom = 0.0;                   // key=sdr_white_headroom
 		settings.intentContent = false;                    // key=intent_content
 		settings.intentMotion = false;                     // key=intent_motion
 		settings.intentDisplay = false;                    // key=intent_display
@@ -1737,6 +1791,10 @@ namespace VpvRendererSettings
 		settings.grainSeparation = GrainLevel::GrainSeparationMode::Off; // orig-key=grain_separation (Wave B T-A4: Original matches Bill bit-exact)
 		settings.grainSeparationStepdownShare = 12;        // orig-key=grain_separation_stepdown_share (Wave B T-A4: reset to default in Original)
 		settings.grainSepRepeatGate = true;                // orig-key=grain_sep_repeat_gate (Wave B T-A4: reset to auto in Original)
+		settings.grainSepNeighbours = "auto";              // orig-key=grain_sep_neighbours (reset to auto in Original)
+		settings.grainSepDctShifts = 4;                    // orig-key=grain_sep_dct_shifts (reset to 4 in Original)
+		settings.grainSepKappa = 1.0;                      // orig-key=grain_sep_kappa (reset to 1.0 in Original)
+		settings.sourceIdSaveSuspiciousClips = false;      // orig-key=source_id_save_suspicious_clips (reset to off in Original)
 		settings.outputDepth = "auto";                     // orig-key=output_depth (Wave B T-A5: no-op in Original; never overrides Bill's display_bit_depth)
 		settings.hdr10Plus = "off";                        // orig-key=hdr10_plus (Wave B T-A6: Original matches Bill bit-exact)
 		settings.saturation = 0;                           // orig-key=saturation (Original matches Bill bit-exact)
@@ -1992,6 +2050,10 @@ namespace VpvRendererSettings
 			<< static_cast<int>(settings.grainSeparation) << '|'
 			<< settings.grainSeparationStepdownShare << '|'
 			<< (settings.grainSepRepeatGate ? 1 : 0) << '|'
+			<< settings.grainSepNeighbours << '|'
+			<< settings.grainSepDctShifts << '|'
+			<< settings.grainSepKappa << '|'
+			<< (settings.sourceIdSaveSuspiciousClips ? 1 : 0) << '|'
 			<< settings.outputDepth << '|'
 			<< settings.hdr10Plus << '|'
 			<< settings.tdMode << '|'
@@ -2114,6 +2176,10 @@ namespace VpvRendererSettings
 		currentTransport.grainSeparation = next.grainSeparation;
 		currentTransport.grainSeparationStepdownShare = next.grainSeparationStepdownShare;
 		currentTransport.grainSepRepeatGate = next.grainSepRepeatGate;
+		currentTransport.grainSepNeighbours = next.grainSepNeighbours;
+		currentTransport.grainSepDctShifts = next.grainSepDctShifts;
+		currentTransport.grainSepKappa = next.grainSepKappa;
+		currentTransport.sourceIdSaveSuspiciousClips = next.sourceIdSaveSuspiciousClips;
 		currentTransport.outputDepth = next.outputDepth;
 		currentTransport.hdr10Plus = next.hdr10Plus;
 		currentTransport.tdLimitKappa = next.tdLimitKappa;
@@ -2278,6 +2344,10 @@ namespace VpvRendererSettings
 		changed(current.grainSeparation != next.grainSeparation, "grain_separation");
 		changed(current.grainSeparationStepdownShare != next.grainSeparationStepdownShare, "grain_separation_stepdown_share");
 		changed(current.grainSepRepeatGate != next.grainSepRepeatGate, "grain_sep_repeat_gate");
+		changed(current.grainSepNeighbours != next.grainSepNeighbours, "grain_sep_neighbours");
+		changed(current.grainSepDctShifts != next.grainSepDctShifts, "grain_sep_dct_shifts");
+		changed(current.grainSepKappa != next.grainSepKappa, "grain_sep_kappa");
+		changed(current.sourceIdSaveSuspiciousClips != next.sourceIdSaveSuspiciousClips, "source_id_save_suspicious_clips");
 		changed(current.outputDepth != next.outputDepth, "output_depth");
 		changed(current.hdr10Plus != next.hdr10Plus, "hdr10_plus");
 		changed(current.tdLimitKappa != next.tdLimitKappa, "td_limit_kappa");
@@ -2674,6 +2744,10 @@ namespace VpvRendererSettings
 		<< "grain_separation=" << GrainLevel::Token(s.grainSeparation) << "\n"
 		<< "grain_separation_stepdown_share=" << s.grainSeparationStepdownShare << "\n"
 		<< "grain_sep_repeat_gate=" << (s.grainSepRepeatGate ? "auto" : "off") << "\n"
+		<< "grain_sep_neighbours=" << s.grainSepNeighbours << "\n"
+		<< "grain_sep_dct_shifts=" << s.grainSepDctShifts << "\n"
+		<< "grain_sep_kappa=" << s.grainSepKappa << "\n"
+		<< "source_id_save_suspicious_clips=" << (s.sourceIdSaveSuspiciousClips ? "on" : "off") << "\n"
 		<< "output_depth=" << s.outputDepth << "\n"
 		<< "hdr10_plus=" << s.hdr10Plus << "\n"
 		<< "td_mode=" << s.tdMode << "\n"

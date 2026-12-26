@@ -363,6 +363,10 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	Dejudder::Planes sa = a, sb = b;
 	sa.sequence = aSequence;
 	sb.sequence = bSequence;
+	// Audit D S10 (F166): frames dropped BEFORE the queue have consecutive sequence numbers (bSequence == aSequence + 1)
+	// with known gap length recorded in vpFillGapFrames (from meta.gapFrames) for the render-time fill pair.
+	const uint32_t knownGapFrames = (!ahead && vpFillNextSequence == bSequence) ? vpFillGapFrames : 0u;
+	const bool isGapPair = (bSequence > aSequence + 1) || (bSequence > aSequence && knownGapFrames > 0u);
 	if (vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && !vectorEstimate.motionEngineWarming)
 	{
 		int engineW = 0, engineH = 0, halvings = 0;
@@ -380,7 +384,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		// and the on-demand gate below reuses the answer (via EvaluateEstimatePairGate, one consistent verdict per pair).
 		const MotionValidity::EstimatePairGate pairGate = MotionValidity::EvaluateEstimatePairGate(
 			motionValidity, aSequence, bSequence,
-			bSequence > aSequence + 1 ? motionValidity.EpochBeforeLastBreak() : motionValidity.EpochOfLastKept(),   // MOA-3: a gap pair starts before the break
+			isGapPair ? motionValidity.EpochBeforeLastBreak() : motionValidity.EpochOfLastKept(),   // MOA-3: a gap pair starts before the break
 			motionValidity.Epoch());   // W1-C2a A1 / S2
 		MotionAhead::FlowPtr flow = pairGate.pairServes
 			? vectorEngine.FindCurrent(aSequence, bSequence) : nullptr;   // SK-MV: P2 read through the view; C2a-F 2: current stream generation only
@@ -397,7 +401,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			FallbackCatalog::NoPairCause onDemandCause = FallbackCatalog::NoPairCause::None;
 			flow = vectorEngine.OnDemandFill(std::move(flow), aSequence, bSequence, pairGate.onDemandAllowed, onDemandCause);
 		}
-		vectorEngine.NoteGlobalPair(flow != nullptr && bSequence == aSequence + 1);   // VPV-HOOK; GEM-W1A S3: adjacent pairs only, as the sample below (a gap pair feeds no global)
+		vectorEngine.NoteGlobalPair(flow != nullptr && !isGapPair && bSequence == aSequence + 1);   // VPV-HOOK; GEM-W1A S3: adjacent pairs only, as the sample below (a gap pair feeds no global)
 		// W1-C4: the pair's ONE sample (MotionRecord::EstimatePair, audit MUST 1) is read by the engine's CPU record (K4:
 		// IVectorEngine::EngineGlobal) and feeds the source monitor's fast-pan motion and the motion intent (the same whole-frame
 		// motion for this valid pair, in picture heights per frame; read-only) through the one feed (MotionRecord::Feed). This path
@@ -407,7 +411,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			const int pictureHeight = dejudderPicture.available && dejudderPicture.rasterHeight == height &&
 				dejudderPicture.bottom > dejudderPicture.top ? dejudderPicture.bottom - dejudderPicture.top : height;
 			auto statisticsHost = VpMotion::MakeVectorEngineHost(*this);
-			VpMotion::MotionRecord::EstimatePair(vectorEngine, vectorDemand, aSequence, bSequence, (flow && bSequence == aSequence + 1) ? flow->global[0] : nullptr,
+			VpMotion::MotionRecord::EstimatePair(vectorEngine, vectorDemand, aSequence, bSequence, (flow && !isGapPair && bSequence == aSequence + 1) ? flow->global[0] : nullptr,
 				searchHalvings, pictureHeight, statisticsHost);
 		}
 		if (flow)
@@ -434,15 +438,15 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		dejudder->SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
 	}
 	bool gapSeedHanded = false;   // a valid seed was given to the matcher: counted "seeded" only if its D1 actually started from it (SearchSeedUsed)
-	if (!vectorEstimate.motionEngineWarming && bSequence > aSequence + 1 && vectorEngine.OnDemandServed(aSequence, bSequence))
+	if (!vectorEstimate.motionEngineWarming && isGapPair && vectorEngine.OnDemandServed(aSequence, bSequence))
 		vectorEngine.NoteOnDemandGapServed();   // W2-C5b: the gap pair itself was computed on demand (no seed needed)
-	else if (!vectorEstimate.motionEngineWarming && bSequence > aSequence + 1)
+	else if (!vectorEstimate.motionEngineWarming && isGapPair)
 	{
 		// A fill pair across a gap (hiccup repair): start D1 from the last valid shared pair when the state moved only for this gap; else the
-		// estimate runs unseeded exactly as before (GapSeed::Make says why).
+		// estimate runs unseeded exactly as before (GapSeed::Make says why). Pass knownGapFrames (Audit D S10 / F166) so pre-queue drops work too.
 		const VpMotion::GapSeed seed = VpMotion::GapSeed::Make(vectorEngine.motionLastSharedValid ? vectorEngine.motionLastSharedGlobal : nullptr,
 			vectorEngine.motionLastSharedTo, aSequence, bSequence, vectorEngine.motionLastSharedEpoch, motionValidity.Epoch(),
-			motionValidity.LastCause() == MotionValidity::Cause::Gap);
+			motionValidity.LastCause() == MotionValidity::Cause::Gap, knownGapFrames);
 		if (seed.valid)
 		{
 			dejudder->SetSearchSeed(seed.global);   // forwarded to the lowRes inner by the matcher, like the pair computed ahead
@@ -550,7 +554,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		motionSegment.Publish(VpMotion::Direction::Forward, aSequence, bSequence,
 			MotionShadowField{ aSequence, bSequence, dejudder->Field(), dejudder->FrameTrust(), dejudder->SubField(), dejudder->Camera(), dejudder->GrainError() },   // SK-MV: P3 (+P2/P2m by the source) published with its textures
 			motionSrc,   // W2-C5b: EngineAtRender = served on demand
-			motionShadowEpoch, 0, bSequence != aSequence + 1);
+			motionShadowEpoch, 0, isGapPair || bSequence != aSequence + 1);
 	}
 	if (vectorEstimate.motionEngineWarming)
 		return true;   // r6 fix 1: warm-up only; nothing counted, logged or handed on

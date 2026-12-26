@@ -88,6 +88,7 @@ namespace LowLatency
 	void LowLatencyScheduler::Reset()
 	{
 		ClearAnchorState();
+		pendingDeferredDrops_.store(0u, std::memory_order_release);
 		lastMode_ = VpSkeleton::Admission::LatencyMode::Competitive;
 		resyncs_ = 0;
 		slipPolicy_.Reset();
@@ -96,7 +97,46 @@ namespace LowLatency
 	void LowLatencyScheduler::OnDiscontinuity()
 	{
 		ClearAnchorState();
+		pendingDeferredDrops_.store(0u, std::memory_order_release);
 		++resyncs_;
+	}
+
+	void LowLatencyScheduler::OnDroppedSourceFrame(double sourcePeriodSeconds)
+	{
+		if (!hasAnchor_ || !hasScheduledFrame_ ||
+		    !std::isfinite(sourcePeriodSeconds) || !(sourcePeriodSeconds > 0.0) ||
+		    !std::isfinite(segmentPeriodSeconds_) || !(segmentPeriodSeconds_ > 0.0))
+		{
+			return;
+		}
+		// F13: the frame that triggered dropFrame was already dequeued and displayed (+1 vsync),
+		// while the following source frame was dropped (+1 sourcePeriodSeconds). Advance the
+		// active segment by one source period and one display refresh so the phase residual carries
+		// across the drop cleanly (exact 1001-frame drop period on 60.000 -> 59.94, 0 spurious repeats).
+		segmentSourceTimeSeconds_ += sourcePeriodSeconds;
+		segmentVsyncTimeSeconds_ += segmentPeriodSeconds_;
+		++segmentVsyncIndex_;
+		segmentResidualSeconds_ += (sourcePeriodSeconds - segmentPeriodSeconds_);
+		lastSourceTimeSeconds_ += sourcePeriodSeconds;
+		lastTargetVsyncTimeSeconds_ += segmentPeriodSeconds_;
+		++lastVsyncIndex_;
+		phaseResidualRefreshes_ = segmentResidualSeconds_ / segmentPeriodSeconds_;
+		lastIdealDisplayTimeSeconds_ = lastTargetVsyncTimeSeconds_ + segmentResidualSeconds_;
+	}
+
+	void LowLatencyScheduler::NoteDeferredDrop() noexcept
+	{
+		pendingDeferredDrops_.fetch_add(1u, std::memory_order_acq_rel);
+	}
+
+	uint32_t LowLatencyScheduler::ConsumeDeferredDrops(double sourcePeriodSeconds)
+	{
+		const uint32_t count = pendingDeferredDrops_.exchange(0u, std::memory_order_acq_rel);
+		if (count == 0u || !std::isfinite(sourcePeriodSeconds) || !(sourcePeriodSeconds > 0.0))
+			return count;
+		for (uint32_t i = 0; i < count; ++i)
+			OnDroppedSourceFrame(sourcePeriodSeconds);
+		return count;
 	}
 
 	bool LowLatencyScheduler::SetAnchor(double sourceTimeSeconds, double vsyncTimeSeconds)

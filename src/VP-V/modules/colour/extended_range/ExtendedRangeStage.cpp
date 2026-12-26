@@ -85,6 +85,73 @@ namespace ExtendedRangeStage
 		return settings;
 	}
 
+	void PopulateHdrToSdrFacts(Frame& frame, const pl_frame& sourceFrame, const pl_color_space& targetColor)
+	{
+		frame.hdrToSdr = false;
+		frame.hdrRemainderSpace = ExtendedRange::HdrRemainderSpace::None;
+		frame.hdrSourceIsFloat = false;
+		if (!pl_color_transfer_is_hdr(sourceFrame.color.transfer) ||
+			pl_color_transfer_is_hdr(targetColor.transfer))
+		{
+			return;
+		}
+		bool allPlanesFloat = sourceFrame.num_planes > 0;
+		for (int i = 0; i < sourceFrame.num_planes; ++i)
+		{
+			const pl_tex tex = sourceFrame.planes[i].texture;
+			if (!tex || !tex->params.format || tex->params.format->type != PL_FMT_FLOAT)
+			{
+				allPlanesFloat = false;
+				break;
+			}
+		}
+		frame.hdrSourceIsFloat = allPlanesFloat;
+
+		if (sourceFrame.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
+		{
+			frame.hdrToSdr = true;
+			frame.hdrRemainderSpace = ExtendedRange::HdrRemainderSpace::DvPostReshape;
+			return;
+		}
+		if (pl_color_system_is_ycbcr_like(sourceFrame.repr.sys))
+		{
+			const enum pl_color_levels levels = pl_color_levels_guess(&sourceFrame.repr);
+			if (levels == PL_COLOR_LEVELS_LIMITED || frame.hdrSourceIsFloat)
+			{
+				frame.hdrToSdr = true;
+				frame.hdrRemainderSpace = ExtendedRange::HdrRemainderSpace::YCbCrLimited;
+			}
+			return;
+		}
+		if (sourceFrame.repr.sys == PL_COLOR_SYSTEM_RGB ||
+			(sourceFrame.repr.sys == PL_COLOR_SYSTEM_UNKNOWN && sourceFrame.num_planes == 1))
+		{
+			const enum pl_color_levels levels = pl_color_levels_guess(&sourceFrame.repr);
+			frame.hdrToSdr = true;
+			frame.hdrRemainderSpace = (levels == PL_COLOR_LEVELS_LIMITED)
+				? ExtendedRange::HdrRemainderSpace::YCbCrLimited
+				: ExtendedRange::HdrRemainderSpace::RgbFullRange;
+		}
+	}
+
+	Frame BuildHostFrame(bool preserve, bool moreCases, bool hdrDynamicToneMapping,
+		bool temporalActive, bool temporalMixing,
+		const pl_frame& sourceFrame, const pl_frame& targetFrame, bool slotRuns)
+	{
+		Frame frame;
+		frame.preserve = preserve;
+		frame.moreCases = moreCases;
+		frame.hdrDynamicToneMapping = hdrDynamicToneMapping;
+		frame.temporalActive = temporalActive;
+		frame.temporalMixing = temporalMixing;
+		frame.singlePlaneRgb = sourceFrame.num_planes == 1;
+		frame.targetLut = targetFrame.lut;
+		frame.targetLutType = targetFrame.lut ? targetFrame.lut_type : PL_LUT_UNKNOWN;
+		frame.slotRuns = slotRuns;
+		PopulateHdrToSdrFacts(frame, sourceFrame, targetFrame.color);
+		return frame;
+	}
+
 	// Stage 10: BTB/WTW through libplacebo for SDR. Decided on this frame's source and target;
 	// libplacebo is then told the source is in the target's colour space and VP's hooks do the
 	// conversion.

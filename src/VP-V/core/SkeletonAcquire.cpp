@@ -672,7 +672,12 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         return Fail(c, id, seq, aheadCause);
     if (renderThread && lane_.dropped && lane_.dropped(id))
         return Fail(c, id, seq, AcquireCause::RegulatorDropped);
-    if (!optionalFillsAllowed_ && ow != nullptr && ow->jobClass == JobClass::Fill)
+    // F24 / F142: FillOff sheds unprotected optional JobClass::Fill owner fills, but NEVER sheds zero-copy views
+    // (kRebasedPlanes, kP13SourceRing) or any fill protected by an active reader (protectedFillIds_ or live aheadActive).
+    const bool fillProtected = id == kRebasedPlanes || id == kP13SourceRing
+        || protectedFillIds_.count(id) != 0
+        || (ow != nullptr && ow->aheadActive && ow->aheadActive(host_));
+    if (!optionalFillsAllowed_ && ow != nullptr && ow->jobClass == JobClass::Fill && !fillProtected)
         return Fail(c, id, seq, AcquireCause::RegulatorDropped);
     // QKP slice C: a lane product AHEAD of the render frame (admitted above) is made by the lane's own claim, not twice.
     if (renderThread && v.IsDefault() && form == AcquireForm::Cpu && !laneAheadTried && lane_.aheadNow && lane_.read && haveSealed_ && seq > lastSeal_) {

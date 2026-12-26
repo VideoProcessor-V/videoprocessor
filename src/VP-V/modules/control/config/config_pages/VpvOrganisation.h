@@ -196,8 +196,10 @@ namespace Vpv
 				{ K::Toggle, "td_h_band_top_sigma" } },
 				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off" } },
 			{ "repair", "grain_separation_tuning", "Grain separation: tuning",
-				"Overload step-down budget threshold and repeated-frame filter for multi-frame grain separation. Used only while Grain separation is on.", true, false, {
-				{ K::Number, "grain_separation_stepdown_share" }, { K::Toggle, "grain_sep_repeat_gate" } },
+				"Overload step-down budget threshold, repeated-frame filter, neighbour window, DCT shifts, and kappa for multi-frame grain separation. Used only while Grain separation is on.", true, false, {
+				{ K::Number, "grain_separation_stepdown_share" }, { K::Toggle, "grain_sep_repeat_gate" },
+				{ K::Toggle, "grain_sep_neighbours" }, { K::Toggle, "grain_sep_dct_shifts" },
+				{ K::Number, "grain_sep_kappa" } },
 				{ L::Feature, "Grain separation", "grain_separation", nullptr, "off", "off" } },
 
 			// ---- Scaling ----

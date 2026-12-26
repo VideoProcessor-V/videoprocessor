@@ -1314,31 +1314,107 @@ namespace Vpv
 					DrainPending(st, *b);
 				}
 				{
-					// W4-1 / AG-code (Lead 13 ruling) + W6-CARBON HIGH-3: name the admitted optional-fill products in the current graph for FillOff
-					// (JobClass::Fill && jobbed only — never Core, Derived, or Slice/td.*) and wire them into AnalysisLane so FillOff sheds them.
+					// W4-1 / AG-code (Lead 13 ruling) + W6-CARBON HIGH-3 + F24/F142:
+					// Name admitted optional-fill products for FillOff (JobClass::Fill && jobbed only — never Core, Derived, or Slice/td.*).
+					// Never list zero-copy views (kRebasedPlanes, kP13SourceRing) and never shed any input used by an active
+					// feature reader in `consumers` (excluding the synthetic diagnostic `skeleton.report` consumer) or its
+					// transitive graph inputs, or by an active memo ahead demand (e.g. P6 when EntranceOnce is active).
 					std::vector<const char*> fillNames;
 					std::vector<VpSkeleton::ProductId> fillIds;
+					std::vector<VpSkeleton::ProductId> protectedFillIds;
 					const VpSkeleton::Admission::AdmissionFacts fillFacts;
+					bool activeReaderNeeded[VpSkeleton::Admission::kProductCount] = {};
+					const std::shared_ptr<MemoHost> mh = MemoEntryOf(st.host);
 					if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
+					{
 						if (ls->graph.valid)
+						{
+							for (const VpSkeleton::ConsumerDecl& c : consumers)
+							{
+								if (c.name != nullptr && std::string(c.name) == "skeleton.report")
+									continue;
+								const size_t nConsumes = (std::min)(static_cast<size_t>(c.count), VpSkeleton::kMaxConsumes);
+								for (size_t k = 0; k < nConsumes; ++k)
+								{
+									const VpSkeleton::ProductId asked = c.consumes[k].product;
+									if (static_cast<size_t>(asked) < VpSkeleton::Admission::kProductCount)
+										activeReaderNeeded[asked] = true;
+									for (const VpSkeleton::Node& gn : ls->graph.nodes)
+										if ((gn.id == asked || gn.declared == asked)
+											&& static_cast<size_t>(gn.id) < VpSkeleton::Admission::kProductCount)
+											activeReaderNeeded[gn.id] = true;
+								}
+							}
+							if (mh && mh->memo && mh->memo->HasAheadDemands())
+							{
+								for (const VpSkeleton::SkeletonMemo::AheadDemand& d : mh->memo->ActiveAheadDemands())
+									if (d.depth > 0u && static_cast<size_t>(d.id) < VpSkeleton::Admission::kProductCount)
+										activeReaderNeeded[d.id] = true;
+							}
+							bool changed = true;
+							while (changed)
+							{
+								changed = false;
+								for (const VpSkeleton::Node& gn : ls->graph.nodes)
+								{
+									if (static_cast<size_t>(gn.id) >= VpSkeleton::Admission::kProductCount
+										|| !activeReaderNeeded[gn.id])
+										continue;
+									const size_t nIn = (std::min)(static_cast<size_t>(gn.inputCount), gn.inputs.size());
+									for (size_t k = 0; k < nIn; ++k)
+									{
+										const VpSkeleton::ProductId inId = gn.inputs[k].product;
+										if (static_cast<size_t>(inId) < VpSkeleton::Admission::kProductCount
+											&& !activeReaderNeeded[inId])
+										{
+											activeReaderNeeded[inId] = true;
+											changed = true;
+										}
+									}
+								}
+							}
 							for (const VpSkeleton::Node& n : ls->graph.nodes)
 							{
 								const VpSkeleton::StaticClass sc = VpSkeleton::Admission::ClassOf(n.id, fillFacts);
-								if (sc.classed && sc.jobbed && sc.cls == VpSkeleton::JobClass::Fill && b->registry.Has(n.id))
+								if (!sc.classed || !sc.jobbed || sc.cls != VpSkeleton::JobClass::Fill || !b->registry.Has(n.id))
+									continue;
+								const VpSkeleton::ProductDecl& decl = b->registry.Get(n.id);
+								const bool isView = (n.id == VpSkeleton::kRebasedPlanes || n.id == VpSkeleton::kP13SourceRing
+									|| (decl.backend == VpSkeleton::Backend::RenderOnly && decl.laneVisible));
+								const bool hasActiveReader = static_cast<size_t>(n.id) < VpSkeleton::Admission::kProductCount
+									&& activeReaderNeeded[n.id];
+								if (isView || hasActiveReader)
 								{
-									fillIds.push_back(n.id);
-									const char* nm = b->registry.Get(n.id).name;
-									if (nm != nullptr && nm[0] != '\0')
-										fillNames.push_back(nm);
+									protectedFillIds.push_back(n.id);
+									continue;
 								}
+								fillIds.push_back(n.id);
+								const char* nm = decl.name;
+								if (nm != nullptr && nm[0] != '\0')
+									fillNames.push_back(nm);
 							}
+						}
+					}
+					// Always protect zero-copy views and any active-reader Fill product on the memo even if not in ls->graph.nodes.
+					protectedFillIds.push_back(VpSkeleton::kRebasedPlanes);
+					protectedFillIds.push_back(VpSkeleton::kP13SourceRing);
+					for (size_t pid = 0; pid < VpSkeleton::Admission::kProductCount; ++pid)
+					{
+						if (!activeReaderNeeded[pid])
+							continue;
+						const VpSkeleton::StaticClass sc = VpSkeleton::Admission::ClassOf(static_cast<VpSkeleton::ProductId>(pid), fillFacts);
+						if (sc.classed && sc.cls == VpSkeleton::JobClass::Fill)
+							protectedFillIds.push_back(static_cast<VpSkeleton::ProductId>(pid));
+					}
 					st.overload.SetOptionalFills(fillNames.empty() ? nullptr : fillNames.data(), fillNames.size());
 					const bool fillsAllowed = VpSkeleton::FillAllowed(st.overload.State());
 					b->lane.SetOptionalFillProducts(std::move(fillIds));
 					b->lane.SetOptionalFillsAllowed(fillsAllowed);
-					if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(st.host))
-						if (mh->memo)
-							mh->memo->SetOptionalFillsAllowed(fillsAllowed);
+					if (mh && mh->memo)
+					{
+						mh->memo->SetProtectedFillProducts(std::move(protectedFillIds));
+						mh->memo->SetOptionalFillsAllowed(fillsAllowed);
+					}
 				}
 				// GF-P2b (gate G6 C2): the lane fills take the configured consumers' declared ahead depths (rebound when they move: also after
 				// an extMoved Configure whose only change is a depth, which keeps the graph).

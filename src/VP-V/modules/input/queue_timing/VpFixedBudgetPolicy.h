@@ -30,8 +30,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace VpQueueTiming
@@ -56,9 +58,139 @@ namespace VpQueueTiming
 		return LowLatencyQueueFrames(mode) + 1;
 	}
 
+	// A5 / F100: signed tri-state budget passed through SetQueueDelayBudget across every sender:
+	//   < 0 (-1): not set (use active LatencyMode default: 250 ms Standard / 200 ms AvrSafe)
+	//   == 0    : explicit off (frame-count queue / low-latency path; never coerced to 250 ms)
+	//   > 0     : explicit total-delay budget in ms
+	constexpr int kUnsetDelayBudgetMs = -1;
+
+	inline int ResolveQueuePolicyBridgeBudgetMs(
+		bool originalPathway,
+		bool lowLatencyPath,
+		bool hasTargetLatencyMs,
+		int targetLatencyMs,
+		bool hasTargetFrames,
+		int baseTargetLatencyMs)
+	{
+		if (originalPathway)
+			return kUnsetDelayBudgetMs;
+		if (lowLatencyPath)
+			return 0;
+		if (hasTargetLatencyMs)
+			return targetLatencyMs > 0 ? targetLatencyMs : (targetLatencyMs == 0 ? 0 : kUnsetDelayBudgetMs);
+		if (hasTargetFrames)
+			return 0;
+		return baseTargetLatencyMs > 0 ? baseTargetLatencyMs : kUnsetDelayBudgetMs;
+	}
+
+	inline void DecodeQueueDelayBudgetSetting(int totalMs, int& clampedMsOut, bool& configuredOut)
+	{
+		configuredOut = (totalMs >= 0);
+		clampedMsOut = totalMs > 0 ? totalMs : 0;
+	}
+
+	// GRANT-CONVERSION-WINDOW (AUDIT-3-8-C-PROD1.md:75): expands Bill's conversion window by +1
+	// capped by queueSize while the VP-V delay hold is active so the newest queued frame converts
+	// while the head waits; returns billTarget unchanged in Original, without RendererState, or hold off.
+	inline size_t ConversionWindowTargetFor(
+		bool originalOrUnattached,
+		bool holdActive,
+		size_t billTarget,
+		size_t queueSize) noexcept
+	{
+		if (originalOrUnattached || !holdActive)
+			return billTarget;
+		const size_t expanded = billTarget < (std::numeric_limits<size_t>::max)()
+			? (billTarget + size_t{ 1 })
+			: billTarget;
+		return (std::min)(expanded, queueSize);
+	}
+
+	// D-S7: guard arrival motion walks in WaitForDequeueLocked so the render thread never starts
+	// a walk when remaining time until due (timeLeftMicros) does not exceed the measured walk time.
+	// Before any walk has been measured (sampleCount == 0), require > 1 ms (1000 us, matching the
+	// render-thread 1 ms chunk cap) so sub-millisecond head waits never overrun the present deadline.
+	inline bool ArrivalWalkHasTimeMargin(
+		int64_t timeLeftMicros,
+		double measuredMeanWalkMs,
+		uint64_t sampleCount)
+	{
+		if (timeLeftMicros <= 0)
+			return false;
+		int64_t requiredMicros = 1000;
+		if (sampleCount > 0 && std::isfinite(measuredMeanWalkMs) && measuredMeanWalkMs >= 0.0)
+		{
+			const double scaled = measuredMeanWalkMs * 1000.0;
+			if (scaled >= static_cast<double>((std::numeric_limits<int64_t>::max)()))
+				return false;
+			requiredMicros = (std::max)(int64_t{ 1 }, static_cast<int64_t>(std::ceil(scaled)));
+		}
+		return timeLeftMicros > requiredMicros;
+	}
+
+	// D-S5 (F45): bounded cut-or-1s deferral gate for non-stall held-backlog drops.
+	// Single timer owner (driftDropCutWaitStartQpc) when the timed delay hold is active; never blocks.
+	struct HeldBacklogCutHideOutcome
+	{
+		size_t dropCount = 0;         // > 0 when ready to shed now (at scene cut or 1 s timeout)
+		bool deferred = false;        // true when waiting non-blockingly for cut or timeout
+		bool timedOut = false;        // true when waitSeconds >= kMaxCutHideWaitSeconds without a cut
+		double waitedSeconds = 0.0;
+	};
+
+	inline HeldBacklogCutHideOutcome EvaluateHeldBacklogCutHide(
+		bool freshTrigger,
+		size_t freshMaxDrop,
+		size_t queueDepth,
+		size_t targetDepth,
+		bool sceneCutDetected,
+		bool qpcAvailable,
+		int64_t nowQpc,
+		int64_t qpcFrequency,
+		int64_t& waitStartQpc)
+	{
+		HeldBacklogCutHideOutcome out;
+		const size_t normalizedTarget = VpQueueRules::NormalizeDesiredDepth(targetDepth);
+		const bool hasExcess = queueDepth > normalizedTarget;
+		if (!hasExcess)
+		{
+			waitStartQpc = 0;
+			return out;
+		}
+		size_t pendingDrop = 0;
+		if (freshTrigger && freshMaxDrop > 0)
+			pendingDrop = freshMaxDrop;
+		else if (waitStartQpc > 0)
+			pendingDrop = 1;
+		else
+			return out;
+
+		if (!qpcAvailable || qpcFrequency <= 0 || nowQpc <= 0)
+		{
+			waitStartQpc = 0;
+			out.dropCount = pendingDrop;
+			return out;
+		}
+		if (waitStartQpc <= 0)
+			waitStartQpc = nowQpc;
+		const double waitSeconds = nowQpc > waitStartQpc
+			? static_cast<double>(nowQpc - waitStartQpc) / static_cast<double>(qpcFrequency)
+			: 0.0;
+		out.waitedSeconds = waitSeconds;
+		if (VpQueueRules::ShouldDeferDropForSceneCut(sceneCutDetected, waitSeconds))
+		{
+			out.deferred = true;
+			return out;
+		}
+		waitStartQpc = 0;
+		out.dropCount = pendingDrop;
+		out.timedOut = !sceneCutDetected;
+		return out;
+	}
+
 	// Blueprint 1 (IN-L1, IN-L3): derives the effective total-delay budget (ms) for a LatencyMode.
 	//  - Original pathway: always 0 (ignores LatencyMode; bit-identical to Bill).
-	//  - Standard: configured budget, or Vpv::QueueDefaults::kStandardDelayMs (250 ms) when unset.
+	//  - Standard: configured budget, or Vpv::QueueDefaults::kStandardDelayMs (250 ms) when unset (< 0 or !hasExplicitBudget).
 	//  - AvrSafe: ceiling at Vpv::QueueDefaults::kAvrSafeDelayMs (200 ms; never a floor).
 	//  - Games / Competitive: 0 (delay hold off; fixed 1-frame / 0-frame low-latency queue).
 	inline int EffectiveBudgetMsForMode(
@@ -69,16 +201,17 @@ namespace VpQueueTiming
 	{
 		if (originalPathway)
 			return 0;
+		// A5 / F100: < 0 ALWAYS means unset (mode default); explicit 0 means off; > 0 means value.
+		const bool explicitOff = (configuredBudgetMs == 0) && hasExplicitBudget;
 		switch (mode)
 		{
 		case VpSkeleton::Admission::LatencyMode::Standard:
-			// F100: separate explicit "off" (0 ms) from "not set" so "By frames" / "Off" disables the hold.
-			if (hasExplicitBudget && configuredBudgetMs <= 0)
+			if (explicitOff)
 				return 0;
 			return configuredBudgetMs > 0 ? configuredBudgetMs : Vpv::QueueDefaults::kStandardDelayMs;
 		case VpSkeleton::Admission::LatencyMode::AvrSafe:
 			// F8: AVR-safe ceiling is strictly <= kAvrSafeDelayMs (200 ms), never a floor.
-			if (hasExplicitBudget && configuredBudgetMs <= 0)
+			if (explicitOff)
 				return 0;
 			return configuredBudgetMs > 0
 				? (std::min)(configuredBudgetMs, Vpv::QueueDefaults::kAvrSafeDelayMs)

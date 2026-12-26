@@ -163,7 +163,11 @@ public:
 			m_state == HdrInferenceState::VetoedSdr;
 	}
 	// The capture path computes picture statistics only while this is true.
-	bool WantsPictureStatistics() const { return m_state == HdrInferenceState::InferredPq && VetoOn(); }
+	// F94: keep measuring in VetoedSdr so sustained HDR shots can disengage the SDR veto.
+	bool WantsPictureStatistics() const
+	{
+		return (m_state == HdrInferenceState::InferredPq || m_state == HdrInferenceState::VetoedSdr) && VetoOn();
+	}
 	uint64_t Epoch() const { return m_epoch; }
 	uint32_t ShotsWithEvidence() const { return m_shotsWithEvidence; }
 	bool VetoArmed() const { return m_vetoArmed; }
@@ -176,6 +180,7 @@ private:
 	// The SDR veto is VP's; Bill's original heuristic has none.
 	bool VetoOn() const { return m_options.sdrVeto && !m_options.originalHeuristic; }
 	HdrInferenceUpdate Flip(HdrInferenceEvent event);
+	HdrInferenceUpdate ClearVetoToHdr();
 	void StartEpoch(uint64_t nowMs, uint64_t signalKey, uint64_t colorKey);
 	void ResetShots();
 
@@ -195,6 +200,9 @@ private:
 	uint32_t m_shotsWithEvidence = 0;
 	bool m_vetoArmed = false;
 	uint64_t m_vetoArmedMs = 0;
+	uint64_t m_hdrRecoveryEvidenceMs = 0;
+	bool m_hdrRecoveryShotCounted = false;
+	uint32_t m_hdrRecoveryShots = 0;
 	uint32_t m_epochFlips = 0;
 	uint64_t m_suspendedSinceMs = 0;
 	bool m_resumedAfterGap = false;

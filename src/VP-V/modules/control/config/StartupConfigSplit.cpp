@@ -179,6 +179,9 @@ namespace Vpv
 				if (hostPathW.empty())
 					return SplitOutcome::NotNeeded;
 
+				// Rule 1 (A7): register the active host configuration path before any ConfigFile::Load.
+				Vpv::SidecarConfig::RegisterActiveHostConfigPathW(hostPathW);
+
 				const std::string hostPathUtf8 = Vpv::SidecarConfig::WidePathToUtf8(hostPathW);
 				std::string rawBytes;
 				if (!Vpv::SidecarConfig::ReadConfigRawBytesW(hostPathW, rawBytes))
@@ -376,6 +379,37 @@ namespace Vpv
 		LocalFree(argv);
 	}
 
+		std::wstring ResolveDefaultConfigCandidateW(const wchar_t* filename)
+		{
+			if (!filename || !*filename)
+				return std::wstring();
+			const std::wstring cwdPath = ResolveAbsolutePathW(filename);
+			if (!cwdPath.empty())
+			{
+				const DWORD attrs = GetFileAttributesW(cwdPath.c_str());
+				if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+					return cwdPath;
+			}
+			wchar_t modulePath[MAX_PATH] = {};
+			const DWORD moduleLen = GetModuleFileNameW(nullptr, modulePath, ARRAYSIZE(modulePath));
+			if (moduleLen != 0 && moduleLen < ARRAYSIZE(modulePath))
+			{
+				std::wstring dir(modulePath, moduleLen);
+				for (int i = 0; i < 3; ++i)
+				{
+					const size_t slash = dir.find_last_of(L"\\/");
+					if (slash == std::wstring::npos)
+						break;
+					dir.resize(slash);
+					const std::wstring candidate = dir + L"\\" + filename;
+					const DWORD attrs = GetFileAttributesW(candidate.c_str());
+					if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+						return candidate;
+				}
+			}
+			return std::wstring();
+		}
+
 		// Host entry point called from VideoProcessorApp::InitInstance() right before
 		// ValidateRendererConfigRules(). Never throws.
 		bool OfferSplitBeforeValidation() noexcept
@@ -393,15 +427,24 @@ namespace Vpv
 				}
 				else
 				{
-					ConfigFile mainConfig;
-					if (mainConfig.Load())
+					const std::wstring resolvedMainW = ResolveDefaultConfigCandidateW(L"VideoProcessor.cfg");
+					if (!resolvedMainW.empty())
 					{
-						const std::string mainPath = mainConfig.GetLoadedPath();
-						if (!mainPath.empty())
+						if (OfferSplitForConfigPath(resolvedMainW) == SplitOutcome::Completed)
+							return true;
+					}
+					else
+					{
+						ConfigFile mainConfig;
+						if (mainConfig.Load())
 						{
-							const std::wstring mainPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(mainPath);
-							if (OfferSplitForConfigPath(mainPathW) == SplitOutcome::Completed)
-								return true;
+							const std::string mainPath = mainConfig.GetLoadedPath();
+							if (!mainPath.empty())
+							{
+								const std::wstring mainPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(mainPath);
+								if (OfferSplitForConfigPath(mainPathW) == SplitOutcome::Completed)
+									return true;
+							}
 						}
 					}
 				}
@@ -413,15 +456,25 @@ namespace Vpv
 				}
 				else
 				{
-					ConfigFile rendererConfig;
-					if (rendererConfig.Load(ConfigFile::RENDERER_FILENAME))
+					const std::wstring rendererFilenameW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(ConfigFile::RENDERER_FILENAME);
+					const std::wstring resolvedRendererW = ResolveDefaultConfigCandidateW(rendererFilenameW.c_str());
+					if (!resolvedRendererW.empty())
 					{
-						const std::string rendererPath = rendererConfig.GetLoadedPath();
-						if (!rendererPath.empty())
+						if (OfferSplitForConfigPath(resolvedRendererW) == SplitOutcome::Completed)
+							return true;
+					}
+					else
+					{
+						ConfigFile rendererConfig;
+						if (rendererConfig.Load(ConfigFile::RENDERER_FILENAME))
 						{
-							const std::wstring rendererPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(rendererPath);
-							if (OfferSplitForConfigPath(rendererPathW) == SplitOutcome::Completed)
-								return true;
+							const std::string rendererPath = rendererConfig.GetLoadedPath();
+							if (!rendererPath.empty())
+							{
+								const std::wstring rendererPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(rendererPath);
+								if (OfferSplitForConfigPath(rendererPathW) == SplitOutcome::Completed)
+									return true;
+							}
 						}
 					}
 				}

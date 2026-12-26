@@ -357,6 +357,14 @@
 				gpu_->lateCarry.OnCutOrReset(gpu, passStandIns);
 				gpu_->ClearLazyLcSeed();
 			}
+			else if (horizonDecision_.lateStreak > kMaxLateCarryFrames)
+			{
+				// F25 / NeonAudit:2099: LateCarry expired into reduced-strength BackwardOnlyH3 — drop stale carry delta
+				// without clearing passStandIns' visible LateCarryExpired notice, and wait for an on-time frame to re-arm.
+				if (gpu_->lateCarry.HasStoredDelta() || gpu_->lateCarry.IsExpiredLatched())
+					gpu_->lateCarry.OnCutOrReset(gpu, nullptr);
+				gpu_->ClearLazyLcSeed();
+			}
 			else
 			{
 				if (gpu_->lateCarry.HasStoredDelta() || gpu_->lateCarry.IsExpiredLatched())

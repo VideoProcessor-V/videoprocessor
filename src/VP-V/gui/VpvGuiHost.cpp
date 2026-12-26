@@ -670,21 +670,33 @@ struct VpvGuiHost::Detail
 					originalPathway = true;
 			}
 		}
-		int desiredBudgetMs = 0;
-		if (!originalPathway && hasAdvice && !advice.queue.lowLatencyPath &&
-			advice.queue.hasTargetLatencyMs && advice.queue.targetLatencyMs > 0)
+		// A5 / F100: signed tri-state (-1 = not set, 0 = explicit off, > 0 = ms) across all senders.
+		int desiredBudgetMs = -1;
+		if (!originalPathway && hasAdvice)
 		{
-			desiredBudgetMs = advice.queue.targetLatencyMs;
+			if (advice.queue.lowLatencyPath)
+			{
+				desiredBudgetMs = 0;
+			}
+			else if (advice.queue.hasTargetLatencyMs && advice.queue.targetLatencyMs > 0)
+			{
+				desiredBudgetMs = advice.queue.targetLatencyMs;
+			}
+			else if (advice.queue.latencyDecided ||
+				(advice.queue.hasTargetLatencyMs && advice.queue.targetLatencyMs == 0))
+			{
+				desiredBudgetMs = 0;
+			}
 		}
 		if (originalPathway)
 		{
 			if (state.lastSyncedQueueDelayRenderer == renderer &&
-				state.lastSyncedQueueDelayBudgetMs > 0)
+				state.lastSyncedQueueDelayBudgetMs >= 0)
 			{
-				VpvCalls::SetQueueDelayBudget(renderer, 0);
+				VpvCalls::SetQueueDelayBudget(renderer, -1);
 			}
 			state.lastSyncedQueueDelayRenderer = renderer;
-			state.lastSyncedQueueDelayBudgetMs = 0;
+			state.lastSyncedQueueDelayBudgetMs = -1;
 		}
 		else
 		{

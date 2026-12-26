@@ -116,6 +116,9 @@
     "grain_separation": "off",
     "grain_separation_stepdown_share": "12",
     "grain_sep_repeat_gate": "auto",
+    "grain_sep_neighbours": "auto",
+    "grain_sep_dct_shifts": "4",
+    "grain_sep_kappa": "1.0",
     "output_depth": "auto",
     "hdr10_plus": "off",
     "td_limit_kappa": "1.0",
@@ -447,6 +450,26 @@
           "values": [
             "auto",
             "off"
+          ],
+          "slot": "repair.texture_restore"
+        },
+        {
+          "key": "grain_sep_neighbours",
+          "label": "Grain separation: neighbour frames",
+          "values": [
+            "auto",
+            "6",
+            "8",
+            "12"
+          ],
+          "slot": "repair.texture_restore"
+        },
+        {
+          "key": "grain_sep_dct_shifts",
+          "label": "Grain separation: DCT shifts",
+          "values": [
+            "4",
+            "2"
           ],
           "slot": "repair.texture_restore"
         },

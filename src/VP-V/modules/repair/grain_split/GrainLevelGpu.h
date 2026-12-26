@@ -82,11 +82,10 @@ namespace GrainSplit
 		constexpr const char* kFallbackId = "grain_level_temporal";        // the Fallbacks id (refs/120 fallback visibility)
 		constexpr int kGroupEdge = 16;                                       // workgroup edge: one workgroup per block
 
-		// P3-OPPORTUNITY-1a: match the lane P10 scale at >= 4K (2.0 at 2160p -> B=32, 4.0 at 4320p -> B=64) while
-		// holding scale 1.0 (B=16) at <= 1440p so existing <= 1080p tests stay exact and 4K hits LaneSlot directly.
+		// P3-OPPORTUNITY-1a / A2: delegate to the ONE shared luma split-scale law (>= 1.0 at <= 1080p, 2.0 at 4K, 4.0 at 8K).
 		inline double ScaleForHeight(int h)
 		{
-			return (std::max)(1.0, static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0);
+			return Gpu::LumaSplitScaleForHeight(h);
 		}
 
 		// Reserve per fill, DERIVED from the source (rule 6): kP10gGrainLevel's DECLARED size rule at the source luma size. 0 = no size.
@@ -234,6 +233,7 @@ namespace GrainSplit
 			GrainLevel::GrainSeparationMode mode = GrainLevel::GrainSeparationMode::Off;   // default OFF until cost sign-off
 			double stepdownShare = GrainLevel::kDefaultStepdownShare;                       // 0.12 (12% of source period, OD:737)
 			GrainLevel::Params params;
+			bool hasExplicitNeighbourCap = false;                                           // true when user pinned grain_sep_neighbours 6/8/12
 			int queueAhead = 4;
 			bool lowLatency = false;
 		};
@@ -250,9 +250,12 @@ namespace GrainSplit
 			double displayHz = 0.0;
 			double signalHz = 0.0;
 			int swapchainFrames = DelayBudget::kSwapchainFrames;
+			double conversionMs = 0.0;
 			double uploadMs = 0.0;
 			double motionMs = 0.0;
 			double fixedCostsMsOverride = -1.0;
+			bool hasSettledWindow = false;
+			GrainLevel::ResolvedWindow settledWindow;
 			GrainLevel::Reset reset = GrainLevel::Reset::None;
 			uint16_t epochCause = 0;
 			bool fading = false;
@@ -282,6 +285,10 @@ namespace GrainSplit
 			uint64_t lastComputedSeq = 0;
 			bool hasLastComputedSeq = false;
 			bool lastTemporalRan = false;
+			bool lastOptionBRan = false;
+			int lastUsedNeighbours = 0;
+			int lastUsedBack = 0;
+			int lastUsedAhead = 0;
 			GrainLevel::Reset lastComputedReset = GrainLevel::Reset::None;
 			bool releaseWorkingPending = false;
 			void* lastDeviceHandle = nullptr;
@@ -325,6 +332,10 @@ namespace GrainSplit
 					hasLastComputedSeq = false;
 					lastComputedSeq = 0;
 					lastTemporalRan = false;
+					lastOptionBRan = false;
+					lastUsedNeighbours = 0;
+					lastUsedBack = 0;
+					lastUsedAhead = 0;
 					lastComputedReset = GrainLevel::Reset::None;
 					hostTemporalActive.store(false, std::memory_order_release);
 					releaseWorkingPending = (lastDeviceHandle != nullptr);
@@ -362,6 +373,10 @@ namespace GrainSplit
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
+				lastOptionBRan = false;
+				lastUsedNeighbours = 0;
+				lastUsedBack = 0;
+				lastUsedAhead = 0;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				ClearLastPixelCacheLocked();
@@ -376,6 +391,10 @@ namespace GrainSplit
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
+				lastOptionBRan = false;
+				lastUsedNeighbours = 0;
+				lastUsedBack = 0;
+				lastUsedAhead = 0;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = false;
@@ -391,6 +410,10 @@ namespace GrainSplit
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
+				lastOptionBRan = false;
+				lastUsedNeighbours = 0;
+				lastUsedBack = 0;
+				lastUsedAhead = 0;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = (lastDeviceHandle != nullptr);
@@ -410,6 +433,10 @@ namespace GrainSplit
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
+				lastOptionBRan = false;
+				lastUsedNeighbours = 0;
+				lastUsedBack = 0;
+				lastUsedAhead = 0;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = false;
@@ -436,6 +463,10 @@ namespace GrainSplit
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
+				lastOptionBRan = false;
+				lastUsedNeighbours = 0;
+				lastUsedBack = 0;
+				lastUsedAhead = 0;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				ClearLastPixelCacheLocked();
@@ -1010,13 +1041,12 @@ if (gv_li == 0u)
 				// E3a: the owner splits exactly the key's rect (no crop = full plane); a full rect is the plain key (IsFull).
 				const Gpu::ActiveRect rect{ ax0, ay0, ax1, ay1 };
 				// The P10 split of the active rect at ScaleForHeight(h) (hits LaneSlot directly only when uncropped).
-				// F34 Review Point 1 (no self-feeding) + HIGH #2 (compute-once): temporal grain separation ALWAYS reads
-				// kSplitLawSingle with matching range + kPlaneFormClean so VariantOwner::Fill(Multi) & VpDebander hit the same entry.
-				VpSkeleton::VariantKey singleP10Key = Gpu::VariantFor(w, h, p10Scale, depth, rect);
-				singleP10Key.range = (facts->repr.levels == PL_COLOR_LEVELS_FULL || facts->fullRange)
-					? VpSkeleton::kRangeFull : VpSkeleton::kRangeLimited;
-				singleP10Key.planeForm = VpSkeleton::kPlaneFormClean;
-				singleP10Key.splitLaw = VpSkeleton::kSplitLawSingle;
+				// F34 Review Point 1 (no self-feeding) + A1/S7: temporal grain separation ALWAYS reads
+				// kSplitLawSingle through the ONE unified VariantFor + RangeStampOf rule (clean = default form).
+				const uint8_t sourceRange = Gpu::RangeStampOf(facts->repr.levels, facts->fullRange);
+				const VpSkeleton::VariantKey singleP10Key = Gpu::VariantFor(
+					w, h, p10Scale, depth, rect, uint8_t(0), sourceRange,
+					VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 				const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
 					singleP10Key);
 				if (!split.Ok())
@@ -1078,6 +1108,10 @@ if (gv_li == 0u)
 						rt->hasLastComputedSeq = false;
 						rt->lastComputedSeq = 0;
 						rt->lastTemporalRan = false;
+						rt->lastOptionBRan = false;
+						rt->lastUsedNeighbours = 0;
+						rt->lastUsedBack = 0;
+						rt->lastUsedAhead = 0;
 						rt->lastComputedReset = GrainLevel::Reset::None;
 						rt->ClearLastPixelCacheLocked();
 						rt->releaseWorkingPending = false;
@@ -1106,6 +1140,10 @@ if (gv_li == 0u)
 								rt->hasLastComputedSeq = false;
 								rt->lastComputedSeq = 0;
 								rt->lastTemporalRan = false;
+								rt->lastOptionBRan = false;
+								rt->lastUsedNeighbours = 0;
+								rt->lastUsedBack = 0;
+								rt->lastUsedAhead = 0;
 								rt->lastComputedReset = GrainLevel::Reset::None;
 								rt->ClearLastPixelCacheLocked();
 								rt->repeatGateOffDecision = orig
@@ -1133,14 +1171,24 @@ if (gv_li == 0u)
 							stepIn.displayHz = rt->offer.displayHz;
 							stepIn.signalHz = rt->offer.signalHz;
 							stepIn.swapchainFrames = rt->offer.swapchainFrames;
+							stepIn.conversionMs = rt->offer.conversionMs;
 							stepIn.uploadMs = rt->offer.uploadMs;
 							stepIn.motionMs = rt->offer.motionMs;
 							stepIn.fixedCostsMsOverride = rt->offer.fixedCostsMsOverride;
-							// HIGH #1: gate multi-frame label strictly on actual supplied neighbours (not pairTrusted/wantPixelOutputs alone)
-							// so single-frame mode without a delay budget stays truthful "(single-frame)".
+							// Must-Fix #2: never claim multi-frame before neighbours actually run; updated strictly from tres.usedNeighbours below.
 							stepIn.multiFrameNeighboursActive = !rt->offer.neighbours.empty();
+							if (rt->offer.neighbours.empty())
+								stepIn.singleFrameReason = "no neighbour frames";
 
-							const GrainLevel::GrainTierStepResult stepRes = rt->ladder.Step(stepIn);
+							GrainLevel::GrainTierStepResult stepRes = rt->ladder.Step(stepIn);
+							GrainLevel::ResolvedWindow effWindow = rt->offer.hasSettledWindow
+								? rt->offer.settledWindow
+								: stepRes.window;
+							if (rt->config.hasExplicitNeighbourCap)
+							{
+								effWindow.back = (std::min)(effWindow.back, rt->config.params.backFrames);
+								effWindow.ahead = (std::min)(effWindow.ahead, rt->config.params.aheadFrames);
+							}
 							rt->activeTier = stepRes.activeTier;
 							rt->stepdownDecision = stepRes.stepdownDecision;
 							rt->queueClampDecision = stepRes.queueClampDecision;
@@ -1168,8 +1216,8 @@ if (gv_li == 0u)
 								{
 									temporalHandledDst = true;
 									temporalRan = rt->lastTemporalRan;
-									// RP-30: serve cached multi-frame pixel split handles on VSync repeat without recomputing.
-									if (rt->lastTemporalRan && rt->lastCleanD != nullptr && rt->lastGrainD != nullptr
+									// RP-30 + Must-Fix #1: serve cached multi-frame pixel split handles ONLY when Option B ran with real neighbours.
+									if (rt->lastOptionBRan && rt->lastUsedNeighbours > 0 && rt->lastCleanD != nullptr && rt->lastGrainD != nullptr
 										&& rt->lastPixelW == w && rt->lastPixelH == h)
 									{
 										multiSplitPublished = true;
@@ -1177,7 +1225,7 @@ if (gv_li == 0u)
 									}
 									else
 									{
-										splitLatchReason = rt->lastTemporalRan ? "no_pixel_outputs" : "single_frame_replay";
+										splitLatchReason = rt->lastOptionBRan ? "no_pixel_outputs" : "single_frame_replay";
 									}
 								}
 								else
@@ -1214,12 +1262,15 @@ if (gv_li == 0u)
 									tin.activeTier = stepRes.activeTier;
 									tin.queueAhead = stepIn.queueAhead;
 									tin.lowLatency = stepIn.lowLatency;
+									tin.hasSettledWindow = true;
+									tin.settledWindow = effWindow;
 									tin.wantPixelOutputs = rt->offer.wantPixelOutputs;
 									tin.readbackDiagnostics = false;
 									tin.params = rt->config.params;
-									// Owner 2026-12-25 (F34 point 1): apply settled dynamic window (8+4, 8+3, 8+2, 8+1, 8+0).
-									tin.params.backFrames = (std::min)(tin.params.backFrames, stepRes.window.back);
-									tin.params.aheadFrames = (std::min)(tin.params.aheadFrames, stepRes.window.ahead);
+									// Owner 2026-12-25 (F34 point 1 + Audit B S2): apply settled dynamic window (8+4..8+0, 10+0 low latency,
+									// or explicit 6/8/12 cap when user pinned grain_sep_neighbours).
+									tin.params.backFrames = effWindow.back;
+									tin.params.aheadFrames = effWindow.ahead;
 									tin.targets = rt->offer.targets;
 									tin.targets.p10g = dst;
 
@@ -1229,6 +1280,7 @@ if (gv_li == 0u)
 									rt->offer.prevFlow.ownedPlane.reset();
 									rt->offer.curD = nullptr;
 									rt->offer.prevD = nullptr;
+									rt->offer.neighbours.clear();
 									if (computedOk)
 									{
 										temporalHandledDst = true;
@@ -1236,20 +1288,62 @@ if (gv_li == 0u)
 										rt->lastComputedSeq = req.seq;
 										rt->hasLastComputedSeq = true;
 										rt->lastTemporalRan = tres.usedTemporal;
+										rt->lastOptionBRan = tres.usedOptionB && (tres.usedNeighbours > 0);
+										rt->lastUsedNeighbours = tres.usedNeighbours;
+										rt->lastUsedBack = tres.usedBack;
+										rt->lastUsedAhead = tres.usedAhead;
 										rt->lastComputedReset = rt->offer.reset;
 										rt->lastCleanD = tres.cleanD;
 										rt->lastGrainD = tres.grainD;
 										rt->lastKeff = tres.keff;
 										rt->lastPixelW = (tres.cleanD != nullptr && tres.grainD != nullptr) ? w : 0;
 										rt->lastPixelH = (tres.cleanD != nullptr && tres.grainD != nullptr) ? h : 0;
-										if (tres.usedTemporal && tres.cleanD != nullptr && tres.grainD != nullptr)
+										// Must-Fix #1: publish kSplitLawMulti STRICTLY ONLY when Option B ran with real neighbours.
+										if (tres.usedOptionB && tres.usedNeighbours > 0 && tres.cleanD != nullptr && tres.grainD != nullptr)
 										{
 											multiSplitPublished = true;
 											splitLatchReason = "";
 										}
 										else
 										{
-											splitLatchReason = tres.usedTemporal ? "no_pixel_outputs" : "single_frame_fallback";
+											splitLatchReason = !rt->offer.wantPixelOutputs ? "no_pixel_outputs"
+												: (tres.usedOptionB ? "zero_neighbours_used" : "single_frame_fallback");
+										}
+										// Must-Fix #2: drive Ctrl+I & status strictly from actual usedNeighbours (never from safeDelayMs > 0 alone).
+										if (tres.usedOptionB && tres.usedNeighbours > 0)
+										{
+											GrainLevel::LookaheadReason shownReason = effWindow.reason;
+											if (rt->config.mode == GrainLevel::GrainSeparationMode::Auto
+												&& stepRes.activeTier != GrainLevel::ActiveGrainTier::Full
+												&& shownReason == GrainLevel::LookaheadReason::FullWindow)
+												shownReason = GrainLevel::LookaheadReason::Load;
+											rt->ctrlIWindowLine = GrainLevel::FormatCtrlIWindowLine(
+												tres.usedBack, tres.usedAhead, shownReason, effWindow.delayBudgetMs);
+											std::string sLine = "grain separation: " + rt->ctrlIWindowLine;
+											if (rt->config.mode == GrainLevel::GrainSeparationMode::Auto)
+												sLine += " [auto]";
+											if (tres.hasMeasuredGpuMs && stepIn.sourcePeriodMs > 0.0)
+											{
+												char buf[96];
+												const double pct = 100.0 * tres.lastMeasuredGpuMs / stepIn.sourcePeriodMs;
+												std::snprintf(buf, sizeof(buf), " (%.2f ms, %.1f%% of %.1f ms)",
+													tres.lastMeasuredGpuMs, pct, stepIn.sourcePeriodMs);
+												sLine += buf;
+											}
+											rt->tierStatusLine = std::move(sLine);
+										}
+										else
+										{
+											const char* whySf = !rt->offer.wantPixelOutputs ? "pixel outputs inactive"
+												: (rt->offer.reset != GrainLevel::Reset::None ? "scene/history reset"
+													: (rt->offer.fading ? "fade active"
+														: (tres.offered == 0 ? "no neighbour frames" : "neighbours filtered")));
+											rt->ctrlIWindowLine = std::string("grain single-frame: ") + whySf;
+											std::string sLine = std::string("grain separation: ") + GrainLevel::Token(stepRes.activeTier)
+												+ " (single-frame: " + whySf + ")";
+											if (rt->config.mode == GrainLevel::GrainSeparationMode::Auto)
+												sLine += " [auto]";
+											rt->tierStatusLine = std::move(sLine);
 										}
 										rt->lastTemporalError.clear();
 										rt->estimator.SaveLastP10g(*req.gpu, dst, w, h, gs->bw, gs->bh,
@@ -1266,10 +1360,17 @@ if (gv_li == 0u)
 										rt->hasLastComputedSeq = false;
 										rt->lastComputedSeq = 0;
 										rt->lastTemporalRan = false;
+										rt->lastOptionBRan = false;
+										rt->lastUsedNeighbours = 0;
+										rt->lastUsedBack = 0;
+										rt->lastUsedAhead = 0;
 										rt->lastComputedReset = GrainLevel::Reset::None;
 										rt->ClearLastPixelCacheLocked();
 										splitLatchReason = "temporal_compute_failed";
 										rt->lastTemporalError = tres.error.empty() ? std::string("temporal grain separation failed; using single-frame law") : tres.error;
+										rt->ctrlIWindowLine = "grain single-frame: temporal compute failed";
+										rt->tierStatusLine = std::string("grain separation: ") + GrainLevel::Token(stepRes.activeTier)
+											+ " (single-frame: temporal compute failed)";
 									}
 								}
 							}
@@ -1283,6 +1384,10 @@ if (gv_li == 0u)
 								rt->hasLastComputedSeq = false;
 								rt->lastComputedSeq = 0;
 								rt->lastTemporalRan = false;
+								rt->lastOptionBRan = false;
+								rt->lastUsedNeighbours = 0;
+								rt->lastUsedBack = 0;
+								rt->lastUsedAhead = 0;
 								rt->lastComputedReset = GrainLevel::Reset::None;
 								rt->ClearLastPixelCacheLocked();
 								rt->lastTemporalError.clear();
@@ -1421,7 +1526,9 @@ if (gv_li == 0u)
 				if (!rt)
 					return view;
 				std::lock_guard<std::mutex> g(rt->mutex);
-				if (rt->hasLastComputedSeq && rt->lastComputedSeq == seq && rt->lastTemporalRan
+				// Must-Fix #1: publish Multi split view STRICTLY ONLY when Option B ran with real neighbours.
+				if (rt->hasLastComputedSeq && rt->lastComputedSeq == seq && rt->lastOptionBRan
+					&& rt->lastUsedNeighbours > 0
 					&& rt->lastCleanD != nullptr && rt->lastGrainD != nullptr
 					&& rt->lastPixelW > 0 && rt->lastPixelH > 0)
 				{
@@ -1433,6 +1540,60 @@ if (gv_li == 0u)
 					view.valid = true;
 				}
 				return view;
+			}
+			// F34 Must-Fix #1: read-only preview of the exact settled dynamic window for OfferGrainSeparationFrame
+			// without advancing ladder timers twice.
+			GrainLevel::ResolvedWindow PreviewSettledWindow(
+				const void* host,
+				double nowMs,
+				double sourcePeriodMs,
+				int queueAhead,
+				bool lowLatency,
+				double delayBudgetMs,
+				double displayHz,
+				double signalHz,
+				int swapchainFrames,
+				double conversionMs,
+				double uploadMs,
+				double motionMs,
+				double fixedCostsMsOverride,
+				bool originalPathway) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt)
+					return GrainLevel::ResolvedWindow{};
+				std::lock_guard<std::mutex> g(rt->mutex);
+				if (originalPathway || rt->config.mode == GrainLevel::GrainSeparationMode::Off)
+					return GrainLevel::ResolvedWindow{};
+				GrainLevel::GrainTierStepInput probe;
+				probe.mode = rt->config.mode;
+				probe.nowMs = nowMs;
+				probe.measuredGpuMs = rt->estimator.LastMeasuredGpuMs();
+				probe.hasMeasurement = rt->estimator.HasMeasuredGpuMs();
+				probe.sourcePeriodMs = sourcePeriodMs;
+				probe.stepdownShare = rt->config.stepdownShare;
+				probe.queueAhead = queueAhead;
+				probe.lowLatency = lowLatency;
+				probe.originalPathway = originalPathway;
+				probe.repeatGateEnabled = rt->config.params.repeatGate;
+				probe.delayBudgetMs = delayBudgetMs;
+				probe.displayHz = displayHz;
+				probe.signalHz = signalHz;
+				probe.swapchainFrames = swapchainFrames;
+				probe.conversionMs = conversionMs;
+				probe.uploadMs = uploadMs;
+				probe.motionMs = motionMs;
+				probe.fixedCostsMsOverride = fixedCostsMsOverride;
+				probe.multiFrameNeighboursActive = true;
+				GrainLevel::GrainTierLadder ladderCopy = rt->ladder;
+				const GrainLevel::GrainTierStepResult res = ladderCopy.Step(probe);
+				GrainLevel::ResolvedWindow w = res.window;
+				if (rt->config.hasExplicitNeighbourCap)
+				{
+					w.back = (std::min)(w.back, rt->config.params.backFrames);
+					w.ahead = (std::min)(w.ahead, rt->config.params.aheadFrames);
+				}
+				return w;
 			}
 			static bool IsMultiFrameOfferActive(const void* host, uint64_t seq)
 			{

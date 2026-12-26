@@ -8,6 +8,7 @@
 
 #include <VP-V/host/VpvHostBridge.h>
 #include <VP-V/host/VpvAnalyzeScene.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 
 #include <locale>
 #include <ostream>
@@ -57,8 +58,11 @@ namespace
 	template <class Fn>
 	bool WithLoadedTestSettings(const char* configPath, ConfigFile::ReadPolicy policy, Fn&& fn)
 	{
+		if (!configPath)
+			return false;
+		const Vpv::SidecarConfig::ScopedActiveHostConfigPath activeHostScope(configPath);
 		ConfigFile config;
-		if (!configPath || !config.Load(configPath, policy))
+		if (!config.Load(configPath, policy))
 			return false;
 		const VpvTestSettingsLoadScope allowLoad;
 		VideoState state;

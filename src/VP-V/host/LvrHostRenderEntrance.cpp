@@ -460,9 +460,16 @@ void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 	// Original restores Bill's deband only to undo a VP-V yield; the snapshot is fresh then (last VP-V frame).
 	if (originalPathway && !debandYieldedToVp)
 		return;
-	// F115: pass the live measured VP deband threshold once EntrancePlanner has evaluated the frame;
-	// before any frame is measured (or while temporal / disabled), pass -1.0 to preserve projection-time behavior.
-	const double activeVpThreshold = debandThresholdMeasured ? debandThreshold : -1.0;
+	// F115 / N1: yield libplacebo deband ONLY when the VP deband step actually runs.
+	// If the repair.deband slot is switched off (or a rendered frame bypassed VP deband without measuring
+	// a positive threshold, e.g. temporal / DV skip), pass 0.0 so libplacebo never yields.
+	// Before any frame has entered (currentSourceSequence == 0) with the slot on, pass -1.0 for projection-time setup.
+	const bool debandSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
+	const double activeVpThreshold = !debandSlotRuns
+		? 0.0
+		: (debandThresholdMeasured
+			? debandThreshold
+			: (currentSourceSequence > 0 ? 0.0 : -1.0));
 	const bool yield = Vpv::DebandYield::Decide(
 		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
 		vpvSettings.debandVpGrainGuard, originalPathway, lastSourceTransferIsHdr,
@@ -1374,8 +1381,10 @@ void VpvHostAccess::OnEntrance(
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return DrainOriginalPathwayRenderThreadIfPending(h);
+	ImplState& s = VpvHostStore::ImplOf(h);
 #if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
-	pl_vpv_set_limited_range_btb_wtw(true);
+	// F53: obey preserve_extended_range on the VP-V pathway; Original stays strictly false above.
+	pl_vpv_set_limited_range_btb_wtw(s.vpvSettings.preserveExtendedRange);
 #endif
 #if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
 	pl_vpv_set_dark_scene_peak_clamp(true);
@@ -1383,16 +1392,20 @@ void VpvHostAccess::OnEntrance(
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
-	ImplState& s = VpvHostStore::ImplOf(h);
+	// D-S6 (F99): anchor entranceStartQpc to dequeuedRenderStartQpc (stamped before upload + scene analysis)
+	// so s.lastRenderMs and AfterPresent workMs count upload and scene analysis as well as entrance + draw.
+	int64_t dequeuedStartQpc = 0;
 	if (s.ownerRenderer)
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
 		{
 			std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
 			rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
+			if (rs->m_queueFlight.dequeuedRenderInFlight && rs->m_queueFlight.dequeuedRenderStartQpc > 0)
+				dequeuedStartQpc = rs->m_queueFlight.dequeuedRenderStartQpc;
 		}
 	}
-	s.entranceStartQpc = PerformanceCounterNow();
+	s.entranceStartQpc = dequeuedStartQpc > 0 ? dequeuedStartQpc : PerformanceCounterNow();
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
 	if (s.pipelineSlots.OriginalPathway())
 		return DrainOriginalPathwayRenderThreadIfPending(h);
@@ -1530,13 +1543,14 @@ void VpvHostAccess::AfterRender(
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return DrainOriginalPathwayRenderThreadIfPending(h);
+	ImplState& s = VpvHostStore::ImplOf(h);
 #if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
-	pl_vpv_set_limited_range_btb_wtw(true);
+	// F53: obey preserve_extended_range on the VP-V pathway; Original stays strictly false above.
+	pl_vpv_set_limited_range_btb_wtw(s.vpvSettings.preserveExtendedRange);
 #endif
 #if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
 	pl_vpv_set_dark_scene_peak_clamp(true);
 #endif
-	ImplState& s = VpvHostStore::ImplOf(h);
 	static const LARGE_INTEGER kRenderQpcFreq = []() {
 		LARGE_INTEGER f{};
 		QueryPerformanceFrequency(&f);
@@ -1892,6 +1906,8 @@ void VpvHostAccess::AfterPresent(
 				size_t shedCount = 0;
 				size_t shedTarget = 0;
 				size_t shedQueueBefore = 0;
+				bool cutHideTimedOut = false;
+				double cutHideWaitedSec = 0.0;
 				{
 					std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
 					if (externalPolicy)
@@ -1934,11 +1950,38 @@ void VpvHostAccess::AfterPresent(
 							}
 							const QueueTimingPolicy::BacklogDecision bdec =
 								rs->QueuePolicy().EvaluateBacklog(bctx, rs->m_queueFlight.backlogRun);
-							if (bdec.recover && !bdec.restartsTiming && bdec.maxDrop > 0)
+							const bool freshHeldDrop = bdec.recover && !bdec.restartsTiming && bdec.maxDrop > 0;
+							size_t dropBudget = 0;
+							if (bctx.hold.active && !bctx.fileSource)
+							{
+								// D-S5 (F45): bounded cut-or-1s wait on the held-backlog drop path (never blocks
+								// the render thread; sole owner of driftDropCutWaitStartQpc while hold.active == true).
+								const bool sceneCutDetected = s.lastPlannedSceneCut.load(std::memory_order_acquire);
+								const VpQueueTiming::HeldBacklogCutHideOutcome cutOutcome =
+									VpQueueTiming::EvaluateHeldBacklogCutHide(
+										freshHeldDrop,
+										bdec.maxDrop,
+										bctx.queueBefore,
+										bctx.target,
+										sceneCutDetected,
+										qpcAvail,
+										nowQpc,
+										qpcFreq.QuadPart,
+										rs->m_queueFlight.driftDropCutWaitStartQpc);
+								dropBudget = cutOutcome.dropCount;
+								cutHideTimedOut = cutOutcome.timedOut;
+								cutHideWaitedSec = cutOutcome.waitedSeconds;
+							}
+							else if (freshHeldDrop)
+							{
+								// Low-latency R30 excess shed: immediate without cut deferral (does not touch cut timer).
+								dropBudget = bdec.maxDrop;
+							}
+							if (dropBudget > 0)
 							{
 								shedTarget = bctx.target;
 								shedQueueBefore = bctx.queueBefore;
-								while (shedCount < bdec.maxDrop && s.ownerRenderer->m_frameQueue.size() > bctx.target)
+								while (shedCount < dropBudget && s.ownerRenderer->m_frameQueue.size() > bctx.target)
 								{
 									if (!rs->PopFrontWithMetaAndTransitionLocked())
 										break;
@@ -1949,14 +1992,30 @@ void VpvHostAccess::AfterPresent(
 						else
 						{
 							rs->m_queueFlight.backlogRun.Reset();
+							if (hold.active)
+								rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 						}
 					}
 					else
 					{
 						rs->m_queueFlight.backlogRun.Reset();
+						if (hold.active)
+							rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 					}
 					// Arm atomically under r.m_queueMutex across BOTH Branch A and Branch B.
 					rs->m_queueFlight.ArmPostRenderBacklogCheckLocked(lowLatency, frameGeneration, currentThreadId);
+				}
+				if (cutHideTimedOut && shedCount > 0)
+				{
+					const uint64_t timeouts =
+						rs->m_queueFlight.driftDropCutTimeoutCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+					if (timeouts == 1u || (timeouts % 30u) == 0u)
+					{
+						// VPV-FALLBACK none: bounded cut-hide held-backlog drop wait expired; proceeding visibly with shed (F45)
+						DebugLog::Log(
+							"VP held-backlog cut-hide timeout (F45): count=%llu waited=%.3fs queueBefore=%zu target=%zu; proceeding with shed",
+							static_cast<unsigned long long>(timeouts), cutHideWaitedSec, shedQueueBefore, shedTarget);
+					}
 				}
 				if (shedCount > 0)
 				{

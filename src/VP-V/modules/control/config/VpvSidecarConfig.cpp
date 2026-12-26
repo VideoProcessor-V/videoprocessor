@@ -70,10 +70,44 @@ namespace
 		return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 	}
 
+	std::wstring CanonicalFullLongPathLowerW(const std::wstring& pathW)
+	{
+		if (pathW.empty())
+			return std::wstring();
+		std::vector<wchar_t> fullBuf(32768, L'\0');
+		const DWORD fullLen = GetFullPathNameW(pathW.c_str(), static_cast<DWORD>(fullBuf.size()), fullBuf.data(), nullptr);
+		std::wstring result = (fullLen > 0 && fullLen < fullBuf.size())
+			? std::wstring(fullBuf.data(), fullLen)
+			: pathW;
+		std::vector<wchar_t> longBuf(32768, L'\0');
+		const DWORD longLen = GetLongPathNameW(result.c_str(), longBuf.data(), static_cast<DWORD>(longBuf.size()));
+		if (longLen > 0 && longLen < longBuf.size())
+			result.assign(longBuf.data(), longLen);
+		for (size_t i = 0; i < result.size(); ++i)
+		{
+			if (result[i] == L'/')
+				result[i] = L'\\';
+			result[i] = static_cast<wchar_t>(towlower(result[i]));
+		}
+		return result;
+	}
+
+	std::string FullPathLowerWToUtf8(const std::wstring& pathW)
+	{
+		return Vpv::SidecarConfig::WidePathToUtf8(CanonicalFullLongPathLowerW(pathW));
+	}
+
 	std::string FullPathLowerA(const std::string& path)
 	{
 		if (path.empty())
 			return std::string();
+		const std::wstring wide = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(path);
+		if (!wide.empty())
+		{
+			const std::string canon = FullPathLowerWToUtf8(wide);
+			if (!canon.empty())
+				return canon;
+		}
 		std::vector<char> buf(32768, '\0');
 		const DWORD len = GetFullPathNameA(path.c_str(), static_cast<DWORD>(buf.size()), buf.data(), nullptr);
 		std::string result = (len > 0 && len < buf.size()) ? std::string(buf.data(), len) : path;
@@ -95,17 +129,65 @@ namespace
 		return base;
 	}
 
-	bool IsSidecarOrStagedVpvPath(const std::string& path)
+	bool IsSidecarOrStagedBaseLowerA(const std::string& base)
 	{
-		const std::string base = BasenameLowerA(path);
 		if (base.empty())
 			return false;
 		return base == "vpv.cfg" ||
 			base.compare(0, 8, "vpv.cfg.") == 0 ||
+			base.compare(0, 9, ".vpv-val-") == 0 ||
 			base.compare(0, 14, "vpv-wide-load-") == 0 ||
 			base.compare(0, 10, "vpv_clean_") == 0 ||
 			base.compare(0, 15, "vpv_shader_val_") == 0 ||
 			base == "vpv-validate.cfg";
+	}
+
+	bool IsSidecarOrStagedVpvPath(const std::string& path)
+	{
+		if (IsSidecarOrStagedBaseLowerA(BasenameLowerA(path)))
+			return true;
+		const std::string canon = FullPathLowerA(path);
+		return !canon.empty() && IsSidecarOrStagedBaseLowerA(BasenameLowerA(canon));
+	}
+
+	bool IsSidecarOrStagedVpvPathW(const std::wstring& pathW)
+	{
+		if (pathW.empty())
+			return false;
+		const std::string utf8 = Vpv::SidecarConfig::WidePathToUtf8(pathW);
+		if (IsSidecarOrStagedBaseLowerA(BasenameLowerA(utf8)))
+			return true;
+		const std::string canon = FullPathLowerWToUtf8(pathW);
+		return !canon.empty() && IsSidecarOrStagedBaseLowerA(BasenameLowerA(canon));
+	}
+
+	thread_local bool g_suppressUnsplitExtraction = false;
+	thread_local std::string g_scopedActiveHostConfigKey;
+
+	struct ActiveHostConfigRegistry
+	{
+		std::mutex mutex;
+		std::set<std::string> keys;
+	};
+
+	ActiveHostConfigRegistry& GetActiveHostConfigRegistry()
+	{
+		static ActiveHostConfigRegistry reg;
+		return reg;
+	}
+
+	bool IsRegisteredActiveHostConfigPath(const std::string& canonicalKey)
+	{
+		if (canonicalKey.empty())
+			return false;
+		if (!g_scopedActiveHostConfigKey.empty() && g_scopedActiveHostConfigKey == canonicalKey)
+			return true;
+		const std::string configuredRenderer = ConfigFile::GetRendererConfigurationPath();
+		if (!configuredRenderer.empty() && FullPathLowerA(configuredRenderer) == canonicalKey)
+			return true;
+		ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
+		std::lock_guard<std::mutex> lock(reg.mutex);
+		return reg.keys.find(canonicalKey) != reg.keys.end();
 	}
 
 	// Delegate to Vpv::SidecarConfig::IsBillIncompatibleVpvKey (defined below) so
@@ -274,6 +356,35 @@ namespace
 		{
 			if (Vpv::RuleExpression::IsVpvVariable(*it))
 				return true;
+		}
+		return false;
+	}
+
+	bool WhenUsesValidVpvVariable(const std::string& rawValue)
+	{
+		const std::string trimmed = ConfigFile::Trim(rawValue);
+		if (trimmed.empty())
+			return false;
+		Vpv::RuleExpression::Expression expr;
+		std::string err;
+		if (!expr.Compile(trimmed, err, false))
+			return false;
+		const std::set<std::string>& vars = expr.Variables();
+		for (std::set<std::string>::const_iterator it = vars.begin(); it != vars.end(); ++it)
+		{
+			if (Vpv::RuleExpression::IsVpvVariable(*it))
+				return true;
+		}
+		return false;
+	}
+
+	bool ValidateVpStartupRule(const char* listName, const std::string& normKey, const std::string& rawValue)
+	{
+		const std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules(listName);
+		for (size_t i = 0; i < rules.size(); ++i)
+		{
+			if (rules[i].key == normKey)
+				return !rules[i].validator || rules[i].validator(rawValue);
 		}
 		return false;
 	}
@@ -528,6 +639,21 @@ namespace Vpv
 			};
 
 			const std::wstring& logicalW = logicalPathOverrideW.empty() ? configPathW : logicalPathOverrideW;
+			struct SuppressUnsplitScope
+			{
+				bool prev;
+				explicit SuppressUnsplitScope(bool suppress)
+					: prev(g_suppressUnsplitExtraction)
+				{
+					if (suppress)
+						g_suppressUnsplitExtraction = true;
+				}
+				~SuppressUnsplitScope()
+				{
+					g_suppressUnsplitExtraction = prev;
+				}
+			} suppressScope(IsSidecarOrStagedVpvPathW(logicalW) || IsSidecarOrStagedVpvPathW(configPathW));
+
 			std::string logicalStr = tryNarrowAcp(logicalW);
 			if (logicalStr.empty())
 				logicalStr = WidePathToUtf8(logicalW);
@@ -1127,6 +1253,10 @@ namespace Vpv
 		{
 			const std::string normSec = ConfigFile::NormalizeName(normalizedSection);
 			const std::string normKey = ConfigFile::NormalizeName(normalizedKey);
+			// Rule 3: Bill's ShaderConfigValidation & MadVRShaderLoader accept param_* and
+			// cinema_only in [shader.standard.*], so never strip shader.standard keys.
+			if (normSec == "shader.standard" || normSec.rfind("shader.standard.", 0) == 0)
+				return false;
 			if ((normSec == "general" || normSec == "command_line") &&
 				normKey == "bounded_invalid_capture_recovery")
 				return false;
@@ -1135,6 +1265,42 @@ namespace Vpv
 				 normKey == "rgb_10bit_packing" ||
 				 normKey == "rgb_12bit_packing"))
 				return false;
+			if (IsVpvOwnedSection(normSec))
+				return true;
+			if (normSec == "shortcuts")
+			{
+				if (normKey == "global_hotkeys")
+					return RendererProfileConfig::IsBoolean(rawValue);
+				if (normKey == "global_actions")
+				{
+					std::string unknown;
+					return Vpv::Schema::ShortcutGlobalActionsValid(rawValue, unknown);
+				}
+				if (IsVpvShortcutKey(normKey))
+				{
+					const std::string trimmed = ConfigFile::Trim(rawValue);
+					std::string canonical;
+					return trimmed.empty() || RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical);
+				}
+				return false;
+			}
+			if (normSec == "general" || normSec == "command_line")
+				return ValidateVpStartupRule("general", normKey, rawValue);
+			if (normSec == "decklink")
+				return ValidateVpStartupRule("decklink", normKey, rawValue);
+			if (normSec == "logging")
+				return ValidateVpStartupRule("logging", normKey, rawValue);
+			if (IsQueueSectionName(normSec))
+			{
+				if (normKey == "active_picture_lookahead_frames")
+				{
+					const std::string val = LowerTrimmed(rawValue);
+					return val == "auto" || val == "-1";
+				}
+				if (normKey == "when" && normSec != "queue")
+					return WhenUsesValidVpvVariable(rawValue);
+				return ValidateVpStartupRule("queue", normKey, rawValue);
+			}
 			std::string group;
 			if (RendererSectionGroup(normSec, group))
 			{
@@ -1150,9 +1316,10 @@ namespace Vpv
 					const std::string normVal = LowerTrimmed(rawValue);
 					return normVal == "auto" || normVal == "upscaler" || normVal == "catmull_rom";
 				}
+				if (normKey == "when")
+					return WhenUsesValidVpvVariable(rawValue);
 				// Never strip any non-when renderer key+value accepted by Bill's own validator
 				// (e.g., subtitle_hold_ms, subtitle_near_bar_px, or any future Bill setting).
-				if (normKey != "when")
 				{
 					std::string billExpected;
 					if (!group.empty() &&
@@ -1167,8 +1334,70 @@ namespace Vpv
 						return false;
 					}
 				}
+				// Rule 3: strip ONLY keys/values that Bill refuses AND VP-V accepts.
+				// Bad VP-V values (Verdict::Invalid) return false so they are reported by name, never stripped.
+				if (RetiredSettings::FindKey(normKey) || RetiredSettings::FindVpvKey(normKey))
+					return true;
+				using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+				if (!group.empty())
+					return RendererProfileConfig::ProfileSchemaHooks::Validate(group, normKey, rawValue) == Verdict::Valid;
+				static const char* const kGroups[] = { "input", "motion", "scaling", "viewport", "base" };
+				for (size_t i = 0; i < 5; ++i)
+				{
+					if (RendererProfileConfig::ProfileSchemaHooks::Validate(kGroups[i], normKey, rawValue) == Verdict::Valid)
+						return true;
+				}
 			}
-			return IsVpvOwnedKey(normSec, normKey, rawValue);
+			return false;
+		}
+
+		void RegisterActiveHostConfigPath(const std::string& hostConfigPath)
+		{
+			if (hostConfigPath.empty() || IsSidecarOrStagedVpvPath(hostConfigPath))
+				return;
+			const std::string key = FullPathLowerA(hostConfigPath);
+			if (key.empty())
+				return;
+			ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
+			std::lock_guard<std::mutex> lock(reg.mutex);
+			if (reg.keys.size() >= 256)
+				reg.keys.clear();
+			reg.keys.insert(key);
+		}
+
+		void RegisterActiveHostConfigPathW(const std::wstring& hostConfigPathW)
+		{
+			if (hostConfigPathW.empty() || IsSidecarOrStagedVpvPathW(hostConfigPathW))
+				return;
+			const std::string key = FullPathLowerWToUtf8(hostConfigPathW);
+			if (key.empty())
+				return;
+			ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
+			std::lock_guard<std::mutex> lock(reg.mutex);
+			if (reg.keys.size() >= 256)
+				reg.keys.clear();
+			reg.keys.insert(key);
+		}
+
+		void ClearActiveHostConfigPath()
+		{
+			ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
+			std::lock_guard<std::mutex> lock(reg.mutex);
+			reg.keys.clear();
+		}
+
+		ScopedActiveHostConfigPath::ScopedActiveHostConfigPath(const std::string& hostConfigPath)
+			: previousKey(g_scopedActiveHostConfigKey)
+		{
+			if (!hostConfigPath.empty() && !IsSidecarOrStagedVpvPath(hostConfigPath))
+				g_scopedActiveHostConfigKey = FullPathLowerA(hostConfigPath);
+			else
+				g_scopedActiveHostConfigKey.clear();
+		}
+
+		ScopedActiveHostConfigPath::~ScopedActiveHostConfigPath()
+		{
+			g_scopedActiveHostConfigKey = previousKey;
 		}
 
 		bool ShouldSkipCopiedBillSharedValue(
@@ -1203,10 +1432,31 @@ namespace Vpv
 				return;
 			}
 
-			if (loadedPath.empty() || IsSidecarOrStagedVpvPath(loadedPath))
+			if (g_suppressUnsplitExtraction || loadedPath.empty() || IsSidecarOrStagedVpvPath(loadedPath))
 				return;
 
 			const std::string canonicalKey = FullPathLowerA(loadedPath);
+			// Rule 1: extract ONLY for the registered active host configuration path
+			// (never arbitrary temp, snippet, validation, or test files).
+			if (!IsRegisteredActiveHostConfigPath(canonicalKey))
+				return;
+
+			auto sectionHasVpvWhenRule = [](
+				const std::string& normSec,
+				const std::map<std::string, std::string>& kvs) -> bool
+			{
+				for (std::map<std::string, std::string>::const_iterator kv = kvs.begin();
+					kv != kvs.end(); ++kv)
+				{
+					if (ConfigFile::NormalizeName(kv->first) == "when" &&
+						IsBillIncompatibleVpvKey(normSec, "when", kv->second))
+					{
+						return true;
+					}
+				}
+				return false;
+			};
+
 			bool hasVpvOwned = false;
 			bool hasBillOnly = false;
 			for (size_t i = 0; i < sectionOrder.size(); ++i)
@@ -1223,6 +1473,11 @@ namespace Vpv
 				if (secIt == sections.end() || secIt->second.empty())
 				{
 					hasBillOnly = true;
+					continue;
+				}
+				if (sectionHasVpvWhenRule(normSec, secIt->second))
+				{
+					hasVpvOwned = true;
 					continue;
 				}
 				for (std::map<std::string, std::string>::const_iterator kv = secIt->second.begin();
@@ -1266,7 +1521,9 @@ namespace Vpv
 				if (secIt == sections.end())
 					continue;
 
-				if (IsVpvOwnedSection(normSec))
+				// Rule 4: whole VP-V sections and profile sections whose `when:` uses a VP-V
+				// variable are moved completely out of Bill's in-memory copy into the stash.
+				if (IsVpvOwnedSection(normSec) || sectionHasVpvWhenRule(normSec, secIt->second))
 				{
 					extracted.sectionOrder.push_back(sec);
 					extracted.sections[sec] = std::move(secIt->second);
@@ -1274,7 +1531,6 @@ namespace Vpv
 					continue;
 				}
 
-				const size_t initialKeyCount = secIt->second.size();
 				std::map<std::string, std::string> extractedKeys;
 				for (std::map<std::string, std::string>::iterator kv = secIt->second.begin();
 					kv != secIt->second.end(); )
@@ -1296,17 +1552,7 @@ namespace Vpv
 					extracted.sections[sec] = std::move(extractedKeys);
 				}
 
-				const bool isShaderOverrideOnly =
-					(normSec == "shader.standard" || normSec.rfind("shader.standard.", 0) == 0) &&
-					initialKeyCount > 0 && secIt->second.empty();
-				if (isShaderOverrideOnly)
-				{
-					sections.erase(secIt);
-				}
-				else
-				{
-					remainingOrder.push_back(sec);
-				}
+				remainingOrder.push_back(sec);
 			}
 
 			sectionOrder.swap(remainingOrder);

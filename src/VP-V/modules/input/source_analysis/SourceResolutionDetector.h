@@ -649,6 +649,8 @@ namespace SourceResolution
 		// Stage S3 (SHOULD-2): native readings left out because above-band power sat at the dither floor.
 		unsigned long long DitherFloorStarved() const { return ditherFloorStarved; }
 		double Candidate() const;                                // the window's evidence so far
+		// True when any sample in the window reads below nativeAbove (including an unconfirmed first sample).
+		bool HasLowerInWindow() const;
 		// The window's median DetailAbove for frames reading `ratio`; +infinity when none.
 		double ReferenceDetail(double ratio) const;
 		int Shots() const;                                       // shots in the window

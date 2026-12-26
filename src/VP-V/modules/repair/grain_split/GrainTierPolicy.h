@@ -204,6 +204,7 @@ namespace GrainLevel
 		double processingMs = DelayBudget::kProcessingAllowanceMs;
 		double renderAheadMs = 0.0;
 		double cadenceLeadMs = 0.0;
+		double conversionMs = 0.0;               // measured per-frame CPU conversion time (ms; Audit C S3)
 		double uploadMs = 0.0;                   // measured per-frame upload time (ms)
 		double motionMs = 0.0;                   // measured per-pair motion estimation time (ms)
 		double fixedCostsMsOverride = -1.0;      // >= 0: use live QueueHold::fixedMs directly (exact parity with render-ahead/pulldown)
@@ -274,9 +275,10 @@ namespace GrainLevel
 			r.fixedMs = DelayBudget::FixedCostsMs(dbi);
 		}
 		r.holdMs = (std::max)(0.0, in.delayBudgetMs - r.fixedMs);
+		const double convMs = (std::isfinite(in.conversionMs) && in.conversionMs > 0.0) ? in.conversionMs : 0.0;
 		const double upMs = (std::isfinite(in.uploadMs) && in.uploadMs > 0.0) ? in.uploadMs : 0.0;
 		const double moMs = (std::isfinite(in.motionMs) && in.motionMs > 0.0) ? in.motionMs : 0.0;
-		r.prepMs = upMs + moMs;
+		r.prepMs = convMs + upMs + moMs;
 		const double periodMs = 1000.0 / in.sourceHz;
 		const double usableMs = r.holdMs - r.prepMs;
 		int fit = 0;
@@ -351,8 +353,8 @@ namespace GrainLevel
 		}
 	};
 
-	// Dynamic queue-depth & low-latency clamp (OD:722 / OD:737):
-	//   Full (8+4):    back = 8, ahead = min(4, effAhead).
+	// Dynamic queue-depth & low-latency clamp (OD:722 / OD:737 / Audit B S2):
+	//   Full (8+4):    lowLatency -> 10 back + 0 ahead; else back = 8, ahead = min(4, effAhead).
 	//   Lean (8):      6 back + 2 ahead when effAhead >= 2, else 8 back + 0 ahead.
 	//   Minimal (6):   6 back + 0 ahead.
 	//   Off (0):       0 back + 0 ahead.
@@ -365,7 +367,7 @@ namespace GrainLevel
 		case ActiveGrainTier::Full:
 			w.nominalBack = 8;
 			w.nominalAhead = 4;
-			w.back = 8;
+			w.back = lowLatency ? 10 : 8;
 			w.ahead = (std::min)(4, effAhead);
 			w.reason = (w.ahead >= w.nominalAhead)
 				? LookaheadReason::FullWindow
@@ -373,7 +375,7 @@ namespace GrainLevel
 			if (w.ahead < w.nominalAhead)
 			{
 				w.aheadClamped = true;
-				w.clampReason = "grain separation: Full window clamped from 8+4 to 8+" + std::to_string(w.ahead) +
+				w.clampReason = "grain separation: Full window clamped from 8+4 to " + std::to_string(w.back) + "+" + std::to_string(w.ahead) +
 					(lowLatency ? " (low latency: backward-only)" : " (queue ahead " + std::to_string(effAhead) + " < 4)");
 			}
 			break;
@@ -432,10 +434,15 @@ namespace GrainLevel
 		double processingMs = DelayBudget::kProcessingAllowanceMs;
 		double renderAheadMs = 0.0;
 		double cadenceLeadMs = 0.0;
+		double conversionMs = 0.0;                              // measured per-frame CPU conversion time (ms; Audit C S3)
 		double uploadMs = 0.0;                                  // measured per-frame upload time (ms)
 		double motionMs = 0.0;                                  // measured per-pair motion estimation time (ms)
 		double fixedCostsMsOverride = -1.0;                     // >= 0: live QueueHold::fixedMs (includes render-ahead/pulldown)
 		bool multiFrameNeighboursActive = false;                // true strictly when live multi-frame neighbours are active
+		bool hasActualNeighbours = false;                       // true when actual usedBack/usedAhead from last pass are known
+		int actualUsedBack = 0;
+		int actualUsedAhead = 0;
+		std::string singleFrameReason;                          // plain reason when 0 neighbours are actually used
 	};
 
 	struct GrainTierStepResult
@@ -494,6 +501,10 @@ namespace GrainLevel
 			m_lastSwapchainFrames = DelayBudget::kSwapchainFrames;
 			m_lastLowLatency = false;
 			m_multiFrameActive = false;
+			m_hasActualNeighbours = false;
+			m_actualUsedBack = 0;
+			m_actualUsedAhead = 0;
+			m_singleFrameReason.clear();
 		}
 
 		GrainTierStepResult Step(const GrainTierStepInput& in)
@@ -532,7 +543,12 @@ namespace GrainLevel
 			const bool swapchainChanged = (in.swapchainFrames != m_lastSwapchainFrames);
 			const bool lowLatChanged = (in.lowLatency != m_lastLowLatency);
 			const bool configOrFormatChanged = delayChanged || rateChanged || displayChanged || signalChanged || swapchainChanged || lowLatChanged;
-			m_multiFrameActive = in.multiFrameNeighboursActive || (safeDelayMs > 0.0);
+			// Audit C Must-Fix #2: NEVER claim multi-frame active from safeDelayMs > 0 alone; drive strictly from real neighbours used.
+			m_multiFrameActive = in.multiFrameNeighboursActive;
+			m_hasActualNeighbours = in.hasActualNeighbours;
+			m_actualUsedBack = in.hasActualNeighbours ? (std::max)(0, in.actualUsedBack) : 0;
+			m_actualUsedAhead = in.hasActualNeighbours ? (std::max)(0, in.actualUsedAhead) : 0;
+			m_singleFrameReason = in.singleFrameReason;
 
 			if (in.originalPathway)
 			{
@@ -687,15 +703,25 @@ namespace GrainLevel
 		}
 
 		// Plain-English Ctrl+I active window & reason (e.g. "grain 8+3: delay 250 ms", "grain 8+4: full window").
+		// Audit C Must-Fix #2: driven strictly from actual used neighbours; with 0 neighbours say "grain single-frame" + reason.
 		std::string CtrlIWindowLine() const
 		{
 			if (m_originalPathway || m_tier == ActiveGrainTier::Off)
 				return "grain off";
+			const bool noNeighboursUsed = !m_multiFrameActive
+				|| (m_hasActualNeighbours && (m_actualUsedBack + m_actualUsedAhead) <= 0);
+			if (noNeighboursUsed)
+			{
+				const std::string why = m_singleFrameReason.empty() ? std::string("no neighbours") : m_singleFrameReason;
+				return "grain single-frame: " + why;
+			}
+			const int shownBack = m_hasActualNeighbours ? m_actualUsedBack : m_window.back;
+			const int shownAhead = m_hasActualNeighbours ? m_actualUsedAhead : m_window.ahead;
 			LookaheadReason displayReason = m_window.reason;
 			if (m_mode == GrainSeparationMode::Auto && m_tier != ActiveGrainTier::Full
 				&& displayReason == LookaheadReason::FullWindow)
 				displayReason = LookaheadReason::Load;
-			return FormatCtrlIWindowLine(m_window.back, m_window.ahead, displayReason, m_window.delayBudgetMs);
+			return FormatCtrlIWindowLine(shownBack, shownAhead, displayReason, m_window.delayBudgetMs);
 		}
 
 		std::string StatusLine() const
@@ -708,9 +734,20 @@ namespace GrainLevel
 					return FormatStepdownText();
 				return "grain separation: off (single-frame unit-4 law)";
 			}
-			std::string line = (m_multiFrameActive || m_lastDelayBudgetMs > 0.0)
-				? (std::string("grain separation: ") + CtrlIWindowLine())
-				: (std::string("grain separation: ") + Token(m_tier) + " (single-frame)");
+			const bool noNeighboursUsed = !m_multiFrameActive
+				|| (m_hasActualNeighbours && (m_actualUsedBack + m_actualUsedAhead) <= 0);
+			std::string line;
+			if (noNeighboursUsed)
+			{
+				line = std::string("grain separation: ") + Token(m_tier) + " (single-frame";
+				if (!m_singleFrameReason.empty())
+					line += ": " + m_singleFrameReason;
+				line += ")";
+			}
+			else
+			{
+				line = std::string("grain separation: ") + CtrlIWindowLine();
+			}
 			if (m_mode == GrainSeparationMode::Auto)
 				line += " [auto]";
 			if (m_hasMeasured && m_lastPeriodMs > 0.0)
@@ -756,6 +793,7 @@ namespace GrainLevel
 			dli.processingMs = in.processingMs;
 			dli.renderAheadMs = in.renderAheadMs;
 			dli.cadenceLeadMs = in.cadenceLeadMs;
+			dli.conversionMs = in.conversionMs;
 			dli.uploadMs = in.uploadMs;
 			dli.motionMs = in.motionMs;
 			dli.fixedCostsMsOverride = in.fixedCostsMsOverride;
@@ -903,5 +941,9 @@ namespace GrainLevel
 		int m_lastSwapchainFrames = DelayBudget::kSwapchainFrames;
 		bool m_lastLowLatency = false;
 		bool m_multiFrameActive = false;
+		bool m_hasActualNeighbours = false;
+		int m_actualUsedBack = 0;
+		int m_actualUsedAhead = 0;
+		std::string m_singleFrameReason;
 	};
 }

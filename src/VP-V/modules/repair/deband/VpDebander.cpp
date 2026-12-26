@@ -9,6 +9,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
+#include <VP-V/modules/input/source_analysis/light_level/LightLevelLut.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdgeGlsl.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
@@ -87,8 +88,9 @@ if (p.x < sz.x && p.y < sz.y) {
 #else
         vec4 ll = texture(p12_light, pos * p12_scale);
 #endif
-        // F16: stronger debanding in dark scenes where V (ll.z) is high, gentler in bright scenes (Owner 2026-11-01).
-        jnd_scale = mix(1.0, clamp(ll.z, 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
+        // F16: normalize V (ll.z) by mid-grey reference V_mid (p12_v_ref) on the same transfer/range curve,
+        // keeping [0.5, 1.5] bounds so shadows boost up to 1.5x and bright skies stay smooth rather than dropping to 0.5x.
+        jnd_scale = mix(1.0, clamp(ll.z / max(p12_v_ref, 1e-4), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
 #endif
         float tex_damp = 1.0;
 #if defined(P11_TENSOR) && !defined(SPLIT)
@@ -1333,10 +1335,10 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				&& in->params.format != nullptr && in->params.format->num_components >= 3;
 			const double planeLines = 1080.0 * params.radiusScale * h / (std::max)(1, luma->params.h);
 			const double baseSplitScale = GrainPreserve::GrainScale(planeLines);
-			const double laneSplitScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
-			// F17: floor the deband low-band scale at 1.0 on YCbCr luma so soft grain is preserved at 720p and below.
+			// A2 / F17: ONE shared luma split-scale law (>= 1.0 at <= 1080p, 2.0 at 4K, 4.0 at 8K) across all P10 readers.
+			const double laneSplitScale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
 			const double splitScale = (plane == 0 && ycbcr)
-				? (std::max)(1.0, (std::max)(baseSplitScale, laneSplitScale))
+				? (std::max)(baseSplitScale, laneSplitScale)
 				: baseSplitScale;
 			const float alongStep = static_cast<float>(GrainPreserve::kSplitAlongStep * splitScale);
 			const float cohEps = static_cast<float>(GrainPreserve::kSplitTensorEps);
@@ -1901,11 +1903,8 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 						return false;
 					};
 
-					// F183 Review Point 4 (HIGH #5): stamp explicit range from source.repr.levels; leave PL_COLOR_LEVELS_UNKNOWN
-					// unstamped (kRangeUnstamped) so unknown range is visibly refused rather than silently assumed limited.
-					const uint8_t sourceRangeStamp =
-						(source.repr.levels == PL_COLOR_LEVELS_FULL) ? VpSkeleton::kRangeFull
-						: ((source.repr.levels == PL_COLOR_LEVELS_LIMITED) ? VpSkeleton::kRangeLimited : VpSkeleton::kRangeUnstamped);
+					// A1 / S7: ONE unified range-stamping rule shared across P10g and every P10/P10c reader.
+					const uint8_t sourceRangeStamp = GrainSplit::Gpu::RangeStampOf(source.repr.levels);
 
 					if (ycbcr && inComps == 1 && plane <= 2)
 					{
@@ -1930,25 +1929,9 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							uint8_t frameSplitLaw = VpSkeleton::kSplitLawSingle;
 							if (plane == 0)
 							{
-								// F34 Review Point 2: decide and latch one split form per frame BEFORE the first reader runs.
-								bool latched = false;
-								VpSkeleton::FrameSplitForm latchedForm = params.memo->FrameSplitFormOf(params.sequence, &latched);
-								if (!latched)
-								{
-									const GrainSplit::Gpu::MultiFrameOfferActiveFn offerActive =
-										GrainSplit::Gpu::MultiFrameOfferActiveHook().load(std::memory_order_acquire);
-									if (offerActive != nullptr && offerActive(params.memo->Host(), params.sequence)
-										&& params.memo->HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu))
-									{
-										(void)params.memo->Acquire(VpSkeleton::kP10gGrainLevel, params.sequence, VpSkeleton::AcquireForm::Gpu);
-										latchedForm = params.memo->FrameSplitFormOf(params.sequence, &latched);
-									}
-									if (!latched)
-									{
-										latchedForm = params.memo->LatchFrameSplitForm(
-											params.sequence, VpSkeleton::kSplitLawSingle, "single_frame_default");
-									}
-								}
+								// F34 Review Point 2: ONE shared FrameSplitFormOf helper decides/reads the latched split law per frame.
+								const VpSkeleton::FrameSplitForm latchedForm =
+									GrainSplit::Gpu::FrameSplitFormOf(*params.memo, params.sequence);
 								frameSplitLaw = latchedForm.splitLaw;
 								// F34 Review Point 3 (HIGH #4): enforce cross-frame pair symmetry on temporal hold (weightSequence <-> sequence).
 								if (useHold && weightSequence != 0u && weightSequence != params.sequence)
@@ -1972,12 +1955,12 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 									}
 								}
 							}
-							VpSkeleton::VariantKey gKey = (plane == 0)
-								? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage)
-								: GrainSplit::Gpu::ChromaVariantFor(logicalChromaPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-							gKey.range = sourceRangeStamp;
-							gKey.planeForm = VpSkeleton::kPlaneFormClean;
-							gKey.splitLaw = frameSplitLaw;
+							// Chroma stays kSplitLawSingle by design; luma uses the frame's latched splitLaw.
+							const VpSkeleton::VariantKey gKey = (plane == 0)
+								? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage,
+									sourceRangeStamp, VpSkeleton::kPlaneFormDefault, frameSplitLaw)
+								: GrainSplit::Gpu::ChromaVariantFor(logicalChromaPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage,
+									sourceRangeStamp, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 							tryAcquireP10(grainProd, gKey, splitScale, expectedB, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
 						}
 					}
@@ -1996,13 +1979,12 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 						{
 							const bool swappedVu = (cbComp == 1 && crComp == 0);
 							// P3-OPPORTUNITY-1c: try the packed semi-planar vec2 CbCr variant first (7 passes instead of 14);
-							// fall back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when pair variant is declined.
+							// chroma stays kSplitLawSingle by design; fall back cleanly to separate Cb/Cr acquires if declined.
 							bool pairOk = false;
 							{
-								VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
-								pairKey.range = sourceRangeStamp;
-								pairKey.planeForm = VpSkeleton::kPlaneFormClean;
-								pairKey.splitLaw = VpSkeleton::kSplitLawSingle;
+								const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(
+									w, h, splitScale, params.colorDepth, planeRect, planeStage,
+									sourceRangeStamp, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 								VpSkeleton::AcquireResult pairRes = params.memo->Acquire(
 									VpSkeleton::kP10cGrainSplitChroma, params.sequence, VpSkeleton::AcquireForm::Gpu, pairKey);
 								if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
@@ -2033,14 +2015,12 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 								// Fallback: map texture component 0 -> p10Frame (gs_fetch) and texture component 1 -> p10FrameCr (gs_fetch_cr).
 								const int comp0LogicalPlane = swappedVu ? 2 : 1;
 								const int comp1LogicalPlane = swappedVu ? 1 : 2;
-								VpSkeleton::VariantKey c0Key = GrainSplit::Gpu::ChromaVariantFor(comp0LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-								c0Key.range = sourceRangeStamp;
-								c0Key.planeForm = VpSkeleton::kPlaneFormClean;
-								c0Key.splitLaw = VpSkeleton::kSplitLawSingle;
-								VpSkeleton::VariantKey c1Key = GrainSplit::Gpu::ChromaVariantFor(comp1LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-								c1Key.range = sourceRangeStamp;
-								c1Key.planeForm = VpSkeleton::kPlaneFormClean;
-								c1Key.splitLaw = VpSkeleton::kSplitLawSingle;
+								const VpSkeleton::VariantKey c0Key = GrainSplit::Gpu::ChromaVariantFor(
+									comp0LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage,
+									sourceRangeStamp, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+								const VpSkeleton::VariantKey c1Key = GrainSplit::Gpu::ChromaVariantFor(
+									comp1LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage,
+									sourceRangeStamp, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 								const bool c0Ok = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, c0Key, splitScale, expectedB, 0,
 									swappedVu ? "kP10cGrainSplitChroma(Cr)" : "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
 								const bool c1Ok = c0Ok && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, c1Key, splitScale, expectedB, 1,
@@ -2073,11 +2053,10 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 								allRgbP10 = false;
 								break;
 							}
-							VpSkeleton::VariantKey gKey = GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
+							VpSkeleton::VariantKey gKey = GrainSplit::Gpu::VariantFor(
+								w, h, splitScale, params.colorDepth, planeRect, planeStage,
+								sourceRangeStamp, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 							gKey.plane = static_cast<uint8_t>(logical + 1);
-							gKey.range = sourceRangeStamp;
-							gKey.planeForm = VpSkeleton::kPlaneFormClean;
-							gKey.splitLaw = VpSkeleton::kSplitLawSingle;
 							if (!tryAcquireP10(VpSkeleton::kP10GrainSplit, gKey, splitScale, expectedB, tc,
 								kRgbNames[tc], *grainSlots[tc], *frameSlots[tc], *cuSlots[tc]))
 								allRgbP10 = false;
@@ -2375,8 +2354,46 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				v[nv++] = { pl_var_vec2("p11_scale"), p11Scale, true };
 			if (useP11 && p11Crop)
 				v[nv++] = { pl_var_vec2("p11_org"), p11Org, true };
+			// F16: mid-grey (18% diffuse reflectance) reference visibility V_mid on the active transfer & range curve.
+			float p12VRef = 1.0f;
 			if (useP12)
+			{
+				LightLevel::Settings llSettings;
+				LightLevel::Context llCtx;
+				llCtx.fullRange = (source.repr.levels == PL_COLOR_LEVELS_FULL);
+				if (source.color.transfer == PL_COLOR_TRC_PQ || source.color.transfer == PL_COLOR_TRC_HLG)
+				{
+					llCtx.kind = LightLevel::Context::HdrPassthrough;
+				}
+				else
+				{
+					llCtx.kind = LightLevel::Context::Sdr;
+					llSettings.transfer = (source.color.transfer == PL_COLOR_TRC_SRGB)
+						? LightLevel::Transfer::Srgb
+						: LightLevel::Transfer::Bt1886;
+				}
+				const LightLevel::detail::Evaluator llEv(llSettings, llCtx);
+				const double refWhiteNits = (llCtx.kind == LightLevel::Context::HdrPassthrough)
+					? 203.0
+					: llSettings.displayWhiteNits;
+				const double midNits = 0.18 * refWhiteNits;
+				const double sigMid = (llCtx.kind == LightLevel::Context::HdrPassthrough)
+					? LightLevel::pq::Oetf(midNits)
+					: llEv.display.Inverse(midNits);
+				const double codeMid = llCtx.fullRange ? (sigMid * 1023.0) : (64.0 + 876.0 * sigMid);
+				const double lo = (std::max)(0.0, codeMid - 0.5);
+				const double hi = (std::min)(1023.0, codeMid + 0.5);
+				const double span = (std::max)(1e-6, hi - lo);
+				const double lMid = llEv.L(codeMid);
+				const double dL = std::fabs(llEv.L(hi) - llEv.L(lo)) / span;
+				const double lowestStep = LightLevel::pq::Eotf(1.0 / (LightLevel::kLutSize - 1));
+				const double denom = llSettings.weber * (std::max)(lMid + llSettings.ambientNits, lowestStep);
+				const double vMid = (denom > 0.0) ? (dL / denom) : 1.0;
+				if (std::isfinite(vMid) && vMid > 1e-4)
+					p12VRef = static_cast<float>(vMid);
 				v[nv++] = { pl_var_vec2("p12_scale"), p12Scale, true };
+				v[nv++] = { pl_var_float("p12_v_ref"), &p12VRef, true };
+			}
 			if (useP12 && p12Crop)
 				v[nv++] = { pl_var_vec2("p12_org"), p12Org, true };
 			if (useEdgeMap)

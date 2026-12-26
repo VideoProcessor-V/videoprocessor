@@ -948,7 +948,7 @@ namespace Vpv
 					if (EntranceOnce())
 					{
 						entranceOnceAheadNow = false;
-						(void)EntranceOnceExtra(image, f.sourceSequence, f.nextSourceSequence, interpolating, a, processedA,
+						const bool entranceReady = EntranceOnceExtra(image, f.sourceSequence, f.nextSourceSequence, interpolating, a, processedA,
 							processedB, processedFrame);
 						if (entranceOnceAheadNow)
 						{
@@ -956,6 +956,15 @@ namespace Vpv
 							// as after the rendered warp's own estimate ahead.
 							aheadTried = true;
 							calls.RefreshSnapshotFields(warpField, warpTrust, warpSub, warpCamera, warpMask, warpVectorOk);
+						}
+						// F142 (J1-3): When TD is active on main picture A and EntranceOnce fell back (e.g. P6 refused /
+						// processed B unavailable), skip the extra visibly rather than presenting a raw non-TD in-between
+						// picture that alternates sharpness against TD-processed A.
+						if (VpMotion::ShouldSkipExtraOnEntranceOnceFallback(temporalActive, entranceReady,
+							entrance.OnceFallbackActiveFor(f.sourceSequence)))
+						{
+							failure = "entrance once processed planes unavailable while TD active (extra skipped)";
+							break;
 						}
 					}
 					if (interpolating)

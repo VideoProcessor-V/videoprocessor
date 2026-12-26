@@ -24,6 +24,16 @@ LedDrive::HostContext VpvHostAccess::RendererState::DynamicDriveContext() const
 			impl->libplaceboRenderStartedTick.load(std::memory_order_acquire);
 		context.ownerKeepAlive = std::move(impl);
 	}
+	if (const std::shared_ptr<IdleRepaintBridge> bridge = m_idleRepaintBridge)
+	{
+		context.requestIdleNeutralRepaint = [bridge]() {
+			std::lock_guard<std::mutex> guard(bridge->mutex);
+			if (!bridge->alive || !bridge->queueChanged)
+				return;
+			bridge->pending.store(true, std::memory_order_release);
+			bridge->queueChanged->notify_all();
+		};
+	}
 	return context;
 }
 

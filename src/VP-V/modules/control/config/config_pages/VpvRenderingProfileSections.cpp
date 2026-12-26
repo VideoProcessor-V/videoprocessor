@@ -2550,7 +2550,7 @@ namespace Vpv
             QStringLiteral("linear (downscale after a doubler)"));
         upscaleLight->setItemText(upscaleLight->findData(QStringLiteral("gamma")), QStringLiteral("gamma (all)"));
         upscaleLight->setToolTip(QStringLiteral(
-            "Light domain for frames that are upscaled. Currently inactive; enabled with adaptive upscale / hybrid scalers (Batch 8.3)."));
+            "Light domain for frames that are upscaled. Currently inactive; enabled when adaptive upscale or hybrid scalers are active."));
         upscaleLight->setProperty("greyedOff", true);
         upscaleLight->setEnabled(false);
         auto* upscaleRoute = addChoice(QStringLiteral("4K route pre-render upscale"),

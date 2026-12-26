@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -159,9 +160,22 @@ namespace LedDrive
 		bool ReadBackEnabled() const;
 		// LE-06: most recent look-ahead status/warning message (empty before first evaluation).
 		std::string LookaheadWarning() const;
-		// F131: returns true once after a 10 s idle pause restore so the render path forces a
-		// neutral gain = 1.0 non-video redraw, then clears the latch.
-		bool ConsumeIdleRestoreRedrawPending();
+		// F132: true while the module is retrying a missing serial port at startup with exponential back-off.
+		bool RetryingPortOpen() const { return startupRetryingPort.load(std::memory_order_acquire); }
+		// F131: register host callback invoked when led_idle_restore_s expires so the host renders one
+		// neutral non-video repaint BEFORE the projector light is raised.
+		using IdleRepaintCallback = std::function<void()>;
+		void SetIdleRepaintCallback(IdleRepaintCallback callback);
+		// F131: called by DynamicDriveFrame::DecideFrame on non-video redraws (pause menu or idle-restore
+		// neutral repaint). Does NOT reset lastFrameWallMs (idle timer) and emits gain = 1.0 when an idle
+		// neutral repaint is pending or active.
+		CompensationGain BeginNonVideoRedraw();
+		// F131: true after led_idle_restore_s expired and requested a neutral non-video repaint, until
+		// NotifyNeutralRedrawShown() completes the deferred projector light raise (or video resumes).
+		bool IdleRestoreAwaitingNeutralRedraw() const;
+		// F131: called after the neutral non-video repaint has been rendered/shown to raise the projector
+		// light (LPW1 + CNTR 50 + LDMM 0) strictly AFTER neutral output is on screen.
+		void NotifyNeutralRedrawShown();
 		// Milliseconds since the last BeginFrame (a video frame), on the
 		// module's own clock; very large before the first. The RS-232 test is
 		// refused while video plays; led_idle_restore_s acts on it.
@@ -332,6 +346,8 @@ namespace LedDrive
 		// The same, also ending (false) as soon as the settings change from
 		// `generation`, so mode: script stops its tick at once.
 		bool WaitUntil(std::chrono::steady_clock::time_point when, uint64_t generation);
+		// F137 / F131: also wakes immediately on hdrHold toggle or deferred Script idle restore.
+		bool WaitUntilScript(std::chrono::steady_clock::time_point when, uint64_t generation, bool expectedHdrHold);
 		double NowMs() const;
 		int LatencyFramesLocked() const;
 		int LatencySourceFramesLocked() const;
@@ -346,7 +362,7 @@ namespace LedDrive
 		double LedFractionLocked(double level) const;
 		int LatencyFramesForLocked(int ms) const;
 		FrameStats Corrected(const FrameStats& predicted) const;
-		void StepCompensateLocked(uint64_t sequence, double elapsedMs, const DriverStatus* frameStatus);
+		void StepCompensateLocked(uint64_t sequence, double elapsedMs, const DriverStatus* frameStatus, bool isRepeatDraw = false);
 		void StepFadeToBlackLocked(uint64_t sequence, double timeMs, const DriverStatus* frameStatus);
 		// audit 2026-10-16: led_idle_restore_s.
 		double MsSinceLastFrameLocked() const;
@@ -388,6 +404,9 @@ namespace LedDrive
 		bool veilValid = false;   // delta 11: the veil estimate has a value
 		bool pendingCut = false;
 		bool pendingFade = false;
+		// F133: fade verdict latched for the currently displayed source frame so cadence/pause repeat
+		// draws of the same sourceSequence do not drop the fade hold.
+		bool currentFrameFade = false;
 
 		std::unique_ptr<IProjectorDriver> driver;
 		IProjectorDriver* openingDriver = nullptr;
@@ -404,13 +423,22 @@ namespace LedDrive
 		ControllerOutput policy;
 		bool holding = false;
 		double heldGain = 1.0;
+		// F138: contrastModel.Value() and contrastModel * heldGain product at fade-hold entry so
+		// downward-only CNTR steps during an ordinary fade adjust heldGain continuously.
+		double heldContrastLight = 1.0;
+		double heldGainProduct = 1.0;
+		bool wasInFadeHold = false;
 		// F130 (fix-answers-4.md:19): track both confirmed-written and in-flight light gains so
 		// mid-command link loss takes the LOWER of the two (never flashes ~2.5x too bright).
 		// Update lastConfirmedGain on confirmed projector ACK and inFlightGain before issuing a write.
 		mutable double lastConfirmedGain = 1.0;
 		mutable double inFlightGain = 1.0;
-		// F131: set on 10 s idle pause restore so adaptive gamma redraws once at gain=1.0 flagged non-video.
-		bool idleRestoreRedrawPending = false;
+		// F131: host callback requesting one neutral non-video repaint before raising projector light.
+		IdleRepaintCallback idleRepaintCallback;
+		bool idleRestoreAwaitingNeutralRedraw = false;
+		bool scriptIdleRestorePending = false;
+		// F132: true while retrying a port missing at startup with exponential back-off.
+		std::atomic<bool> startupRetryingPort{ false };
 
 		// Per-frame clock and the dead-time model: levels written to the port,
 		// by the frame during which they were written.
@@ -494,6 +522,9 @@ namespace LedDrive
 		// before any), and the depth-0 warning's state (-1 not yet decided,
 		// 0 depth available, 1 warned), logged by the module's thread.
 		double lastWalkWallMs = -1.0;
+		// LE-06 / D-S4: NowMs() when look-ahead first became wanted with no walk yet (-1 = not waiting);
+		// waits 1.0 s before firing "look-ahead never started" to eliminate startup false alarms.
+		double lookaheadWaitStartWallMs = -1.0;
 		int lookaheadWarnState = -1;
 		// Owner 2026-10-17: NowMs() of the last prediction (-1 before any).
 		double lastPredictionWallMs = -1.0;

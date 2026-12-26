@@ -3,6 +3,7 @@
 #include <pch.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
 #include <VP-V/modules/repair/grain_split/GrainNodeGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 namespace VpLaneProducts
 {
@@ -19,8 +20,9 @@ namespace VpLaneProducts
 		GrainSplit::GrainDesc desc;
 		desc.w = int(dims.width);
 		desc.h = int(dims.height);
-		desc.B = RegionEvidence::BlockSizeFor(desc.h);
-		desc.scale = double(desc.B) / 16.0;
+		const double scale = GrainSplit::Gpu::LumaSplitScaleForHeight(desc.h);
+		desc.B = GrainSplit::Gpu::BlockFor(scale);
+		desc.scale = scale;
 		desc.codeUnit = CodeUnit();
 		desc.component = 0;
 		pl_fmt_t fmt{};
@@ -62,11 +64,12 @@ namespace VpLaneProducts
 		else
 			wt.outFull = scratch.rgba32f[4];
 		const int h = int(dims.height);
-		const int B = RegionEvidence::BlockSizeFor(h);
+		const double scale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
+		const int B = GrainSplit::Gpu::BlockFor(scale);
 		GrainSplit::Params law = GrainSplit::DefaultParams();
 		law.sourceBits = SourceBits();
 		return GrainSplit::Gpu::WarmUpLaneShaders(gpu, dispatch, int(dims.width), h, 0, CodeUnit(),
-			double(B) / 16.0, B, law, choice.storage, wt, error);
+			scale, B, law, choice.storage, wt, error);
 	}
 
 	bool GrainSplitKernel::Step(KernelContext& c, uint32_t step)
@@ -94,10 +97,11 @@ namespace VpLaneProducts
 		else
 			opt.targets.blocks = c.out[1];
 		const int h = int(c.dims.height);
-		const int B = RegionEvidence::BlockSizeFor(h);
+		const double scale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
+		const int B = GrainSplit::Gpu::BlockFor(scale);
 		GrainSplit::Params law = GrainSplit::DefaultParams();
 		law.sourceBits = SourceBits();
-		if (!sp.Step(c.gpu, c.dispatch, c.extended, 0, CodeUnit(), double(B) / 16.0, B, law, opt, step))
+		if (!sp.Step(c.gpu, c.dispatch, c.extended, 0, CodeUnit(), scale, B, law, opt, step))
 		{
 			m_error = c.error = sp.LastError();
 			return false;
@@ -122,7 +126,7 @@ namespace VpLaneProducts
 		// Unit 5: the Splitter's four private intermediates, from the same shapes as Splitter::ArenaRequests (tmp + low
 		// half-size rg32f, the rgba32f `part` partial sums of the grain level pass, the rgba32f block grid `quiet`); the product
 		// textures are the slot's, not private. Step() runs with GrainSplit::Params(), so sub = its subBlocks.
-		const int B = RegionEvidence::BlockSizeFor(int(dims.height));
+		const int B = GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(int(dims.height)));
 		const uint64_t one = GrainSplit::Gpu::WorkingBytes(int(dims.width), int(dims.height), B, GrainSplit::Params().subBlocks);
 		return laneForm ? 2u * one : one;
 	}
@@ -167,7 +171,8 @@ namespace VpLaneProducts
 			return false;
 		const int w = static_cast<int>(dims.width);
 		const int h = static_cast<int>(dims.height);
-		const int B = RegionEvidence::BlockSizeFor(h);
+		const double scale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
+		const int B = GrainSplit::Gpu::BlockFor(scale);
 		GrainSplit::Gpu::Frame f;
 		f.split = split;
 		f.splitB = splitB;
@@ -177,7 +182,7 @@ namespace VpLaneProducts
 		f.bw = blocks->params.w;
 		f.bh = blocks->params.h;
 		f.B = B;
-		f.scale = static_cast<double>(B) / 16.0;
+		f.scale = scale;
 		f.codeUnit = CodeUnit();
 		f.component = 0;
 		f.storage = storage;

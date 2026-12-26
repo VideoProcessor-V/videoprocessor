@@ -842,7 +842,7 @@ namespace Calibration
 		if (meter) meter->Close();   // the meter is not needed any more
 		std::string section, error;
 		const ConfigDiff diff = PreviewCalibrationEdits(environment.configPath, environment.activeColorSection, folder,
-			slotWritten, section, error);
+			slotWritten, section, error, settings.targetGamma);
 		const Vec3 white = model.NativeWhite();
 		const Chromaticity wxy = XyzToXy(white);
 		std::ostringstream review;
@@ -888,7 +888,7 @@ namespace Calibration
 	void CalibrationSession::DoApply()
 	{
 		const ApplyOutcome o = ApplyCalibrationToConfig(environment.configPath, environment.activeColorSection, folder,
-			slotWritten, clock.LocalTime());
+			slotWritten, clock.LocalTime(), settings.targetGamma);
 		if (!o.ok)
 		{
 			SetMessage("Apply failed: " + o.error + ". Your configuration was not changed.");

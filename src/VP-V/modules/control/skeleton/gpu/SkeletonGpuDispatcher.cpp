@@ -113,6 +113,31 @@ namespace Vpv
 			}
 		}
 
+		namespace
+		{
+			// A9: track whether "skeleton tap ring" was ever engaged for a dispatcher instance so Fallbacks()
+			// never pushes an idle Released entry when unengaged, while emitting Released once on engaged -> clear.
+			std::mutex g_tapRingEngagedMutex;
+			std::vector<const SkeletonGpuDispatcher*> g_tapRingEngaged;
+
+			void MarkTapRingEngaged(const SkeletonGpuDispatcher* self)
+			{
+				std::lock_guard<std::mutex> lk(g_tapRingEngagedMutex);
+				if (std::find(g_tapRingEngaged.begin(), g_tapRingEngaged.end(), self) == g_tapRingEngaged.end())
+					g_tapRingEngaged.push_back(self);
+			}
+
+			bool ConsumeTapRingEngaged(const SkeletonGpuDispatcher* self)
+			{
+				std::lock_guard<std::mutex> lk(g_tapRingEngagedMutex);
+				const auto it = std::find(g_tapRingEngaged.begin(), g_tapRingEngaged.end(), self);
+				if (it == g_tapRingEngaged.end())
+					return false;
+				g_tapRingEngaged.erase(it);
+				return true;
+			}
+		}
+
 		SkeletonGpuDispatcher::SkeletonGpuDispatcher(pl_gpu gpu, bool hostReadable)
 			: m_gpu(gpu), m_texPool(std::make_shared<TexPool>(gpu, hostReadable)), m_taps(kTapRing)
 		{
@@ -147,6 +172,7 @@ namespace Vpv
 			}
 			if (m_dispatch)
 				pl_dispatch_destroy(&m_dispatch);
+			ConsumeTapRingEngaged(this);
 		}
 
 		void SkeletonGpuDispatcher::WatchAttributionIfEnabled()
@@ -324,6 +350,7 @@ namespace Vpv
 				m_tapRingClampNote = "required tap ring (" + std::to_string(tapReq.raw) +
 					") exceeds kMaxTapRing (" + std::to_string(kMaxTapRing) +
 					"); clamping to " + std::to_string(tapReq.slots);
+				MarkTapRingEngaged(this);
 				DebugLog::Log("SkeletonGpuDispatcher: %s", m_tapRingClampNote.c_str()); // VPV-FALLBACK skeleton tap ring: reported via Fallbacks()
 			}
 			else
@@ -1712,9 +1739,15 @@ namespace Vpv
 					out.push_back(FallbackCatalog::Engaged("skeleton_gpu", kv.second.refusal + ": the product is unavailable (readers fall back)"));
 			if (!m_warmupError.empty())
 				out.push_back(FallbackCatalog::Engaged("skeleton_gpu", "shader warm-up failed: " + m_warmupError));
-			out.push_back(m_tapRingClampNote.empty()
-				? FallbackCatalog::Released("skeleton tap ring")
-				: FallbackCatalog::Engaged("skeleton tap ring", m_tapRingClampNote));
+			if (!m_tapRingClampNote.empty())
+			{
+				MarkTapRingEngaged(this);
+				out.push_back(FallbackCatalog::Engaged("skeleton tap ring", m_tapRingClampNote));
+			}
+			else if (ConsumeTapRingEngaged(this))
+			{
+				out.push_back(FallbackCatalog::Released("skeleton tap ring"));
+			}
 			for (const auto& k : m_kernels)
 				for (const FallbackCatalog::Decision& d : k->Fallbacks())
 					out.push_back(d);

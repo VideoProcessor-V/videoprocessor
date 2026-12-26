@@ -113,7 +113,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 	// Settings seam (refs/107 s2.4): release VP-V state, GPU pools, demand, and fallbacks before NotifyLifecycle(SettingsApplied).
 #if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
-	pl_vpv_set_limited_range_btb_wtw(!settings.pipelineOriginalPathway);
+	pl_vpv_set_limited_range_btb_wtw(!settings.pipelineOriginalPathway && settings.preserveExtendedRange);
 #endif
 #if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
 	pl_vpv_set_dark_scene_peak_clamp(!settings.pipelineOriginalPathway);
@@ -1027,15 +1027,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.bill.colorMapParams.vpv_identity_pq_passthrough = !h.pipelineSlots.OriginalPathway();
 #endif
 #if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
-    // Batch 2A.3 (F77 Option B): limited-range footroom/headroom (40/980 preserved) is default-off so Original
-    // matches Bill's libplacebo-388 bit-for-bit; VP-V turns it on live.
-    pl_vpv_set_limited_range_btb_wtw(!h.pipelineSlots.OriginalPathway());
+    // Batch 2A.3 (F77 Option B) + F53: limited-range footroom/headroom (40/980 preserved) is default-off so Original
+    // matches Bill's libplacebo-388 bit-for-bit; VP-V turns it on live when preserve_extended_range is on.
+    pl_vpv_set_limited_range_btb_wtw(!h.pipelineSlots.OriginalPathway() && h.vpvSettings.preserveExtendedRange);
 #endif
 #if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
     // Batch 2A.3 (F125): dark-scene refined peak clamped <= frame_max is default-off so Original matches Bill's
     // libplacebo-388 bit-for-bit; VP-V turns it on live.
     pl_vpv_set_dark_scene_peak_clamp(!h.pipelineSlots.OriginalPathway());
 #endif
+    bool dvSceneCut = false;
+    (void)VpSkeleton::SceneRecordReader::CutOfForOwner(&h, sourceSequence, dvSceneCut);
     h.dvStage.PrepareToneAndTrims(
         {
             dvVpMapping ? h.vpvSettings.dvToneMapping : dvOriginalTone,
@@ -1055,7 +1057,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             dvFidelity,
             hdr10PlusEnabledThisFrame ? &hdr10PlusFrameScene : nullptr,
             hdr10PlusEnabledThisFrame,
-            peakDetectionEnabled
+            peakDetectionEnabled,
+            dvSceneCut
         },
         h.bill.colorMapParams,
         hookTemplates,
@@ -1557,16 +1560,15 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.lastSourceTransferIsHdr = preRelabelHdrSource;
     h.s3Frame.extendedRangeRelabelled = false;
     {
-        ExtendedRangeStage::Frame extendedFrame;
-        extendedFrame.preserve = h.vpvSettings.preserveExtendedRange;
-        extendedFrame.moreCases = h.vpvSettings.extendedRangeMoreCases;
-        extendedFrame.hdrDynamicToneMapping = h.renderParams.peak_detect_params != nullptr;
-        extendedFrame.temporalActive = h.temporalRenderer.Active();
-        extendedFrame.temporalMixing = h.temporalRenderer.Mixing();
-        extendedFrame.singlePlaneRgb = renderImage.num_planes == 1;
-        extendedFrame.targetLut = target.lut;
-        extendedFrame.targetLutType = target.lut ? target.lut_type : PL_LUT_UNKNOWN;
-        extendedFrame.slotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::ColourExtendedRange);
+        const ExtendedRangeStage::Frame extendedFrame = ExtendedRangeStage::BuildHostFrame(
+            h.vpvSettings.preserveExtendedRange,
+            h.vpvSettings.extendedRangeMoreCases,
+            h.renderParams.peak_detect_params != nullptr,
+            h.temporalRenderer.Active(),
+            h.temporalRenderer.Mixing(),
+            renderImage,
+            target,
+            h.pipelineSlots.Runs(PipelineSlots::Id::ColourExtendedRange));
         h.s3Frame.extendedRangeRelabelled = h.extendedRange.Prepare(extendedFrame, renderImage.color, target.color, h.frameHooks);
         h.extendedRangeHooks.SetOnePassAllowed(h.vpvSettings.efficiencyFixes);
         if (h.vpvSettings.efficiencyFixes && h.extendedRangeIdle.Note(

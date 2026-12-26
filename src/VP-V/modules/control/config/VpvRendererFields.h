@@ -110,7 +110,7 @@ namespace VpvRenderer
 		// VP pass after libplacebo's tone mapping (shaders\DV trims.glsl; a
 		// non-certified reimplementation, see DolbyVisionTrims.h).
 		bool dvTrims = true;             // default on (test/dv-synthetic verdict, 2026-10-24; not certified)
-		std::string dvDisplayMapping = "original";   // CF-1 P3 (Batch 4 F59, Owner 11-29): original | vp (vp stays off by default until compared on real footage)
+		std::string dvDisplayMapping = "vp";   // CF-1 P3 (Batch 4 F59): vp | original (Original pathway stays Bill's; dv_tone_mapping stays libplacebo)
 		std::string dvPostDecodeDeband = "off";   // CF-DV P5: off | auto (colour.dm_pre post-decode I-only DV debander)
 		std::string dvToneMapping = "libplacebo";   // feat/dv-l8: libplacebo | dolby_style (DvDolbyStyle.h; approx.)
 		std::string hdr10Plus = "off";              // Wave B (T-A6): HDR10+ ST 2094-40 dynamic display mapping (off | auto; default off; Original forces off)

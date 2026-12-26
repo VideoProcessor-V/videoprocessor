@@ -65,6 +65,7 @@ namespace VpQueueTiming
 		DelayBudget::Plan plan;
 		double transferMs = 0.0;   // the plan's capture transfer (timestamps mark a frame's start)
 		std::string budgetNote;
+		bool budgetBelowFixedCosts = false;
 		if (budgetMs > 0 && c.sourceRateHz > 0.0 && !lowLatency)
 		{
 			DelayBudget::Model model;
@@ -91,7 +92,19 @@ namespace VpQueueTiming
 				transferMs = budgetInputs.captureTransferMs;
 				plan = DelayBudget::Compute(budgetInputs);
 				if (!plan.feasible)
-					budgetNote = "too short for 2 queued frames at this rate; frame-count queue";
+				{
+					// F8 (Owner 2026-12-25): only when budget <= fixedCosts (nothing left) switch off hold,
+					// use smallest queue (1), and emit a visible notice naming the shortest possible delay.
+					budgetBelowFixedCosts = true;
+					const double shortestMs = plan.fixedMs > 0.0
+						? std::ceil(plan.fixedMs - DelayBudget::kExactFitTolerance)
+						: 0.0;
+					char text[192] = {};
+					std::snprintf(text, sizeof(text),
+						"delay budget %d ms <= fixed pipeline cost %.0f ms (shortest possible delay %.0f ms); hold off, smallest queue",
+						budgetMs, plan.fixedMs, shortestMs);
+					budgetNote = text;
+				}
 				else
 				{
 					const size_t capacity = c.queueCapacity;
@@ -106,6 +119,8 @@ namespace VpQueueTiming
 							cut.feasible ? cut.fixedMs + cut.holdMs : 0.0, budgetMs, c.sourceRateHz, needed);
 						budgetNote = text;
 						plan = cut;
+						if (!plan.feasible)
+							budgetBelowFixedCosts = true;
 					}
 				}
 			}
@@ -117,9 +132,9 @@ namespace VpQueueTiming
 		next.holdMs = next.active ? plan.holdMs : 0.0;
 		next.transferMs = next.active ? transferMs : 0.0;
 		next.fraction = next.active ? plan.holdFraction : 0.0;
-		next.targetFrames = next.active ? plan.queueTargetFrames : 0;
+		next.targetFrames = next.active ? plan.queueTargetFrames : (budgetBelowFixedCosts ? size_t{ 1 } : size_t{ 0 });
 		next.queueFrames = plan.queueFrames;
-		next.degraded = plan.degraded;
+		next.degraded = plan.degraded || budgetBelowFixedCosts;
 		next.fixedMs = plan.fixedMs;
 		next.paddingMs = plan.paddingMs;
 		next.note = budgetNote;
@@ -154,6 +169,10 @@ namespace VpQueueTiming
 			return c.capacity > 0 ? (std::min)(prefill, c.capacity) : prefill;
 		}
 		if (!c.useFrameQueue)
+			return 1;
+		// F8: when budget <= fixedCosts (hold off with fixedMs > 0 and smallest-queue targetFrames == 1),
+		// keep the smallest queue (1) so delay does not inflate to the frame-count depth.
+		if (!c.hold.active && c.hold.fixedMs > 0.0 && c.hold.targetFrames == 1)
 			return 1;
 		const size_t desired = c.hold.active ?
 			AlphaQueuePolicy::ClampDesiredDepthToCapacity(c.hold.targetFrames, c.capacity) :

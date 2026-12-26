@@ -37,19 +37,27 @@ namespace VpMotion
 		// pairGlobal: the shared pair's whole-frame motion (Flow::global: [0] forward, [1] backward, per-frame, in the same D1 format).
 		// pairTo: the pair's later frame, which must be the gap's A. gapFrom / gapTo: the fill pair's frames. pairEpoch: the vectors-valid epoch
 		// the pair was estimated in; currentEpoch / lastCauseIsGap: the state now. The gap's own invalidation is one step of the epoch.
+		// knownGapFrames (Audit D S10 / F166): missed frame count from frame metadata (meta.gapFrames / vpFillGapFrames) so frames lost
+		// BEFORE the queue (consecutive seq numbers, gapTo == gapFrom + 1) span knownGapFrames + 1 periods and trigger seeding cleanly.
 		static GapSeed Make(const float pairGlobal[2][4], uint64_t pairTo, uint64_t gapFrom, uint64_t gapTo, uint64_t pairEpoch,
-			uint64_t currentEpoch, bool lastCauseIsGap)
+			uint64_t currentEpoch, bool lastCauseIsGap, uint32_t knownGapFrames = 0)
 		{
 			GapSeed s;
 			if (pairGlobal == nullptr) {
 				s.why = "no shared pair before the gap";
 				return s;
 			}
-			if (gapTo <= gapFrom + 1) {
+			if (gapTo <= gapFrom) {
 				s.why = "not a gap pair";
 				return s;
 			}
-			const uint64_t periods = gapTo - gapFrom;
+			const uint64_t seqPeriods = gapTo - gapFrom;
+			const uint64_t knownPeriods = knownGapFrames > 0u ? (static_cast<uint64_t>(knownGapFrames) + 1u) : 0u;
+			const uint64_t periods = seqPeriods > knownPeriods ? seqPeriods : knownPeriods;
+			if (periods <= 1) {
+				s.why = "not a gap pair";
+				return s;
+			}
 			if (periods > kMaxPeriods) {
 				s.why = "the gap is too long to be a hiccup";
 				return s;

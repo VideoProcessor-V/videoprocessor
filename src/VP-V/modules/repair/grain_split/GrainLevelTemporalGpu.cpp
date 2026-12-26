@@ -2203,7 +2203,17 @@ if (li == 0u)
 			const bool needOwnKeff = needPixelOutputs && (in.targets.keff == nullptr);
 
 			out.activeTier = in.activeTier;
-			out.window = GrainLevel::ResolveWindow(in.activeTier, in.queueAhead, in.lowLatency);
+			// F34 Must-Fix #1: obey the host-settled dynamic window directly instead of recomputing raw ResolveWindow.
+			out.window = in.hasSettledWindow
+				? in.settledWindow
+				: GrainLevel::ResolveWindow(in.activeTier, in.queueAhead, in.lowLatency);
+			if (in.hasSettledWindow)
+			{
+				if (in.params.backFrames >= 0 && out.window.back > in.params.backFrames)
+					out.window.back = in.params.backFrames;
+				if (in.params.aheadFrames >= 0 && out.window.ahead > in.params.aheadFrames)
+					out.window.ahead = in.params.aheadFrames;
+			}
 
 			// Fast path: ActiveGrainTier::Off runs exact bit-identical Unit-4 single-frame pass with 0 temporal dispatches.
 			// Clears previous-frame history, resets or decays L1 accumulator cleanly, drains pending timer/diag state,
@@ -3397,6 +3407,15 @@ if (idx < uint(GLT_REP_ELEMS))
 
 			if (runOptionB)
 			{
+				int candBack = 0;
+				int candAhead = 0;
+				for (const ActiveNeighbour& an : candidates)
+				{
+					if (an.src != nullptr && an.src->offset < 0)
+						++candBack;
+					else if (an.src != nullptr && an.src->offset > 0)
+						++candAhead;
+				}
 				if (in.params.repeatGate && m_hasCompletedRepeatDiag)
 				{
 					out.offered = m_lastDiagOffered;
@@ -3406,6 +3425,11 @@ if (idx < uint(GLT_REP_ELEMS))
 					out.droppedByBlockTest = m_lastDiagDroppedByBlockTest;
 					out.droppedRepeat = m_lastDiagDroppedByFacts + m_lastDiagDroppedByBlockTest;
 					out.usedNeighbours = (std::max)(0, m_lastDiagCandidates - m_lastDiagDroppedByBlockTest);
+					// Cap back/ahead split to actual usedNeighbours when repeat gate dropped candidates.
+					const int dropped = (std::max)(0, (candBack + candAhead) - out.usedNeighbours);
+					const int dropBack = (std::min)(candBack, dropped);
+					out.usedBack = candBack - dropBack;
+					out.usedAhead = (std::max)(0, candAhead - (dropped - dropBack));
 				}
 				else
 				{
@@ -3413,12 +3437,16 @@ if (idx < uint(GLT_REP_ELEMS))
 					out.droppedByBlockTest = 0;
 					out.droppedRepeat = out.droppedByFacts;
 					out.usedNeighbours = static_cast<int>(candidates.size());
+					out.usedBack = candBack;
+					out.usedAhead = candAhead;
 				}
 				out.psdWhite = m_lastDiagPsdWhite;
 			}
 			else
 			{
-				out.usedNeighbours = static_cast<int>(candidates.size());
+				out.usedNeighbours = 0;
+				out.usedBack = 0;
+				out.usedAhead = 0;
 			}
 
 			savePrevD(curDTex);
