@@ -532,6 +532,114 @@ namespace VideoProcessorTest
 			pl_dispatch_destroy(&dispatch);
 		}
 
+		// AUDIT-3-8-R3-B §2b (F117): faint 4-code thin straight lines (1 px and 2 px wide) on a flat
+		// background at threshold 6 must keep >= 80% of their height through the GPU split path with F117,
+		// while the same-input unprotected model without F117 collapses (< 25%, ~7-8%).
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderGrainSplitPreservesFaintThinLines)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpDebanderGrainSplitPreservesFaintThinLines)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			const int W = 256, H = 128, margin = 24;
+			const double bg = 400.0, lineHeight = 4.0, threshold = 6.0, radius = 32.0;
+			auto upload = [&](const GrainModel::Image& codes) {
+				std::vector<uint16_t> data(codes.v.size());
+				for (size_t i = 0; i < codes.v.size(); ++i)
+					data[i] = static_cast<uint16_t>((std::min)(1023L, (std::max)(0L, std::lround(codes.v[i]))) << 6);
+				pl_tex_params p{};
+				p.w = W; p.h = H; p.format = pl_find_named_fmt(gpu, "r16"); p.sampleable = true; p.initial_data = data.data();
+				return pl_tex_create(gpu, &p);
+			};
+			auto readCodes = [&](pl_tex tex) {
+				pl_tex_params rp{};
+				rp.w = W; rp.h = H; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				pl_tex readable = pl_tex_create(gpu, &rp);
+				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> raw(static_cast<size_t>(W) * H);
+				pl_tex_transfer_params d{}; d.tex = readable; d.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &d));
+				pl_tex_destroy(gpu, &readable);
+				GrainModel::Image g(W, H);
+				for (size_t i = 0; i < raw.size(); ++i) g.v[i] = raw[i] / 64.0;
+				return g;
+			};
+			auto frameOf = [&](pl_tex tex) {
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = tex; f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
+				f.color = pl_color_space_bt709;
+				return f;
+			};
+			auto keptShare = [&](const GrainModel::Image& out, int lineW) {
+				double sum = 0.0;
+				int n = 0;
+				for (int y = margin; y < H - margin; ++y)
+					for (int x = 128; x < 128 + lineW; ++x)
+					{
+						sum += (out.at(x, y) - bg) / lineHeight;
+						++n;
+					}
+				return sum / (std::max)(n, 1);
+			};
+
+			for (const int lineW : { 1, 2 })
+			{
+				GrainModel::Image img(W, H, bg);
+				for (int y = 0; y < H; ++y)
+					for (int x = 128; x < 128 + lineW; ++x)
+						img.at(x, y) = bg + lineHeight;
+
+				pl_tex tex = upload(img);
+				std::vector<int> codes(img.v.size());
+				for (size_t i = 0; i < codes.size(); ++i)
+					codes[i] = static_cast<int>(std::lround(img.v[i]));
+				VpvTestSupport::DebandSharedProducts products(gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
+					| VpvTestSupport::DebandSharedProducts::kP11, W, H);
+				products.Offer(1u, frameOf(tex), &codes);
+				VpDebander::Params params;
+				params.thresholdCodes = threshold;
+				params.colorDepth = 10;
+				params.radiusScale = 2.0;
+				params.grainGuard = true;
+				params.grainSplit = true;
+				params.memo = products.Memo();
+				params.sequence = 1u;
+				VpDebander::Module module;
+				pl_frame out{};
+				Assert::IsTrue(module.Apply(gpu, dispatch, frameOf(tex), params, out),
+					ExtendedRangeGpuProbe::ToWide(module.LastError()).c_str());
+				Assert::IsTrue(VpvTestSupport::PauseReason(module).empty(),
+					ExtendedRangeGpuProbe::ToWide("faint line split ran on shared products: " + VpvTestSupport::PauseReason(module)).c_str());
+				const GrainModel::Image gpuOut = readCodes(out.planes[0].texture);
+				module.Release(gpu);
+				pl_tex_destroy(gpu, &tex);
+
+				const GrainModel::Image cpuWithF117 = GrainModel::DebandSplit(img, threshold, radius, 1.0, nullptr, true);
+				const GrainModel::Image cpuNoF117 = GrainModel::DebandSplit(img, threshold, radius, 1.0, nullptr, false);
+				const double gpuKept = keptShare(gpuOut, lineW);
+				const double modelKept = keptShare(cpuWithF117, lineW);
+				const double naiveKept = keptShare(cpuNoF117, lineW);
+
+				char text[200];
+				snprintf(text, sizeof(text),
+					"F117 faint 4-code line %d px (thr %.0f): gpu=%.3f modelWithF117=%.3f naiveNoF117=%.3f\n",
+					lineW, threshold, gpuKept, modelKept, naiveKept);
+				Logger::WriteMessage(text);
+				const std::wstring wtext(text, text + strlen(text));
+				Assert::IsTrue(gpuKept >= 0.80, (L"GPU split must preserve faint 4-code line >= 80%: " + wtext).c_str());
+				Assert::IsTrue(modelKept >= 0.80, (L"CPU model with F117 must preserve faint 4-code line >= 80%: " + wtext).c_str());
+				Assert::IsTrue(naiveKept < 0.25, (L"Negative control without F117 must collapse faint 4-code line (< 25%): " + wtext).c_str());
+			}
+			pl_dispatch_destroy(&dispatch);
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderGuardMatchesTheBusyShareOracle)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()

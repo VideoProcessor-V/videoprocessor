@@ -12,7 +12,9 @@
 #include <VP-V/modules/drive/led_compensation/LedController.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
+#include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
@@ -1441,6 +1443,268 @@ namespace LedDriveTests
 				L"F138: contrast must step cleanly down to 50 during fade-to-black");
 
 			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(R3S4_SubtitleInLowerBarHoldsExistingBars_OppositeEdgesRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(R3S4_SubtitleInLowerBarHoldsExistingBars_OppositeEdgesRelease)
+		{
+			namespace SS = VpUnit::SourceStats;
+			constexpr int kW = 320;
+			constexpr int kH = 180;
+			constexpr uint32_t kHW = kW / 2; // 160
+			constexpr uint32_t kHH = kH / 2; // 90
+
+			auto makeRecord = [&](auto pixelFn) -> SS::Record {
+				std::vector<uint16_t> half(size_t(kHW) * size_t(kHH));
+				for (uint32_t y = 0; y < kHH; ++y)
+					for (uint32_t x = 0; x < kHW; ++x)
+						half[size_t(y) * kHW + x] = static_cast<uint16_t>(pixelFn(x, y));
+				SS::Record rec{};
+				Assert::IsTrue(SS::ComputeRecord(half.data(), kHW, kHH,
+					reinterpret_cast<uint8_t*>(&rec), sizeof(rec)));
+				return rec;
+			};
+
+			// 2.39:1 letterbox: uniform black bars (y < 12, y >= 78) and bright picture.
+			const SS::Record scopeRec = makeRecord([](uint32_t, uint32_t y) -> uint32_t {
+				return (y < 12u || y >= 78u) ? (16u * 256u) : (180u * 256u);
+			});
+			// 2.39:1 letterbox WITH a bright subtitle inside the lower black bar only (top bar stays dark).
+			const SS::Record subShallowRec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				if (y < 12u)
+					return 16u * 256u;
+				if (y >= 78u)
+					return (y >= 80u && y < 86u && x >= 50u && x < 110u) ? (220u * 256u) : (16u * 256u);
+				return 180u * 256u;
+			});
+			// 2.39:1 letterbox WITH a subtitle touching the very bottom edge (expanding rectY1 to hh while top bar stays dark).
+			const SS::Record subEdgeRec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				if (y < 12u)
+					return 16u * 256u;
+				if (y >= 78u)
+					return (x >= 40u && x < 120u) ? (230u * 256u) : (16u * 256u);
+				return 180u * 256u;
+			});
+			// 4:3 pillarbox baseline (clean dark bars on left x < 20 and right x >= 140).
+			const SS::Record pillarRec = makeRecord([](uint32_t x, uint32_t) -> uint32_t {
+				return (x < 20u || x >= 140u) ? (16u * 256u) : (180u * 256u);
+			});
+			// 4:3 pillarbox WITH a bright logo in the left bar only (right bar stays dark).
+			const SS::Record pillarLogoRec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				if (x >= 140u)
+					return 16u * 256u;
+				if (x < 20u)
+					return (y >= 30u && y < 55u) ? (220u * 256u) : (16u * 256u);
+				return 180u * 256u;
+			});
+			// Real full-frame 16:9 picture carrying content on ALL four edges (opposite pairs both lit).
+			const SS::Record full16x9Rec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				return (64u + ((x * 3u + y * 5u) % 140u)) * 256u;
+			});
+
+			const SS::ValidatedActivePicture scopePic = SS::ActivePictureFromStats(scopeRec, kW, kH);
+			Assert::IsTrue(scopePic.valid && scopePic.top > 0 && scopePic.bottom < kH);
+			const SS::ValidatedActivePicture pillarPic = SS::ActivePictureFromStats(pillarRec, kW, kH);
+			Assert::IsTrue(pillarPic.valid && pillarPic.left > 0 && pillarPic.right < kW);
+
+			// Negative-control proof: both subtitle cases DO perturb lower-bar cells above kBarMaxBlackQ6/kBarMaxSpreadQ6,
+			// and pillarLogoRec DOES perturb left-bar cells above kBarMaxBlackQ6/kBarMaxSpreadQ6.
+			auto hasLitRowCell = [&](const SS::Record& rec, uint32_t r0, uint32_t r1) -> bool {
+				for (uint32_t gy = r0; gy < r1; ++gy)
+					for (uint32_t gx = 0; gx < SS::kGridCols; ++gx)
+					{
+						const uint32_t c = rec.cells[gy * SS::kGridCols + gx];
+						if (c > SS::kBarMaxBlackQ6 || c > rec.p01 + SS::kBarMaxSpreadQ6)
+							return true;
+					}
+				return false;
+			};
+			auto hasLitColCell = [&](const SS::Record& rec, uint32_t c0, uint32_t c1) -> bool {
+				for (uint32_t gx = c0; gx < c1; ++gx)
+					for (uint32_t gy = 0; gy < SS::kGridRows; ++gy)
+					{
+						const uint32_t c = rec.cells[gy * SS::kGridCols + gx];
+						if (c > SS::kBarMaxBlackQ6 || c > rec.p01 + SS::kBarMaxSpreadQ6)
+							return true;
+					}
+				return false;
+			};
+			const uint32_t botBarStart = uint32_t((uint64_t(scopeRec.rectY1) * uint64_t(SS::kGridRows) + kHH - 1u) / kHH);
+			const uint32_t leftBarEnd = uint32_t((uint64_t(pillarRec.rectX0) * uint64_t(SS::kGridCols)) / kHW);
+			Assert::IsFalse(hasLitRowCell(scopeRec, botBarStart, SS::kGridRows),
+				L"R3-S4 baseline: clean letterbox lower bar must have no lit cells");
+			Assert::IsTrue(hasLitRowCell(subShallowRec, botBarStart, SS::kGridRows),
+				L"R3-S4 negative control: shallow subtitle must perturb lower-bar cells above kBarMaxBlackQ6/kBarMaxSpreadQ6");
+			Assert::IsTrue(hasLitRowCell(subEdgeRec, botBarStart, SS::kGridRows),
+				L"R3-S4 negative control: edge-touching subtitle must perturb lower-bar cells above kBarMaxBlackQ6/kBarMaxSpreadQ6");
+			Assert::IsFalse(hasLitColCell(pillarRec, 0u, leftBarEnd),
+				L"R3-S4 baseline: clean pillarbox left bar must have no lit cells");
+			Assert::IsTrue(hasLitColCell(pillarLogoRec, 0u, leftBarEnd),
+				L"R3-S4 negative control: left-bar logo must perturb left-bar cells above kBarMaxBlackQ6/kBarMaxSpreadQ6");
+
+			Assert::IsFalse(SS::IsReadableNoBarsFrame(subShallowRec, kHW, kHH),
+				L"R3-S4: subtitle in lower letterbox bar must NOT count as no-bars (top bar still dark)");
+			Assert::IsFalse(SS::IsReadableNoBarsFrame(subEdgeRec, kHW, kHH),
+				L"R3-S4: edge-touching subtitle in lower bar must NOT count as no-bars (top bar still dark)");
+			Assert::IsFalse(SS::IsReadableNoBarsFrame(pillarLogoRec, kHW, kHH),
+				L"R3-S4: logo in left pillarbox bar only must NOT count as no-bars (right bar still dark)");
+			Assert::IsTrue(SS::IsReadableNoBarsFrame(full16x9Rec, kHW, kHH),
+				L"R3-S4: full 16:9 picture with content on both opposite edges MUST release bars");
+
+			// End-to-end through ActiveRectSettler: settle 2.39:1 bars, play 5 subtitle frames (and on a cut), bars MUST hold!
+			SS::ActiveRectSettler settler;
+			SS::ValidatedActivePicture settled{};
+			for (int i = 0; i < 3; ++i)
+				settled = settler.Update(scopePic.valid, scopePic.left, scopePic.top, scopePic.right, scopePic.bottom,
+					kW, kH, false, false, scopePic.readableNoBars);
+			Assert::AreEqual(scopePic.top, settled.top);
+			Assert::AreEqual(scopePic.bottom, settled.bottom);
+
+			const SS::ValidatedActivePicture subShallowPic = SS::ActivePictureFromStats(subShallowRec, kW, kH);
+			const SS::ValidatedActivePicture subEdgePic = SS::ActivePictureFromStats(subEdgeRec, kW, kH);
+			for (int i = 0; i < 5; ++i)
+			{
+				settled = settler.Update(subShallowPic.valid, subShallowPic.left, subShallowPic.top, subShallowPic.right, subShallowPic.bottom,
+					kW, kH, i == 0, false, subShallowPic.readableNoBars);
+				Assert::AreEqual(scopePic.top, settled.top, L"R3-S4: shallow subtitle must hold settled top bar");
+				Assert::AreEqual(scopePic.bottom, settled.bottom, L"R3-S4: shallow subtitle must hold settled bottom bar");
+				settled = settler.Update(subEdgePic.valid, subEdgePic.left, subEdgePic.top, subEdgePic.right, subEdgePic.bottom,
+					kW, kH, i == 0, false, subEdgePic.readableNoBars);
+				Assert::AreEqual(scopePic.top, settled.top, L"R3-S4: edge-touching subtitle must hold settled top bar");
+				Assert::AreEqual(scopePic.bottom, settled.bottom, L"R3-S4: edge-touching subtitle must hold settled bottom bar");
+			}
+
+			// End-to-end pillarbox logo check through ActiveRectSettler: settle 4:3 bars, play 5 left-logo frames (and on a cut), bars MUST hold!
+			SS::ActiveRectSettler pillarSettler;
+			SS::ValidatedActivePicture pillarSettled{};
+			for (int i = 0; i < 3; ++i)
+				pillarSettled = pillarSettler.Update(pillarPic.valid, pillarPic.left, pillarPic.top, pillarPic.right, pillarPic.bottom,
+					kW, kH, false, false, pillarPic.readableNoBars);
+			Assert::AreEqual(pillarPic.left, pillarSettled.left);
+			Assert::AreEqual(pillarPic.right, pillarSettled.right);
+			const SS::ValidatedActivePicture pillarLogoPic = SS::ActivePictureFromStats(pillarLogoRec, kW, kH);
+			for (int i = 0; i < 5; ++i)
+			{
+				pillarSettled = pillarSettler.Update(pillarLogoPic.valid, pillarLogoPic.left, pillarLogoPic.top, pillarLogoPic.right, pillarLogoPic.bottom,
+					kW, kH, i == 0, false, pillarLogoPic.readableNoBars);
+				Assert::AreEqual(pillarPic.left, pillarSettled.left, L"R3-S4: left-bar logo must hold settled left pillarbox bar");
+				Assert::AreEqual(pillarPic.right, pillarSettled.right, L"R3-S4: left-bar logo must hold settled right pillarbox bar");
+			}
+
+			// Contrast check: real 16:9 picture with content on both opposite edges releases bars on frame 3 (and immediately on cut).
+			const SS::ValidatedActivePicture fullPic = SS::ActivePictureFromStats(full16x9Rec, kW, kH);
+			Assert::IsTrue(fullPic.readableNoBars);
+			for (int i = 0; i < 3; ++i)
+				settled = settler.Update(fullPic.valid, fullPic.left, fullPic.top, fullPic.right, fullPic.bottom,
+					kW, kH, false, false, fullPic.readableNoBars);
+			Assert::AreEqual(0, settled.top);
+			Assert::AreEqual(kH, settled.bottom);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(R3S5_PreCompCaptureHookSkippedOnIdentityAndIdleOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(R3S5_PreCompCaptureHookSkippedOnIdentityAndIdleOff)
+		{
+			// 1. LedDriveModule::IdleRestoreEnabled() mirrors led_idle_restore_s > 0.
+			LedDrive::ProjectorConfig proj;
+			proj.protocol = "none";
+			LedDrive::LedDriveConfig ledOff;
+			ledOff.enabled = true;
+			ledOff.mode = LedDrive::Mode::Compensate;
+			ledOff.idleRestoreS = 0;
+			LedDrive::LedDriveModule modOff(proj, ledOff);
+			Assert::IsFalse(modOff.IdleRestoreEnabled(), L"S5: idleRestoreS == 0 must report IdleRestoreEnabled() == false");
+
+			LedDrive::LedDriveConfig ledOn = ledOff;
+			ledOn.idleRestoreS = 10;
+			LedDrive::LedDriveModule modOn(proj, ledOn);
+			Assert::IsTrue(modOn.IdleRestoreEnabled(), L"S5: idleRestoreS > 0 must report IdleRestoreEnabled() == true");
+			Assert::IsTrue(modOn.Reconfigure(proj, ledOff));
+			Assert::IsFalse(modOn.IdleRestoreEnabled(), L"S5: Reconfigure(idleRestoreS = 0) must clear IdleRestoreEnabled()");
+
+			// 2. OutputColourSegment::Collect skips preCompCaptureHook on pure identity compensation
+			//    and emits it ONLY when a non-identity gain/boost/lift pass actually runs.
+			static pl_hook s_captureHook{};
+			s_captureHook.stages = PL_HOOK_PRE_OUTPUT;
+			static pl_hook s_compHook{};
+			s_compHook.stages = PL_HOOK_PRE_OUTPUT;
+			CustomHookChain::Loader compLoader{
+				[](const std::string&, std::string& src, std::string&) { src = "//!HOOK PREOUTPUT\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return &s_compHook; },
+				[](const pl_hook*& h) { h = nullptr; } };
+			CustomHookChain::Loader noopLoader;
+			CustomHookChain::Chain toneChain(noopLoader), dvChain(noopLoader), compChain(compLoader);
+			ConfiguredShaderRule compRule;
+			compRule.name = "led_compensation";
+			compRule.filename = "LED compensation.glsl";
+			compChain.Configure({ compRule });
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 64; tv.outputHeight = 36;
+			tv.sourceWidth = 64; tv.sourceHeight = 36;
+			compChain.Ensure(tv);
+			LedDrive::MeasurementHook measureHook;
+			CalibrationLutStage::Hook lutHook;
+			OutputSegments::OutputColourSegment seg(toneChain, dvChain, measureHook, compChain, lutHook);
+			PipelineSlots::Registry slots;
+			std::vector<const pl_hook*> hooks;
+
+			OutputSegments::ColourFrame identityFrame;
+			identityFrame.ledBlock = true;
+			identityFrame.ledCompensation = true;
+			identityFrame.preCompCaptureHook = &s_captureHook;
+			identityFrame.compensation.gain = 1.0;
+			identityFrame.compensation.boost = 1.0;
+			identityFrame.compensation.shadowLift = 0.0;
+			identityFrame.compensation.veil = 0.0;
+			const auto idCounts = seg.Collect(identityFrame, slots, hooks, [](size_t, PipelineSlots::Id) {});
+			Assert::AreEqual(size_t(0), hooks.size(), L"S5: identity compensation must NOT push preCompCaptureHook");
+			Assert::AreEqual(size_t(1), idCounts.ledCompensationLoaded, L"S5: loaded count still reflects shader availability");
+
+			hooks.clear();
+			OutputSegments::ColourFrame activeFrame = identityFrame;
+			activeFrame.compensation.gain = 1.5;
+			const auto activeCounts = seg.Collect(activeFrame, slots, hooks, [](size_t, PipelineSlots::Id) {});
+			Assert::AreEqual(size_t(2), hooks.size(), L"S5: active compensation must push preCompCaptureHook + compensation hook");
+			Assert::IsTrue(hooks[0] == &s_captureHook, L"S5: preCompCaptureHook must run immediately BEFORE compensation");
+			Assert::IsTrue(hooks[1] == &s_compHook);
+			Assert::AreEqual(size_t(1), activeCounts.ledCompensationLoaded, L"S5: preCompCaptureHook must NOT inflate ledCompensationLoaded");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F55F74_DynamicDriveFrameHonoursResolvedOutputBitDepth)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F55F74_DynamicDriveFrameHonoursResolvedOutputBitDepth)
+		{
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+
+			SimpleFrameInputs facts;
+			facts.target.repr.sys = PL_COLOR_SYSTEM_RGB;
+			facts.target.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			facts.target.repr.bits.sample_depth = 10;
+			facts.target.repr.bits.color_depth = 10;
+			facts.in.sourceSequence = 1;
+
+			// Negative control: override 0 uses 10-bit target repr (codeSpan = 876, floor = -60/876).
+			facts.in.resolvedOutputBitDepth = 0;
+			OutputSegments::ColourFrame tenBit;
+			frame.DecideFrame(facts.in, tenBit);
+			Assert::AreEqual(876.0, tenBit.compensation.codeSpan, 1e-6);
+			Assert::AreEqual(-60.0 / 876.0, tenBit.compensation.extendedFloor, 1e-9);
+			Assert::AreEqual(955.0 / 876.0, tenBit.compensation.extendedCeiling, 1e-9);
+
+			// F55/F74: override 8 forces 8-bit code domain inside the 10-bit container (codeSpan = 219, floor = -15/219).
+			facts.in.resolvedOutputBitDepth = 8;
+			OutputSegments::ColourFrame eightBit;
+			frame.DecideFrame(facts.in, eightBit);
+			Assert::AreEqual(219.0, eightBit.compensation.codeSpan, 1e-6,
+				L"F55/F74: resolvedOutputBitDepth=8 must select 8-bit codeSpan=219");
+			Assert::AreEqual(-15.0 / 219.0, eightBit.compensation.extendedFloor, 1e-9);
+			Assert::AreEqual(238.0 / 219.0, eightBit.compensation.extendedCeiling, 1e-9);
 		}
 	};
 }

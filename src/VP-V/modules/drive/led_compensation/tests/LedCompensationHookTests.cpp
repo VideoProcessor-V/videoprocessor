@@ -5,6 +5,7 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/drive/led_compensation/LedController.h>
+#include <VP-V/modules/drive/led_compensation/NeutralIdleRepaint.h>
 
 namespace VideoProcessorTest
 {
@@ -3068,6 +3069,151 @@ namespace VideoProcessorTest
 
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_NeutralIdleRepaint_PreservesBarsAndLimitedRangeEncoding)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F131_NeutralIdleRepaint_PreservesBarsAndLimitedRangeEncoding)
+		{
+			// Must-Fix #3 (F131): verify PaintNeutralIdleTarget on a 16:9 picture inside a 16:10 output
+			// (top & bottom letterbox bars) with limited-range 8-bit encoding:
+			//   - Bars stay at exact limited-range black (code 16, NOT stretched picture, NOT full-range 0).
+			//   - Active crop carries limited-range encoded picture (linear 0.0 -> 16, 1.0 -> 235, 0.5 -> ~126).
+			//   - Negative control: naive full-backbuffer blit stretches the picture into the bar rows and
+			//     skips limited-range encoding (writing 0/255 instead of 16/235).
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_BLITTABLE));
+			pl_fmt dstFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(srcFmt, L"RGBA32F sampleable+blittable format required");
+			Assert::IsNotNull(dstFmt, L"RGBA8 renderable+blittable+readable format required");
+
+			constexpr int kSrcW = 64;
+			constexpr int kSrcH = 36; // 16:9 picture
+			constexpr int kDstW = 64;
+			constexpr int kDstH = 40; // 16:10 output -> 2 px bar top, 2 px bar bottom
+			const pl_rect2df targetCrop{ 0.0f, 2.0f, static_cast<float>(kDstW), static_cast<float>(kDstH - 2) };
+
+			// Left half = 0.0 (black), middle = 0.5 (mid-grey), right half = 1.0 (white).
+			std::vector<float> srcPixels(size_t(kSrcW) * size_t(kSrcH) * 4u, 1.0f);
+			for (int y = 0; y < kSrcH; ++y)
+			{
+				for (int x = 0; x < kSrcW; ++x)
+				{
+					const float v = (x < kSrcW / 3) ? 0.0f : (x < (2 * kSrcW) / 3 ? 0.5f : 1.0f);
+					const size_t i = (size_t(y) * size_t(kSrcW) + size_t(x)) * 4u;
+					srcPixels[i + 0u] = v;
+					srcPixels[i + 1u] = v;
+					srcPixels[i + 2u] = v;
+					srcPixels[i + 3u] = 1.0f;
+				}
+			}
+
+			pl_tex_params sp{};
+			sp.w = kSrcW;
+			sp.h = kSrcH;
+			sp.format = srcFmt;
+			sp.sampleable = true;
+			sp.blit_src = true;
+			sp.initial_data = srcPixels.data();
+			pl_tex srcTex = pl_tex_create(gpu, &sp);
+			Assert::IsNotNull(srcTex);
+
+			pl_tex_params dp{};
+			dp.w = kDstW;
+			dp.h = kDstH;
+			dp.format = dstFmt;
+			dp.renderable = true;
+			dp.blit_dst = true;
+			dp.host_readable = true;
+			pl_tex dstTex = pl_tex_create(gpu, &dp);
+			pl_tex naiveTex = pl_tex_create(gpu, &dp);
+			Assert::IsNotNull(dstTex);
+			Assert::IsNotNull(naiveTex);
+
+			struct TexCleanup
+			{
+				pl_gpu g;
+				pl_tex* a;
+				pl_tex* b;
+				pl_tex* c;
+				~TexCleanup()
+				{
+					if (*a) pl_tex_destroy(g, a);
+					if (*b) pl_tex_destroy(g, b);
+					if (*c) pl_tex_destroy(g, c);
+				}
+			} cleanup{ gpu, &srcTex, &dstTex, &naiveTex };
+
+			pl_color_repr limitedRepr{};
+			limitedRepr.sys = PL_COLOR_SYSTEM_RGB;
+			limitedRepr.levels = PL_COLOR_LEVELS_LIMITED;
+			limitedRepr.bits.sample_depth = 8;
+			limitedRepr.bits.color_depth = 8;
+			limitedRepr.bits.bit_shift = 0;
+
+			pl_frame targetFrame{};
+			targetFrame.num_planes = 1;
+			targetFrame.planes[0].texture = dstTex;
+			targetFrame.planes[0].components = 4;
+			targetFrame.planes[0].component_mapping[0] = 0;
+			targetFrame.planes[0].component_mapping[1] = 1;
+			targetFrame.planes[0].component_mapping[2] = 2;
+			targetFrame.planes[0].component_mapping[3] = 3;
+			targetFrame.crop = { 0.0f, 0.0f, static_cast<float>(kDstW), static_cast<float>(kDstH) };
+			targetFrame.repr = limitedRepr;
+
+			const LedDrive::NeutralIdleRepaintResult res = LedDrive::PaintNeutralIdleTarget(
+				gpu, srcTex, true, gpu, targetCrop, limitedRepr, true, dstTex, targetFrame);
+			Assert::IsTrue(res.clearedBlack && res.paintedPicture,
+				L"F131: PaintNeutralIdleTarget must clear black and render encoded crop");
+			Assert::AreEqual(2, res.dstY0);
+			Assert::AreEqual(kDstH - 2, res.dstY1);
+
+			// Negative control: naive full-backbuffer blit (pre-fix behavior).
+			pl_tex_blit_params naiveBlit{};
+			naiveBlit.src = srcTex;
+			naiveBlit.dst = naiveTex;
+			naiveBlit.src_rc = { 0, 0, 0, kSrcW, kSrcH, 1 };
+			naiveBlit.dst_rc = { 0, 0, 0, kDstW, kDstH, 1 };
+			naiveBlit.sample_mode = PL_TEX_SAMPLE_NEAREST;
+			pl_tex_blit(gpu, &naiveBlit);
+			pl_gpu_finish(gpu);
+
+			std::vector<uint8_t> outPx(size_t(kDstW) * size_t(kDstH) * 4u, 0u);
+			std::vector<uint8_t> naivePx(size_t(kDstW) * size_t(kDstH) * 4u, 0u);
+			pl_tex_transfer_params dl{};
+			dl.tex = dstTex;
+			dl.ptr = outPx.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl));
+			dl.tex = naiveTex;
+			dl.ptr = naivePx.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+			auto px = [&](const std::vector<uint8_t>& buf, int x, int y) -> int {
+				return static_cast<int>(buf[(size_t(y) * size_t(kDstW) + size_t(x)) * 4u]);
+			};
+
+			// Negative control proves the naive blit DOES corrupt the bars (stretched white) and range (0 / 255).
+			Assert::IsTrue(px(naivePx, 56, 0) > 200,
+				L"Negative control: naive full-backbuffer blit stretches white into top bar");
+			Assert::IsTrue(px(naivePx, 4, 20) < 5 && px(naivePx, 56, 20) > 250,
+				L"Negative control: naive blit omits limited-range encoding (0/255 instead of 16/235)");
+
+			// Fixed repaint: top & bottom bars stay at exact limited-range black (16 +- 1).
+			for (int x = 0; x < kDstW; ++x)
+			{
+				Assert::IsTrue(std::abs(px(outPx, x, 0) - 16) <= 1, L"F131: top bar must be limited-range black (16)");
+				Assert::IsTrue(std::abs(px(outPx, x, kDstH - 1) - 16) <= 1, L"F131: bottom bar must be limited-range black (16)");
+			}
+			// Active crop carries limited-range encoded picture: 0.0 -> 16, 0.5 -> ~126, 1.0 -> 235 (within +-2 for ordered dither).
+			Assert::IsTrue(std::abs(px(outPx, 4, 20) - 16) <= 2, L"F131: black inside crop must encode to limited code 16");
+			Assert::IsTrue(std::abs(px(outPx, 32, 20) - 126) <= 2, L"F131: mid-grey inside crop must encode to limited code ~126");
+			Assert::IsTrue(std::abs(px(outPx, 56, 20) - 235) <= 2, L"F131: white inside crop must encode to limited code 235");
 		}
 	};
 }

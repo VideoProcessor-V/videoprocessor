@@ -6,7 +6,7 @@
 //   - F83:  DejudderWarp SMOOTH_BODY photometric match check preserves valid outlier block AND smooths grain outliers within 3-SE noise margin (Audit D S9)
 //   - F84:  DejudderWarp REFINE_BODY / REFINE_BODY_SERIAL holds still flat plate beside still lettering (negative control: global pan surround + serial/parallel parity)
 //   - F85:  DejudderWarp exact grain-compensated sub-pel law (half-pel + QPEL + C++ ref) locks noisy static grain, refines clean (7,3) half-pel, and refines fine texture over grain
-//   - F86:  DejudderWarp LowResSearch halves consistencyPixels on the inner matcher (2048x1536 fixture)
+//   - F86 (withdrawn 2026-12-26): DejudderWarp LowResSearch keeps unhalved October consistencyPixels (2.0 inner half-size px = 8 source px at 4K)
 //   - Audit C S2: MotionAhead::Producer::ApplyActivePictureToFlow reads queued frame's own P4 active rect instead of falling back to older drawn frame's rect
 #include "pch.h"
 #include "CppUnitTest.h"
@@ -572,7 +572,11 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// ---- Part B (F86): LowResSearch halves consistencyPixels on the inner matcher ----
+			// ---- Part B (F86 withdrawn): LowResSearch keeps October's unhalved consistencyPixels on the inner matcher ----
+			// F86 withdrawn (2026-12-26, Claude): it halved the forward/backward agreement of the inner matcher at 4K
+			// (innerSettings.consistencyPixels *= 0.5f, 22cf543d3). October's measured score (41.3 / 41.9 % of the judder
+			// removed) was made with the unhalved value: 2.0 inner half-size pixels (8 source pixels at 4K, the same
+			// share of the picture as at 1080p). Nobody measured the halved one.
 			{
 				// 2048 x 1536 triggers HalvesForSearch() when lowRes == true (1536^2 >= 2 * 1080^2) with full non-degenerate width.
 				const int W = 2048;
@@ -598,28 +602,28 @@ namespace VideoProcessorTest
 				Dejudder::MotionWarp lowWarp(fixture.Log(), gpu, sLow);
 				// Inner matcher operates at half size (W/2 x H/2 = 1024 x 768 -> engine halfW=512, halfH=384).
 				lowWarp.SetExternalFlow(SyntheticAheadFlow(W / 2, H / 2, 2, 10, 0, 0, 0, 0));
-				Assert::IsTrue(lowWarp.Estimate(pa.planes, pb.planes), L"F86: lowRes Estimate must succeed");
+				Assert::IsTrue(lowWarp.Estimate(pa.planes, pb.planes), L"F86 withdrawn: lowRes Estimate must succeed");
 
 				Dejudder::MotionWarp::SeedState lowSeed{};
-				Assert::IsTrue(lowWarp.LastSeed(lowSeed), L"F86: lowRes inner matcher must report active seed state");
-				Assert::AreEqual(1, lowSeed.halvings, L"F86: height 1536 with lowRes=true must halve once");
-				Assert::AreEqual(1.0f, lowSeed.consistencyPx, 1e-5f,
-					L"F86: lowRes inner matcher must halve consistencyPixels (2.0 -> 1.0)");
+				Assert::IsTrue(lowWarp.LastSeed(lowSeed), L"F86 withdrawn: lowRes inner matcher must report active seed state");
+				Assert::AreEqual(1, lowSeed.halvings, L"F86 withdrawn: height 1536 with lowRes=true must halve once");
+				Assert::AreEqual(2.0f, lowSeed.consistencyPx, 1e-5f,
+					L"F86 withdrawn: lowRes inner matcher must preserve October's unhalved consistencyPixels (2.0 inner half-size px)");
 
-				// Negative control: same frame with lowRes = false keeps unhalved consistencyPixels == 2.0f.
+				// Full-res reference: same frame with lowRes = false also keeps unhalved consistencyPixels == 2.0f.
 				Dejudder::Settings sFull = sLow;
 				sFull.lowRes = false;
 				sFull.lowResAll = false;
 
 				Dejudder::MotionWarp fullWarp(fixture.Log(), gpu, sFull);
 				fullWarp.SetExternalFlow(SyntheticAheadFlow(W, H, 4, 10, 0, 0, 0, 0));
-				Assert::IsTrue(fullWarp.Estimate(pa.planes, pb.planes), L"F86 negative control: full-res Estimate must succeed");
+				Assert::IsTrue(fullWarp.Estimate(pa.planes, pb.planes), L"F86 withdrawn (full-res): Estimate must succeed");
 
 				Dejudder::MotionWarp::SeedState fullSeed{};
-				Assert::IsTrue(fullWarp.LastSeed(fullSeed), L"F86 negative control: full-res matcher must report active seed state");
-				Assert::AreEqual(0, fullSeed.halvings, L"F86 negative control: lowRes=false must have 0 halvings");
+				Assert::IsTrue(fullWarp.LastSeed(fullSeed), L"F86 withdrawn (full-res): matcher must report active seed state");
+				Assert::AreEqual(0, fullSeed.halvings, L"F86 withdrawn (full-res): lowRes=false must have 0 halvings");
 				Assert::AreEqual(2.0f, fullSeed.consistencyPx, 1e-5f,
-					L"F86 negative control: full-res outer matcher keeps unhalved consistencyPixels == 2.0");
+					L"F86 withdrawn (full-res): outer matcher keeps unhalved consistencyPixels == 2.0");
 			}
 		}
 
@@ -853,36 +857,59 @@ namespace VideoProcessorTest
 			Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered);
 
 			Dejudder::MotionWarp warpHost(fixture.Log(), gpu, s);
-			// Frame pair 10 -> 11: kP10gGrainLevel NOT pre-published -> Estimate acquires seq 10 via SkeletonMemo.
+			// (a) Frame pair 10 -> 11: kP10gGrainLevel NOT yet published -> Estimate MUST trigger 0 owner fills,
+			//     report LastGrainKnown == false / "grain unknown", and NOT publish/latch seq 10 or 11 prematurely.
 			warpHost.SetSkeletonMemo(&memo, 11u);
-			Assert::IsTrue(warpHost.Estimate(pa.planes, pb.planes), L"F85 host-path Estimate (10->11) must succeed");
-			Assert::AreEqual(1, *fillCount, L"F85: Estimate must acquire kP10gGrainLevel through SkeletonMemo");
-			Assert::IsTrue(warpHost.LastGrainKnown(), L"F85: host-path Estimate must resolve grain as known");
-			Assert::IsTrue(warpHost.LastGrainStatus().find("grain p10g") == 0,
-				L"F85: host-path status must record p10g source");
-			{
-				int total = 0, drifted = 0;
-				countDrifted(DownloadField(gpu, warpHost), total, drifted);
-				Assert::IsTrue(total > 0 && drifted * 10 <= total,
-					L"F85: acquired kP10gGrainLevel must hold >=90% of noisy static blocks at integer (0,0)");
-			}
+			Assert::IsTrue(warpHost.Estimate(pa.planes, pb.planes), L"F85 host-path unpublished Estimate (10->11) must succeed");
+			Assert::AreEqual(0, *fillCount, L"F85: Estimate must trigger 0 owner fills when kP10gGrainLevel is unpublished");
+			Assert::IsFalse(warpHost.LastGrainKnown(), L"F85: unpublished kP10gGrainLevel must report LastGrainKnown == false");
+			Assert::IsTrue(warpHost.LastGrainStatus().find("grain unknown") == 0,
+				L"F85: unpublished status must report 'grain unknown'");
+			Assert::IsFalse(memo.TryReadPublishedGpu(VpSkeleton::kP10gGrainLevel, 10u).Ok(),
+				L"F85: Estimate must not publish or latch seq 10 prematurely");
+			Assert::IsFalse(memo.TryReadPublishedGpu(VpSkeleton::kP10gGrainLevel, 11u).Ok(),
+				L"F85: Estimate must not publish or latch seq 11 prematurely");
 
-			// Frame pair 11 -> 12: simulate Begin pruning the memo (owner fill refuses new work) -> retains seq 10 pin across Begin!
+			// (b) Simulate readers publishing frame 10's kP10gGrainLevel, then pin it read-only via RetainPublishedGrainLevel.
+			const auto pub10 = memo.Acquire(VpSkeleton::kP10gGrainLevel, 10u, VpSkeleton::AcquireForm::Gpu);
+			Assert::IsTrue(pub10.Ok(), L"F85: simulated reader Acquire of kP10gGrainLevel (seq 10) must succeed");
+			Assert::AreEqual(1, *fillCount, L"F85: simulated reader Acquire must fill kP10gGrainLevel exactly once");
+			warpHost.RetainPublishedGrainLevel(&memo, 10u);
+
+			// Both 10 -> 11 and 11 -> 12 across an empty memo (owner fill refuses new work) reuse the retained pin cleanly.
 			*allowFill = false;
 			VpSkeleton::SkeletonMemo emptyMemo;
 			emptyMemo.SetRenderThread(std::this_thread::get_id());
 			(void)emptyMemo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, "repair/grain_split", fill);
-			warpHost.SetSkeletonMemo(&emptyMemo, 12u);
-			Assert::IsTrue(warpHost.Estimate(pb.planes, pc.planes), L"F85 retained Estimate (11->12) must succeed");
-			Assert::AreEqual(1, *fillCount, L"F85: retained grain pin must be reused without extra owner fill");
-			Assert::IsTrue(warpHost.LastGrainKnown(), L"F85: retained pin across Begin must keep LastGrainKnown == true");
+
+			warpHost.SetSkeletonMemo(&emptyMemo, 11u);
+			Assert::IsTrue(warpHost.Estimate(pa.planes, pb.planes), L"F85 retained Estimate (10->11) must succeed");
+			Assert::AreEqual(1, *fillCount, L"F85: retained grain pin (10->11) must be reused without extra owner fill");
+			Assert::IsTrue(warpHost.LastGrainKnown(), L"F85: retained pin (10->11) must keep LastGrainKnown == true");
+			Assert::IsTrue(warpHost.LastGrainStatus().find("grain p10g") == 0,
+				L"F85: host-path status (10->11) must record p10g source");
 			Assert::IsTrue(warpHost.LastGrainStatus().find("retained") != std::string::npos,
-				L"F85: status must indicate retained grain level");
+				L"F85: status (10->11) must indicate retained grain level");
 			{
 				int total = 0, drifted = 0;
 				countDrifted(DownloadField(gpu, warpHost), total, drifted);
 				Assert::IsTrue(total > 0 && drifted * 10 <= total,
-					L"F85: retained kP10gGrainLevel must hold >=90% of noisy static blocks at integer (0,0)");
+					L"F85: retained kP10gGrainLevel (10->11) must hold >=90% of noisy static blocks at integer (0,0)");
+			}
+
+			warpHost.SetSkeletonMemo(&emptyMemo, 12u);
+			Assert::IsTrue(warpHost.Estimate(pb.planes, pc.planes), L"F85 retained Estimate (11->12) must succeed");
+			Assert::AreEqual(1, *fillCount, L"F85: retained grain pin (11->12) must be reused without extra owner fill");
+			Assert::IsTrue(warpHost.LastGrainKnown(), L"F85: retained pin across Begin (11->12) must keep LastGrainKnown == true");
+			Assert::IsTrue(warpHost.LastGrainStatus().find("grain p10g") == 0,
+				L"F85: host-path status (11->12) must record p10g source");
+			Assert::IsTrue(warpHost.LastGrainStatus().find("retained") != std::string::npos,
+				L"F85: status (11->12) must indicate retained grain level");
+			{
+				int total = 0, drifted = 0;
+				countDrifted(DownloadField(gpu, warpHost), total, drifted);
+				Assert::IsTrue(total > 0 && drifted * 10 <= total,
+					L"F85: retained kP10gGrainLevel (11->12) must hold >=90% of noisy static blocks at integer (0,0)");
 			}
 			warpHost.SetSkeletonMemo(nullptr, 0u);
 		}

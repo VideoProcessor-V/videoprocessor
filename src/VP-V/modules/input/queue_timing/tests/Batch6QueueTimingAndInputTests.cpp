@@ -24,6 +24,8 @@
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 #include <VP-V/segments/OutputSegments.h>
+#include <VP-V/tests/SettingsTestSupport.h>
+#include <vprenderer/OptionalRendererLayout.h>
 
 #include <cmath>
 #include <cstdint>
@@ -1267,6 +1269,63 @@ namespace VideoProcessorTest
 			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(std::numeric_limits<double>::quiet_NaN(), depth, hz, budgetMs + 10.0));
 			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs + periodMs, depth, 0.0, budgetMs + 10.0));
 			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs + periodMs, depth, hz, -1.0));
+		}
+
+		TEST_METHOD(F43_HostTryResolveQueueTargetSkipsUnaffordableStaleBacklogAndDefersAffordable)
+		{
+			struct VpvUnaffordableRecoveryOut
+			{
+				int32_t unaffordableSkipped = 0;
+				int32_t unaffordableSkipCountDelta = 0;
+				int32_t unaffordableCutTimerCleared = 0;
+				int32_t affordableNotSkipped = 0;
+				int32_t affordableDeferred = 0;
+				int32_t affordableCutTimerArmed = 0;
+				int32_t targetObserved = 0;
+				int32_t qSizeObserved = 0;
+			};
+			using Fn = int(__cdecl*)(VpvUnaffordableRecoveryOut*);
+			constexpr const char* kExport = "VideoProcessorLibplaceboUnaffordableRecoveryForTest";
+
+			static const int kModuleAnchor = 0;
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&kModuleAnchor), &self) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(self, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			for (const bool beta : { false, true })
+			{
+				const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				HMODULE dll = LoadLibraryExW(pluginPath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(dll, (L"Build Release renderer DLL before this test: " + pluginPath).c_str());
+				struct ScopedLib { HMODULE m; ~ScopedLib() { if (m) FreeLibrary(m); } } libGuard{ dll };
+
+				const auto fn = reinterpret_cast<Fn>(GetProcAddress(dll, kExport));
+				Assert::IsNotNull(reinterpret_cast<void*>(fn),
+					L"renderer DLL must export VideoProcessorLibplaceboUnaffordableRecoveryForTest");
+				VpvUnaffordableRecoveryOut out;
+				Assert::AreEqual(1, fn(&out), L"VideoProcessorLibplaceboUnaffordableRecoveryForTest must succeed");
+				Assert::IsTrue(out.targetObserved > 0 && out.qSizeObserved == out.targetObserved + 1);
+				Assert::AreEqual(1, out.unaffordableSkipped,
+					L"F43 host path: unaffordable stale backlog must proceed immediately at target (not defer)");
+				Assert::AreEqual(1, out.unaffordableSkipCountDelta,
+					L"F43 host path: unaffordable stale backlog must increment m_unaffordableRecoverySkipCount");
+				Assert::AreEqual(1, out.unaffordableCutTimerCleared,
+					L"F43 host path: unaffordable stale backlog must clear driftDropCutWaitStartQpc");
+				// Negative control on the exact same host path: affordable stale backlog must NOT increment
+				// the skip counter and must defer via the bounded cut-hide wait timer.
+				Assert::AreEqual(1, out.affordableNotSkipped,
+					L"F43 negative control: affordable stale backlog must NOT increment m_unaffordableRecoverySkipCount");
+				Assert::AreEqual(1, out.affordableDeferred,
+					L"F43 negative control: affordable stale backlog must defer recovery (out == qSize)");
+				Assert::AreEqual(1, out.affordableCutTimerArmed,
+					L"F43 negative control: affordable stale backlog must arm driftDropCutWaitStartQpc");
+			}
 		}
 	};
 }

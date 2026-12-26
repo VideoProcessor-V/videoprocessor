@@ -110,7 +110,7 @@ namespace VpvBatch4DeltaTests
 				Assert::AreEqual(0.0, ExtendedRange::RestoreHdrRemainderSample(-0.05, d3.hdrRemainderSpace, true), 1e-12,
 					L"F53 Case 3: PQ cannot represent negative light");
 				Assert::AreEqual(1.08, ExtendedRange::RestoreHdrRemainderSample(1.08, d3.hdrRemainderSpace, true), 1e-12,
-					L"F53 Case 3: WTW remainder above 1.0 restores cleanly");
+					L"F53 Case 3: CPU RestoreHdrRemainderSample helper stays linear above 1.0 (note: upstream DV PQ clamp in 31f498ec caps live shader output to [0, 1])");
 			}
 
 			// All 3 active spaces: white ramp [0.90 .. 1.10] via production RestoreHdrRemainderSample has zero kink;
@@ -293,8 +293,10 @@ namespace VpvBatch4DeltaTests
 		// F53 real GPU ramp picture test (AUDIT-3-8-R2-C §E):
 		// HDR10 -> SDR (YCbCrLimited) and Dolby Vision -> SDR (DvPostReshape) rendered through
 		// ExtendedRangeStage + real libplacebo pl_render_image on WARP (rgba16f source + target).
-		// Verifies BTB (< 0) and WTW (> 1) survive tone mapping when active (and DV enforces non-negative
-		// PQ BTB floor), while the preserve=false negative control clips them to [0, 1].
+		// HDR10 half verifies BTB (< 0) and WTW (> 1) survive tone mapping when active (preserve=false clips to [0, 1]).
+		// Dolby Vision half (AUDIT-3-8-R3-B §2a: upstream commit 31f498ec clamps PQ to [0, 1] before EOTF):
+		// switch on and off match within one 10-bit code, output never exceeds 1.0 and never falls as input rises,
+		// and input 1.0 (tunnel code 4095) gives the display peak (plus tunnel code 0 -> black).
 		BEGIN_TEST_METHOD_ATTRIBUTE(Hdr10AndDvToSdrRampPreservesBtbAndWtwThroughToneMapping)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -440,18 +442,82 @@ namespace VpvBatch4DeltaTests
 			Assert::IsTrue(hdrOffBtb >= -1e-3f && hdrOffWtw <= 1.001f,
 				L"F53 negative control: preserve=false must clip HDR10->SDR ramp to [0, 1]");
 
-			// Case 2: Dolby Vision -> SDR (DvPostReshape at PL_HOOK_RGB) — preserve=true keeps WTW (> 1) and enforces non-negative PQ BTB floor.
+			// Case 2: Dolby Vision -> SDR (AUDIT-3-8-R3-B §2a exact grant; upstream commit 31f498ec clamps PQ to [0, 1]):
+			// switch on and switch off give the same picture within one 10-bit code; the output never exceeds 1.0 and
+			// never falls as the input rises; input 1.0 gives the display peak. Also check real tunnel codes 0 and 4095.
 			const std::vector<float> dvOn = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, true, dvSrcTex, &dvMeta);
 			const std::vector<float> dvOff = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, false, dvSrcTex, &dvMeta);
-			const float dvOnBtb = dvOn[0u];
-			const float dvOnWtw = dvOn[static_cast<size_t>(kW - 1) * 4u];
-			const float dvOffWtw = dvOff[static_cast<size_t>(kW - 1) * 4u];
-			Assert::IsTrue(dvOnBtb >= -1e-3f,
-				(L"F53 DV->SDR ramp must enforce non-negative PQ floor for BTB, got " + std::to_wstring(dvOnBtb)).c_str());
-			Assert::IsTrue(dvOnWtw > 1.02f,
-				(L"F53 DV->SDR ramp must preserve WTW > 1.0 through tone mapping, got " + std::to_wstring(dvOnWtw)).c_str());
-			Assert::IsTrue(dvOffWtw <= 1.001f,
-				L"F53 negative control: preserve=false must clip DV->SDR WTW to <= 1.0");
+			const float kOneCode10 = 1.0f / 1023.0f;
+			float dvMaxDiff = 0.0f;
+			float dvMaxOut = dvOn[0u];
+			float dvMinOut = dvOn[0u];
+			float dvMaxDrop = 0.0f;
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+				{
+					const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
+					for (int c = 0; c < 3; ++c)
+					{
+						const float onV = dvOn[i + static_cast<size_t>(c)];
+						const float offV = dvOff[i + static_cast<size_t>(c)];
+						dvMaxDiff = (std::max)(dvMaxDiff, std::fabs(onV - offV));
+						dvMaxOut = (std::max)(dvMaxOut, onV);
+						dvMinOut = (std::min)(dvMinOut, onV);
+						if (x > 0)
+						{
+							const float prevV = dvOn[(static_cast<size_t>(y) * kW + (x - 1)) * 4u + static_cast<size_t>(c)];
+							dvMaxDrop = (std::max)(dvMaxDrop, prevV - onV);
+						}
+					}
+				}
+			}
+			// Exact 12-bit tunnel codes 0 (0/4095 -> 0.0) and 4095 (4095/4095 -> 1.0).
+			std::vector<float> dvTunnelPx(static_cast<size_t>(kW) * kH * 4u, 1.0f);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					const float codeV = (x < kW / 2) ? (0.0f / 4095.0f) : (4095.0f / 4095.0f);
+					const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
+					dvTunnelPx[i + 0u] = codeV;
+					dvTunnelPx[i + 1u] = codeV;
+					dvTunnelPx[i + 2u] = codeV;
+					dvTunnelPx[i + 3u] = 1.0f;
+				}
+			pl_tex dvTunnelTex = pl_tex_create(gpu, &srcTp);
+			Assert::IsNotNull(dvTunnelTex, L"F53 ramp: create DV tunnel code tex");
+			TexGuard dvTg{ gpu, dvTunnelTex };
+			pl_tex_transfer_params tUl{};
+			tUl.tex = dvTunnelTex;
+			tUl.ptr = dvTunnelPx.data();
+			Assert::IsTrue(pl_tex_upload(gpu, &tUl), L"F53 ramp: upload DV tunnel codes 0 and 4095");
+			const std::vector<float> dvTunOn = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, true, dvTunnelTex, &dvMeta);
+			const std::vector<float> dvTunOff = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, false, dvTunnelTex, &dvMeta);
+			const float code0On = dvTunOn[0u];
+			const float code0Off = dvTunOff[0u];
+			const float code4095On = dvTunOn[static_cast<size_t>(kW - 1) * 4u];
+			const float code4095Off = dvTunOff[static_cast<size_t>(kW - 1) * 4u];
+			dvMaxDiff = (std::max)(dvMaxDiff, std::fabs(code0On - code0Off));
+			dvMaxDiff = (std::max)(dvMaxDiff, std::fabs(code4095On - code4095Off));
+			{
+				char msg[256];
+				std::snprintf(msg, sizeof(msg),
+					"F53 DV->SDR: maxDiff=%.6f (limit %.6f), min=%.6f, max=%.6f, maxDrop=%.6f, code0=%.6f, code4095=%.6f\n",
+					dvMaxDiff, kOneCode10, dvMinOut, dvMaxOut, dvMaxDrop, code0On, code4095On);
+				Logger::WriteMessage(msg);
+			}
+			Assert::IsTrue(dvMaxDiff <= kOneCode10,
+				(L"F53 DV->SDR: switch on and off must match within one 10-bit code, maxDiff=" + std::to_wstring(dvMaxDiff)).c_str());
+			Assert::IsTrue(dvMaxOut <= 1.0f + 1e-3f && code4095On <= 1.0f + 1e-3f,
+				(L"F53 DV->SDR: output must never exceed 1.0, max=" + std::to_wstring(dvMaxOut)).c_str());
+			Assert::IsTrue(dvMaxDrop <= 1e-4f,
+				(L"F53 DV->SDR: output must never fall as input rises, maxDrop=" + std::to_wstring(dvMaxDrop)).c_str());
+			Assert::IsTrue(std::fabs(code4095On - 1.0f) <= 2e-3f,
+				(L"F53 DV->SDR: input 1.0 (tunnel code 4095) must give the display peak, got " + std::to_wstring(code4095On)).c_str());
+			Assert::IsTrue(dvMinOut >= -1e-3f,
+				(L"F53 DV->SDR: output must never fall below black, min=" + std::to_wstring(dvMinOut)).c_str());
+			Assert::IsTrue(code0On >= -1e-3f && code0On <= 1e-3f,
+				(L"F53 DV->SDR: input 0.0 (tunnel code 0) must stay at black, got " + std::to_wstring(code0On)).c_str());
 		}
 	};
 }

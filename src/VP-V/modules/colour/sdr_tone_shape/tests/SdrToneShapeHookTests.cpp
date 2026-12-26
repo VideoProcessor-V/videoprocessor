@@ -1752,7 +1752,7 @@ if (g.x < sz.x && g.y < sz.y) {
 				DolbyVisionTrims::LuminanceWeights(r, g, b, w, signal.kr, signal.kg, signal.kb);
 				const DvDolbyStyle::IctcpSignal ictcpSig = DvDolbyStyle::MakeSignal(signal, r, g, b, w);
 
-				const float pixels[8][3] = {
+				const float pixels[11][3] = {
 					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(88.0)) : 0.875f,
 					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(44.0)) : 0.625f,
 					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(20.0)) : 0.375f },
@@ -1775,8 +1775,20 @@ if (g.x < sz.x && g.y < sz.y) {
 					{ pq ? 1.015625f : 1.25f,
 					  pq ? 1.0078125f : 1.125f,
 					  pq ? 0.984375f : 1.0625f },
+					// AUDIT-3-8-R3-B §2d granted waiver: saturated pixels strictly below 60% of 100-nit peak
+					// so dv_hue_ictcp is exercised without hitting F57 peak clipping (all 8 original pixels
+					// and all existing limits kept unchanged).
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(7.0)) : roundFp16(std::pow(7.0 / 100.0, 1.0 / 2.4)),
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(45.0)) : roundFp16(std::pow(45.0 / 100.0, 1.0 / 2.4)),
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(1.0)) : roundFp16(std::pow(1.0 / 100.0, 1.0 / 2.4)) },
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(48.0)) : roundFp16(std::pow(48.0 / 100.0, 1.0 / 2.4)),
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(4.0)) : roundFp16(std::pow(4.0 / 100.0, 1.0 / 2.4)),
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(2.0)) : roundFp16(std::pow(2.0 / 100.0, 1.0 / 2.4)) },
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(3.0)) : roundFp16(std::pow(3.0 / 100.0, 1.0 / 2.4)),
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(12.0)) : roundFp16(std::pow(12.0 / 100.0, 1.0 / 2.4)),
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(50.0)) : roundFp16(std::pow(50.0 / 100.0, 1.0 / 2.4)) },
 				};
-				const int width = 8, height = 1;
+				const int width = 11, height = 1;
 				std::vector<float> source(static_cast<size_t>(width) * height * 4u, 1.0f);
 				for (int i = 0; i < width; ++i)
 				{
@@ -1795,15 +1807,49 @@ if (g.x < sz.x && g.y < sz.y) {
 				const std::vector<float> gpuNoIctcpHue = RenderFloatField(fixture, hook, width, height, source);
 
 				double maxDeltaTm = 0.0, maxDeltaHue = 0.0;
+				double maxDeltaHueOld8 = 0.0, maxDeltaHueSat = 0.0;
+				double maxHueTurnDiffDeg = 0.0;
+				auto ictcpHueAngleDeg = [&](const double sigRgb[3]) -> double
+				{
+					double nits[3] = {
+						DolbyVisionTrims::ToNits(sigRgb[0], signal),
+						DolbyVisionTrims::ToNits(sigRgb[1], signal),
+						DolbyVisionTrims::ToNits(sigRgb[2], signal)
+					};
+					double ic[3] = {};
+					DvDolbyStyle::ToIctcp(nits, ictcpSig.toLms, ic);
+					return std::atan2(ic[2], ic[1]) * (180.0 / 3.14159265358979323846);
+				};
+				auto wrapAngleDiffDeg = [](double a, double b) -> double
+				{
+					return std::fabs(std::fmod(a - b + 540.0, 360.0) - 180.0);
+				};
 				for (int i = 0; i < width; ++i)
 				{
 					const size_t base = static_cast<size_t>(i) * 4u;
 					double cpuTier2[3] = { baseline[base + 0u], baseline[base + 1u], baseline[base + 2u] };
 					double cpuNoTm[3] = { cpuTier2[0], cpuTier2[1], cpuTier2[2] };
 					double cpuNoHue[3] = { cpuTier2[0], cpuTier2[1], cpuTier2[2] };
+					double cpuUnguarded[3] = { cpuTier2[0], cpuTier2[1], cpuTier2[2] };
 					DvDolbyStyle::ApplyPixelIctcp(cpuTier2, ext, ictcpSig, &curve, true);
 					DvDolbyStyle::ApplyPixelIctcp(cpuNoTm, ext, ictcpSig, nullptr, true);
 					DvDolbyStyle::ApplyPixelIctcp(cpuNoHue, ext, ictcpSig, &curve, false);
+					DvDolbyStyle::ApplyPixelIctcp(cpuUnguarded, ext, ictcpSig, &curve, true, true, false);
+
+					if (i < 4)
+					{
+						const double angGuarded = ictcpHueAngleDeg(cpuTier2);
+						const double angUnguarded = ictcpHueAngleDeg(cpuUnguarded);
+						const double hueTurnDiffDeg = wrapAngleDiffDeg(angGuarded, angUnguarded);
+						maxHueTurnDiffDeg = (std::max)(maxHueTurnDiffDeg, hueTurnDiffDeg);
+						std::ostringstream hmsg;
+						hmsg << "Tier2 F57 hue invariance domain=" << (pq ? "PQ" : "gamma")
+							<< " pixel=" << i << " guardedDeg=" << angGuarded
+							<< " unguardedDeg=" << angUnguarded << " diffDeg=" << hueTurnDiffDeg << "\n";
+						Logger::WriteMessage(hmsg.str().c_str());
+						Assert::IsTrue(hueTurnDiffDeg < 0.05,
+							L"F57 peak guard must preserve the hue angle turned on original pixels 0..3");
+					}
 
 					auto assertGpuMatchesCpu = [&signal, i, pq](const char* caseName, const double expected[3], const std::vector<float>& gpuBuf, size_t offset)
 					{
@@ -1839,9 +1885,26 @@ if (g.x < sz.x && g.y < sz.y) {
 					for (int c = 0; c < 3; ++c)
 					{
 						const double got = static_cast<double>(gpuTier2[base + static_cast<size_t>(c)]);
-						maxDeltaTm = (std::max)(maxDeltaTm, std::fabs(got - static_cast<double>(gpuNoTm[base + static_cast<size_t>(c)])));
-						maxDeltaHue = (std::max)(maxDeltaHue, std::fabs(got - static_cast<double>(gpuNoIctcpHue[base + static_cast<size_t>(c)])));
+						const double dTm = std::fabs(got - static_cast<double>(gpuNoTm[base + static_cast<size_t>(c)]));
+						const double dHue = std::fabs(got - static_cast<double>(gpuNoIctcpHue[base + static_cast<size_t>(c)]));
+						maxDeltaTm = (std::max)(maxDeltaTm, dTm);
+						maxDeltaHue = (std::max)(maxDeltaHue, dHue);
+						if (i < 8)
+							maxDeltaHueOld8 = (std::max)(maxDeltaHueOld8, dHue);
+						else
+							maxDeltaHueSat = (std::max)(maxDeltaHueSat, dHue);
 					}
+				}
+
+				{
+					std::ostringstream smsg;
+					smsg << "Tier2 summary domain=" << (pq ? "PQ" : "gamma")
+						<< " maxDeltaTm=" << maxDeltaTm
+						<< " maxDeltaHue=" << maxDeltaHue
+						<< " maxDeltaHueOld8=" << maxDeltaHueOld8
+						<< " maxDeltaHueSatBelow60=" << maxDeltaHueSat
+						<< " maxHueTurnDiffDegOld0to3=" << maxHueTurnDiffDeg << "\n";
+					Logger::WriteMessage(smsg.str().c_str());
 				}
 
 				Assert::AreEqual(-0.0625, static_cast<double>(gpuTier2[4u * 4u + 0u]), 2e-4);
@@ -2048,6 +2111,85 @@ if (g.x < sz.x && g.y < sz.y) {
 					const double gpuB = static_cast<double>(out[static_cast<size_t>(i) * 4u + 2u]);
 					Assert::AreEqual(cpuB, gpuB, 2e-3, L"F57 GPU/CPU mismatch along 595..606 nit peak ramp");
 				}
+			}
+
+			// Must-Fix #6 (AUDIT-3-8-R3-B §1 row 4): ICtCp path (dv_space = 1), both normal and
+			// cone-space extended-carry branches (CPU + GPU fboFloat32=true), 595..606 nits.
+			const DvDolbyStyle::IctcpSignal ictcpSig = DvDolbyStyle::MakeSignal(sig, r, g, b, w);
+			std::vector<float> srcExtCarry(static_cast<size_t>(W) * H * 4u, 1.0f);
+			for (int i = 0; i < W; ++i)
+			{
+				const size_t base = static_cast<size_t>(i) * 4u;
+				srcExtCarry[base + 0u] = static_cast<float>(DolbyVisionTrims::PqFromNits(595.0 + i));
+				srcExtCarry[base + 1u] = static_cast<float>(DolbyVisionTrims::PqFromNits(300.0));
+				srcExtCarry[base + 2u] = -0.25f; // negative BTB signal -> enters cone-space extended-carry branch
+				srcExtCarry[base + 3u] = 1.0f;
+			}
+			for (const bool extCarry : { false, true })
+			{
+				const double blueSig = extCarry ? -0.25 : DolbyVisionTrims::PqFromNits(150.0);
+				auto evalCpuIctcp = [&](double rNits, bool guardOn) {
+					double v[3] = {
+						DolbyVisionTrims::PqFromNits(rNits),
+						DolbyVisionTrims::PqFromNits(300.0),
+						blueSig
+					};
+					DvDolbyStyle::ApplyPixelIctcp(v, ext, ictcpSig, nullptr, false, extCarry, guardOn);
+					return v[extCarry ? 1 : 2];
+				};
+				const double ic599 = evalCpuIctcp(599.0, true);
+				const double ic600 = evalCpuIctcp(600.0, true);
+				const double ic601 = evalCpuIctcp(601.0, true);
+				const wchar_t* label = extCarry ? L"ICtCp-extCarry" : L"ICtCp";
+				Assert::IsTrue(std::fabs(ic601 - ic599) * 1023.0 < 8.0,
+					(L"F57 CPU " + std::wstring(label) + L" step 599->601 nits too large: delta10=" +
+						std::to_wstring((ic601 - ic599) * 1023.0)).c_str());
+				Assert::IsTrue(std::fabs(ic600 - ic599) * 1023.0 < 4.0 && std::fabs(ic601 - ic600) * 1023.0 < 6.0,
+					(L"F57 CPU " + std::wstring(label) + L" discontinuity at peak boundary").c_str());
+				double prevIc = evalCpuIctcp(595.0, true);
+				for (int nits = 596; nits <= 606; ++nits)
+				{
+					const double curIc = evalCpuIctcp(static_cast<double>(nits), true);
+					Assert::IsTrue(std::fabs(curIc - prevIc) * 1023.0 < 6.0,
+						(L"F57 CPU " + std::wstring(label) + L" ramp step exceeds smooth bound").c_str());
+					prevIc = curIc;
+				}
+				// Negative control: unguarded vs guarded at 599 nits differs significantly on both normal and extCarry paths.
+				const double icUnguarded599 = evalCpuIctcp(599.0, false);
+				Assert::IsTrue(std::fabs(icUnguarded599 - ic599) * 1023.0 > 15.0,
+					(L"Negative control: " + std::wstring(label) + L" unguarded jump at 599 nits must be > 15 10-bit codes").c_str());
+
+				std::vector<std::pair<const char*, double>> params = DvTrimSelection::ShaderParameters(ext);
+				const auto icParams = DvDolbyStyle::ShaderParameters(true, prim);
+				params.insert(params.end(), icParams.begin(), icParams.end());
+				params.emplace_back("dv_signal_pq", 1.0);
+				params.emplace_back("dv_gamma", sig.gamma);
+				params.emplace_back("dv_peak_nits", sig.peakNits);
+				params.emplace_back("dv_peak_pq", DolbyVisionTrims::PqFromNits(sig.peakNits));
+				params.emplace_back("dv_near_black_nits", DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::kNearBlackPq));
+				params.emplace_back("dv_kr", sig.kr);
+				params.emplace_back("dv_kb", sig.kb);
+				for (const auto& kv : params)
+					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+				const std::vector<float> outIc = RenderFloatField(
+					fixture, hook, W, H, extCarry ? srcExtCarry : src, /*fboFloat32=*/true);
+				const size_t ch = extCarry ? 1u : 2u;
+				const double gpuIc599 = static_cast<double>(outIc[4u * 4u + ch]);
+				const double gpuIc601 = static_cast<double>(outIc[6u * 4u + ch]);
+				Assert::IsTrue(std::fabs(gpuIc601 - gpuIc599) * 1023.0 < 8.0,
+					(L"F57 GPU " + std::wstring(label) + L" peak step 599->601 nits too large: delta10=" +
+						std::to_wstring((gpuIc601 - gpuIc599) * 1023.0)).c_str());
+				for (int i = 0; i < W; ++i)
+				{
+					const double cpuV = evalCpuIctcp(595.0 + i, true);
+					const double gpuV = static_cast<double>(outIc[static_cast<size_t>(i) * 4u + ch]);
+					Assert::AreEqual(cpuV, gpuV, 2e-3, L"F57 GPU/CPU ICtCp mismatch along 595..606 nit peak ramp");
+				}
+				std::ostringstream lmsg;
+				lmsg << "F57 " << (extCarry ? "ICtCp-extCarry" : "ICtCp")
+					<< " 599=" << (ic599 * 1023.0) << " 600=" << (ic600 * 1023.0)
+					<< " 601=" << (ic601 * 1023.0) << " delta599_601=" << ((ic601 - ic599) * 1023.0) << " codes\n";
+				Logger::WriteMessage(lmsg.str().c_str());
 			}
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);

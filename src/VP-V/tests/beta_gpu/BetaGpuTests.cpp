@@ -3480,6 +3480,12 @@ namespace Corpus
 		float ownTexture = 0.0f, ownError = 3.0f; bool crossfade = false;
 		bool taste = false;   // D2 / D4 / R-A as deployed; scored where the picture is actually shown
 		float fastFrom = 0.0f, fastFloor = 0.4f;
+		// Motion tolerance restore & ablation switches (2026-12-26, Claude).
+		bool sourceWarpCatmull = true;   // false = bilinear (as in October)
+		bool f83SmoothGuard = true;
+		bool reciprocalSad = true;
+		bool sourceLookupGuard = true;
+		bool f101LocalChange = true;
 	};
 	// VP_TEST_CORPUS_SET=fixes: today and the motion fixes (M1 texture
 	// tolerance, M2 two global candidates, M3 regional hold, a wider coarse
@@ -3492,20 +3498,28 @@ namespace Corpus
 		const std::string which = _dupenv_s(&set, &n, "VP_TEST_CORPUS_SET") == 0 && set ? set : "";
 		std::free(set);
 		const bool fixes = which == "fixes";
+		char* warpFilterEnv = nullptr;
+		size_t warpFilterEnvN = 0;
+		const std::string warpFilter = _dupenv_s(&warpFilterEnv, &warpFilterEnvN, "VP_TEST_SOURCE_WARP") == 0 && warpFilterEnv ? warpFilterEnv : "";
+		std::free(warpFilterEnv);
+		const bool forceBilinear = (warpFilter == "bilinear");
+		Check(warpFilter.empty() || warpFilter == "bilinear" || warpFilter == "catmull_rom",
+			"VP_TEST_SOURCE_WARP must be unset, 'bilinear', or 'catmull_rom', got: " + warpFilter);
 		if (which == "opticalflow")
 		{
 			// docs/VP-nvof-ahead.md (owner 2026-10-16: the engine the established default):
 			// the deployed matcher settings with the block searches against the optical-flow
 			// engine (each preset), accuracy first, then with the deployed taste (D2/D4/R-A)
 			// scored where shown. The trust pipeline after the source is the same.
+			// 2026-12-26: RunBetaRealFootage feeds real producer pairs through SetExternalFlow
+			// (or fails loudly if the producer cannot run — never silently repeats block search).
 			auto add = [&](const char* name, bool of, int preset, bool taste, bool candidate)
 			{
-				// SK-MV (doc 83): the render-time engine and its presets are gone and this runner has no producer, so the optical-flow
-				// variants run as the matcher; the name says so (a real engine comparison needs a producer pair in this host project).
-				Variant v{ std::string(name) + (of ? " [SK-MV: no producer pair here, runs as the matcher]" : ""), 4.5f, 0.5f, true };
+				Variant v{ name, 4.5f, 0.5f, true };
 				v.globalTwo = true; v.regional = true; v.coarseRange = 8; v.consistency = 2.0f;
 				v.textureTol = 0.25f; v.fade = true; v.split = false; v.pixel = true; v.pixLo = 3.0f; v.pixHi = 8.0f;
 				v.opticalFlow = of; v.ofPreset = preset; v.ofCandidate = candidate;
+				v.sourceWarpCatmull = !forceBilinear;
 				if (taste) { v.taste = true; v.rolloff = true; }
 				variants.push_back(v);
 			};
@@ -3523,6 +3537,17 @@ namespace Corpus
 				// Planner Q1: D1 from the engine's field instead of the global search.
 				add("optical flow seed, slow, engine global", true, 0, false, true);
 				variants.back().ofSeed = true; variants.back().ofGlobal = true;
+				// 2026-12-26 ablation rows (vs "optical flow seed, slow, engine global" baseline):
+				add("optical flow seed, slow, engine global, bilinear warp (Oct)", true, 0, false, true);
+				variants.back().ofSeed = true; variants.back().ofGlobal = true; variants.back().sourceWarpCatmull = false;
+				add("optical flow seed, slow, engine global, F83 smooth guard off", true, 0, false, true);
+				variants.back().ofSeed = true; variants.back().ofGlobal = true; variants.back().f83SmoothGuard = false;
+				add("optical flow seed, slow, engine global, reciprocal check off", true, 0, false, true);
+				variants.back().ofSeed = true; variants.back().ofGlobal = true; variants.back().reciprocalSad = false;
+				add("optical flow seed, slow, engine global, source lookup guard off", true, 0, false, true);
+				variants.back().ofSeed = true; variants.back().ofGlobal = true; variants.back().sourceLookupGuard = false;
+				add("optical flow seed, slow, engine global, F101 local change off", true, 0, false, true);
+				variants.back().ofSeed = true; variants.back().ofGlobal = true; variants.back().f101LocalChange = false;
 				// The taste uses D1 (the roll-off, the camera): both with it.
 				add("optical flow seed, slow, D2/D4/R-A", true, 0, true, true);
 				variants.back().ofSeed = true;
@@ -3922,6 +3947,7 @@ namespace Corpus
 		s.opticalFlowCandidate = v.ofCandidate;
 		s.opticalFlowSeed = v.ofSeed;
 		s.opticalFlowGlobal = v.ofGlobal;
+		s.sourceWarpCatmull = v.sourceWarpCatmull;
 		s.pixelTrustLo = v.pixLo;
 		s.pixelTrustHi = v.pixHi;
 		s.pixelTrustLoUntrusted = v.pixLoU;
@@ -6243,6 +6269,9 @@ void RunBetaRealFootage()
 		}
 	};
 	const std::vector<Variant> variants = Variants();
+	bool anyOpticalFlow = false;
+	for (const Variant& v : variants)
+		if (v.opticalFlow) { anyOpticalFlow = true; break; }
 	const int sources = 5;   // three warm-up pairs and the scored pair
 	std::vector<pl_tex> lumaT(sources), chromaT(sources);
 	for (int f = 0; f < sources; ++f) { lumaT[f] = plane(W, H, 1); chromaT[f] = plane(W / 2, H / 2, 2); }
@@ -6530,10 +6559,21 @@ void RunBetaRealFootage()
 		{
 			const long long n = first + (last - first) * place / (places - 1);
 			bool ok = true;
+			std::vector<std::vector<uint16_t>> placeLumas, placeChromas;
+			if (anyOpticalFlow)
+			{
+				placeLumas.resize(sources);
+				placeChromas.resize(sources);
+			}
 			for (int f = 0; f < sources && ok; ++f)
 			{
 				ok = readFrame(clip, n + (f - 3LL) * clip.spacing, luma, &chroma);
 				if (f == 3) aLuma = luma;
+				if (anyOpticalFlow)
+				{
+					placeLumas[f] = luma;
+					placeChromas[f] = chroma;
+				}
 				pl_tex_transfer_params up{};
 				up.tex = lumaT[f]; up.ptr = luma.data();
 				Check(pl_tex_upload(g, &up), "real: upload");
@@ -6548,12 +6588,38 @@ void RunBetaRealFootage()
 				std::cout << "  " << clip.name << " frame " << n << ": read failed\n";
 				continue;
 			}
+			// 2026-12-26: Optical-flow rows must receive a REAL MotionAhead::Producer pair via SetExternalFlow
+			// (never silently repeat the block search). At 3840x2160 with lowRes=true, HalvesForSearch() is true -> quarter size.
+			std::vector<MotionAhead::FlowPtr> producerFlows;
+			if (anyOpticalFlow)
+			{
+				CameraAccuracyAhead::RealProducer producer;
+				const bool quarter = static_cast<long long>(H) * H >= 2LL * 1080 * 1080;
+				std::string why;
+				if (!producer.Open(g, W, H, quarter, why))
+					Check(false, "Beta real footage: optical flow rows require a real MotionAhead producer pair (" + why + ")");
+				producerFlows.assign(sources - 1, MotionAhead::FlowPtr());
+				for (int f = 0; f < sources; ++f)
+				{
+					MotionAhead::FlowPtr flowPtr;
+					CameraAccuracyAhead::PairTiming timing;
+					if (!producer.Push(static_cast<uint64_t>(f), placeLumas[f], placeChromas[f], flowPtr, timing, why))
+						Check(false, "Beta real footage: real MotionAhead producer failed on " + clip.name + " frame " +
+							std::to_string(n + (f - 3LL) * clip.spacing) + " (" + why + ")");
+					if (f > 0)
+						producerFlows[f - 1] = flowPtr;
+				}
+			}
 			// Per variant: the mean over the in-between pictures.
 			std::vector<double> benefit(variants.size(), 0.0);
 			double todayHold = 0, todayWarp = 0, todayTrusted = 0;
 			for (size_t vi = 0; vi < variants.size(); ++vi)
 			{
 				Dejudder::MotionWarp warp(gpu.Log(), g, SettingsFor(variants[vi]));
+				warp.SetF83SmoothGuardForTest(variants[vi].f83SmoothGuard);
+				warp.SetReciprocalSadForTest(variants[vi].reciprocalSad);
+				warp.SetSourceLookupGuardForTest(variants[vi].sourceLookupGuard);
+				warp.SetF101LocalChangeForTest(variants[vi].f101LocalChange);
 				Dejudder::Planes a;
 				for (int f = 0; f + 1 < sources; ++f)
 				{
@@ -6561,7 +6627,16 @@ void RunBetaRealFootage()
 					pa.luma = lumaT[f]; pa.chroma = chromaT[f]; pb.luma = lumaT[f + 1]; pb.chroma = chromaT[f + 1];
 					pa.chromaShiftX = pb.chromaShiftX = 1;
 					pa.chromaShiftY = pb.chromaShiftY = 1;
+					if (variants[vi].opticalFlow)
+					{
+						Check(static_cast<size_t>(f) < producerFlows.size() && producerFlows[f] != nullptr,
+							"Beta real footage: missing producer pair for optical flow row: " + variants[vi].name);
+						warp.SetExternalFlow(producerFlows[f]);
+					}
 					Check(warp.Estimate(pa, pb), "real: estimate: " + warp.LastError());
+					if (variants[vi].opticalFlow)
+						Check(warp.ExternalFlowUsed(),
+							"Beta real footage: optical flow row did not use producer pair (refusing silent block-search fallback): " + variants[vi].name);
 					a = pa;
 				}
 				// The trusted share, from the field.

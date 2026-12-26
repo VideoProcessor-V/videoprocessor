@@ -7686,6 +7686,10 @@ namespace
 		auto isUnmergedTdOrSidKey = [](const QString& rawKey) -> bool
 		{
 			const QString k = rawKey.trimmed().toLower();
+			// AUDIT-3-8-R3-B §3 granted: source_id_save_suspicious_clips is a live Developer key
+			// with a player reader (EntrancePlanner.inl:115), not a dead/unmerged SID key.
+			if (k == QStringLiteral("source_id_save_suspicious_clips"))
+				return false;
 			if (k.startsWith(QStringLiteral("sid_")) || k.startsWith(QStringLiteral("source_id")))
 				return true;
 			if (k.startsWith(QStringLiteral("td_")) || k.startsWith(QStringLiteral("temporal_detail")))
@@ -8574,14 +8578,18 @@ void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
 	require(tdHelp.find("picture pass connected") != std::string::npos,
 		"F67: repair.temporal_detail help must state read path and picture pass connected");
 
-	// F34: grain_separation card help & tier table labels must not advertise unimplemented 8+4.
+	// F34: grain_separation card help & tier table labels must not advertise unimplemented 8+4
+	// and must state the true multi-frame implementation (AUDIT-3-8-R3-B §3 granted).
 	const auto* grainCard = findCard("repair", "grain_separation");
 	require(grainCard != nullptr && grainCard->help != nullptr, "F34: repair.grain_separation card must exist");
 	const std::string grainHelp(grainCard->help);
 	require(grainHelp.find("8+4") == std::string::npos && grainHelp.find("8 back") == std::string::npos,
 		"F34: repair.grain_separation help must not advertise unimplemented 8+4 tiers");
-	require(grainHelp.find("single-frame law") != std::string::npos,
-		"F34: repair.grain_separation help must state single-frame law");
+	require(grainHelp.find("Multi-frame grain") != std::string::npos &&
+		grainHelp.find("D planes") != std::string::npos &&
+		grainHelp.find("composed vectors") != std::string::npos &&
+		grainHelp.find("Off by default") != std::string::npos,
+		"F34: repair.grain_separation help must describe multi-frame D-plane/composed-vector separation, off by default");
 
 	const auto& table = Vpv::TierTable();
 	bool foundTdToggle = false;

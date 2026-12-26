@@ -613,5 +613,87 @@ namespace GrainTierPolicyTestsNs
 					"ladder releases grain_sep_repeat_gate when grain separation itself is Off");
 			}
 		}
+
+		// S6: Auto Off recovery uses binary exponential backoff (10 s -> 20 s -> 40 s -> ... capped at 320 s)
+		// on repeated failed Off -> Minimal probes (prevents rapid 10s/2s pulsing), AND recovers from Off
+		// when no live GPU measurement arrives (real player stops measuring at Off).
+		TEST_METHOD(AutoLadderOffRecoveryBacksOffAndRecoversWithoutLiveMeasurement)
+		{
+			const double periodMs = 1000.0 / 24.0;
+			const double overMs = 0.16 * periodMs;
+			const double calmMs = 0.05 * periodMs;
+			auto makeNoMeas = [&](double nowMs) {
+				GrainTierStepInput in = MakeAutoInput(nowMs, 0.0, periodMs);
+				in.hasMeasurement = false;
+				return in;
+			};
+
+			GrainTierLadder ladder;
+			double t = 0.0;
+			// Descend Full -> Lean -> Minimal -> Off (6 s sustained overload).
+			ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			t += kGrainTierDownAfterMs;
+			ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			t += kGrainTierDownAfterMs;
+			ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			t += kGrainTierDownAfterMs;
+			GrainTierStepResult r = ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			Require(r.activeTier == ActiveGrainTier::Off && ladder.OffRetryFailures() == 0,
+				"S6: initial descent reaches Off with 0 failed probes");
+			Require(std::fabs(ladder.OffRetryWaitMs() - kGrainTierUpCalmMs) < 1e-9,
+				"S6: first Off probe wait is 1x kGrainTierUpCalmMs (10 s)");
+
+			// Negative control / Probe 1 with NO live measurement: stays Off at 9999 ms, probes Minimal at 10000 ms.
+			ladder.Step(makeNoMeas(t));
+			r = ladder.Step(makeNoMeas(t + kGrainTierUpCalmMs - 1.0));
+			Require(r.activeTier == ActiveGrainTier::Off, "S6: must not probe before 10 s");
+			t += kGrainTierUpCalmMs;
+			r = ladder.Step(makeNoMeas(t));
+			Require(r.activeTier == ActiveGrainTier::Minimal,
+				"S6: Off must probe Minimal after 10 s even without live measurement (no permanent stuck Off)");
+
+			// Fail probe 1 (overloaded again for 2 s): back to Off, backoff doubles to 20 s!
+			ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			t += kGrainTierDownAfterMs;
+			r = ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			Require(r.activeTier == ActiveGrainTier::Off && ladder.OffRetryFailures() == 1,
+				"S6: failed probe increments OffRetryFailures to 1");
+			Require(std::fabs(ladder.OffRetryWaitMs() - 2.0 * kGrainTierUpCalmMs) < 1e-9,
+				"S6: second Off probe wait doubles to 20 s");
+
+			// Must NOT pulse back up at 10 s or 19.999 s!
+			ladder.Step(makeNoMeas(t));
+			r = ladder.Step(makeNoMeas(t + kGrainTierUpCalmMs));
+			Require(r.activeTier == ActiveGrainTier::Off, "S6: no rapid 10 s pulsing after failed probe");
+			r = ladder.Step(makeNoMeas(t + 2.0 * kGrainTierUpCalmMs - 1.0));
+			Require(r.activeTier == ActiveGrainTier::Off, "S6: stays Off until 20 s backoff elapses");
+			t += 2.0 * kGrainTierUpCalmMs;
+			r = ladder.Step(makeNoMeas(t));
+			Require(r.activeTier == ActiveGrainTier::Minimal, "S6: probes Minimal after 20 s backoff");
+
+			// Fail probe 2 -> backoff doubles to 40 s.
+			ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			t += kGrainTierDownAfterMs;
+			r = ladder.Step(MakeAutoInput(t, overMs, periodMs));
+			Require(r.activeTier == ActiveGrainTier::Off && ladder.OffRetryFailures() == 2,
+				"S6: second failed probe increments OffRetryFailures to 2 (40 s wait)");
+			Require(std::fabs(ladder.OffRetryWaitMs() - 4.0 * kGrainTierUpCalmMs) < 1e-9,
+				"S6: third Off probe wait doubles to 40 s");
+
+			// Recover on probe 3 when load genuinely drops -> climbs back to Full and resets backoff after calm.
+			ladder.Step(makeNoMeas(t));
+			t += 4.0 * kGrainTierUpCalmMs;
+			r = ladder.Step(makeNoMeas(t));
+			Require(r.activeTier == ActiveGrainTier::Minimal, "S6: probe 3 enters Minimal after 40 s");
+			ladder.Step(MakeAutoInput(t, calmMs, periodMs));
+			t += kGrainTierUpCalmMs;
+			r = ladder.Step(MakeAutoInput(t, calmMs, periodMs));
+			Require(r.activeTier == ActiveGrainTier::Lean, "S6: calm load climbs Minimal -> Lean");
+			t += kGrainTierUpCalmMs;
+			r = ladder.Step(MakeAutoInput(t, calmMs, periodMs));
+			Require(r.activeTier == ActiveGrainTier::Full, "S6: calm load climbs Lean -> Full");
+			ladder.Step(MakeAutoInput(t + kGrainTierNoticeCalmMs, calmMs, periodMs));
+			Require(ladder.OffRetryFailures() == 0, "S6: sustained calm at Full resets Off retry backoff");
+		}
 	};
 }

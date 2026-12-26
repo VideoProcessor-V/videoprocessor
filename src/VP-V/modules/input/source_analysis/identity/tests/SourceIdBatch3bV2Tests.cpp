@@ -560,43 +560,126 @@ namespace Tests
 				std::vector<char> payload3(16ULL * 1024ULL, 'C');
 				std::vector<char> payload4(16ULL * 1024ULL, 'D');
 				std::string p1, p2, p3, p4;
-				Assert::IsTrue(saver.SaveBundle("c1.bin", "wrong_lock", payload1.data(), payload1.size(), &p1));
+				Assert::IsTrue(saver.SaveBundle("sid_c1.txt", "wrong_lock", payload1.data(), payload1.size(), &p1));
 				dirGuard.Track(p1);
-				Assert::IsTrue(FileExists(p1), L"c1.bin must actually be written to disk");
-				Assert::AreEqual(uint64_t(payload1.size()), FileSizeBytes(p1), L"c1.bin size on disk must match payload");
+				Assert::IsTrue(FileExists(p1), L"sid_c1.txt must actually be written to disk");
+				Assert::AreEqual(uint64_t(payload1.size()), FileSizeBytes(p1), L"sid_c1.txt size on disk must match payload");
 				Assert::AreEqual(size_t(1), logs.size());
-				Assert::IsTrue(logs[0].find(p1) != std::string::npos && logs[0].find("wrong_lock") != std::string::npos,
-					L"log entry must include saved path and reason");
+				Assert::IsTrue(logs[0].find("sid_c1.txt") != std::string::npos && logs[0].find("wrong_lock") != std::string::npos,
+					L"log entry must include saved filename and reason");
+				Assert::IsTrue(logs[0].find(tmpDir) == std::string::npos,
+					L"log entry must NOT leak localDir / user path");
 
-				Assert::IsTrue(saver.SaveBundle("c2.bin", "harmonic_conflict", payload2.data(), payload2.size(), &p2));
+				Assert::IsTrue(saver.SaveBundle("sid_c2.txt", "harmonic_conflict", payload2.data(), payload2.size(), &p2));
 				dirGuard.Track(p2);
-				Assert::IsTrue(FileExists(p2), L"c2.bin must exist on disk");
+				Assert::IsTrue(FileExists(p2), L"sid_c2.txt must exist on disk");
 				Assert::AreEqual(uint64_t(0), saver.EvictedCount());
 
-				// Saving c3.bin exceeds 32 KB rolling cap -> c1.bin must be evicted AND deleted from disk.
-				Assert::IsTrue(saver.SaveBundle("c3.bin", "abr_mismatch", payload3.data(), payload3.size(), &p3));
+				// Saving sid_c3.txt exceeds 32 KB rolling cap -> sid_c1.txt must be evicted AND deleted from disk.
+				Assert::IsTrue(saver.SaveBundle("sid_c3.txt", "abr_mismatch", payload3.data(), payload3.size(), &p3));
 				dirGuard.Track(p3);
 				Assert::AreEqual(uint64_t(1), saver.EvictedCount(), L"oldest bundle must be evicted when cap exceeded");
 				Assert::IsTrue(saver.TotalBytes() <= capCfg.totalCapBytes);
-				Assert::IsFalse(FileExists(p1), L"evicted oldest bundle c1.bin must be deleted from disk");
-				Assert::IsTrue(FileExists(p2), L"c2.bin must remain on disk");
-				Assert::IsTrue(FileExists(p3), L"c3.bin must exist on disk");
+				Assert::IsFalse(FileExists(p1), L"evicted oldest bundle sid_c1.txt must be deleted from disk");
+				Assert::IsTrue(FileExists(p2), L"sid_c2.txt must remain on disk");
+				Assert::IsTrue(FileExists(p3), L"sid_c3.txt must exist on disk");
 				Assert::AreEqual(uint64_t(payload3.size()), FileSizeBytes(p3));
 
 				// Cross-restart rolling cap: a fresh SuspiciousClipSaver opening the populated directory must seed
-				// existing files (c2.bin + c3.bin = 32 KB) and evict oldest pre-existing c2.bin on saving c4.bin.
+				// existing sid_*.txt files (sid_c2.txt + sid_c3.txt = 32 KB) and evict oldest pre-existing sid_c2.txt on saving sid_c4.txt.
 				D::SuspiciousClipSaver restartedSaver(capCfg);
 				Assert::AreEqual(32ULL * 1024ULL, restartedSaver.TotalBytes(),
-					L"restarted saver must seed existing bundle bytes from localDir");
-				Assert::IsTrue(restartedSaver.SaveBundle("c4.bin", "post_restart", payload4.data(), payload4.size(), &p4));
+					L"restarted saver must seed existing sid_*.txt bundle bytes from localDir");
+				Assert::IsTrue(restartedSaver.SaveBundle("sid_c4.txt", "post_restart", payload4.data(), payload4.size(), &p4));
 				dirGuard.Track(p4);
 				Assert::AreEqual(uint64_t(1), restartedSaver.EvictedCount(),
 					L"cross-restart save must evict oldest pre-existing bundle from disk");
 				Assert::IsTrue(restartedSaver.TotalBytes() <= capCfg.totalCapBytes);
-				Assert::IsFalse(FileExists(p2), L"pre-existing oldest bundle c2.bin must be deleted across restart");
-				Assert::IsTrue(FileExists(p3), L"c3.bin must remain on disk after restart eviction");
-				Assert::IsTrue(FileExists(p4), L"c4.bin must exist on disk after restart");
+				Assert::IsFalse(FileExists(p2), L"pre-existing oldest bundle sid_c2.txt must be deleted across restart");
+				Assert::IsTrue(FileExists(p3), L"sid_c3.txt must remain on disk after restart eviction");
+				Assert::IsTrue(FileExists(p4), L"sid_c4.txt must exist on disk after restart");
 				Assert::AreEqual(uint64_t(payload4.size()), FileSizeBytes(p4));
+			}
+
+			// Should-Fix Clip Saver hardening guarantees:
+			//   1. Hard maxFiles cap (even far below byte cap)
+			//   2. Only touches its own sid_*.txt files (unrelated user files NEVER counted or deleted)
+			//   3. Rejects non-sid_*.txt filenames visibly
+			//   4. Logs and errors never leak localDir / Windows user path
+			//   5. Render-thread SetSaveSuspiciousClips fast path does zero disk I/O / seeding
+			TEST_METHOD(Sid44_SuspiciousClipSaver_HardeningGuarantees)
+			{
+				const std::string tmpDir = UniqueTempBase("vpv_sid44_harden");
+				ScopedTempDir dirGuard(tmpDir);
+#ifdef _WIN32
+				_mkdir(tmpDir.c_str());
+#else
+				mkdir(tmpDir.c_str(), 0755);
+#endif
+				// Place unrelated user files in the same directory; they must NEVER be seeded or evicted.
+				const std::string keepTxt = tmpDir + "\\keep_user_file.txt";
+				const std::string keepBin = tmpDir + "\\family_notes.bin";
+				{
+					std::ofstream f1(keepTxt.c_str(), std::ios::binary);
+					f1 << "do not delete me";
+					std::ofstream f2(keepBin.c_str(), std::ios::binary);
+					f2 << "also keep me";
+				}
+				dirGuard.Track(keepTxt);
+				dirGuard.Track(keepBin);
+
+				std::vector<std::string> logs;
+				D::SuspiciousClipSettings cfg;
+				cfg.enabled = true;
+				cfg.localDir = tmpDir;
+				cfg.totalCapBytes = 1024ULL * 1024ULL; // large byte cap so maxFiles triggers first
+				cfg.maxBundleBytes = 4096ULL;
+				cfg.maxFiles = 2u;
+				cfg.logSink = [&logs](const std::string& line) { logs.push_back(line); };
+				D::SuspiciousClipSaver saver(cfg);
+
+				Assert::AreEqual(size_t(0), saver.TrackedFileCount(),
+					L"unrelated files must NOT be counted in TrackedFileCount()");
+				Assert::AreEqual(uint64_t(0), saver.TotalBytes(),
+					L"unrelated files must NOT be counted in TotalBytes()");
+
+				// Non-sid_*.txt writes are rejected visibly without leaking tmpDir.
+				Assert::IsFalse(saver.SaveBundle("other.bin", "bad_ext", 64));
+				Assert::IsFalse(saver.LastError().empty());
+				Assert::IsTrue(saver.LastError().find(tmpDir) == std::string::npos,
+					L"LastError() must NOT leak localDir path");
+
+				// Write 3 small sid_*.txt files under maxFiles = 2 -> oldest evicted, unrelated files untouched.
+				std::string p1, p2, p3;
+				Assert::IsTrue(saver.SaveBundle("sid_1001_1.txt", "coding_unavailable", 64, &p1));
+				dirGuard.Track(p1);
+				Assert::IsTrue(saver.SaveBundle("sid_1001_2.txt", "abr_step", 64, &p2));
+				dirGuard.Track(p2);
+				Assert::IsTrue(saver.SaveBundle("sid_1001_3.txt", "forensic_low_rung_abstain", 64, &p3));
+				dirGuard.Track(p3);
+
+				Assert::AreEqual(size_t(2), saver.TrackedFileCount(), L"hard maxFiles=2 limit must be enforced");
+				Assert::AreEqual(uint64_t(1), saver.EvictedCount(), L"oldest sid_*.txt must be evicted when maxFiles exceeded");
+				Assert::IsFalse(FileExists(p1), L"oldest sid_*.txt must be removed");
+				Assert::IsTrue(FileExists(p2) && FileExists(p3), L"newest 2 sid_*.txt must remain");
+				Assert::IsTrue(FileExists(keepTxt) && FileExists(keepBin),
+					L"unrelated user files must NEVER be deleted during eviction");
+
+				// Log lines contain basename only, never tmpDir.
+				Assert::AreEqual(size_t(3), logs.size());
+				for (const std::string& line : logs)
+				{
+					Assert::IsTrue(line.find(tmpDir) == std::string::npos,
+						L"log line must NEVER leak full directory / user path");
+				}
+				Assert::IsTrue(logs[0].find("sid_1001_1.txt") != std::string::npos);
+
+				// Render-thread SetSaveSuspiciousClips never creates directory or writes files synchronously.
+				const std::string lazyDir = UniqueTempBase("vpv_sid44_nodisk");
+				SourceResolutionMonitor::Monitor mon;
+				mon.SetSaveSuspiciousClips(true, lazyDir);
+				mon.SetSaveSuspiciousClips(false);
+				Assert::IsFalse(FileExists(lazyDir + "\\sid_1.txt"));
 			}
 
 			// L1: preserve an earlier pending acquiring/immediate re-test due time when nativeHeld/dwell is active,

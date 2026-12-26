@@ -989,9 +989,9 @@ namespace Batch2aRegressionTestsNs
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo GPU fixture");
 
 			// Negative control (default OFF): PL_LUT_NATIVE is clipped to limited range.
-			// Note for Claude audit: libplacebo-388.dll (Batch 2A.3) applied patch 0006 without patch 0001's
-			// `repr->sys == PL_COLOR_SYSTEM_RGB` cmax=ymax guard, so green clips to cmax=240 ({16,240,16})
-			// instead of ymax=235 ({16,235,16}); still strictly below Bill's switch-ON g > 251 expectation.
+			// Upstream and Bill's libplacebo both use `cmax = 240 << shift`, so green clips to 240 ({16,240,16})
+			// when the F77 switch is OFF (matching Bill's Original pathway, NOT a regression); strictly below
+			// Bill's switch-ON g > 251 expectation. Patch 0001 is superseded (only active with F77 ON: [1,254]).
 			pl_vpv_set_limited_range_btb_wtw(false);
 			const auto nativeOff = fixture.Render(lut, pl_render_fast_params, PL_COLOR_LEVELS_LIMITED, PL_LUT_NATIVE);
 			{
@@ -1001,7 +1001,7 @@ namespace Batch2aRegressionTestsNs
 				Logger::WriteMessage(msg.c_str());
 				Assert::IsTrue(nativeOff.r >= 14 && nativeOff.r <= 18 && nativeOff.b >= 14 && nativeOff.b <= 18 &&
 					nativeOff.g >= 233 && nativeOff.g <= 242,
-					(msg + L" -- expected limited-range clip (r,b in [14,18], g in [233,242]; patch-0001 cmax=240 on RGB)").c_str());
+					(msg + L" -- expected limited-range clip (r,b in [14,18], g in [233,242]; upstream/Bill cmax=240)").c_str());
 			}
 
 			// Switch ON: reproduces Bill's LUT:1884 exact assertions (normalized [16,235], native [1,254]).

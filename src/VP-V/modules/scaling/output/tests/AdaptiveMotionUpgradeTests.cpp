@@ -1081,6 +1081,18 @@ namespace VideoProcessorTest
 				AdaptiveDownscaleStage::Frame nonUp = makeFrame(12, 1920.0f, 1080.0f, 1920.0f, 1080.0f);
 				stage.Register(nonUp, host, { weight, grainWanted, noSsim }, hooks);
 				Assert::AreEqual(long(1), pin.use_count(), L"transitioning to non-upscale frame must release kP3AnalysisField pin");
+
+				// F121: Stage::Register forwards allowResidualStore=false on non-main passes and restores true on main passes.
+				hooks.clear();
+				AdaptiveDownscaleStage::Frame extraPass = makeFrame(13);
+				extraPass.allowResidualStore = false;
+				stage.Register(extraPass, host, { weight, grainWanted, noSsim }, hooks);
+				Assert::IsFalse(module.AllowResidualStore(), L"F121: allowResidualStore=false must propagate to module");
+				hooks.clear();
+				AdaptiveDownscaleStage::Frame mainPass = makeFrame(14);
+				mainPass.allowResidualStore = true;
+				stage.Register(mainPass, host, { weight, grainWanted, noSsim }, hooks);
+				Assert::IsTrue(module.AllowResidualStore(), L"F121 negative control: allowResidualStore=true must restore module");
 			}
 
 			// 2b. Positive Acquire proof with auxiliary host.motion().frameTrust (no P3FieldFactsTag) + pin release.

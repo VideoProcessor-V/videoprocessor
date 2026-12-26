@@ -1444,10 +1444,13 @@ namespace
 			const bool storedIsLegacy = vpvOnly.contains(storedQ, Qt::CaseInsensitive) || storedQ.startsWith(QStringLiteral("error_diffusion"));
 			require(billHasNoEnabledVpvValue(billsDithering, storedIsLegacy ? storedQ : QString()),
 				"Bill's Dithering control gained an enabled or non-stored VP-V value");
-			if (storedIsLegacy)
+			// AUDIT-3-8-R2-A §5 / AUDIT-3-8-R3-B §3 granted waiver: for ordered_lut and error_diffusion_*:
+			// disabled, shown as 'Saved legacy method: ...', never an enabled choice; for AUTO and off: placeholder empty.
+			const bool expectsLegacyPlaceholder =
+				storedQ.compare(QStringLiteral("ordered_lut"), Qt::CaseInsensitive) == 0 ||
+				storedQ.startsWith(QStringLiteral("error_diffusion"));
+			if (expectsLegacyPlaceholder)
 			{
-				// AUDIT-3-8-R2-A §5 granted waiver: for ordered_lut and error_diffusion_*: disabled,
-				// shown as 'Saved legacy method: ...', never an enabled choice; for AUTO and off: placeholder empty.
 				require(billsDithering->currentIndex() == -1 &&
 					billsDithering->placeholderText().startsWith(QStringLiteral("Saved legacy method:")),
 					("Legacy dithering value must show disabled 'Saved legacy method: ...' placeholder: " + S(billsDithering->placeholderText())).c_str());

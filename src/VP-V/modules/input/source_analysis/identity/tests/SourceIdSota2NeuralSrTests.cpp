@@ -830,6 +830,8 @@ namespace Tests
 				C::ChainEstimator estOff(cfgOff, clk.Fn());
 				estOff.SetSynchronous(true);
 				estOff.SetMode(C::EstimatorMode::On);
+				std::wstring diagMid;
+				bool anyUnlatchedMid = false;
 				for (size_t f = 0; f < seqStream.size(); ++f)
 				{
 					clk.Set(static_cast<double>(f) * 1050.0);
@@ -841,18 +843,25 @@ namespace Tests
 						const SourceGeometry::ConfidentGeometry cgMid = SourceGeometry::ConfidentOf(r, deliv);
 						const bool latched1080 = cgMid.axis[0].confident && cgMid.axis[0].n == 1920 &&
 							cgMid.axis[1].confident && cgMid.axis[1].n == 1080;
+						const std::wstring line = L"f=" + std::to_wstring(f) +
+							L" cgMid axis0(conf=" + std::to_wstring(cgMid.axis[0].confident ? 1 : 0) +
+							L",n=" + std::to_wstring(cgMid.axis[0].n) +
+							L") axis1(conf=" + std::to_wstring(cgMid.axis[1].confident ? 1 : 0) +
+							L",n=" + std::to_wstring(cgMid.axis[1].n) +
+							L") appliedGen=" + std::to_wstring(r.appliedGen) +
+							(latched1080 ? L" [OK]" : L" [UNLATCHED]");
+						Logger::WriteMessage((line + L"\n").c_str());
+						if (!diagMid.empty())
+							diagMid += L"; ";
+						diagMid += line;
 						if (!latched1080)
-						{
-							const std::wstring diag = L"KNOWN-DEFECT PIN B5 (tests/README.md): f=" + std::to_wstring(f) +
-								L" cgMid axis0(conf=" + std::to_wstring(cgMid.axis[0].confident ? 1 : 0) +
-								L",n=" + std::to_wstring(cgMid.axis[0].n) +
-								L") axis1(conf=" + std::to_wstring(cgMid.axis[1].confident ? 1 : 0) +
-								L",n=" + std::to_wstring(cgMid.axis[1].n) +
-								L") appliedGen=" + std::to_wstring(r.appliedGen);
-							Logger::WriteMessage((diag + L"\n").c_str());
-							Assert::Fail(diag.c_str());
-						}
+							anyUnlatchedMid = true;
 					}
+				}
+				if (anyUnlatchedMid)
+				{
+					const std::wstring diag = L"KNOWN-DEFECT PIN B5 (tests/README.md): " + diagMid;
+					Assert::Fail(diag.c_str());
 				}
 				G::Record recOffEnd;
 				Assert::IsTrue(estOff.Held().ReadLatest(0, recOffEnd));

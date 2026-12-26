@@ -354,39 +354,63 @@ namespace SkeletonRegulatorTestsNs
 			Assert::AreEqual(size_t(2), CountAction(r, RegAction::Grow));
 		}
 
-		// REG-1 / IN-11 (owner OD:391, OD:720; doc 96 s3.1/s3.4 option B): every product id of the skeleton, all identical
-		// with a reduced mode (the most sheddable a product can be), every tier: only the canonical optional fill ids
-		// (StaticClassOf == Fill, plus owner-fill P12) are ladder steps, and through floors, cuts, MINOR steps, late
-		// windows, overload to the minimum and recovery no core / td.* / non-optional derived product ever leaves Laned
-		// or appears in a shedding trace. Both run kinds.
+		// REG-1 / IN-11 (owner OD:391, OD:720; Must-Fix #10): explicit fixed optional-fill product list
+		// (NEVER derived from StaticClassOf inside the test so a wrong production list fails loudly).
+		// Every product id of the skeleton, all identical with a reduced mode (the most sheddable a product can be),
+		// every tier: only the fixed 18 optional-fill ids are ladder steps, and through floors, cuts, MINOR steps,
+		// late windows, overload to the minimum and recovery no core / td.* / non-optional derived product ever
+		// leaves Laned or appears in a shedding trace. Both run kinds.
+		static const std::vector<ProductId>& FixedOptionalFillProducts()
+		{
+			static const std::vector<ProductId> kFixed = {
+				kP0RebaseDecision,       // 0
+				kP5MonitorTiles,         // 6
+				kP6EntranceAhead,        // 7
+				kP9CameraSmoothed,       // 10
+				kP10GrainSplit,          // 11
+				kP10cGrainSplitChroma,   // 12
+				kP12LightLevel,          // 14
+				kP13SourceRing,          // 15
+				kSourceIdentity,         // 19
+				kP7gCameraGuide,         // 20
+				kQualityPatternCausal,   // 23
+				kSourceGeometry,         // 29
+				kBandMemo,               // 30
+				kEdgeMap,                // 31
+				kFocusMap,               // 32
+				kRoomLight,              // 33
+				kComposedVectors,        // 34
+				kRebasedPlanes           // 38
+			};
+			return kFixed;
+		}
+
 		TEST_METHOD(CoreAndTdProductsNeverAppearInTheLadderAtAnyLevel)
 		{
 			using namespace VpIndicator;
+			const std::vector<ProductId>& fixedOpt = FixedOptionalFillProducts();
 			std::vector<RegProduct> all;
-			size_t fill = 0;
-			size_t expectedFill = 0;
+			std::vector<ProductId> fill;
 			for (ProductId id = 0; id < kSkeletonProductEnd; ++id)
 			{
 				if (IsReservedProduct(id))   // R14-97 M4: an absent slot is no regulator product
 					continue;
 				const Tier t = id % 3 == 0 ? Tier::T0 : (id % 3 == 1 ? Tier::T1 : Tier::T2);
 				all.push_back(P(id, t, true, true, 0.5));
-				const StaticClass sc = StaticClassOf(id);
-				const bool wantOpt = sc.classed && (sc.cls == JobClass::Fill || id == kP12LightLevel);
-				if (wantOpt)
-					++expectedFill;
-				Assert::AreEqual(wantOpt, IsOptionalFill(id),
-					L"IN-11 OD:720: IsOptionalFill must match canonical StaticClassOf (+ P12)");
-				fill += IsOptionalFill(id) ? 1u : 0u;
+				if (IsOptionalFill(id))
+					fill.push_back(id);
 			}
-			Assert::AreEqual(expectedFill, fill, L"IN-11 OD:720: optional fill count matches canonical StaticClassOf (+ P12)");
+			Assert::AreEqual(fixedOpt.size(), fill.size(),
+				L"IN-11 OD:720: optional fill count must equal the fixed expected list (18 products)");
+			Assert::IsTrue(fill == fixedOpt,
+				L"IN-11 OD:720: IsOptionalFill must match the exact fixed expected product list");
 			Assert::IsTrue(IsOptionalFill(kP10GrainSplit) && IsOptionalFill(kP12LightLevel),
 				L"IN-11 OD:720: P10 is optional fill alongside P12");
 			for (int det = 0; det <= 1; ++det)
 			{
 				Regulator r;
 				r.Configure(all, kPeriod, det != 0);
-				Assert::AreEqual(uint16_t(fill), r.MaxLevel(), L"the ladder holds the optional fill only");
+				Assert::AreEqual(uint16_t(fill.size()), r.MaxLevel(), L"the ladder holds the optional fill only");
 				uint64_t seq = 0;
 				auto coreUntouched = [&](const wchar_t* where) {
 					for (const RegProduct& p : all)
@@ -417,7 +441,7 @@ namespace SkeletonRegulatorTestsNs
 				for (const RegProduct& p : all)
 					if (IsOptionalFill(p.id))
 						Assert::IsTrue(r.StateOf(p.id) != ProductState::Laned, L"every fill product shed at the minimum");
-				for (int w = 0; w < 4 * int(fill) + 4; ++w)
+				for (int w = 0; w < 4 * int(fill.size()) + 4; ++w)
 				{
 					Feed(r, seq, 8.0, 5.0);
 					coreUntouched(L"recovery");
@@ -454,25 +478,22 @@ namespace SkeletonRegulatorTestsNs
 			Assert::IsTrue(r.Notice().find("vector engine") == std::string::npos);
 		}
 
-		// REG-1 / IN-11 (owner OD:391, OD:720; F24 reader protection): the optional fill set is the canonical
-		// StaticClassOf == Fill set plus owner-fill P12 (including P10 alongside P12; F24 protects active readers
-		// from eviction/shedding while held). In a mixed set under overload only optional fill is shed; core P2/P4
-		// and td.blocks always stay Laned.
+		// REG-1 / IN-11 (owner OD:391, OD:720; Must-Fix #10): the optional fill set is the exact fixed 18-product list
+		// (NEVER queried from StaticClassOf inside the test). In a mixed set under overload only optional fill is shed;
+		// core P2/P4 and td.blocks always stay Laned.
 		TEST_METHOD(OptionalFillOnlyIsShed)
 		{
 			std::vector<ProductId> fill;
-			std::vector<ProductId> want;
 			for (ProductId id = 0; id < kSkeletonProductEnd; ++id)
 			{
 				if (IsReservedProduct(id))
 					Assert::IsFalse(IsOptionalFill(id), L"a reserved id is never optional fill (R14-97 M4)");
-				const StaticClass sc = StaticClassOf(id);
-				if (sc.classed && (sc.cls == JobClass::Fill || id == kP12LightLevel))
-					want.push_back(id);
 				if (IsOptionalFill(id))
 					fill.push_back(id);
 			}
-			Assert::IsTrue(fill == want, L"IN-11 OD:720: the optional fill set matches canonical StaticClassOf (+ P12)");
+			const std::vector<ProductId>& want = FixedOptionalFillProducts();
+			Assert::AreEqual(want.size(), fill.size(), L"IN-11 OD:720: fixed optional fill count (18)");
+			Assert::IsTrue(fill == want, L"IN-11 OD:720: the optional fill set matches the exact fixed expected list");
 			Assert::IsTrue(IsOptionalFill(kP10GrainSplit), L"IN-11 OD:720: P10 is optional fill alongside P12");
 			Assert::IsTrue(IsOptionalFill(kP12LightLevel), L"IN-11 OD:391/OD:720: P12 is optional fill");
 			Assert::IsFalse(IsOptionalFill(kNoProduct));

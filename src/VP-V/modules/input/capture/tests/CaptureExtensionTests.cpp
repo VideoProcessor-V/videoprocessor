@@ -7,6 +7,7 @@
 #include "CppUnitTest.h"
 #include <VP-V/modules/input/capture/CaptureExtension.h>
 #include <VP-V/modules/input/capture/CaptureHost.h>
+#include <libplacebo/colorspace.h>
 #include <libplacebo/gpu.h>
 
 #include <algorithm>
@@ -144,6 +145,9 @@ namespace VideoProcessorTest
 			pl_tex lastPreCompPictureTex = nullptr;
 			pl_gpu lastPreCompPictureGpu = nullptr;
 			bool lastPreCompPictureValid = false;
+			pl_rect2df lastPreCompTargetCrop{};
+			pl_color_repr lastPreCompTargetRepr{};
+			bool lastPreCompTargetValid = false;
 			void ReleaseDejudder() { log.calls.push_back("ReleaseDejudder"); }
 			void CaptureReleaseGpu() { log.calls.push_back("CaptureReleaseGpu"); }
 			void CaptureApplySettings() { log.calls.push_back("CaptureApplySettings"); }

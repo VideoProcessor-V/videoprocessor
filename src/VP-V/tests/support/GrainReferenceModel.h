@@ -324,7 +324,8 @@ namespace GrainModel
 	// spans a step is not debanded; a ring tap pair is used only when both its taps' feet stay
 	// within the bound (the weighted mean of the kept pairs). Wherever every foot is within the
 	// bound the output is the unstopped split's.
-	inline Image DebandSplit(const Image& img, double thr, double radius, double scale = 1.0, Image* gateOut = nullptr)
+	inline Image DebandSplit(const Image& img, double thr, double radius, double scale = 1.0, Image* gateOut = nullptr,
+		bool requireLevelCrossing = true)
 	{
 		const Image low = Low(img, GrainPreserve::kSplitSigma * scale);
 		const int tb = GrainPreserve::SplitTensorHalfBlock(scale);
@@ -388,8 +389,24 @@ namespace GrainModel
 				const double s1 = Bilinear(low, (px + ox) * 0.5, (py + oy) * 0.5), s2 = Bilinear(low, (px - ox) * 0.5, (py - oy) * 0.5);
 				const double s3 = Bilinear(low, (px - oy) * 0.5, (py + ox) * 0.5), s4 = Bilinear(low, (px + oy) * 0.5, (py - ox) * 0.5);
 				const bool open = foot(px, py, lowc) <= bound;
-				const bool keepO = open && (std::max)(foot(px + ox, py + oy, s1), foot(px - ox, py - oy, s2)) <= bound;
-				const bool keepQ = open && (std::max)(foot(px - oy, py + ox, s3), foot(px + oy, py - ox, s4)) <= bound;
+				bool keepO = open && (std::max)(foot(px + ox, py + oy, s1), foot(px - ox, py - oy, s2)) <= bound;
+				bool keepQ = open && (std::max)(foot(px - oy, py + ox, s3), foot(px + oy, py - ox, s4)) <= bound;
+				// F117 (mirror VpDebander.cpp:283-290): require at least one foot-kept orthogonal pair in the
+				// same low-band domain as s1..s4 to cross a strict level change ((sA - lowc) * (sB - lowc) < 0.0).
+				// On noise-free thin straight lines and isolated peaks no pair crosses a level change, so both
+				// pairs are rejected; on noisy 2D ramps and bands the gradient pair crosses strictly (< 0.0).
+				if (requireLevelCrossing && open)
+				{
+					const double mo = (s1 - lowc) * (s2 - lowc);
+					const double mq = (s3 - lowc) * (s4 - lowc);
+					const bool finO = std::isfinite(mo);
+					const bool finQ = std::isfinite(mq);
+					if (!(finO && finQ && ((keepO && mo < 0.0) || (keepQ && mq < 0.0))))
+					{
+						keepO = false;
+						keepQ = false;
+					}
+				}
 				const double wo = keepO ? 1.0 : 0.0, wq = keepQ ? 1.0 : 0.0, wsum = wo + wq;
 				const double a = Bilinear(jxx, px / tensorPx, py / tensorPx), b = Bilinear(jxy, px / tensorPx, py / tensorPx),
 					e = Bilinear(jyy, px / tensorPx, py / tensorPx);

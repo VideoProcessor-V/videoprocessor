@@ -99,7 +99,7 @@
    "value": "LibplaceboLutParserTests::NormalizedCalibrationLutRunsBeforeLimitedRangeEncoding",
    "category": "UpstreamStale",
    "file": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp",
-   "note": "Bill test written against unconditionally-enabled patch 0002 (BTB/WTW limited range [1,254]); under Batch 2A F77 default-OFF switch, PL_LUT_NATIVE clamps to [16,235]. Verified PASS with switch ON in Batch2a_F77_LutNativeLimitedRangeSwitchOnPassesAndDefaultClips (Claude R2 Audit §C / AUDIT-3-8-R2-A §6)."
+   "note": "Bill's test assumes native limited-range BTB/WTW [1,254], whereas upstream libplacebo (and Bill's library) now limits the output to limited range (cmax=240) unless Batch 2A F77 is enabled. Verified PASS with F77 switch ON in Batch2a_F77_LutNativeLimitedRangeSwitchOnPassesAndDefaultClips (AUDIT-3-8-R3-B §2c)."
   },
   {
    "kind": "class",
