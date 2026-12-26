@@ -540,7 +540,7 @@ namespace GrainSplit
 					VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 				const VpSkeleton::AcquireResult splitRes = memo.Acquire(
 					VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, singleKey);
-				const Frame* gs = FrameOf(splitRes);
+				const Frame* gs = splitRes.Ok() ? static_cast<const Frame*>(splitRes.gpu.resource) : nullptr;
 				if (!splitRes.Ok() || gs == nullptr || gs->splitLaw != VpSkeleton::kSplitLawSingle)
 					return DeclineSingleSplitD(out, "grain split D: single-frame P10 split unavailable");
 

@@ -302,6 +302,7 @@ namespace Vpv
 				// The P10 crop blocks of this rect (the E3a owner variant): the bands of the crop grid. Any miss = no bands, said on the note.
 				std::string bandsWhy;
 				pl_tex p10Blocks = nullptr;
+				VpSkeleton::FrameSplitForm latchedForm;
 				int p10B = 0, p10Gw = 0, p10Gh = 0, p10Depth = 10;
 				{
 					const int depth = (!rgb && !fastP13Tap) ? yDepth : GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
@@ -309,7 +310,7 @@ namespace Vpv
 					const double p10Scale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
 					const int p10Block = GrainSplit::Gpu::BlockFor(p10Scale);
 					const uint8_t p10Range = GrainSplit::Gpu::RangeStampOf(facts->repr.levels, facts->fullRange);
-					const VpSkeleton::FrameSplitForm latchedForm = rgb
+					latchedForm = rgb
 						? VpSkeleton::FrameSplitForm{}
 						: GrainSplit::Gpu::FrameSplitFormOf(memo, req.seq);
 					// An RGB frame has no luma split: its P10 serves the components (plane 1..3), not the Y' grid, so no bands are bound (said below).

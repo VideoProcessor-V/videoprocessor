@@ -864,6 +864,7 @@ namespace Vpv
 				offer.composingMs = composingMs;
 				offer.neighbourSplitMs = neighbourSplitMs;
 				offer.isPreOffer = isPreOffer;
+				offer.isPreOffer = isPreOffer;
 				if (prevBackwardFlowTex != nullptr)
 				{
 					offer.prevFlow.flowTex = prevBackwardFlowTex;
@@ -908,7 +909,8 @@ namespace Vpv
 				GrainLevel::ResolvedWindow settledWindow = {},
 				GrainLevel::NeighbourMissCounts neighbourMisses = {},
 				double composingMs = 0.0,
-				double neighbourSplitMs = 0.0)
+				double neighbourSplitMs = 0.0,
+				bool isPreOffer = false)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
@@ -933,6 +935,7 @@ namespace Vpv
 				offer.neighbourMisses = neighbourMisses;
 				offer.composingMs = composingMs;
 				offer.neighbourSplitMs = neighbourSplitMs;
+				offer.isPreOffer = isPreOffer;
 				if (validPlane)
 				{
 					const int stepPx = prevBackwardPlane.step;

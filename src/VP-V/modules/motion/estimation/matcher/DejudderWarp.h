@@ -11,6 +11,7 @@
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/motion/estimation/matcher/MatcherPyramidSource.h>
 
 namespace MotionAhead { struct Flow; }

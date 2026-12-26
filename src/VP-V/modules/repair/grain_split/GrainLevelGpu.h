@@ -1521,9 +1521,9 @@ if (gv_li == 0u)
 						if (rt != nullptr)
 						{
 							std::lock_guard<std::mutex> tg(rt->mutex);
-							const char* whyLatched = finalForm.fallbackReason.empty()
-								? "latched single before multi pass"
-								: finalForm.fallbackReason.c_str();
+							const char* whyLatched = (finalForm.fallbackReason && finalForm.fallbackReason[0] != '\0')
+								? finalForm.fallbackReason
+								: "latched single before multi pass";
 							rt->ctrlIWindowLine = std::string("grain single-frame: ") + whyLatched;
 							rt->tierStatusLine = std::string("grain separation: ") + GrainLevel::Token(rt->activeTier)
 								+ " (single-frame: " + whyLatched + ")";
