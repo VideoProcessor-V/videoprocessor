@@ -274,18 +274,20 @@ if (p.x < sz.x && p.y < sz.y) {
         float foot_q = max(split_foot(pq1, s3, SPLIT_FOOT_ARGS), split_foot(pq2, s4, SPLIT_FOOT_ARGS));
         wo = (foot_o <= foot_bnd) ? 1.0 : 0.0;
         wq = (foot_q <= foot_bnd) ? 1.0 : 0.0;
-        // F117: evaluate opposite-pair monotonicity in the same low-band domain as s1..s4
-        // (comparing s1..s4 against contour-reconstructed `base` injects the step bias lowc - base
-        // and falsely rejects monotonic banding staircases). Reject strict local extrema (dot > 0.0);
-        // also reject a merely-flat orthogonal pair (dot == 0.0, not < 0.0) when the other pair sees
-        // an extremum so noise-free thin straight lines are never blurred along their tangent, while
-        // monotonic ramps (dot < 0.0) with noisy flat contours keep the monotonic pair. NaN-safe.
+        // F117: require at least one foot-kept orthogonal pair in the same low-band domain as s1..s4
+        // to cross a strict level change (dot < 0.0). On noise-free thin straight lines (dot > 0.0
+        // across, == 0.0 along tangent) and isolated peaks no pair crosses a level change, so both
+        // pairs are rejected; on noisy 2D ramps and bands the gradient pair crosses strictly (< 0.0),
+        // keeping both foot-safe pairs so SPLIT matches the CPU reference model instead of skewing
+        // when soft grain flips the contour-aligned pair positive. NaN-safe via exponent bits.
         float mo = dot((s1 - lowc).rgb, (s2 - lowc).rgb);
         float mq = dot((s3 - lowc).rgb, (s4 - lowc).rgb);
-        bool mono_o = (mo <= 0.0);
-        bool mono_q = (mq <= 0.0);
-        if (!(mono_o && (mono_q || mo < 0.0))) wo = 0.0;
-        if (!(mono_q && (mono_o || mq < 0.0))) wq = 0.0;
+        bool fin_o = (floatBitsToUint(mo) & 0x7f800000u) != 0x7f800000u;
+        bool fin_q = (floatBitsToUint(mq) & 0x7f800000u) != 0x7f800000u;
+        if (!(fin_o && fin_q && ((wo > 0.0 && mo < 0.0) || (wq > 0.0 && mq < 0.0)))) {
+            wo = 0.0;
+            wq = 0.0;
+        }
     }
     float wsum = wo + wq;
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : base;
