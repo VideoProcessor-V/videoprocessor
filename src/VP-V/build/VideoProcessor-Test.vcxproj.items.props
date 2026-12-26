@@ -2665,5 +2665,14 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
+    <ClInclude Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureConfig.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDevice.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDeviceDiscoverer.h" />
+    <ClCompile Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDevice.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDeviceDiscoverer.cpp" />
+    <ClCompile Include="..\VP-V\tests\soak_v3\SoakV3VirtualCaptureTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
   </ItemGroup>
 </Project>

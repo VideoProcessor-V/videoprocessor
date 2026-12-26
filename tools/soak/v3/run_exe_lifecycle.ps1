@@ -13,6 +13,8 @@ param(
     [string]$HookProfileSwitch = "",
     [string]$HookConfigApply = "",
     [string]$HookForceRendererFail = "",
+    [string]$GpuAdapter = "",
+    [double]$MaxDropRatio = 0.01,
     [switch]$AllowUnverifiedDev,
     [switch]$AllowDirtyDev,
     [string]$ReportJson = "exe_lifecycle_report.json"
@@ -55,6 +57,8 @@ if ($DefaultCfg -ne "") { $pyArgs += @("--default-cfg", $DefaultCfg) }
 if ($HookProfileSwitch -ne "") { $pyArgs += @("--hook-profile-switch", $HookProfileSwitch) }
 if ($HookConfigApply -ne "") { $pyArgs += @("--hook-config-apply", $HookConfigApply) }
 if ($HookForceRendererFail -ne "") { $pyArgs += @("--hook-force-renderer-fail", $HookForceRendererFail) }
+if ($GpuAdapter -ne "") { $pyArgs += @("--gpu-adapter", $GpuAdapter) }
+$pyArgs += @("--max-drop-ratio", "$MaxDropRatio")
 if ($AllowUnverifiedDev) { $pyArgs += @("--allow-unverified-dev") }
 if ($AllowDirtyDev) { $pyArgs += @("--allow-dirty-dev") }
 
