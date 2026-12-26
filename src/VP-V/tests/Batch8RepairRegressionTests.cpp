@@ -710,9 +710,10 @@ namespace VideoProcessorTest
 			logGuard.Attach(&u7Log);
 			{
 				Dejudder::MotionWarp warpU7(fixture.Log(), gpu, settings);
-				bool injectCut = false;
-				warpU7.SetSceneVerdictReader([&injectCut](uint64_t, bool& cut, bool& fade, const char**) -> bool {
-					cut = injectCut;
+				static bool s_injectCut = false;
+				s_injectCut = false;
+				warpU7.SetSceneVerdictReader([](uint64_t, bool& cut, bool& fade, const char**) -> bool {
+					cut = s_injectCut;
 					fade = false;
 					return true;
 				});
@@ -725,7 +726,7 @@ namespace VideoProcessorTest
 					L"F174 Half B: frame-trust pass must skip coarse histogram bindings when U7_SCENE is active");
 
 				// Verify U7 cut still triggers hold cleanly under the guarded shader.
-				injectCut = true;
+				s_injectCut = true;
 				planeB.sequence = 3u;
 				warpU7.SetSkeletonMemo(nullptr, 3u);
 				Assert::IsTrue(warpU7.Estimate(planeA, planeB), L"F174: U7 cut Estimate must succeed");

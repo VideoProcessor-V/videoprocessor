@@ -624,7 +624,7 @@ namespace VideoProcessorTest
 			MotionAhead::Producer producer;
 			producer.SetActivePicture(10u, 0, 276, kW, 1884, kW, kH);
 
-			auto makeFlow = []() {
+			auto makeFlow = [kW, kH]() {
 				MotionAhead::Flow f;
 				f.halfW = kW / 2;
 				f.halfH = kH / 2;
@@ -680,26 +680,26 @@ namespace VideoProcessorTest
 		{
 			// Must-Fix #5 (Test Audit MEDIUM #4): verify CameraGuidanceGpu uses the exact same F85 law
 			// score(v) = (1.253314137 * mean_sad)^2 + (1 - w(v)) * s^2 as SEARCH/REFINE/QPEL.
-			const std::string hdr = VpMotion::CameraGuidance::GuidedPassHeaderGlsl();
-			const std::string body = VpMotion::CameraGuidance::GuidedPassBodyGlsl();
+			const std::string hdr = CameraModel::GuidedPassHeaderGlsl();
+			const std::string body = CameraModel::GuidedPassBodyGlsl();
 			Assert::IsTrue(hdr.find("vpm_subpel_beats") != std::string::npos,
 				L"CameraGuidanceGpu header must include shared vpm_subpel_beats helper");
 			Assert::IsTrue(body.find("vpm_subpel_beats") != std::string::npos && body.find("vpm_block_grain_s2") != std::string::npos,
 				L"CameraGuidanceGpu body must compare candidates with vpm_subpel_beats + vpm_block_grain_s2");
 
-			const double s = 3.0;
-			const double s2 = s * s;
-			const double wHalf = VpMotion::SubpelBilinearNoiseWeight(0.5, 0.0);
-			Assert::AreEqual(0.5, wHalf, 1e-12);
-			const double wDiag = VpMotion::SubpelBilinearNoiseWeight(0.5, 0.5);
-			Assert::AreEqual(0.25, wDiag, 1e-12);
+			const float s = 3.0f;
+			const float s2 = s * s;
+			const float wHalf = VpMotion::SubpelBilinearNoiseWeight(0.5f, 0.0f);
+			Assert::AreEqual(0.5f, wHalf, 1e-6f);
+			const float wDiag = VpMotion::SubpelBilinearNoiseWeight(0.5f, 0.5f);
+			Assert::AreEqual(0.25f, wDiag, 1e-6f);
 			// Equal pure-noise integer vs half-pel: half-pel has lower raw SAD (sqrt(0.75)x), MUST NOT beat integer when s > 0.
-			const double intSad = std::sqrt(2.0) * s / 1.253314137;
-			const double halfSad = std::sqrt(1.5) * s / 1.253314137;
-			Assert::IsFalse(VpMotion::SubpelBeats(halfSad, 0.5, 0.0, intSad, 0.0, 0.0, s2),
+			const float intSad = std::sqrt(2.0f) * s / 1.253314137f;
+			const float halfSad = std::sqrt(1.5f) * s / 1.253314137f;
+			Assert::IsFalse(VpMotion::SubpelBeats(intSad, 0.0f, 0.0f, intSad, 0.0f, 0.0f, false, halfSad, 0.5f, 0.0f, s2),
 				L"F85 CameraGuidance C++ ref: half-pel pure noise must NOT beat integer shift when s > 0");
 			// Negative control: with s == 0, lower raw SAD wins immediately.
-			Assert::IsTrue(VpMotion::SubpelBeats(halfSad, 0.5, 0.0, intSad, 0.0, 0.0, 0.0),
+			Assert::IsTrue(VpMotion::SubpelBeats(intSad, 0.0f, 0.0f, intSad, 0.0f, 0.0f, false, halfSad, 0.5f, 0.0f, 0.0f),
 				L"F85 negative control: with s == 0, lower raw SAD wins");
 		}
 	};

@@ -1116,29 +1116,32 @@ namespace F34MultiFrameGrainTests
 			memo.SetHost(&hostTag);
 			memo.SetRenderThread(std::this_thread::get_id());
 
-			// Register P13 view fill serving valid limited-range SourcePlaneSet for seq 1..30.
+			// Register P13 view fill delegating to real SourcePlanes::MakeOwnerFill() for seq 1..30.
+			struct ScopedForgetHost
+			{
+				const void* host = nullptr;
+				~ScopedForgetHost() { if (host) Vpv::Capture::SourcePlanes::Forget(host); }
+			} forgetHostGuard{ &hostTag };
+			VpSkeleton::OwnerFill realP13Fill = Vpv::Capture::SourcePlanes::MakeOwnerFill();
 			VpSkeleton::OwnerFill p13Fill;
 			p13Fill.view = true;
 			p13Fill.frameScoped = true;
-			p13Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+			p13Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
 				if (req.seq < 1u || req.seq > 30u)
 					return false;
-				auto sp = std::make_shared<Vpv::Capture::SourcePlaneSet>();
-				sp->seq = req.seq;
-				sp->planes = 1;
-				sp->tex[0] = &dummyTex;
-				sp->components[0] = 1;
-				sp->repr.sys = PL_COLOR_SYSTEM_BT_709;
-				sp->repr.levels = PL_COLOR_LEVELS_LIMITED;
-				sp->repr.bits.sample_depth = 16;
-				sp->repr.bits.color_depth = 10;
-				sp->repr.bits.bit_shift = 6;
-				out.gpu.resource = &dummyTex;
-				out.gpu.textureSet = Vpv::Capture::SourcePlanes::FactsTag();
-				out.gpu.keepAlive = sp;
-				out.gpu.width = static_cast<uint32_t>(kW);
-				out.gpu.height = static_cast<uint32_t>(kH);
-				return true;
+				Vpv::Capture::SourcePlaneSet sp;
+				sp.seq = req.seq;
+				sp.planes = 1;
+				sp.tex[0] = &dummyTex;
+				sp.components[0] = 1;
+				sp.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				sp.repr.bits.sample_depth = 16;
+				sp.repr.bits.color_depth = 10;
+				sp.repr.bits.bit_shift = 6;
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+				Vpv::Capture::SourcePlanes::Offer(&hostTag, sp);
+				return realP13Fill.fill(req, m, out);
 			};
 			Assert::IsTrue(
 				memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,

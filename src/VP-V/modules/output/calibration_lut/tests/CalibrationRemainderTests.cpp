@@ -976,7 +976,7 @@ namespace VideoProcessorTest
 				const std::string cfgPath = WriteSplitConfig(folderPath);
 				const RunFolder folder = BuildRunFolder(folderPath, "Projector", stamp);
 				std::string err;
-				Assert::IsTrue(CreateFolders(folder.directory, err));
+				Assert::IsTrue(CreateFolders(folder.runDir, err));
 
 				std::string previewSection, previewError;
 				const ConfigDiff preview = PreviewCalibrationEdits(cfgPath, "Rec709", folder, slots, previewSection, previewError, 2.4);
@@ -1009,7 +1009,7 @@ namespace VideoProcessorTest
 				const std::string cfgPath = WriteSplitConfig(folderPath);
 				const RunFolder folder = BuildRunFolder(folderPath, "Projector", stamp);
 				std::string err;
-				Assert::IsTrue(CreateFolders(folder.directory, err));
+				Assert::IsTrue(CreateFolders(folder.runDir, err));
 
 				const ApplyOutcome out = ApplyCalibrationToConfig(cfgPath, "Rec709", folder, slots, stamp, omittedValues[idx]);
 				Assert::IsTrue(out.ok, std::wstring(out.error.begin(), out.error.end()).c_str());

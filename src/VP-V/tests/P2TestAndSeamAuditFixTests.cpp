@@ -2016,7 +2016,10 @@ namespace P2TestAndSeamAuditFixTestsNs
 					L"SEAM-28 reload: pathway=on in vpv.cfg reaches renderer as Original");
 				Assert::IsTrue(s_lastNotifiedHost == &bridgeHost && s_lastNotifiedOriginal);
 
-				reloadDir.WriteVpv("[vpv]\npipeline_original_pathway: off\n");
+				SettingsTestSupport::WriteExplicitSplitConfigFiles(
+					reloadDir.hostPath,
+					"[general]\nrenderer: VP Renderer\n",
+					"[vpv]\npipeline_original_pathway: off\n");
 				Assert::IsTrue(Vpv::RunningPathway::LatchFromConfigurationFile(reloadDir.hostPath));
 				Assert::IsTrue(VpvCalls::SyncRunningPathway(&attachedRenderer, Vpv::RunningPathway::Original()));
 				Assert::IsFalse(Vpv::RunningPathway::Original(),

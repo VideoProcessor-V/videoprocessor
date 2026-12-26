@@ -4029,7 +4029,7 @@ namespace VideoProcessorTest
 				const std::string hostPath = dir + "\\VideoProcessor.cfg";
 				writeFile(hostPath, mixedValid);
 
-				VpvSidecarConfig::ScopedActiveHostConfigPath activeScope(hostPath);
+				Vpv::SidecarConfig::ScopedActiveHostConfigPath activeScope(hostPath);
 				ConfigFile cfg;
 				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh), L"active host file loads");
 
@@ -4049,8 +4049,9 @@ namespace VideoProcessorTest
 
 				// Effective load restores both the VP-V key and the moved VP-V when: section.
 				ConfigFile eff;
-				VpvSidecarConfig::LoadReport rep;
-				Assert::IsTrue(VpvSidecarConfig::LoadEffective(cfg, eff, &rep), L"LoadEffective succeeds");
+				bool usedLegacy = false;
+				std::string effErr;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(cfg, eff, &usedLegacy, &effErr), L"LoadEffective succeeds");
 				std::string djVal;
 				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35",
 					L"A7: LoadEffective must restore extracted dejudder_strength");
@@ -4088,7 +4089,7 @@ namespace VideoProcessorTest
 				const std::string hostPath = dir + "\\VideoProcessor.cfg";
 				writeFile(hostPath, mixedBadVpvValue);
 
-				VpvSidecarConfig::ScopedActiveHostConfigPath activeScope(hostPath);
+				Vpv::SidecarConfig::ScopedActiveHostConfigPath activeScope(hostPath);
 				ConfigFile cfg;
 				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh), L"active host file with bad value loads");
 				std::string djVal;
