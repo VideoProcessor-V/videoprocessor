@@ -725,7 +725,7 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 		{
 			grainSeparationHost.PopulateNeighboursFromHost(
 				this,
-				fm.memo,
+				fm.memo.get(),
 				&vectorEngine,
 				[this](uint64_t a, uint64_t b) { return motionValidity.PairValidAt(a, b); },
 				sourceSequence,

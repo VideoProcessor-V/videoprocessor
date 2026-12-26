@@ -877,7 +877,7 @@ namespace VpvRendererSettings
 		{
 			const std::string trimmed = ConfigFile::Trim(raw);
 			double parsed = 0.0;
-			if (trimmed.find('/') == std::string::npos && TryParseDoubleClassic(trimmed, parsed) &&
+			if (trimmed.find('/') == std::string::npos && ParseDouble(trimmed, parsed) &&
 				parsed >= 0.5 && parsed <= 3.0)
 			{
 				settings.grainSepKappa = parsed;
