@@ -826,6 +826,10 @@ namespace VideoProcessorTest
 			Assert::IsTrue(dark.Done());
 			Assert::AreEqual(0.105, dark.Mean()[1], 1e-12);
 			Assert::IsTrue(dark.SpreadY() > 0.2);
+			const std::vector<double> ys = dark.Luminances();
+			Assert::AreEqual(static_cast<size_t>(4), ys.size());
+			Assert::AreEqual(0.10, ys[0], 1e-12);
+			Assert::AreEqual(0.11, ys[3], 1e-12);
 			// Near black, agreeing: stops at two.
 			ReadingAccumulator steady(p, 50.0);
 			steady.Add({ 0.1, 0.1000, 0.1 });

@@ -554,7 +554,8 @@ namespace ChaosSoakV2TestsNs
 				const std::vector<ChaosTransitionStep> schedule = gen.GenerateSchedule(fullBound);
 
 				std::string scheduleErr;
-				Assert::IsTrue(ChaosStepValidator::ValidateSchedule(schedule, scheduleErr),
+				const bool scheduleValid = ChaosStepValidator::ValidateSchedule(schedule, scheduleErr);
+				Assert::IsTrue(scheduleValid,
 					ToWideAscii("Schedule validation failed: " + scheduleErr).c_str());
 
 				const CoverageAuditReport audit = AuditScheduleCoverage(schedule);
@@ -603,7 +604,8 @@ namespace ChaosSoakV2TestsNs
 			Assert::AreEqual(uint64_t{ kLongRunSteps }, gen.Journal().TotalRecorded());
 
 			std::string validationError;
-			Assert::IsTrue(ChaosStepValidator::ValidateSchedule(steps, validationError),
+			const bool validSchedule = ChaosStepValidator::ValidateSchedule(steps, validationError);
+			Assert::IsTrue(validSchedule,
 				ToWideAscii("12,000-step schedule validation failed: " + validationError).c_str());
 
 			// Direct independent audit against RetiredSettings.h & VpvRetiredKeys.cpp functions on every single step.
@@ -716,7 +718,8 @@ namespace ChaosSoakV2TestsNs
 			const std::vector<ChaosTransitionStep> baseline = gen.GenerateSchedule(DerivedFullReachabilityStepBound());
 
 			std::string baseErr;
-			Assert::IsTrue(ChaosStepValidator::ValidateSchedule(baseline, baseErr),
+			const bool baseOk = ChaosStepValidator::ValidateSchedule(baseline, baseErr);
+			Assert::IsTrue(baseOk,
 				ToWideAscii("Baseline positive control must pass: " + baseErr).c_str());
 
 			// Locate clean passing steps to mutate one field at a time (same-input negative controls).

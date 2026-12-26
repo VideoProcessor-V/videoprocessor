@@ -470,14 +470,19 @@ namespace VideoProcessorTest
 							const double m = std::frexp(x, &e);
 							return std::ldexp(std::round(m * 2048.0) / 2048.0, e);
 						};
-						double v[3] = { half(baseline[i].r / 255.0), half(baseline[i].g / 255.0), half(baseline[i].b / 255.0) };
+						double inBase[3] = { half(baseline[i].r / 255.0), half(baseline[i].g / 255.0), half(baseline[i].b / 255.0) };
+						double v[3] = { inBase[0], inBase[1], inBase[2] };
 						double scale = 0.0;
 						for (int c = 0; c < 3; ++c)
 							scale = (std::max)(scale, std::fabs(DolbyVisionTrims::ToNits(v[c], signal)));
-						if (ictcp)
-							DvDolbyStyle::ApplyPixelIctcp(v, ext, is);
-						else
-							DvTrimSelection::ApplyPixel(v, ext, signal);
+						auto evalRef = [&](const double inRgb[3], double outRgb[3]) {
+							outRgb[0] = inRgb[0]; outRgb[1] = inRgb[1]; outRgb[2] = inRgb[2];
+							if (ictcp)
+								DvDolbyStyle::ApplyPixelIctcp(outRgb, ext, is);
+							else
+								DvTrimSelection::ApplyPixel(outRgb, ext, signal);
+						};
+						evalRef(inBase, v);
 						const uint8_t got[3] = { trimmed[i].r, trimmed[i].g, trimmed[i].b };
 						for (int c = 0; c < 3; ++c)
 						{
@@ -487,7 +492,49 @@ namespace VideoProcessorTest
 								continue;
 							const double nitsDiff = std::fabs(DolbyVisionTrims::ToNits(expected / 255.0, signal) -
 								DolbyVisionTrims::ToNits(got[c] / 255.0, signal));
-							Assert::IsTrue(nitsDiff <= 2e-3 * scale + 1e-3, (std::wstring(ictcp ? L"ICtCp " : L"L8 ") + (pq ? L"PQ" : L"gamma") +
+							bool ok = nitsDiff <= 2e-3 * scale + 1e-3;
+							if (!ok)
+							{
+								// AUDIT-3-8-R2-A §5 granted waiver: shader must lie between the CPU results for
+								// the input one half-float step down and up, plus today's tolerance (no wider constant).
+								auto halfStep = [](double x, int dir) -> double {
+									const double ax = std::fabs(x);
+									if (ax == 0.0) return dir > 0 ? std::ldexp(1.0, -24) : -std::ldexp(1.0, -24);
+									int e = 0;
+									(void)std::frexp(ax, &e);
+									const double ulp = std::ldexp(1.0, (std::max)(e - 11, -24));
+									return x + dir * ulp;
+								};
+								double loExp = expected, hiExp = expected;
+								double loIn[3] = { inBase[0], inBase[1], inBase[2] };
+								double hiIn[3] = { inBase[0], inBase[1], inBase[2] };
+								for (int ch = 0; ch < 3; ++ch)
+								{
+									const double orig = inBase[ch];
+									double rDown[3], rUp[3];
+									loIn[ch] = halfStep(orig, -1); evalRef(loIn, rDown); loIn[ch] = orig;
+									hiIn[ch] = halfStep(orig, +1); evalRef(hiIn, rUp); hiIn[ch] = orig;
+									const double eDown = 255.0 * (std::min)(1.0, (std::max)(0.0, rDown[c]));
+									const double eUp = 255.0 * (std::min)(1.0, (std::max)(0.0, rUp[c]));
+									loExp = (std::min)(loExp, (std::min)(eDown, eUp));
+									hiExp = (std::max)(hiExp, (std::max)(eDown, eUp));
+								}
+								const double gotF = static_cast<double>(got[c]);
+								const double tol = 2e-3 * scale + 1e-3;
+								if (gotF >= loExp && gotF <= hiExp)
+								{
+									ok = true;
+								}
+								else
+								{
+									const double nearestExp = (gotF < loExp) ? loExp : hiExp;
+									const double nearestNitsDiff = std::fabs(
+										DolbyVisionTrims::ToNits(nearestExp / 255.0, signal) -
+										DolbyVisionTrims::ToNits(gotF / 255.0, signal));
+									ok = nearestNitsDiff <= tol;
+								}
+							}
+							Assert::IsTrue(ok, (std::wstring(ictcp ? L"ICtCp " : L"L8 ") + (pq ? L"PQ" : L"gamma") +
 								L" pixel " + std::to_wstring(i) + L" channel " + std::to_wstring(c) + L": " +
 								std::to_wstring(expected) + L" vs " + std::to_wstring(got[c])).c_str());
 							++loose;
@@ -1747,7 +1794,7 @@ if (g.x < sz.x && g.y < sz.y) {
 					DvDolbyStyle::ApplyPixelIctcp(cpuNoTm, ext, ictcpSig, nullptr, true);
 					DvDolbyStyle::ApplyPixelIctcp(cpuNoHue, ext, ictcpSig, &curve, false);
 
-					auto assertGpuMatchesCpu = [&signal](const double expected[3], const std::vector<float>& gpuBuf, size_t offset)
+					auto assertGpuMatchesCpu = [&signal, i, pq](const char* caseName, const double expected[3], const std::vector<float>& gpuBuf, size_t offset)
 					{
 						double linScale = 1.0;
 						for (int k = 0; k < 3; ++k)
@@ -1759,12 +1806,25 @@ if (g.x < sz.x && g.y < sz.y) {
 							const double sigDiff = std::fabs(gotVal - expected[k]);
 							const double linDiff = std::fabs(
 								DolbyVisionTrims::ToNits(gotVal, signal) - DolbyVisionTrims::ToNits(expected[k], signal));
-							Assert::IsTrue(sigDiff <= sigTol || linDiff <= 2e-3 * linScale + 1e-3);
+							const bool ok = (sigDiff <= sigTol || linDiff <= 2e-3 * linScale + 1e-3);
+							if (!ok)
+							{
+								std::ostringstream msg;
+								msg << "Float32 Tier2 mismatch case=" << caseName
+									<< " domain=" << (pq ? "PQ" : "gamma")
+									<< " pixel=" << i << " ch=" << k
+									<< " gpu=" << gotVal << " cpu=" << expected[k]
+									<< " sigDiff=" << sigDiff << " sigTol=" << sigTol
+									<< " linDiff=" << linDiff << " linTol=" << (2e-3 * linScale + 1e-3);
+								Logger::WriteMessage((msg.str() + "\n").c_str());
+								const std::string s = msg.str();
+								Assert::Fail(std::wstring(s.begin(), s.end()).c_str());
+							}
 						}
 					};
-					assertGpuMatchesCpu(cpuTier2, gpuTier2, base);
-					assertGpuMatchesCpu(cpuNoTm, gpuNoTm, base);
-					assertGpuMatchesCpu(cpuNoHue, gpuNoIctcpHue, base);
+					assertGpuMatchesCpu("tier2", cpuTier2, gpuTier2, base);
+					assertGpuMatchesCpu("noTm", cpuNoTm, gpuNoTm, base);
+					assertGpuMatchesCpu("noIctcpHue", cpuNoHue, gpuNoIctcpHue, base);
 					for (int c = 0; c < 3; ++c)
 					{
 						const double got = static_cast<double>(gpuTier2[base + static_cast<size_t>(c)]);
@@ -1845,6 +1905,139 @@ if (g.x < sz.x && g.y < sz.y) {
 				Assert::IsTrue(std::isfinite(out[bIdx + c]) && out[bIdx + c] <= 1.001f,
 					(L"1-px dark border recovery must never create artificial WTW > 1.0, got " + std::to_wstring(out[bIdx + c])).c_str());
 
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
+		// F57 continuity across the display peak (599..601 nits at 600-nit peak, mild 3% brightening trim):
+		// Smoothly fading the peak-channel guard out over kOffsetFadePq eliminates the hard cliff at L[c] == peak.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DolbyVisionTrimPeakGuardContinuityAcrossPeak)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DolbyVisionTrimPeakGuardContinuityAcrossPeak)
+		{
+			DolbyVisionTrims::Signal sig;
+			sig.pq = true;
+			sig.peakNits = 600.0;
+			const pl_raw_primaries* prim = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
+			Assert::IsNotNull(prim);
+			const double r[2] = { prim->red.x, prim->red.y }, g[2] = { prim->green.x, prim->green.y };
+			const double b[2] = { prim->blue.x, prim->blue.y }, w[2] = { prim->white.x, prim->white.y };
+			DolbyVisionTrims::LuminanceWeights(r, g, b, w, sig.kr, sig.kg, sig.kb);
+
+			DvTrimSelection::ExtParams ext;
+			ext.base.slope = 1.03;
+			ext.base.offset = 0.0;
+			ext.base.power = 1.0;
+			ext.base.chromaWeight = 0.0;
+			ext.base.saturationGain = 1.0;
+
+			// CPU L2 & L8 ramp from 595 to 606 nits in 1-nit steps (G=300, B=150 -> Y < 600 -> t <= 1.0).
+			auto evalCpuL2 = [&](double rNits) {
+				double v[3] = {
+					DolbyVisionTrims::PqFromNits(rNits),
+					DolbyVisionTrims::PqFromNits(300.0),
+					DolbyVisionTrims::PqFromNits(150.0)
+				};
+				DolbyVisionTrims::ApplyPixel(v, ext.base, sig);
+				return v[2];
+			};
+			auto evalCpuL8 = [&](double rNits) {
+				double v[3] = {
+					DolbyVisionTrims::PqFromNits(rNits),
+					DolbyVisionTrims::PqFromNits(300.0),
+					DolbyVisionTrims::PqFromNits(150.0)
+				};
+				DvTrimSelection::ApplyPixel(v, ext, sig);
+				return v[2];
+			};
+
+			// Check 599 -> 600 -> 601 nits (blue channel in 10-bit PQ codes must move smoothly, never jump ~50 codes).
+			const double l2_599 = evalCpuL2(599.0), l2_600 = evalCpuL2(600.0), l2_601 = evalCpuL2(601.0);
+			const double l8_599 = evalCpuL8(599.0), l8_600 = evalCpuL8(600.0), l8_601 = evalCpuL8(601.0);
+			Assert::IsTrue(std::fabs(l2_601 - l2_599) * 1023.0 < 8.0,
+				(L"F57 L2 peak step too large (599->601 nits): delta10=" + std::to_wstring((l2_601 - l2_599) * 1023.0)).c_str());
+			Assert::IsTrue(std::fabs(l8_601 - l8_599) * 1023.0 < 8.0,
+				(L"F57 L8 peak step too large (599->601 nits): delta10=" + std::to_wstring((l8_601 - l8_599) * 1023.0)).c_str());
+			Assert::IsTrue(std::fabs(l2_600 - l2_599) * 1023.0 < 4.0 && std::fabs(l2_601 - l2_600) * 1023.0 < 6.0);
+			Assert::IsTrue(std::fabs(l8_600 - l8_599) * 1023.0 < 4.0 && std::fabs(l8_601 - l8_600) * 1023.0 < 6.0);
+
+			// Full ramp monotonicity / bounded step check across 595..606 nits.
+			double prevL2 = evalCpuL2(595.0), prevL8 = evalCpuL8(595.0);
+			for (int nits = 596; nits <= 606; ++nits)
+			{
+				const double curL2 = evalCpuL2(static_cast<double>(nits));
+				const double curL8 = evalCpuL8(static_cast<double>(nits));
+				Assert::IsTrue(std::fabs(curL2 - prevL2) * 1023.0 < 6.0, L"F57 L2 ramp step exceeds smooth bound");
+				Assert::IsTrue(std::fabs(curL8 - prevL8) * 1023.0 < 6.0, L"F57 L8 ramp step exceeds smooth bound");
+				prevL2 = curL2;
+				prevL8 = curL8;
+			}
+
+			// Negative control: unguarded vs guarded at 599 nits differs significantly, proving the guard is active.
+			double unguarded599[3] = {
+				DolbyVisionTrims::PqFromNits(599.0),
+				DolbyVisionTrims::PqFromNits(300.0),
+				DolbyVisionTrims::PqFromNits(150.0)
+			};
+			DolbyVisionTrims::ApplyPixel(unguarded599, ext.base, sig, true, false);
+			Assert::IsTrue(std::fabs(unguarded599[2] - l2_599) * 1023.0 > 15.0,
+				L"Negative control: old unguarded/hard-edge jump at 599 nits must be > 15 10-bit codes");
+
+			// GPU WARP verification of the exact same ramp through shaders/DV trims.glsl (both L2 and L8).
+			std::string cleanLog;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP device for F57 ramp");
+			fixture.CaptureLog(&cleanLog);
+			ShaderHook trims(fixture, "DV trims.glsl", "dv_trims");
+			const pl_hook* hook = trims.hook;
+			const int W = 12, H = 1; // 595..606 nits
+			std::vector<float> src(static_cast<size_t>(W) * H * 4u, 1.0f);
+			for (int i = 0; i < W; ++i)
+			{
+				const size_t base = static_cast<size_t>(i) * 4u;
+				src[base + 0u] = static_cast<float>(DolbyVisionTrims::PqFromNits(595.0 + i));
+				src[base + 1u] = static_cast<float>(DolbyVisionTrims::PqFromNits(300.0));
+				src[base + 2u] = static_cast<float>(DolbyVisionTrims::PqFromNits(150.0));
+				src[base + 3u] = 1.0f;
+			}
+			for (const bool isExt : { false, true })
+			{
+				std::vector<std::pair<const char*, double>> params = isExt
+					? DvTrimSelection::ShaderParameters(ext)
+					: std::vector<std::pair<const char*, double>>{
+						{ "dv_ext", 0.0 },
+						{ "dv_slope", ext.base.slope },
+						{ "dv_offset", ext.base.offset },
+						{ "dv_power", ext.base.power },
+						{ "dv_chroma_weight", ext.base.chromaWeight },
+						{ "dv_sat_gain", ext.base.saturationGain }
+					};
+				const auto ic = DvDolbyStyle::ShaderParameters(false, prim);
+				params.insert(params.end(), ic.begin(), ic.end());
+				params.emplace_back("dv_signal_pq", 1.0);
+				params.emplace_back("dv_gamma", sig.gamma);
+				params.emplace_back("dv_peak_nits", sig.peakNits);
+				params.emplace_back("dv_peak_pq", DolbyVisionTrims::PqFromNits(sig.peakNits));
+				params.emplace_back("dv_near_black_nits", DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::kNearBlackPq));
+				params.emplace_back("dv_kr", sig.kr);
+				params.emplace_back("dv_kb", sig.kb);
+				for (const auto& kv : params)
+					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+				const std::vector<float> out = RenderFloatField(fixture, hook, W, H, src);
+				const double gpu599 = static_cast<double>(out[4u * 4u + 2u]); // index 4 = 599 nits
+				const double gpu601 = static_cast<double>(out[6u * 4u + 2u]); // index 6 = 601 nits
+				Assert::IsTrue(std::fabs(gpu601 - gpu599) * 1023.0 < 8.0,
+					(L"F57 GPU " + std::wstring(isExt ? L"L8" : L"L2") + L" peak step 599->601 nits too large: delta10=" +
+						std::to_wstring((gpu601 - gpu599) * 1023.0)).c_str());
+				// GPU must match CPU within 1e-3 PQ signal across the entire ramp.
+				for (int i = 0; i < W; ++i)
+				{
+					const double cpuB = isExt ? evalCpuL8(595.0 + i) : evalCpuL2(595.0 + i);
+					const double gpuB = static_cast<double>(out[static_cast<size_t>(i) * 4u + 2u]);
+					Assert::AreEqual(cpuB, gpuB, 2e-3, L"F57 GPU/CPU mismatch along 595..606 nit peak ramp");
+				}
+			}
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}

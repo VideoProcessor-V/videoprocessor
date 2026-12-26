@@ -720,9 +720,9 @@ namespace VideoProcessorTest
 				warpU7.SetSkeletonMemo(nullptr, 2u);
 				Assert::IsTrue(warpU7.Estimate(planeA, planeB), L"F174: U7_SCENE Estimate must succeed");
 				Assert::AreEqual(uint64_t(1), warpU7.U7SceneHits(), L"F174: U7_SCENE verdict must be consumed");
-				Assert::IsTrue(u7Log.find("sampler2D hist_a") == std::string::npos
-					&& u7Log.find("sampler2D hist_b") == std::string::npos
-					&& u7Log.find("float cut_hist") == std::string::npos,
+				Assert::IsTrue(u7Log.find("#define hist_a ") == std::string::npos
+					&& u7Log.find("#define hist_b ") == std::string::npos
+					&& u7Log.find("#define cut_hist ") == std::string::npos,
 					L"F174 Half B: frame-trust pass must skip coarse histogram bindings when U7_SCENE is active");
 
 				// Verify U7 cut still triggers hold cleanly under the guarded shader.
@@ -771,9 +771,9 @@ namespace VideoProcessorTest
 				Dejudder::MotionWarp warpPlain(fixture.Log(), gpu, settings);
 				Assert::IsTrue(warpPlain.Estimate(planeA, planeB), L"F174 negative control: standalone Estimate must succeed");
 				pl_gpu_finish(gpu);
-				Assert::IsTrue(standaloneLog.find("sampler2D hist_a") != std::string::npos
-					&& standaloneLog.find("sampler2D hist_b") != std::string::npos
-					&& standaloneLog.find("float cut_hist") != std::string::npos,
+				Assert::IsTrue(standaloneLog.find("#define hist_a ") != std::string::npos
+					&& standaloneLog.find("#define hist_b ") != std::string::npos
+					&& standaloneLog.find("#define cut_hist ") != std::string::npos,
 					L"F174 negative control: standalone (!U7_SCENE) frame-trust pass must still bind coarse histogram");
 			}
 		}

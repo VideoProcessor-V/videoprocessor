@@ -2445,5 +2445,50 @@ namespace Tests
 			Assert::IsTrue(DvDolbyStyle::Build(0.5, 0.50005, 0.5001, 0.0, 0.4).identity,
 				L"sub-code (< 1/4095 PQ) source luminance span must return clean identity");
 		}
+
+		// CO-36: live DV dynamic metadata sequence mismatch detection triggers on reusedPreviousDm
+		// even with all experimental switches off, while normal sequential DV frames stay clean.
+		TEST_METHOD(Co36SequenceDetectorFlagsReusedMetadataOnFreshFrames)
+		{
+			using namespace DvHost;
+			const VpvDolbyVisionMetadata freshDm = TrimmedDm();
+			VpvDolbyVisionMetadata reusedDm = freshDm;
+			reusedDm.reusedPreviousDm = true;
+			const pl_frame dvImg = Picture(true);
+
+			// Negative control: sequential fresh DV frames with own DM produce zero mismatch.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				DvHostFidelity::FrameInputs f1{};
+				f1.dm = &freshDm;
+				f1.isFreshFrame = true;
+				f1.sourceSequence = 10;
+				stage.PrepareDvFidelityFrame(const_cast<pl_frame&>(dvImg), f1);
+				DvHostFidelity::FrameInputs f2 = f1;
+				f2.sourceSequence = 11;
+				stage.PrepareDvFidelityFrame(const_cast<pl_frame&>(dvImg), f2);
+				Assert::IsTrue(stage.IngressSuffix(freshDm).find("metadata seq mismatch") == std::string::npos,
+					L"sequential DV frames with fresh DM must report zero metadata sequence mismatch");
+			}
+
+			// Positive control: reused previous DM on frame 11 reports a visible -1 frame mismatch.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				DvHostFidelity::FrameInputs f1{};
+				f1.dm = &freshDm;
+				f1.isFreshFrame = true;
+				f1.sourceSequence = 10;
+				stage.PrepareDvFidelityFrame(const_cast<pl_frame&>(dvImg), f1);
+				DvHostFidelity::FrameInputs f2 = f1;
+				f2.dm = &reusedDm;
+				f2.sourceSequence = 11;
+				stage.PrepareDvFidelityFrame(const_cast<pl_frame&>(dvImg), f2);
+				const std::string status = stage.IngressSuffix(reusedDm);
+				Assert::IsTrue(status.find("metadata seq mismatch 1 (last delta -1)") != std::string::npos,
+					L"CO-36: reused previous DM on fresh frame must surface visible -1 frame mismatch");
+			}
+		}
 	};
 }

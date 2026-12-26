@@ -212,6 +212,8 @@ namespace ProductCatalogTestsNs
 				{ kP10gGrainLevel, "adaptive downscale (grain map)" },
 				// F34 / AUDIT-3-8-A §5 granted: kComposedVectors (id 34) landed; row 37 "grain separation (composed vectors)" owns live-fill.
 				{ kComposedVectors, "grain separation" },
+				// F34 M3: kP10dSingleSplitD (id 39) kept single-frame D band; row 37 "grain separation" owns live-fill.
+				{ kP10dSingleSplitD, "grain separation" },
 			};
 			const Registry reg = SkeletonProducts();
 			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),

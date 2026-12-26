@@ -34,6 +34,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1441,6 +1442,127 @@ public:
 			outLog << r60;
 		}
 		cArena.Release();
+		ctx.AssertCleanLog();
+		Logger::WriteMessage(outLog.str().c_str());
+	}
+
+	// B7: Measure real discrete NVIDIA GPU ms for Tier 1 (ReducedAnchor) and H3 (LocalPeaksOnly)
+	// at 1920x1080 and 3840x2160 both WITH (realTimeLmOnly=false) and WITHOUT (realTimeLmOnly=true)
+	// the fine (H) band + Layer-4 guard pass, logging GPU clocks/pstate/temperature via nvidia-smi.
+	BEGIN_TEST_METHOD_ATTRIBUTE(NvidiaHardwareTier1AndH3FineBandComparison)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(NvidiaHardwareTier1AndH3FineBandComparison)
+	{
+		using namespace TdV2GpuHwTimingNs;
+		const bool hwOptIn =
+			HardwarePrerequisites::BenchOptedIn() ||
+			ContainsCaseInsensitive(ReadEnvString("VP_TEST_GPU"), "hardware");
+		if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"TdV2GpuHwTimingTests::NvidiaHardwareTier1AndH3FineBandComparison",
+				hwOptIn,
+				"set VP_TEST_BENCH=1 (or VP_TEST_GPU=hardware); optional VP_TEST_ADAPTER=<substring>"))
+		{
+			return;
+		}
+		NvidiaD3d11Context ctx;
+		std::string adapterReason;
+		if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"TdV2GpuHwTimingTests::NvidiaHardwareTier1AndH3FineBandComparison",
+				ctx.TryInitDiscreteNvidia(adapterReason),
+				adapterReason.c_str()))
+		{
+			return;
+		}
+		const int nWarmup = ReadEnvIntClamped("VP_TD_HW_WARMUP", 20, 5, 100);
+		const int nTimed = ReadEnvIntClamped("VP_TD_HW_FRAMES", 120, 40, 600);
+		DispatchPassCollector collector;
+		ScopedDispatchCallback dispatchCallbackGuard(ctx.dispatch, collector);
+
+		std::ostringstream outLog;
+		outLog << "\n=== [B7] TIER 1 (ReducedAnchor) & H3 (LocalPeaksOnly) FINE-BAND GPU TIMINGS ===\n"
+		       << "Adapter: " << ctx.adapterDescription << "\n"
+		       << "Clocks (start): " << QueryNvidiaSmiTelemetry() << "\n"
+		       << "| Resolution | Tier | FineBand | Dispatches | Kernel p50 (ms) | Kernel p95 (ms) | Wall p50 (ms) | Wall p95 (ms) | Clocks |\n"
+		       << "|---|---|---|---:|---:|---:|---:|---:|---|\n";
+
+		struct Res { int w; int h; const char* name; };
+		const Res resList[] = { { 1920, 1080, "1080p" }, { 3840, 2160, "4K" } };
+		const TdTier tiers[] = { TdTier::ReducedAnchor, TdTier::LocalPeaksOnly };
+
+		for (const Res& res : resList)
+		{
+			const int cw = (res.w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
+			const int ch = (res.h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
+			OwnedPlTex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, res.w, res.h, false, 501u);
+			OwnedPlTex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, res.w, res.h, false, 502u);
+			OwnedPlTex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, res.w, res.h, false, 503u);
+			OwnedPlTex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, res.w, res.h, false, 504u);
+			OwnedPlTex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, res.w, res.h, true, 505u);
+			OwnedPlTex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
+			OwnedPlTex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 509u);
+			OwnedPlTex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 510u);
+			OwnedPlTex outMg = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 511u);
+			OwnedPlTex mvTex, mmTex, cpTex;
+			BuildPrepackedMotionAndPriorTextures(ctx.gpu, cw, ch, mvTex, mmTex, cpTex);
+
+			for (TdTier tier : tiers)
+			{
+				for (bool withFineBand : { true, false })
+				{
+					Config cfg = MakePreset(Preset::RealTime, Mode::On);
+					ApplyTierToConfig(cfg, tier, nullptr);
+					cfg.realTimeLmOnly = !withFineBand;
+
+					VpSkeleton::PlTexBackend backend(ctx.gpu);
+					VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+					const auto plan = VpSkeleton::PlanArena(TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, res.w, res.h, cfg), VpSkeleton::Tier::T2);
+					Assert::IsTrue(arena.Reserve(plan));
+
+					TdV2GpuEngine eng(cfg);
+					ScopedEngineRelease<TdV2GpuEngine> engGuard(ctx.gpu, eng);
+					StandInRegistry reg;
+					collector.ResetAll();
+					std::vector<double> kMs, wMs;
+					int disp = 0;
+					for (int f = -nWarmup; f < nTimed; ++f)
+					{
+						GpuFrameInput gIn{};
+						gIn.seq = static_cast<uint64_t>(f + nWarmup + 2);
+						gIn.w = res.w; gIn.h = res.h;
+						gIn.receivedYTex = recY; gIn.cleanYTex = cleanY; gIn.hasCleanSplit = true;
+						gIn.prevPeak.cleanTex = prevPeakY; gIn.nextPeak.cleanTex = nextPeakY;
+						gIn.motionVecTex = mvTex; gIn.motionMetaTex = mmTex; gIn.cellPriorTex = cpTex;
+						gIn.frameRole = QualityPattern::FrameRole::NonReference;
+						GpuFrameOutput gOut{};
+						gOut.outputYTex = outY; gOut.tdMapsTex = outMaps;
+						gOut.lumaCellWeightsTex = outLw; gOut.lumaCellDiagCTex = outDiagC; gOut.lumaMotionGateTex = outMg;
+						pl_dispatch_reset_frame(ctx.dispatch);
+						pl_gpu_finish(ctx.gpu);
+						collector.BeginFrame(f >= 0);
+						const auto t0 = std::chrono::steady_clock::now();
+						const bool ok = eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena, &reg);
+						pl_gpu_finish(ctx.gpu);
+						const double wm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+						collector.EndFrame();
+						Assert::IsTrue(ok && gOut.succeeded);
+						Assert::AreEqual(!withFineBand, gOut.realTimeLmOnlyActive);
+						disp = gOut.dispatchCount;
+						if (f >= 0) { kMs.push_back(collector.frameKernelSumMs); wMs.push_back(wm); }
+					}
+					const PercentilePair kp = ComputePercentiles(kMs), wp = ComputePercentiles(wMs);
+					const std::string clk = QueryNvidiaSmiTelemetry();
+					char row[512];
+					std::snprintf(row, sizeof(row), "| %s | %s | %s | %d | %.3f | %.3f | %.3f | %.3f | %s |\n",
+						res.name, TdTierName(tier), withFineBand ? "ON" : "OFF", disp,
+						kp.p50, kp.p95, wp.p50, wp.p95, clk.c_str());
+					outLog << row;
+					arena.Release();
+				}
+			}
+		}
 		ctx.AssertCleanLog();
 		Logger::WriteMessage(outLog.str().c_str());
 	}

@@ -515,6 +515,118 @@
    "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
   },
   {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::SmoothGroundRampCanPassNativeBarProofWithZeroAdjacentContrast",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::DiagnosticDoesNotChangePixelsEvidenceObservationOrOrdinaryModelAuthority",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::TheShallowerBottomMarginCanNominateTheMirroredTopBoundary",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::DisplacedDimGroundCanPassNativeBarProofWithoutAnEdgeAtTheNominee",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "SidePictureDiagnosticsTests::ReadOnlySideMeasurementLeavesSourceEvidenceObservationsAndPolicyUnchanged",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/SidePictureDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "SidePictureDiagnosticsTests::DistributedDiagnosticSupportCannotLaunderSkippedSideAuthority",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/SidePictureDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeRuntimeTests::FourKQualifiedAndRejectedProfilesReportBoundedInProcessCost",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedMatchedEdgeFringeDoesNotRelaxLumaColorOrSpatialLimits",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::DisplacedDimGroundAndSmoothRampFailDespiteQualifiedHistoryAndGenericSafety",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedP010FringeFollowsChromaPairAtOddBoundary",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedMatchedEdgeAllowsOnlySmallChromaFringeAcrossFormats",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedMatchedEdgeFringePublishesOnlyAfterExistingConfirmation",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedMatchedEdgeChecksEachSignedChromaLimit",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedOddPictureLearnsOutwardEvenEdgesAndKeepsFringeStrict",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::CurrentChromaAndNoiseMismatchesCannotHideBelowTheBlackCutoff",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
+   "kind": "method",
+   "value": "RememberedEdgeProfileTests::RememberedMatchedEdgeFringeCannotMaskSeparateCaption",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/RememberedEdgeReturnTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes dim Y=80 picture edges over Y=64 bars to be rejected; same root cause as the 6 sister OpposingBoundaryDiagnosticsTests entries."
+  },
+  {
    "kind": "class",
    "value": "GrainSplitV3GpuTests",
    "category": "GpuWarp",

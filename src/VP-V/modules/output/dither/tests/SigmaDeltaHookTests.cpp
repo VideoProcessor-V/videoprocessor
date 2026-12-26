@@ -815,6 +815,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(eight.supported && eight.full && eight.sample == 8 && eight.color == 8);
 			Assert::IsFalse(SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_FULL, 16, 16)).supported);
 			Assert::IsFalse(SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_FULL, 16, 0)).supported);
+			// F55 / F74: explicit linkDepthOverride honours 8-bit link/setting on 10-bit target without exceeding sample depth.
+			const auto override8in10 = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_LIMITED, 10, 10), 8);
+			Assert::IsTrue(override8in10.supported && override8in10.sample == 10 && override8in10.color == 8);
+			const auto override10in8 = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_LIMITED, 8, 8), 10);
+			Assert::IsTrue(override10in8.supported && override10in8.sample == 8 && override10in8.color == 8);
+			const auto overrideIgnored = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_LIMITED, 10, 10), 7);
+			Assert::IsTrue(overrideIgnored.supported && overrideIgnored.sample == 10 && overrideIgnored.color == 10);
 		}
 
 		// Hunt 2 L2: the quantiser's code limits are the codes libplacebo-beta's
@@ -5441,6 +5448,177 @@ if (g.y == 0 && g.x < DN_N) {
 			const float nanPair[2] = { nanF, 0.40f };
 			Assert::AreEqual(0.0f, DitherNeed::SampleExtra(nanPair, 2, 1, 1, 1.0f, 1.0f, 0.0f, 0.0f, 0, 0), 1e-6f);
 			Assert::AreEqual(0.20f, DitherNeed::SampleExtra(nanPair, 2, 1, 1, 1.0f, 1.0f, 0.5f, 0.0f, 0, 0), 1e-6f);
+		}
+
+		// B3 / A2: verify DitherNeed (CPU Gather + GPU BlockPass) handles nested integer-multiple P10 grain grids
+		// at 480p (B=8, grainB=16), 720p (B=8, grainB=16), and 1080p (B=16, grainB=16), matching LaneGpuRegionKernel.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DitherNeedNestedGrainGridCpuAndGpuAt480_720_1080)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DitherNeedNestedGrainGridCpuAndGpuAt480_720_1080)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			struct Case { const wchar_t* label; int w; int h; int p11B; int p10B; };
+			const Case cases[] = {
+				{ L"480p", 854, 480, 8, 16 },
+				{ L"720p", 1280, 720, 8, 16 },
+				{ L"1080p", 1920, 1080, 16, 16 }
+			};
+
+			LightLevel::Lut lut;
+			for (int i = 0; i < LightLevel::kLutSize; ++i)
+			{
+				lut.e[static_cast<size_t>(i)].V = 5.0;
+				lut.e[static_cast<size_t>(i)].Sout = 1.0;
+			}
+			lut.fingerprint = "b3-nested-grid";
+			const std::vector<float> lt = LightLevel::PackTexels(lut), ot = LightLevel::PackOutputTexels(lut);
+			pl_tex lutTex = DwRgba32f(gpu, LightLevel::kLutSize, 1, lt.data());
+			pl_tex lutOutTex = DwRgba32f(gpu, LightLevel::kLutSize, 1, ot.data());
+			struct TexGuard { pl_gpu g; pl_tex t; ~TexGuard() { if (t) pl_tex_destroy(g, &t); } };
+			TexGuard lutGuard{ gpu, lutTex }, lutOutGuard{ gpu, lutOutTex };
+
+			for (const Case& tc : cases)
+			{
+				Assert::AreEqual(tc.p11B, RegionEvidence::BlockSizeFor(tc.h), tc.label);
+				const RegionEvidence::Grid p11Grid = RegionEvidence::MakeGrid(tc.w, tc.h, tc.p11B);
+				const RegionEvidence::Grid p10Grid = RegionEvidence::MakeGrid(tc.w, tc.h, tc.p10B);
+
+				// Real RegionEvidence::Compute producer on a flat-ramp picture (banding-active) with non-uniform nested grain.
+				GrainSplit::Plane luma(tc.w, tc.h);
+				for (int y = 0; y < tc.h; ++y)
+					for (int x = 0; x < tc.w; ++x)
+						luma.at(x, y) = 250.0f + static_cast<float>((x / 8) % 6) * 2.0f;
+				RegionEvidence::Externals ex;
+				RegionEvidence::GrainFrame realGrain = RegionEvidence::ComputeGrain(luma, ex.picture, tc.p10B);
+				// Override grain N with a checkerboard so any wrong nested block coordinate immediately diverges.
+				std::vector<float> gsData(p10Grid.Count() * 4u, 0.0f);
+				for (int gy = 0; gy < p10Grid.gh; ++gy)
+					for (int gx = 0; gx < p10Grid.gw; ++gx)
+					{
+						const float N = ((gx + gy) & 1) ? 64.0f : 0.0f;
+						const size_t idx = size_t(gy) * p10Grid.gw + gx;
+						realGrain.split.N[idx] = N;
+						gsData[idx * 4u + 0u] = N;
+					}
+				Assert::AreEqual(tc.p10B, realGrain.split.B, tc.label);
+				Assert::AreEqual(p10Grid.gw, realGrain.split.bw, tc.label);
+				Assert::AreEqual(p10Grid.gh, realGrain.split.bh, tc.label);
+				pl_tex gsTex = DwRgba32f(gpu, p10Grid.gw, p10Grid.gh, gsData.data());
+				TexGuard gsGuard{ gpu, gsTex };
+
+				RegionEvidence::FrameParams fp;
+				fp.blockOverride = tc.p11B;
+				const RegionEvidence::Precursors pre = RegionEvidence::Compute(luma, &realGrain.split, ex, fp);
+				const RegionEvidence::GrainView cpuGrain(&realGrain);
+				const RegionEvidence::View cpuView(&pre);
+
+				DitherNeed::Inputs cpuIn;
+				cpuIn.grain = &cpuGrain;
+				cpuIn.evidence = &cpuView;
+				cpuIn.lut = &lut;
+				cpuIn.colorBits = 8;
+				cpuIn.domainSupported = true;
+				std::vector<DitherNeed::BlockIn> gathered;
+				Assert::AreEqual(0u, DitherNeed::Gather(cpuIn, p11Grid, gathered),
+					(std::wstring(tc.label) + L": CPU Gather must accept nested P10 grid").c_str());
+				Assert::AreEqual(p11Grid.Count(), gathered.size());
+
+				// Negative control: non-multiple grain block size (12 px vs 8 px) MUST fail with kGrainGridMismatch.
+				if (tc.p10B > tc.p11B)
+				{
+					RegionEvidence::GrainFrame badGrainFrame = realGrain;
+					badGrainFrame.split.B = 12;
+					const RegionEvidence::Grid badG = RegionEvidence::MakeGrid(tc.w, tc.h, 12);
+					badGrainFrame.split.bw = badG.gw;
+					badGrainFrame.split.bh = badG.gh;
+					badGrainFrame.split.N.assign(badG.Count(), 0.0);
+					const RegionEvidence::GrainView badGrain(&badGrainFrame);
+					DitherNeed::Inputs badIn = cpuIn;
+					badIn.grain = &badGrain;
+					std::vector<DitherNeed::BlockIn> badOut;
+					Assert::IsTrue((DitherNeed::Gather(badIn, p11Grid, badOut) & DitherNeed::kGrainGridMismatch) != 0u,
+						(std::wstring(tc.label) + L": negative control non-multiple grain B=12 must be rejected").c_str());
+				}
+
+				// Upload real P11 precursor textures matching DwFrameTex layout.
+				pl_tex preTex[RegionEvidence::kPrecursorTextures] = {};
+				for (int t = 0; t < RegionEvidence::kPrecursorTextures; ++t)
+				{
+					std::vector<float> d(p11Grid.Count() * 4u, 0.0f);
+					for (size_t i = 0; i < p11Grid.Count(); ++i)
+						for (int c = 0; c < 4; ++c)
+							d[i * 4u + c] = static_cast<float>(pre.data[i * RegionEvidence::kPrecursorChannels + t * 4 + c]);
+					preTex[t] = DwRgba32f(gpu, p11Grid.gw, p11Grid.gh, d.data());
+				}
+				TexGuard pg0{ gpu, preTex[0] }, pg1{ gpu, preTex[1] }, pg2{ gpu, preTex[2] },
+					pg3{ gpu, preTex[3] }, pg4{ gpu, preTex[4] }, pg5{ gpu, preTex[5] };
+
+				DitherNeed::Gpu::Args gpuArgs;
+				gpuArgs.gsBlocks = gsTex;
+				for (size_t i = 0; i < RegionEvidence::kPrecursorTextures; ++i)
+					gpuArgs.precursors[i] = preTex[i];
+				gpuArgs.lut = lutTex;
+				gpuArgs.lutOut = lutOutTex;
+				gpuArgs.srcW = tc.w;
+				gpuArgs.srcH = tc.h;
+				gpuArgs.gridW = p11Grid.gw;
+				gpuArgs.gridH = p11Grid.gh;
+				gpuArgs.blockPx = tc.p11B;
+				gpuArgs.grainBlockPx = tc.p10B;
+				gpuArgs.derive = RegionEvidence::Uniforms(ex.derive);
+
+				// Negative control on GPU Validate: omitting grainBlockPx on nested grid (<764p) must fail kGrainGridMismatch!
+				if (tc.p10B > tc.p11B)
+				{
+					DitherNeed::Gpu::Args mismatch = gpuArgs;
+					mismatch.grainBlockPx = tc.p11B;
+					Assert::IsTrue((DitherNeed::Gpu::BlockPass::Validate(mismatch) & DitherNeed::kGrainGridMismatch) != 0u,
+						(std::wstring(tc.label) + L": GPU negative control without grainBlockPx must flag kGrainGridMismatch").c_str());
+				}
+
+				Assert::AreEqual(0u, DitherNeed::Gpu::BlockPass::Validate(gpuArgs),
+					(std::wstring(tc.label) + L": GPU Validate must accept nested P10 grid").c_str());
+
+				DitherNeed::Gpu::BlockPass pass;
+				pass.SetHostReadable(true);
+				DitherNeed::FrameArgs fa;
+				fa.grid = p11Grid;
+				fa.colorBits = 8;
+				fa.lutFingerprint = lut.fingerprint;
+				const DitherNeed::Gpu::BlockPass::StepResult sr = pass.Step(gpu, dispatch, gpuArgs, fa, false);
+				Assert::IsTrue(sr.ran && sr.decision.result == DitherNeed::Result::On,
+					(std::wstring(tc.label) + L": GPU BlockPass must succeed on nested P10 grid").c_str());
+
+				// Read back GPU state and verify every P11 block matches the CPU nested-grid N lookup and TargetBlock law.
+				pl_tex outTex = pass.Current();
+				Assert::IsNotNull(outTex);
+				std::vector<float> readback(p11Grid.Count() * 4u, -1.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = outTex;
+				dl.ptr = readback.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				for (int by = 0; by < p11Grid.gh; ++by)
+					for (int bx = 0; bx < p11Grid.gw; ++bx)
+					{
+						const int expGx = (std::min)((bx * tc.p11B) / tc.p10B, p10Grid.gw - 1);
+						const int expGy = (std::min)((by * tc.p11B) / tc.p10B, p10Grid.gh - 1);
+						const double expN = realGrain.split.N[size_t(expGy) * p10Grid.gw + expGx];
+						const size_t idx = size_t(by) * p11Grid.gw + bx;
+						Assert::AreEqual(expN, gathered[idx].N, 1e-6, tc.label);
+						const DitherNeed::BlockIn& bi = gathered[idx];
+						const double expExtra = DitherNeed::TargetBlock<double>(
+							fa.params, bi.N, bi.meanY, bi.V, bi.Sout, bi.inPicture, bi.overlay, DitherNeed::QOut(8)) * bi.banding;
+						Assert::AreEqual(expExtra, static_cast<double>(readback[idx * 4u]), 1e-4, tc.label);
+					}
+				pass.Release(gpu);
+			}
+			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

@@ -1446,10 +1446,16 @@ namespace
 				"Bill's Dithering control gained an enabled or non-stored VP-V value");
 			if (storedIsLegacy)
 			{
-				// Stage C H3: writeSplit stores VP-V dithering in vpv.cfg and keeps VideoProcessor.cfg clean,
-				// so Bill's combo stays untouched (no kVpvAddedRole injection or ShowOnBills mutation).
+				// AUDIT-3-8-R2-A §5 granted waiver: for ordered_lut and error_diffusion_*: disabled,
+				// shown as 'Saved legacy method: ...', never an enabled choice; for AUTO and off: placeholder empty.
+				require(billsDithering->currentIndex() == -1 &&
+					billsDithering->placeholderText().startsWith(QStringLiteral("Saved legacy method:")),
+					("Legacy dithering value must show disabled 'Saved legacy method: ...' placeholder: " + S(billsDithering->placeholderText())).c_str());
+			}
+			else
+			{
 				require(billsDithering->placeholderText().isEmpty(),
-					("Split vpv.cfg must leave Bill's dithering combo untouched: " + S(billsDithering->placeholderText())).c_str());
+					("AUTO/off dithering value must leave Bill's placeholder empty: " + S(billsDithering->placeholderText())).c_str());
 			}
 			require(readBytes(path) == hostBefore && readBytes(vpvPathFor(path)) == vpvBefore, "Opening Config wrote a file");
 			require(dlg.findChild<QLabel*>(QStringLiteral("config.vprenderer.scaling.dithering.vpv.auto_status")) ||
@@ -2140,7 +2146,7 @@ namespace
 			{ "vpv-profile:dither_vectors", "D11 owner 12-05: retired values migrate; no choice left" },
 			{ "vpv-profile:interpolation_grain", "D11 owner 12-05: retired values migrate; no choice left" },
 			{ "vpv-global:pipeline_original_pathway", "the pathway: vpv.pathway (a choice, not a key-named control)" },
-			{ "vpv-profile:source_id_save_suspicious_clips", "diagnostic-only suspicious-clip recorder (SID-44; opt-in via vpv.cfg)" },
+			// source_id_save_suspicious_clips now has a Developer page control (AUDIT-3-8-R2-C §4, owner rule: every setting has a control).
 		};
 		return allowList;
 	}

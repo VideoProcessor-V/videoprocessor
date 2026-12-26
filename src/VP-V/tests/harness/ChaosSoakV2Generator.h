@@ -1714,7 +1714,6 @@ namespace ChaosSoakV2
 				MakeChoices("[vprenderer.cinema]", "dejudder_warp_stage", "rendered", { "rendered", "source" }, "rebuild_od05_profile:dejudder_warp_stage"),
 				MakeChoices("[vpv]", "pipeline_entrance_once", "on", { "on", "off" }, "rebuild_vpv:pipeline_entrance_once"),
 				MakeChoices("[vpv]", "output_segments_merged", "off", { "off", "on" }, "rebuild_vpv:output_segments_merged"),
-				MakeChoices("[vpv]", "frame_analysis_store", "off", { "off", "on" }, "rebuild_vpv:frame_analysis_store"),
 				MakeChoices("[vpv]", "resync_event", "off", { "off", "shadow", "on" }, "rebuild_vpv:resync_event"),
 				MakeChoices("[vpv]", "entrance_gpu_drain", "off", { "off", "flush", "finish" }, "rebuild_vpv:entrance_gpu_drain"),
 				MakeChoices("[vpv]", "pipeline_order", "", { "", "repair.deband > repair.texture_restore", "colour.sdr_tone_shape > colour.appearance" }, "rebuild_vpv:pipeline_order")

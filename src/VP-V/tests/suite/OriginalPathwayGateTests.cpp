@@ -634,7 +634,9 @@ namespace VideoProcessorTest
 				vpHoldCtx.queueCapacity = 16;
 
 				QueueTimingPolicy::HoldContext tightCtx = vpHoldCtx;
-				tightCtx.budgetMs = 80; // tight 80 ms budget at 23.976 fps -> non-empty "delay budget" fallback note on VP-V
+				tightCtx.budgetMs = 80; // F8: 80 ms holds with 0 queued frames, degraded, empty note
+				QueueTimingPolicy::HoldContext tooTightCtx = vpHoldCtx;
+				tooTightCtx.budgetMs = 60; // 60 ms is infeasible: inactive with non-empty note
 
 				auto selectQueuePolicy = [&](bool slotOff, bool original) -> const QueueTimingPolicy::IQueueTimingPolicy& {
 					if (VpQueueTiming::Select(slotOff, original, /*originalUsesUpstream=*/true) == VpQueueTiming::Selection::Upstream)
@@ -643,15 +645,20 @@ namespace VideoProcessorTest
 					return vpPolicy;
 				};
 
-				// VP-V active negative control (slotOff=false, original=false): activates hold on 267 ms and emits fallback note on 80 ms!
+				// VP-V active negative control (slotOff=false, original=false):
+				// 267 ms activates hold; 80 ms holds with 0 queued frames, degraded, note empty; 60 ms is inactive with note not empty
+				// (AUDIT-3-8-R2-A §5 granted waiver).
 				const QueueTimingPolicy::IQueueTimingPolicy& activePol = selectQueuePolicy(false, false);
 				Assert::AreEqual(std::string("vp fixed delay"), std::string(activePol.Name()));
 				const QueueTimingPolicy::HoldPlan activeHold = activePol.PlanHold(vpHoldCtx);
 				const QueueTimingPolicy::HoldPlan tightHold = activePol.PlanHold(tightCtx);
+				const QueueTimingPolicy::HoldPlan tooTightHold = activePol.PlanHold(tooTightCtx);
 				Assert::IsTrue(activeHold.active && activeHold.targetFrames >= 4,
 					L"negative control: VP-V active policy activates QueueDelayHold on 267 ms budget");
-				Assert::IsFalse(tightHold.note.empty(),
-					L"negative control: VP-V active policy populates non-empty delay budget fallback note on 80 ms budget");
+				Assert::IsTrue(tightHold.active && tightHold.targetFrames == 0 && tightHold.degraded && tightHold.note.empty(),
+					L"80 ms: active, 0 queued frames, degraded, note empty");
+				Assert::IsFalse(tooTightHold.active, L"60 ms: inactive");
+				Assert::IsFalse(tooTightHold.note.empty(), L"60 ms: note not empty");
 
 				// Switching to Original (original=true) OR input.queue_timing slot-off (slotOff=true) with the EXACT SAME
 				// non-zero HoldContext (budgetMs=267 and budgetMs=80) routes through BillQueuePolicy and clears active & note!

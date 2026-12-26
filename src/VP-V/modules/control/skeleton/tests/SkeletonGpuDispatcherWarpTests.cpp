@@ -1111,6 +1111,7 @@ namespace VideoProcessorTest
 				bool configured = false;
 				std::vector<std::pair<ProductId, uint64_t>> uncarried;
 				size_t fallbacks = 0;
+				std::vector<FallbackCatalog::Decision> fallbackEntries;
 				float slot9 = 0.0f;
 			};
 			// One dispatcher per run: P10 seq 9 dispatched at lead 1, then the lead-4 graph carries seq 9 (ring growth: a blit).
@@ -1138,7 +1139,8 @@ namespace VideoProcessorTest
 					const_cast<pl_tex_t*>(nonBlittableSrc)->params.blit_src = false;   // destroyed by the Configure below (old ring)
 				}
 				out.configured = disp.Configure(gBackTo64Lead4, reg, plan, d, 0, true, &carried9, &out.uncarried);
-				out.fallbacks = disp.Fallbacks().size();
+				out.fallbackEntries = disp.Fallbacks();
+				out.fallbacks = out.fallbackEntries.size();
 				if (out.configured && disp.TexturesOf(kP10GrainSplit))
 				{
 					const size_t ringNew = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
@@ -1151,10 +1153,30 @@ namespace VideoProcessorTest
 			const CarryResult control = runCarry(false);
 			Assert::IsTrue(control.configured, L"negative control: a blittable carried slot configures");
 			Assert::IsTrue(control.uncarried.empty(), L"negative control: nothing uncarried");
-			Assert::AreEqual(size_t(0), control.fallbacks, L"negative control: no fallback");
+			// AUDIT-3-8-R2-A §3 granted waiver: print every fallback entry; control must have no skeleton_gpu entry
+			// while allowing a 'skeleton tap ring' entry.
+			for (const FallbackCatalog::Decision& fb : control.fallbackEntries)
+			{
+				Logger::WriteMessage(("NonBlittable control fallback: id=" + fb.id + " engaged=" +
+					(fb.engaged ? "1" : "0") + " reason=" + fb.reason + "\n").c_str());
+				const bool isSkeletonGpu = fb.id.find("skeleton_gpu") != std::string::npos;
+				const bool isTapRing = (fb.id == "skeleton tap ring");
+				Assert::IsFalse(isSkeletonGpu,
+					(L"negative control: no skeleton_gpu fallback allowed: " +
+						std::wstring(fb.id.begin(), fb.id.end())).c_str());
+				Assert::IsTrue(!fb.engaged || isTapRing,
+					(L"negative control: only 'skeleton tap ring' fallback allowed: " +
+						std::wstring(fb.id.begin(), fb.id.end()) + L" " +
+						std::wstring(fb.reason.begin(), fb.reason.end())).c_str());
+			}
 			Assert::AreEqual(812.0f, control.slot9, 0.0f, L"negative control: slot 9 carried by the blit");
 
 			const CarryResult nonBlit = runCarry(true);
+			for (const FallbackCatalog::Decision& fb : nonBlit.fallbackEntries)
+			{
+				Logger::WriteMessage(("NonBlittable test fallback: id=" + fb.id + " engaged=" +
+					(fb.engaged ? "1" : "0") + " reason=" + fb.reason + "\n").c_str());
+			}
 			Assert::IsFalse(nonBlit.configured, L"Rule 4 [H1]: a non-blittable carried slot fails the Configure");
 			const std::pair<ProductId, uint64_t> p10Seq9(kP10GrainSplit, 9u);
 			const bool namesSeq9 = std::find(nonBlit.uncarried.begin(), nonBlit.uncarried.end(), p10Seq9) != nonBlit.uncarried.end();

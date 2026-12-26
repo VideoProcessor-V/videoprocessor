@@ -2922,7 +2922,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmFault.name = "WarpSmoke-FaultAppearanceAndSigmaDeltaPrewarm";
 				warmFault.rateNum = 24000; warmFault.rateDen = 1001;
 				warmFault.framePeriodMs = env.hardwareMode ? 42 : 50;
-				warmFault.queueDelayBudgetMs = 80;
+				warmFault.queueDelayBudgetMs = 0;
 				warmFault.queueSteadyPolicy = 3;
 				warmFault.configText = BuildWaveAChaosConfigText(faultSpec);
 				warmFault.onFrame = nullptr;
@@ -2938,7 +2938,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			optFault.name = "WarpSmoke-AdversarialLutConflictFault";
 			optFault.rateNum = 24000; optFault.rateDen = 1001;
 			optFault.framePeriodMs = env.hardwareMode ? 42 : 50;
-			optFault.queueDelayBudgetMs = 80;
+			optFault.queueDelayBudgetMs = 0;
 			optFault.queueSteadyPolicy = 3;
 			optFault.applySnapshotBeforeBuild = true;
 			optFault.configText = BuildWaveAChaosConfigText(faultSpec);
@@ -2991,7 +2991,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			optRec.rateNum = 24000;
 			optRec.rateDen = 1001;
 			optRec.framePeriodMs = env.hardwareMode ? optMain.framePeriodMs : 60;
-			optRec.queueDelayBudgetMs = 80;
+			optRec.queueDelayBudgetMs = 0;
 			optRec.queueStartupPolicy = 2;
 			optRec.queueSteadyPolicy = optMain.queueSteadyPolicy;
 			optRec.applySnapshotBeforeBuild = false;
@@ -3075,7 +3075,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				optDv.colorspace = ColorSpace::BT_2020;
 				optDv.rateNum = 24000; optDv.rateDen = 1001;
 				optDv.framePeriodMs = 42;
-				optDv.queueDelayBudgetMs = 80;
+				optDv.queueDelayBudgetMs = 0;
 				optDv.queueSteadyPolicy = env.hardwareMode ? 5 : 3;
 				optDv.dolbyVisionTunnel = true;
 				optDv.onFrame = nullptr;
@@ -3095,6 +3095,33 @@ namespace VirtualHdmiChaosSoakV2Test
 				ChaosSoakV2::Oracle1LegTrace o1Dv;
 				const SoakLegResult legDv = ExecuteSoakLegUnderOracle1(optDv, { dvFrame }, env.nvMon, env.cfgPath, o1Dv);
 				for (const std::string& cap : legDv.captureJsons) DeleteCaptureFiles(cap);
+			}
+
+			// AUDIT-3-8-R2-C §4: one chaos leg running with the default 250 ms delay budget.
+			{
+				SoakLegOptions optDefault250 = optFault;
+				optDefault250.name = "WarpSmoke-Default250msDelayBudget";
+				optDefault250.applySnapshotBeforeBuild = false;
+				optDefault250.queueDelayBudgetMs = 250;
+				optDefault250.queueStartupPolicy = 2;
+				optDefault250.queueSteadyPolicy = 5;
+				optDefault250.totalFrames = 14;
+				optDefault250.warmupFrames = 4;
+				optDefault250.captureAtFrames.clear();
+				optDefault250.configText = BuildWaveAChaosConfigText(recSpec);
+				optDefault250.onFrame = nullptr;
+				optDefault250.afterLastFrame = nullptr;
+				ChaosSoakV2::Oracle1LegTrace o1Default250;
+				const SoakLegResult legDefault250 = ExecuteSoakLegUnderOracle1(optDefault250, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Default250);
+				for (const std::string& cap : legDefault250.captureJsons) DeleteCaptureFiles(cap);
+				Assert::IsTrue(legDefault250.created && legDefault250.presented && legDefault250.framesSent >= optDefault250.totalFrames,
+					L"Default250msDelayBudget leg must create, present, and send all configured frames");
+				Assert::AreEqual(uint64_t{ 0 }, legDefault250.droppedFrames,
+					L"Default250msDelayBudget leg must drop 0 frames");
+				Assert::AreEqual(0, legDefault250.logErrorsOrNans,
+					L"Default250msDelayBudget leg must report 0 log errors or NaNs");
+				Assert::IsTrue(legDefault250.errorDetail.empty(),
+					(L"Default250msDelayBudget leg must finish without error: " + std::wstring(legDefault250.errorDetail.begin(), legDefault250.errorDetail.end())).c_str());
 			}
 
 			// HIGH-1: Non-vacuous pipeline_slots_off paused-teardown leg — explicitly enable temporal_detail="on",
@@ -3624,7 +3651,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmBase.rateNum = 24000; warmBase.rateDen = 1001;
 				warmBase.framePeriodMs = 60;
 				warmBase.queueCapacity = 12;
-				warmBase.queueDelayBudgetMs = 80;
+				warmBase.queueDelayBudgetMs = 0;
 				warmBase.allowOccludedOffscreen = true;
 
 				std::array<Oracle1TrackedSourceBuffer, 16> warmToggle1DrainBufs;
@@ -3713,7 +3740,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
 			opt4k.framePeriodMs = 48;
 			opt4k.queueCapacity = 12;
-			opt4k.queueDelayBudgetMs = 80;
+			opt4k.queueDelayBudgetMs = 0;
 			opt4k.queueStartupPolicy = 2;
 			opt4k.queueSteadyPolicy = 5;
 			opt4k.totalFrames = 116;
@@ -3820,9 +3847,9 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt4kRealtime.rateNum = 24000; opt4kRealtime.rateDen = 1001;
 				opt4kRealtime.framePeriodMs = 42;
 				opt4kRealtime.queueCapacity = 10;
-				opt4kRealtime.queueDelayBudgetMs = 80;
+				opt4kRealtime.queueDelayBudgetMs = 0;
 				opt4kRealtime.queueStartupPolicy = 2;
-				opt4kRealtime.queueSteadyPolicy = 4; // Backing ring invariant: queueCapacity (10) >= steadyPolicy (4) + 2 spare + 4 lookahead headroom (MotionAhead.h default) within 80 ms delay budget, keeping rtColdPrimeDrops <= 3 & 42 ms pacing intact
+				opt4kRealtime.queueSteadyPolicy = 4; // Backing ring invariant: queueCapacity (10) >= steadyPolicy (4) + 2 spare + 4 lookahead headroom (MotionAhead.h default), keeping queueDelayBudgetMs=0 (~4 frames at 23.976p = ~167 ms), rtColdPrimeDrops <= 3 & 42 ms pacing intact
 				opt4kRealtime.totalFrames = 32;
 				opt4kRealtime.warmupFrames = 8;
 				opt4kRealtime.allowOccludedOffscreen = true;
@@ -3912,7 +3939,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHd.colorspace = ColorSpace::BT_2020;
 				warmHd.rateNum = 24000; warmHd.rateDen = 1001;
 				warmHd.framePeriodMs = 42;
-				warmHd.queueDelayBudgetMs = 80;
+				warmHd.queueDelayBudgetMs = 0;
 				warmHd.totalFrames = 14;
 				warmHd.warmupFrames = 14;
 				warmHd.allowOccludedOffscreen = true;
@@ -3961,7 +3988,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHdReturn.rateNum = 24000;
 				warmHdReturn.rateDen = 1001;
 				warmHdReturn.framePeriodMs = 42;
-				warmHdReturn.queueDelayBudgetMs = 80;
+				warmHdReturn.queueDelayBudgetMs = 0;
 				warmHdReturn.queueCapacity = 10;
 				warmHdReturn.queueStartupPolicy = 2;
 				warmHdReturn.queueSteadyPolicy = 5;
@@ -3992,7 +4019,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHdDv.colorspace = ColorSpace::BT_2020;
 				warmHdDv.rateNum = 24000; warmHdDv.rateDen = 1001;
 				warmHdDv.framePeriodMs = 42;
-				warmHdDv.queueDelayBudgetMs = 80;
+				warmHdDv.queueDelayBudgetMs = 0;
 				warmHdDv.dolbyVisionTunnel = true;
 				warmHdDv.totalFrames = 10;
 				warmHdDv.warmupFrames = 10;
@@ -4019,7 +4046,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			optFmt.rateNum = 24000; optFmt.rateDen = 1001;
 			optFmt.framePeriodMs = 42;
 			optFmt.queueCapacity = 8;
-			optFmt.queueDelayBudgetMs = 80;
+			optFmt.queueDelayBudgetMs = 0;
 			optFmt.queueStartupPolicy = 2;
 			optFmt.queueSteadyPolicy = 2;
 			optFmt.totalFrames = 126;
@@ -4111,7 +4138,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				optDv.rateNum = 24000; optDv.rateDen = 1001;
 				optDv.framePeriodMs = 42;
 				optDv.queueCapacity = 8;
-				optDv.queueDelayBudgetMs = 80;
+				optDv.queueDelayBudgetMs = 0;
 				optDv.queueStartupPolicy = 1;
 				optDv.queueSteadyPolicy = 2;
 				optDv.dolbyVisionTunnel = true;
@@ -4153,7 +4180,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHdFault.rateNum = 24000; warmHdFault.rateDen = 1001;
 				warmHdFault.framePeriodMs = 42;
 				warmHdFault.queueCapacity = 8;
-				warmHdFault.queueDelayBudgetMs = 80;
+				warmHdFault.queueDelayBudgetMs = 0;
 				// Pre-warm through 2 * kAutoCropConfirmFrames (16 frames, with automaticCrop confirming 240,0-1680,1080
 				// at source=8) so cropped repair.temporal_detail shader variants compile into pl_cache before timed optFault.
 				constexpr int kAutoCropConfirmFrames = 8;
@@ -4172,7 +4199,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			optFault.rateNum = 24000; optFault.rateDen = 1001;
 			optFault.framePeriodMs = 42;
 			optFault.queueCapacity = 8;
-			optFault.queueDelayBudgetMs = 80;
+			optFault.queueDelayBudgetMs = 0;
 			optFault.totalFrames = 14;
 			optFault.warmupFrames = 4;
 			optFault.allowOccludedOffscreen = true;
@@ -4216,7 +4243,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			optSlotsOff.rateNum = 24000; optSlotsOff.rateDen = 1001;
 			optSlotsOff.framePeriodMs = 42;
 			optSlotsOff.queueCapacity = 8;
-			optSlotsOff.queueDelayBudgetMs = 80;
+			optSlotsOff.queueDelayBudgetMs = 0;
 			optSlotsOff.queueStartupPolicy = 2;
 			optSlotsOff.queueSteadyPolicy = 2;
 			optSlotsOff.totalFrames = 48;
@@ -4312,7 +4339,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			optReturn.rateNum = 24000; optReturn.rateDen = 1001;
 			optReturn.framePeriodMs = 42;
 			optReturn.queueCapacity = 10;
-			optReturn.queueDelayBudgetMs = 80;
+			optReturn.queueDelayBudgetMs = 0;
 			optReturn.queueStartupPolicy = 2;
 			optReturn.queueSteadyPolicy = 5;
 			optReturn.totalFrames = 128;
@@ -4676,7 +4703,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHd.colorspace = ColorSpace::BT_2020;
 				warmHd.rateNum = 60000; warmHd.rateDen = 1001;
 				warmHd.framePeriodMs = 24;
-				warmHd.queueDelayBudgetMs = 80;
+				warmHd.queueDelayBudgetMs = 0;
 				warmHd.totalFrames = 24;
 				warmHd.warmupFrames = 24;
 				warmHd.allowOccludedOffscreen = true;
@@ -4692,7 +4719,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warm4k.rateNum = 24000; warm4k.rateDen = 1001;
 				warm4k.framePeriodMs = 60;
 				warm4k.queueCapacity = 12;
-				warm4k.queueDelayBudgetMs = 80;
+				warm4k.queueDelayBudgetMs = 0;
 				warm4k.totalFrames = 28;
 				warm4k.warmupFrames = 28;
 				const Hdr10PlusMetadata warmDynMeta = MakeSyntheticHdr10PlusDynamicMeta(1600.0, 0.42, 0.50);
@@ -4752,7 +4779,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmApp.rateNum = 24000; warmApp.rateDen = 1001;
 				warmApp.framePeriodMs = 42;
 				warmApp.queueCapacity = 8;
-				warmApp.queueDelayBudgetMs = 80;
+				warmApp.queueDelayBudgetMs = 0;
 				warmApp.configText = BuildWaveAChaosConfigText(warmAppSpec);
 				warmApp.totalFrames = 8;
 				warmApp.warmupFrames = 8;
@@ -4879,7 +4906,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.rateDen = 1001;
 				opt.framePeriodMs = is4kRun ? 48 : 42;
 				opt.queueCapacity = 12;
-				opt.queueDelayBudgetMs = 80;
+				opt.queueDelayBudgetMs = 0;
 				opt.queueStartupPolicy = 2;
 				opt.queueSteadyPolicy = 5;
 				opt.totalFrames = is4kRun ? 88 : 112;
@@ -5057,7 +5084,7 @@ namespace VirtualHdmiChaosSoakV2Test
 					optF.rateNum = 60000; optF.rateDen = 1001;
 					optF.framePeriodMs = 24;
 					optF.queueCapacity = 12;
-					optF.queueDelayBudgetMs = 80;
+					optF.queueDelayBudgetMs = 0;
 					optF.queueSteadyPolicy = 5;
 					optF.dolbyVisionTunnel = false;
 					optF.onFrame = nullptr;
@@ -5116,7 +5143,7 @@ namespace VirtualHdmiChaosSoakV2Test
 					optS.rateNum = 60000; optS.rateDen = 1001;
 					optS.framePeriodMs = 24;
 					optS.queueCapacity = 12;
-					optS.queueDelayBudgetMs = 80;
+					optS.queueDelayBudgetMs = 0;
 					optS.queueSteadyPolicy = 5;
 					optS.dolbyVisionTunnel = false;
 					optS.onFrame = nullptr;

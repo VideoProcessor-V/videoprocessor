@@ -17,6 +17,7 @@
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/OverloadOrder.h>
 #include <VP-V/core/PostPresentSpare.h>
+#include <VP-V/core/Regulator.h>
 
 #include <algorithm>
 #include <cmath>
@@ -452,6 +453,33 @@ namespace AdmissionOverloadTest
 
 			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::SkeletonOverload(false, "")));
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), reg.Heading());
+		}
+
+		// IN-11 (owner OD:391, OD:720; F24 reader protection): ONE canonical StaticClassOf list shared by
+		// Regulator (IsOptionalFill) and OverloadOrder (IsOverloadOptionalFill). Per-product parity test:
+		// P10 and P12 are both optional; core and TD products are never optional; out-of-range ids never are.
+		TEST_METHOD(In11RegulatorAndOverloadShareCanonicalStaticClassOfPerProduct)
+		{
+			for (ProductId id = 0; id < kSkeletonProductEnd; ++id)
+			{
+				const std::wstring at = L"product id " + std::to_wstring(id);
+				const StaticClass sc = StaticClassOf(id);
+				Assert::IsTrue(sc.classed, (at + L": must be explicitly classed").c_str());
+				const bool expectedOptional = (sc.cls == JobClass::Fill) || (id == kP12LightLevel);
+				Assert::AreEqual(expectedOptional, IsOptionalFill(id),
+					(at + L": Regulator::IsOptionalFill must match canonical StaticClassOf").c_str());
+				Assert::AreEqual(expectedOptional, IsOverloadOptionalFill(id),
+					(at + L": OverloadOrder::IsOverloadOptionalFill must match canonical StaticClassOf").c_str());
+				if (sc.cls == JobClass::Core || sc.cls == JobClass::Slice)
+				{
+					Assert::IsFalse(IsOptionalFill(id), (at + L": core/TD product must never be optional fill").c_str());
+					Assert::IsFalse(IsOverloadOptionalFill(id), (at + L": core/TD product must never be overload optional fill").c_str());
+				}
+			}
+			Assert::IsTrue(IsOptionalFill(kP10GrainSplit) && IsOverloadOptionalFill(kP10GrainSplit), L"OD:720: P10 is optional fill");
+			Assert::IsTrue(IsOptionalFill(kP12LightLevel) && IsOverloadOptionalFill(kP12LightLevel), L"OD:391: P12 is optional");
+			Assert::IsFalse(IsOptionalFill(kSkeletonProductEnd) || IsOverloadOptionalFill(kSkeletonProductEnd));
+			Assert::IsFalse(IsOptionalFill(kNoProduct) || IsOverloadOptionalFill(kNoProduct));
 		}
 	};
 }

@@ -394,9 +394,12 @@ namespace CalibrationLutPatchOwnerTest
 			adapter.ReleaseGpu(nullptr);
 
 			adapter.Reload().RequestCalibrationReload();
+			Assert::IsTrue(adapter.LastCalibrationReloadNotice().empty());
 			Assert::IsFalse(adapter.LutReloadDue("", true, 100));
 			Assert::IsFalse(adapter.LutReloadDue("luts/cal.cube", false, 100));
 			Assert::IsTrue(adapter.LutReloadDue("luts/cal.cube", true, 100));
+			Assert::IsTrue(adapter.LastCalibrationReloadNotice().find("no Config Apply") != std::string::npos);
+			Assert::IsTrue(adapter.LastCalibrationReloadNotice().find("cal.cube") != std::string::npos);
 			Assert::IsFalse(adapter.LutReloadDue("luts/cal.cube", true, 100));
 
 			pl_custom_lut lut{};

@@ -1228,8 +1228,9 @@ namespace WaveP3GpuParityTestsNs
 				// (0 VariantOwner computes on LaneSlot reuse, exact energy scaling vs native-depth P10).
 				{
 					auto runTrLaneQ6Case = [&](int trW, int trH, bool compareNativeVariantOwner) {
-						const int laneB = RegionEvidence::BlockSizeFor(trH);
-						const double laneScale = static_cast<double>(laneB) / 16.0;
+						// A2 / F17 (AUDIT-3-8-R2-A §3 granted waiver): lane scale is LumaSplitScaleForHeight(trH) (1.0 at H=96, B=16).
+						const double laneScale = G::LumaSplitScaleForHeight(trH);
+						const int laneB = G::BlockFor(laneScale);
 						const uint32_t laneScaleCode = G::VariantFor(trW, trH, laneScale, 10).scale;
 						const TextureRestoreModel::Image trScene = MakeTextureRestoreScene(trW, trH, static_cast<uint32_t>(7340 + dc.bits + trH));
 						const TextureRestoreModel::Image trFine10 = CoarseQuantize8x8(trScene, 4.0);

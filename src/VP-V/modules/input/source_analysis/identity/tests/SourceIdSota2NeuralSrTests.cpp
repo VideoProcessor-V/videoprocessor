@@ -839,9 +839,19 @@ namespace Tests
 					if (f >= 12 && f < 16)
 					{
 						const SourceGeometry::ConfidentGeometry cgMid = SourceGeometry::ConfidentOf(r, deliv);
-						Assert::IsTrue(cgMid.axis[0].confident && cgMid.axis[0].n == 1920 &&
-							cgMid.axis[1].confident && cgMid.axis[1].n == 1080,
-							L"KNOWN-DEFECT PIN B5 (tests/README.md): with neuralSr=false, Phase 2 AI-SR keeps stale progressive 1920x1080 latch");
+						const bool latched1080 = cgMid.axis[0].confident && cgMid.axis[0].n == 1920 &&
+							cgMid.axis[1].confident && cgMid.axis[1].n == 1080;
+						if (!latched1080)
+						{
+							const std::wstring diag = L"KNOWN-DEFECT PIN B5 (tests/README.md): f=" + std::to_wstring(f) +
+								L" cgMid axis0(conf=" + std::to_wstring(cgMid.axis[0].confident ? 1 : 0) +
+								L",n=" + std::to_wstring(cgMid.axis[0].n) +
+								L") axis1(conf=" + std::to_wstring(cgMid.axis[1].confident ? 1 : 0) +
+								L",n=" + std::to_wstring(cgMid.axis[1].n) +
+								L") appliedGen=" + std::to_wstring(r.appliedGen);
+							Logger::WriteMessage((diag + L"\n").c_str());
+							Assert::Fail(diag.c_str());
+						}
 					}
 				}
 				G::Record recOffEnd;

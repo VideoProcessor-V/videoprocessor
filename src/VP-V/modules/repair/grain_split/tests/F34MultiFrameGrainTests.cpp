@@ -19,18 +19,29 @@
 #include <VP-V/core/VramGovernor.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvSchemaKeys.h>
+#include <VP-V/modules/control/skeleton/GpuProductTexBackend.h>
 #include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
+#include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/VectorEngineState.h>
 #include <VP-V/modules/repair/grain_split/GrainLevel.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelTemporalGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSeparationHostConnection.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+
+#include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/gpu.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <thread>
@@ -1280,6 +1291,742 @@ namespace F34MultiFrameGrainTests
 				Assert::AreEqual(1.0, GrainSplit::Gpu::LumaSplitScaleForHeight(1080), 1e-12, L"A2: 1080p luma split scale must be 1.0");
 				Assert::AreEqual(2.0, GrainSplit::Gpu::LumaSplitScaleForHeight(2160), 1e-12, L"A2: 4K luma split scale must be 2.0");
 				Assert::AreEqual(4.0, GrainSplit::Gpu::LumaSplitScaleForHeight(4320), 1e-12, L"A2: 8K luma split scale must be 4.0");
+			}
+
+			memo.ReleaseGpuSpots();
+		}
+
+		// F34 M1 + M2: Verify real VectorEngineState::PruneBehindRender() + 16-pair P2Slot ring edge
+		// (default 3 back negative control -> 8+4 reaches 8 back -> 10+6 fits exact 16-pair ring edge with 0 evictions).
+		TEST_METHOD(M1_M2_RealVectorEngineState_PruneAndRingEdge_10BackPlus6Ahead)
+		{
+			VpMotion::VectorEngineState state;
+			Assert::AreEqual(MotionAhead::kPairsKeptBehind, state.PairsKeptBehind(),
+				L"Default retention with no reader declaring >3 must stay kPairsKeptBehind (3)");
+			Assert::AreEqual(10, MotionAhead::kMaxPairsKeptBehind,
+				L"Max pairs kept behind must equal 16 - kAheadCeiling(6) = 10");
+
+			auto makeFlow = [](int gw, int gh) -> MotionAhead::FlowPtr {
+				auto f = std::make_shared<MotionAhead::Flow>();
+				f->halfW = gw * 8;
+				f->halfH = gh * 8;
+				f->gridW = gw;
+				f->gridH = gh;
+				f->forward.assign(static_cast<size_t>(gw) * gh * 2u, int16_t(32));
+				f->backward.assign(static_cast<size_t>(gw) * gh * 2u, int16_t(-32));
+				return f;
+			};
+
+			// Negative control: default retention (3 pairs behind) prunes pairs older than renderSeq - 2.
+			for (uint64_t to = 2; to <= 30; ++to)
+			{
+				Assert::IsTrue(state.p2Slot->Publish(to - 1, to, 0, makeFlow(8, 8)));
+				state.PruneBehindRender(to);
+			}
+			Assert::IsTrue(state.FindCurrent(29, 30) != nullptr);
+			Assert::IsTrue(state.FindCurrent(28, 29) != nullptr);
+			Assert::IsTrue(state.FindCurrent(27, 28) != nullptr);
+			Assert::IsTrue(state.FindCurrent(26, 27) == nullptr,
+				L"Negative control: default retention of 3 must drop pair (26,27) at frame 30");
+
+			// Positive case (standard 8+4): declared back=8 keeps pairs (22,23)..(29,30) after PruneBehindRender(30).
+			state.p2Slot->SetGeneration(1);
+			state.SetDeclaredPairsKeptBehind(8);
+			Assert::AreEqual(8, state.PairsKeptBehind());
+			for (uint64_t to = 2; to <= 30; ++to)
+			{
+				Assert::IsTrue(state.p2Slot->Publish(to - 1, to, 1, makeFlow(8, 8)));
+				state.PruneBehindRender(to);
+			}
+			for (uint64_t k = 0; k < 8; ++k)
+			{
+				Assert::IsTrue(state.FindCurrent(29 - k, 30 - k) != nullptr,
+					L"Declared back=8 must retain all 8 pairs behind render frame 30");
+			}
+			Assert::IsTrue(state.FindCurrent(21, 22) == nullptr,
+				L"Declared back=8 must prune pair older than 8 behind");
+
+			// Edge test: 10 back + 6 ahead == 16 pairs == kP2RingPairs (zero evictions, every pair retained!).
+			state.p2Slot->SetGeneration(2);
+			state.SetDeclaredPairsKeptBehind(10);
+			Assert::AreEqual(10, state.PairsKeptBehind());
+			const auto beforeEdge = state.p2Slot->GetStats();
+			const uint64_t renderSeq = 20;
+			for (uint64_t to = renderSeq - 9; to <= renderSeq + 6; ++to)
+			{
+				Assert::IsTrue(state.p2Slot->Publish(to - 1, to, 2, makeFlow(8, 8)));
+			}
+			state.PruneBehindRender(renderSeq);
+			const auto afterEdge = state.p2Slot->GetStats();
+			Assert::AreEqual(beforeEdge.evicted, afterEdge.evicted,
+				L"10 back + 6 ahead (16 pairs) must fit kP2RingPairs=16 with zero evictions");
+			for (uint64_t to = renderSeq - 9; to <= renderSeq + 6; ++to)
+			{
+				Assert::IsTrue(state.FindCurrent(to - 1, to) != nullptr,
+					L"Every pair in [render-9, render+6] must survive PruneBehindRender(render)");
+			}
+
+			// Clamp guard: requesting > 10 behind caps safely at kMaxPairsKeptBehind (10).
+			state.SetDeclaredPairsKeptBehind(15);
+			Assert::AreEqual(10, state.PairsKeptBehind());
+			// Restoring Off / 0 returns to kPairsKeptBehind (3).
+			state.SetDeclaredPairsKeptBehind(0);
+			Assert::AreEqual(MotionAhead::kPairsKeptBehind, state.PairsKeptBehind());
+		}
+
+		// F34 M3: 100-frame split counter test on a REAL SkeletonMemo proving kP10dSingleSplitD (id 39)
+		// keeps each frame's single-frame D plane for the declared window (back=8), releases behind it,
+		// and executes EXACTLY 1 D-extraction and EXACTLY 1 single-frame P10 split per new frame (0 neighbour re-splits!).
+		TEST_METHOD(M3_KeptDPlane_ExactlyOneSplitPerNewFrame_100Frames)
+		{
+			constexpr int kW = 64;
+			constexpr int kH = 64;
+			constexpr int kGrid = 8;
+			constexpr uint64_t kFrames = 100;
+			constexpr uint8_t kBack = 8;
+
+			struct StubTrust final : VpMotion::IFlowTrustMemo
+			{
+				std::vector<float> t;
+				StubTrust() : t(static_cast<size_t>(kGrid) * kGrid, 1.0f) {}
+				const float* CellTrust(float) const override { return t.data(); }
+				const float* CellTrustBackward(float) const override { return t.data(); }
+			};
+			struct LocalEngine final : VpMotion::IVectorEngine
+			{
+				StubTrust trust;
+				std::vector<int16_t> fwd, bwd;
+				LocalEngine() : fwd(static_cast<size_t>(kGrid) * kGrid * 2u, 0), bwd(static_cast<size_t>(kGrid) * kGrid * 2u, 0) {}
+				uint64_t LatestVerifiedFieldSeq() const override { return kFrames; }
+				uint64_t FieldEra() const override { return 1; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return true; }
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+				bool FlowOf(uint64_t seq, VpMotion::FlowView& out) const override
+				{
+					if (seq < 2u || seq > kFrames) return false;
+					out = VpMotion::FlowView{};
+					out.from = seq - 1u;
+					out.to = seq;
+					out.gridW = kGrid;
+					out.gridH = kGrid;
+					out.blockSize = 8.0;
+					out.blockSizeY = 8.0;
+					out.rawForward = fwd.data();
+					out.rawBackward = bwd.data();
+					out.rawUnitsPerEnginePx = 32.0;
+					out.enginePxToSource = 1.0;
+					out.enginePxToSourceY = 1.0;
+					out.cellEnginePx = 8;
+					out.engineW = kW;
+					out.engineH = kH;
+					out.trustMemo = &trust;
+					return true;
+				}
+			} eng;
+
+			pl_fmt_t r32Fmt{};
+			r32Fmt.type = PL_FMT_FLOAT;
+			r32Fmt.num_components = 1;
+			r32Fmt.component_depth[0] = 32;
+			pl_tex_t dTexDummy{};
+			dTexDummy.params.w = kW;
+			dTexDummy.params.h = kH;
+			dTexDummy.params.format = &r32Fmt;
+			dTexDummy.params.sampleable = true;
+
+			VpSkeleton::SkeletonMemo memo;
+			int hostTag = 0;
+			memo.SetHost(&hostTag);
+			memo.SetRenderThread(std::this_thread::get_id());
+
+			uint64_t p10Splits = 0;
+			uint64_t singleDFills = 0;
+
+			// Frame-scoped kP10GrainSplit (matches production VariantOwner::MakeOwnerFill).
+			VpSkeleton::OwnerFill p10Fill;
+			p10Fill.view = true;
+			p10Fill.frameScoped = true;
+			p10Fill.requireRangeStamp = true;
+			p10Fill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+			p10Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+				++p10Splits;
+				auto f = std::make_shared<GrainSplit::Gpu::Frame>();
+				f->split = &dTexDummy;
+				f->blocks = &dTexDummy;
+				f->w = kW;
+				f->h = kH;
+				f->bw = kW / 16;
+				f->bh = kH / 16;
+				f->B = 16;
+				f->scale = 1.0;
+				f->codeUnit = 1.0 / 1023.0;
+				f->component = 0;
+				f->seq = req.seq;
+				f->version = GrainSplit::kUnitVersion;
+				f->splitLaw = VpSkeleton::kSplitLawSingle;
+				out.gpu.resource = f.get();
+				out.gpu.keepAlive = f;
+				out.gpu.width = static_cast<uint32_t>(kW);
+				out.gpu.height = static_cast<uint32_t>(kH);
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+				GrainSplit::Gpu::kOwnerUnit, std::move(p10Fill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// Kept kP10dSingleSplitD (Scope::Window, historyFrames = 8, frameScoped = false).
+			VpSkeleton::OwnerFill dFill;
+			dFill.view = true;
+			dFill.frameScoped = false;
+			dFill.keepFrames = kBack;
+			dFill.historyFrames = kBack;
+			dFill.requireRangeStamp = true;
+			dFill.variantAxes = GrainSplit::Gpu::VariantOwner::SingleSplitDServedAxes();
+			dFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
+				const VpSkeleton::VariantKey singleKey = GrainSplit::Gpu::VariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), req.variant.range,
+					VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				const VpSkeleton::AcquireResult sRes = m.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, singleKey);
+				if (!sRes.Ok())
+					return false;
+				++singleDFills;
+				auto df = std::make_shared<GrainSplit::Gpu::SingleSplitDFrame>();
+				df->dTex = &dTexDummy;
+				df->w = kW;
+				df->h = kH;
+				df->active = { 0, 0, kW, kH };
+				df->seq = req.seq;
+				df->range = req.variant.range;
+				df->splitLaw = VpSkeleton::kSplitLawSingle;
+				out.scope = VpSkeleton::OwnerFillOutput::Scope::Window;
+				out.gpu.resource = df.get();
+				out.gpu.keepAlive = df;
+				out.gpu.width = static_cast<uint32_t>(kW);
+				out.gpu.height = static_cast<uint32_t>(kH);
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu,
+				GrainSplit::Gpu::kOwnerUnit, std::move(dFill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			Vpv::GrainSeparationHost::Connection conn;
+			const GrainLevel::ResolvedWindow win = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 0, false);
+			auto pairOk = [](uint64_t, uint64_t) { return true; };
+
+			for (uint64_t t = 1; t <= kFrames; ++t)
+			{
+				memo.OnSeal(t);
+				// Current frame populates its own kept D plane ONCE.
+				const VpSkeleton::VariantKey curDKey = GrainSplit::Gpu::SingleSplitDVariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeLimited);
+				const VpSkeleton::AcquireResult curD = memo.Acquire(VpSkeleton::kP10dSingleSplitD, t, VpSkeleton::AcquireForm::Gpu, curDKey);
+				Assert::IsTrue(curD.Ok());
+
+				// Populate up to 8 back neighbours purely through PopulateNeighboursFromHost (ZERO P13 fallback!).
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> nbs;
+				GrainLevel::NeighbourMissCounts misses;
+				double compMs = -1.0, splitMs = -1.0;
+				conn.PopulateNeighboursFromHost(
+					&hostTag, &memo, &eng, pairOk,
+					t, kW, kH, PL_COLOR_LEVELS_LIMITED, 1, false, false, 2.0, win,
+					nbs, 10, &misses, &compMs, &splitMs);
+				const size_t expectedNbs = static_cast<size_t>((std::min<uint64_t>)(t - 1u, static_cast<uint64_t>(kBack)));
+				Assert::AreEqual(expectedNbs, nbs.size(), L"All back neighbours must be served from kept kP10dSingleSplitD");
+				for (const auto& nb : nbs)
+				{
+					Assert::IsNotNull(nb.dTex, L"M3 fast path must populate nb.dTex");
+					Assert::IsTrue(nb.dPin != nullptr, L"M3 fast path must hold nb.dPin keep-alive");
+				}
+				Assert::IsTrue(compMs >= 0.0 && splitMs >= 0.0, L"S7 timings must be non-negative");
+			}
+
+			Assert::AreEqual(kFrames, singleDFills,
+				L"M3: 100-frame run must compute kP10dSingleSplitD EXACTLY 1 time per new frame (zero neighbour re-splits)");
+			Assert::AreEqual(kFrames, p10Splits,
+				L"M3: 100-frame run must execute EXACTLY 1 single-frame P10 split per new frame (zero neighbour re-splits)");
+
+			// Verify release behind the window (frame 91 is 9 behind frame 100 -> released!).
+			const VpSkeleton::VariantKey oldKey = GrainSplit::Gpu::SingleSplitDVariantFor(
+				kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeLimited);
+			const VpSkeleton::AcquireResult tooOld = memo.Acquire(VpSkeleton::kP10dSingleSplitD, kFrames - kBack - 1u, VpSkeleton::AcquireForm::Gpu, oldKey);
+			Assert::IsFalse(tooOld.Ok(), L"M3: frames older than the declared back window must be released behind the window");
+
+			memo.ReleaseGpuSpots();
+		}
+
+		// F34 M4, M5, M6, S3, S7 contracts + PrivateTextureScan safety check.
+		TEST_METHOD(M4_M5_M6_S3_S7_ContractsAndThreadSafety)
+		{
+			// M4: Unified pixel accessor ViewGlslPixels returns multi pixels when latched Multi, single when Single.
+			pl_tex_t dummy{};
+			GrainSplit::Gpu::Frame singleFrame;
+			singleFrame.split = &dummy;
+			singleFrame.blocks = &dummy;
+			singleFrame.storage = GrainSplit::Storage::Full;
+			singleFrame.codeUnit = 1.0 / 1023.0;
+			singleFrame.splitLaw = VpSkeleton::kSplitLawSingle;
+			const std::string singleGlsl = GrainSplit::Gpu::ViewGlslPixels(singleFrame);
+			Assert::IsTrue(singleGlsl.find("#define GS_HAS_MULTI_PIXELS 0") != std::string::npos);
+			Assert::IsTrue(singleGlsl.find("gs_clean_d") != std::string::npos);
+
+			GrainSplit::Gpu::Frame multiFrame = singleFrame;
+			multiFrame.splitLaw = VpSkeleton::kSplitLawMulti;
+			multiFrame.multiCleanD = &dummy;
+			multiFrame.multiGrainD = &dummy;
+			const std::string multiGlsl = GrainSplit::Gpu::ViewGlslPixels(multiFrame);
+			Assert::IsTrue(multiGlsl.find("#define GS_HAS_MULTI_PIXELS 1") != std::string::npos);
+			Assert::IsTrue(multiGlsl.find("gs_multi_clean_d") != std::string::npos);
+			Assert::IsTrue(multiGlsl.find("gs_multi_grain_d") != std::string::npos);
+
+			// M1/M2: DeclaredWindowNeed returns 8+4 standard, 10+0 low latency, 0+0 Off / Original.
+			VpvRenderer::Fields s;
+			s.grainSeparation = GrainLevel::GrainSeparationMode::Full;
+			const GrainLevel::ResolvedWindow stdDecl = Vpv::GrainSeparationHost::Connection::DeclaredWindowNeed(s, false, 4, false);
+			Assert::AreEqual(8, stdDecl.back);
+			Assert::AreEqual(4, stdDecl.ahead);
+			const GrainLevel::ResolvedWindow llDecl = Vpv::GrainSeparationHost::Connection::DeclaredWindowNeed(s, false, 4, true);
+			Assert::AreEqual(10, llDecl.back);
+			Assert::AreEqual(0, llDecl.ahead);
+			const GrainLevel::ResolvedWindow origDecl = Vpv::GrainSeparationHost::Connection::DeclaredWindowNeed(s, true, 4, false);
+			Assert::AreEqual(0, origDecl.back);
+			Assert::AreEqual(0, origDecl.ahead);
+
+			// S3: Ctrl+I NEVER says "full window" for any reduced-neighbour miss cause.
+			for (GrainLevel::LookaheadReason r : {
+				GrainLevel::LookaheadReason::VectorsMissing,
+				GrainLevel::LookaheadReason::PictureNotKept,
+				GrainLevel::LookaheadReason::Memory,
+				GrainLevel::LookaheadReason::NeighboursFiltered })
+			{
+				const std::string line = GrainLevel::FormatCtrlIWindowLine(3, 2, r, 0.0);
+				Assert::IsTrue(line.find("full window") == std::string::npos,
+					L"S3: reduced-neighbour status must never claim 'full window'");
+			}
+			Assert::IsTrue(GrainLevel::FormatCtrlIWindowLine(3, 2, GrainLevel::LookaheadReason::VectorsMissing, 0.0).find("vectors missing") != std::string::npos);
+			Assert::IsTrue(GrainLevel::FormatCtrlIWindowLine(3, 2, GrainLevel::LookaheadReason::PictureNotKept, 0.0).find("picture not kept") != std::string::npos);
+			Assert::IsTrue(GrainLevel::FormatCtrlIWindowLine(3, 2, GrainLevel::LookaheadReason::Memory, 0.0).find("memory") != std::string::npos);
+
+			// M6: Concurrent off-render-thread ForgetHistory / Release + render-thread flush never race/crash.
+			Vpv::GrainSeparationHost::Connection conn;
+			int hostTag = 0;
+			std::atomic<bool> stop{ false };
+			std::thread queueThread([&]() {
+				for (int i = 0; i < 200; ++i)
+				{
+					conn.ForgetHistory(&hostTag);
+					if (i % 50 == 0)
+						conn.Release(&hostTag, nullptr);
+				}
+				stop.store(true, std::memory_order_release);
+			});
+			while (!stop.load(std::memory_order_acquire))
+			{
+				conn.FlushPendingComposedClearOnRenderThread();
+			}
+			queueThread.join();
+			conn.FlushPendingComposedClearOnRenderThread();
+		}
+
+		// CRITICAL #2 (F34 Section A#7): Real end-to-end host-path + TD multi-pixel verification over 30 frames.
+		// Wires REAL VectorEngineState (with real PruneBehindRender), REAL SkeletonMemo, REAL VariantOwner fills
+		// (kP10GrainSplit Single + Multi, kP10dSingleSplitD kept D), REAL TemporalEstimator on D3D11/WARP, and
+		// TD's ViewGlslPixels / BindViewPixels consumer.
+		// Proves:
+		//   1. 8 backward pairs survive VectorEngineState::PruneBehindRender and PopulateNeighboursFromHost reaches 8 back.
+		//   2. Exactly 1 single-frame P10 split and 1 kept-D extraction run per new frame (30/30, zero neighbour re-splits).
+		//   3. TD emits GS_HAS_MULTI_PIXELS 1 and binds gs_multi_clean_d / gs_multi_grain_d to the immutable copies.
+		//   4. Omitting the host offer call fails kSplitLawMulti acquisition visibly and leaves TD on GS_HAS_MULTI_PIXELS 0.
+		BEGIN_TEST_METHOD_ATTRIBUTE(A7_RealHostPath_VectorEngineState_SkeletonMemo_VariantOwner_TdMultiPixels_30Frames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A7_RealHostPath_VectorEngineState_SkeletonMemo_VariantOwner_TdMultiPixels_30Frames)
+		{
+			constexpr int kW = 64;
+			constexpr int kH = 64;
+			constexpr uint64_t kFrames = 30;
+			constexpr int kBack = 8;
+			constexpr double kCodeUnit10 = 64.0 / 65535.0;
+
+			// 1. Strict RAII D3D11 / libplacebo device (reverse-order teardown).
+			struct ScopedD3d11
+			{
+				pl_log log = nullptr;
+				pl_d3d11 d3d11 = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+				std::string name;
+				~ScopedD3d11()
+				{
+					if (dispatch) pl_dispatch_destroy(&dispatch);
+					if (d3d11) pl_d3d11_destroy(&d3d11);
+					if (log) pl_log_destroy(&log);
+				}
+				bool Create()
+				{
+					pl_log_params lp{};
+					lp.log_level = PL_LOG_ERR;
+					log = pl_log_create(PL_API_VER, &lp);
+					if (!log) return false;
+					const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+					d3d11 = pl_d3d11_create(log, &dp);
+					if (!d3d11 || !d3d11->gpu) return false;
+					gpu = d3d11->gpu;
+					dispatch = pl_dispatch_create(log, gpu);
+					return dispatch != nullptr;
+				}
+			} dev;
+			Assert::IsTrue(dev.Create(), L"A#7: D3D11/WARP device creation failed");
+
+			struct A7OwnerDevice final : VpSkeleton::IOwnerGpuDevice
+			{
+				pl_gpu gpu;
+				pl_dispatch dispatch;
+				VpLaneProducts::GpuTexBackend backend;
+				std::vector<pl_tex> made;
+				A7OwnerDevice(pl_gpu g, pl_dispatch d) : gpu(g), dispatch(d), backend(g, false) {}
+				~A7OwnerDevice() override
+				{
+					for (pl_tex& t : made)
+						if (t) pl_tex_destroy(gpu, &t);
+				}
+				void* OwnerGpu() const override { return const_cast<void*>(static_cast<const void*>(gpu)); }
+				void* OwnerDispatch() const override { return static_cast<void*>(dispatch); }
+				uint64_t OwnerMaxSharedMemory() const override { return gpu ? uint64_t(gpu->glsl.max_shmem_size) : 0u; }
+				bool CreateOwnerTexture(const VpSkeleton::TexShape& shape, VpSkeleton::GpuMemoHandle& out, std::string& why) override
+				{
+					out = VpSkeleton::GpuMemoHandle();
+					const pl_tex tex = backend.Create(shape);
+					if (!tex)
+					{
+						why = backend.lastError;
+						return false;
+					}
+					made.push_back(tex);
+					out.resource = const_cast<void*>(static_cast<const void*>(tex));
+					out.width = shape.w;
+					out.height = shape.h;
+					out.format = static_cast<uint32_t>(shape.fmt);
+					out.bytes = VpSkeleton::ShapeBytes(shape);
+					out.keepAlive = std::shared_ptr<void>(out.resource, [](void*) {});
+					return true;
+				}
+			} ownerDev(dev.gpu, dev.dispatch);
+
+			// 2. Upload synthetic R16 UNORM 10-bit luma texture via GpuTexBackend (no raw pl_tex_create).
+			VpSkeleton::TexShape lumaShape;
+			lumaShape.w = kW;
+			lumaShape.h = kH;
+			lumaShape.fmt = VpSkeleton::TexFormat::R16;
+			pl_tex srcLuma = ownerDev.backend.Create(lumaShape);
+			Assert::IsNotNull(srcLuma, L"A#7: failed to allocate synthetic R16 source luma texture");
+			ownerDev.made.push_back(srcLuma);
+			std::vector<uint16_t> lumaData(static_cast<size_t>(kW) * kH);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+					lumaData[static_cast<size_t>(y) * kW + x] = static_cast<uint16_t>((320u + ((x * 5u + y * 3u) % 64u)) << 6);
+			pl_tex_transfer_params up{};
+			up.tex = srcLuma;
+			up.ptr = lumaData.data();
+			Assert::IsTrue(pl_tex_upload(dev.gpu, &up), L"A#7: failed to upload synthetic luma texture");
+
+			// 3. Real VectorEngineState configured for 8 back pairs + real PruneBehindRender.
+			VpMotion::VectorEngineState vecState;
+			vecState.SetDeclaredPairsKeptBehind(kBack);
+
+			struct A7Trust final : VpMotion::IFlowTrustMemo
+			{
+				std::vector<float> t;
+				A7Trust() : t(size_t(8) * 8, 1.0f) {}
+				const float* CellTrust(float) const override { return t.data(); }
+				const float* CellTrustBackward(float) const override { return t.data(); }
+			};
+			struct A7VecEngine final : VpMotion::IVectorEngine
+			{
+				VpMotion::VectorEngineState& st;
+				A7Trust trust;
+				uint64_t latest = 0;
+				explicit A7VecEngine(VpMotion::VectorEngineState& s) : st(s) {}
+				uint64_t LatestVerifiedFieldSeq() const override { return latest; }
+				uint64_t FieldEra() const override { return 1; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return true; }
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+				bool FlowOf(uint64_t seq, VpMotion::FlowView& out) const override
+				{
+					if (seq < 2u || seq > latest) return false;
+					const MotionAhead::FlowPtr fp = st.FindCurrent(seq - 1u, seq);
+					if (!fp || fp->forward.empty() || fp->backward.empty()) return false;
+					out = VpMotion::FlowView{};
+					out.from = seq - 1u;
+					out.to = seq;
+					out.gridW = fp->gridW;
+					out.gridH = fp->gridH;
+					out.blockSize = 8.0;
+					out.blockSizeY = 8.0;
+					out.rawForward = fp->forward.data();
+					out.rawBackward = fp->backward.data();
+					out.rawUnitsPerEnginePx = 32.0;
+					out.enginePxToSource = 1.0;
+					out.enginePxToSourceY = 1.0;
+					out.cellEnginePx = 8;
+					out.engineW = kW;
+					out.engineH = kH;
+					out.trustMemo = &trust;
+					return true;
+				}
+			} eng(vecState);
+
+			// 4. Real SkeletonMemo + REAL P13 SourcePlanes + REAL VariantOwner (kP10GrainSplit & kP10dSingleSplitD).
+			VpSkeleton::SkeletonMemo memo;
+			int hostTag = 0;
+			memo.SetHost(&hostTag);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, uint64_t(256) << 20);
+			memo.SetGpuDevice(&ownerDev);
+
+			struct ScopedSourcePlanesGuard
+			{
+				const void* host;
+				~ScopedSourcePlanesGuard() { if (host) Vpv::Capture::SourcePlanes::Forget(host); }
+			} spGuard{ &hostTag };
+			Assert::IsTrue(
+				memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			GrainSplit::Gpu::VariantOwner owner;
+			Assert::IsTrue(owner.Register(memo, kW, kH) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(owner.RegisterSingleSplitD(memo, kW, kH, static_cast<uint8_t>(kBack)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// 5. Real TemporalEstimator wired via MultiFrameSplitLookupHook (saved & restored via RAII).
+			struct ScopedEstimator
+			{
+				pl_gpu g;
+				GrainSplit::LevelGpu::TemporalEstimator est;
+				explicit ScopedEstimator(pl_gpu gpu) : g(gpu) {}
+				~ScopedEstimator() { est.Release(g); }
+			} estGuard(dev.gpu);
+
+			static GrainSplit::Gpu::MultiFrameSplitView s_offeredView;
+			static const void* s_expectedHost = nullptr;
+			static uint64_t s_offeredSeq = 0;
+			struct ScopedLookupHookGuard
+			{
+				GrainSplit::Gpu::MultiFrameSplitLookupFn prev;
+				explicit ScopedLookupHookGuard(GrainSplit::Gpu::MultiFrameSplitLookupFn fn)
+					: prev(GrainSplit::Gpu::MultiFrameSplitLookupHook().exchange(fn, std::memory_order_acq_rel)) {}
+				~ScopedLookupHookGuard()
+				{
+					GrainSplit::Gpu::MultiFrameSplitLookupHook().store(prev, std::memory_order_release);
+					s_offeredView = GrainSplit::Gpu::MultiFrameSplitView{};
+					s_expectedHost = nullptr;
+					s_offeredSeq = 0;
+				}
+			} lookupGuard([](const void* h, uint64_t seq) -> GrainSplit::Gpu::MultiFrameSplitView {
+				if (h == s_expectedHost && seq == s_offeredSeq && s_offeredView.valid)
+					return s_offeredView;
+				return GrainSplit::Gpu::MultiFrameSplitView{};
+			});
+			s_expectedHost = &hostTag;
+
+			// Register kP10gGrainLevel owner fill backed by real TemporalEstimator::Compute (uses host offer).
+			bool hostOfferEnabled = true;
+			std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> pendingNbs;
+			VpSkeleton::OwnerFill p10gFill;
+			p10gFill.view = true;
+			p10gFill.frameScoped = true;
+			p10gFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
+				if (!hostOfferEnabled)
+				{
+					out.declineReason = "host_offer_omitted";
+					return false;
+				}
+				const VpSkeleton::VariantKey sk = GrainSplit::Gpu::VariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0),
+					VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				const VpSkeleton::AcquireResult sRes = m.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, sk);
+				if (!sRes.Ok() || !sRes.gpu.resource) return false;
+				const auto* sFrame = static_cast<const GrainSplit::Gpu::Frame*>(sRes.gpu.resource);
+
+				GrainSplit::LevelGpu::TemporalInput tin;
+				tin.curSplit = sFrame;
+				tin.curLuma = srcLuma;
+				tin.curLumaComponent = 0;
+				tin.curLumaCodeUnit = kCodeUnit10;
+				tin.sourceHz = 24.0;
+				tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+				tin.wantPixelOutputs = true;
+				tin.hasSettledWindow = true;
+				tin.settledWindow = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 0, false);
+				tin.neighbours = pendingNbs.empty() ? nullptr : pendingNbs.data();
+				tin.neighbourCount = pendingNbs.size();
+				tin.params.split = GrainSplit::DefaultParams();
+				tin.params.split.sourceBits = 10;
+
+				GrainSplit::LevelGpu::TemporalResult tr;
+				if (!estGuard.est.Compute(dev.gpu, dev.dispatch, tin, tr) || !tr.ok || !tr.cleanD || !tr.grainD)
+					return false;
+
+				s_offeredSeq = req.seq;
+				s_offeredView.cleanD = tr.cleanD;
+				s_offeredView.grainD = tr.grainD;
+				s_offeredView.keff = tr.keff;
+				s_offeredView.w = kW;
+				s_offeredView.h = kH;
+				s_offeredView.valid = true;
+
+				out.gpu.resource = static_cast<void*>(tr.p10g);
+				out.gpu.width = static_cast<uint32_t>(sFrame->bw);
+				out.gpu.height = static_cast<uint32_t>(sFrame->bh);
+				out.gpu.keepAlive = std::shared_ptr<void>(out.gpu.resource, [](void*) {});
+				return true;
+			};
+			Assert::IsTrue(
+				memo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu,
+					GrainSplit::Gpu::kOwnerUnit, std::move(p10gFill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			Vpv::GrainSeparationHost::Connection conn;
+			const GrainLevel::ResolvedWindow win = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 0, false);
+			auto pairOk = [](uint64_t, uint64_t) { return true; };
+
+			int maxBackReached = 0;
+			int multiTdReadOk = 0;
+			for (uint64_t t = 1; t <= kFrames; ++t)
+			{
+				// Offer P13 source plane for frame t.
+				Vpv::Capture::SourcePlaneSet sp;
+				sp.seq = t;
+				sp.planes = 1;
+				sp.tex[0] = srcLuma;
+				sp.components[0] = 1;
+				sp.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				sp.repr.bits.sample_depth = 16;
+				sp.repr.bits.color_depth = 10;
+				sp.repr.bits.bit_shift = 6;
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, sp));
+
+				// Populate real VectorEngineState pair (t-1, t) and prune behind render(t).
+				if (t >= 2u)
+				{
+					auto flow = std::make_shared<MotionAhead::Flow>();
+					flow->halfW = kW;
+					flow->halfH = kH;
+					flow->gridW = 8;
+					flow->gridH = 8;
+					flow->forward.assign(size_t(8) * 8 * 2u, int16_t(0));
+					flow->backward.assign(size_t(8) * 8 * 2u, int16_t(0));
+					Assert::IsTrue(vecState.p2Slot->Publish(t - 1u, t, 0, std::move(flow)));
+				}
+				eng.latest = t;
+				vecState.PruneBehindRender(t);
+
+				memo.OnSeal(t);
+				s_offeredView.valid = false;
+
+				// Populate backward neighbours through the REAL host path (uses kept kP10dSingleSplitD id 39).
+				pendingNbs.clear();
+				conn.PopulateNeighboursFromHost(
+					&hostTag, &memo, &eng, pairOk,
+					t, kW, kH, PL_COLOR_LEVELS_LIMITED, 1, false, false, 2.0, win, pendingNbs, 10);
+				if (static_cast<int>(pendingNbs.size()) > maxBackReached)
+					maxBackReached = static_cast<int>(pendingNbs.size());
+
+				// Populate kept D plane for frame t (triggers 1 single-frame P10 split + 1 D extraction).
+				const VpSkeleton::VariantKey curDKey = GrainSplit::Gpu::SingleSplitDVariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeLimited);
+				Assert::IsTrue(memo.Acquire(VpSkeleton::kP10dSingleSplitD, t, VpSkeleton::AcquireForm::Gpu, curDKey).Ok());
+
+				// Acquire kSplitLawMulti via REAL VariantOwner::Fill (produces immutable multiCleanD/multiGrainD copies).
+				const VpSkeleton::VariantKey multiKey = GrainSplit::Gpu::VariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0),
+					VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawMulti);
+				const VpSkeleton::AcquireResult multiRes = memo.Acquire(
+					VpSkeleton::kP10GrainSplit, t, VpSkeleton::AcquireForm::Gpu, multiKey);
+				Assert::IsTrue(multiRes.Ok() && multiRes.gpu.resource != nullptr,
+					L"A#7: real VariantOwner::Fill(kSplitLawMulti) must succeed with host offer");
+
+				// Verify TD consumer reads multi pixels (GS_HAS_MULTI_PIXELS == 1 and binds multiCleanD/multiGrainD).
+				const auto* mf = static_cast<const GrainSplit::Gpu::Frame*>(multiRes.gpu.resource);
+				Assert::IsTrue(mf->HasMultiFrameSplit(), L"A#7: published multi frame must have multiCleanD & multiGrainD");
+				const std::string tdGlsl = GrainSplit::Gpu::ViewGlslPixels(*mf);
+				Assert::IsTrue(tdGlsl.find("#define GS_HAS_MULTI_PIXELS 1") != std::string::npos,
+					L"A#7: TD consumer ViewGlslPixels must emit GS_HAS_MULTI_PIXELS 1");
+				std::vector<pl_shader_desc> descs;
+				GrainSplit::Gpu::BindViewPixels(*mf, descs);
+				bool boundClean = false, boundGrain = false;
+				for (const pl_shader_desc& d : descs)
+				{
+					if (d.desc.name && std::strcmp(d.desc.name, "gs_multi_clean_d") == 0 && d.binding.object == mf->multiCleanD)
+						boundClean = true;
+					if (d.desc.name && std::strcmp(d.desc.name, "gs_multi_grain_d") == 0 && d.binding.object == mf->multiGrainD)
+						boundGrain = true;
+				}
+				Assert::IsTrue(boundClean && boundGrain,
+					L"A#7: TD consumer BindViewPixels must bind gs_multi_clean_d and gs_multi_grain_d");
+				++multiTdReadOk;
+			}
+
+			Assert::AreEqual(kBack, maxBackReached, L"A#7: 8 backward neighbours must be reached after PruneBehindRender");
+			Assert::AreEqual(static_cast<int>(kFrames), multiTdReadOk, L"A#7: TD must read multi pixels on all 30 frames");
+			Assert::AreEqual(kFrames, owner.Computes(), L"A#7: exactly 1 single-frame P10 split per new frame (30 total)");
+			Assert::AreEqual(kFrames, owner.SingleSplitDComputes(), L"A#7: exactly 1 kept D-plane extraction per new frame (30 total)");
+
+			// Negative control: omitting the host offer call MUST fail kSplitLawMulti acquisition visibly
+			// and leave TD reading single-frame pixels (GS_HAS_MULTI_PIXELS 0, no multi bindings).
+			{
+				const uint64_t tNeg = kFrames + 1u;
+				Vpv::Capture::SourcePlaneSet sp;
+				sp.seq = tNeg;
+				sp.planes = 1;
+				sp.tex[0] = srcLuma;
+				sp.components[0] = 1;
+				sp.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				sp.repr.bits.sample_depth = 16;
+				sp.repr.bits.color_depth = 10;
+				sp.repr.bits.bit_shift = 6;
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, sp));
+				memo.OnSeal(tNeg);
+
+				hostOfferEnabled = false;
+				s_offeredView.valid = false;
+				const VpSkeleton::VariantKey multiKey = GrainSplit::Gpu::VariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0),
+					VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawMulti);
+				const VpSkeleton::AcquireResult negMulti = memo.Acquire(
+					VpSkeleton::kP10GrainSplit, tNeg, VpSkeleton::AcquireForm::Gpu, multiKey);
+				Assert::IsFalse(negMulti.Ok(), L"A#7 negative control: omitting host offer must fail kSplitLawMulti acquire");
+
+				const VpSkeleton::VariantKey singleKey = GrainSplit::Gpu::VariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0),
+					VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				const VpSkeleton::AcquireResult negSingle = memo.Acquire(
+					VpSkeleton::kP10GrainSplit, tNeg, VpSkeleton::AcquireForm::Gpu, singleKey);
+				Assert::IsTrue(negSingle.Ok() && negSingle.gpu.resource != nullptr);
+				const auto* sf = static_cast<const GrainSplit::Gpu::Frame*>(negSingle.gpu.resource);
+				Assert::IsFalse(sf->HasMultiFrameSplit());
+				const std::string tdGlsl = GrainSplit::Gpu::ViewGlslPixels(*sf);
+				Assert::IsTrue(tdGlsl.find("#define GS_HAS_MULTI_PIXELS 0") != std::string::npos,
+					L"A#7 negative control: without host offer, TD must stay on GS_HAS_MULTI_PIXELS 0");
+				std::vector<pl_shader_desc> descs;
+				GrainSplit::Gpu::BindViewPixels(*sf, descs);
+				for (const pl_shader_desc& d : descs)
+				{
+					Assert::IsFalse(d.desc.name && std::strcmp(d.desc.name, "gs_multi_clean_d") == 0);
+					Assert::IsFalse(d.desc.name && std::strcmp(d.desc.name, "gs_multi_grain_d") == 0);
+				}
 			}
 
 			memo.ReleaseGpuSpots();

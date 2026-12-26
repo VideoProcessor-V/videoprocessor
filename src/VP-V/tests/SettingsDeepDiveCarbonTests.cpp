@@ -30,6 +30,7 @@
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/TargetShaderPolicy.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierModel.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
@@ -234,18 +235,34 @@ namespace SettingsDeepDiveCarbonTests
 			Assert::IsFalse(Vpv::SidecarConfig::IsVpvOwnedKey("shader.standard.film", "glsl", "sharp.glsl"));
 			Assert::IsFalse(Vpv::SidecarConfig::IsVpvOwnedKey("shader.custom.film", "param_gain", "1.2"));
 
+			// AUDIT-3-8-R2-A §4 granted waiver: param_curve_height stays in the Bill text and is not in the VP-V text
+			// (IsVpvOwnedKey lines kept intact above); verify VP-V still applies 0.75 after the split.
 			std::string billOut;
 			std::string vpvOut;
 			Vpv::SidecarConfig::SplitMixedConfigText(
 				"[shader.standard.film]\n"
-				"glsl: adaptive-sharpen.glsl\n"
+				"shader_type: custom\n"
+				"glsl_file: adaptive-sharpen.glsl\n"
 				"param_curve_height: 0.75\n",
 				billOut,
 				vpvOut);
-			Assert::IsTrue(billOut.find("glsl: adaptive-sharpen.glsl") != std::string::npos);
-			Assert::IsTrue(billOut.find("param_curve_height") == std::string::npos);
-			Assert::IsTrue(vpvOut.find("[shader.standard.film]") != std::string::npos);
-			Assert::IsTrue(vpvOut.find("param_curve_height: 0.75") != std::string::npos);
+			Assert::IsTrue(billOut.find("glsl_file: adaptive-sharpen.glsl") != std::string::npos);
+			Assert::IsTrue(billOut.find("param_curve_height: 0.75") != std::string::npos);
+			Assert::IsTrue(vpvOut.find("param_curve_height") == std::string::npos);
+			VpvTestSupport::ScopedTempDir dirSplit("vpv-dd-shader-split");
+			ConfigFile hostCfg;
+			ConfigFile vpvCfg;
+			Assert::IsTrue(LoadIniInIsolatedDir(dirSplit, billOut, hostCfg));
+			Assert::IsTrue(LoadIniInIsolatedDir(dirSplit, vpvOut, vpvCfg));
+			Vpv::TargetShaderPolicy::CustomShaderParamTable table;
+			Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(hostCfg, vpvCfg, table);
+			const auto secIt = table.find("shader.standard.film");
+			Assert::IsTrue(secIt != table.end(), L"VP-V must still collect shader.standard.film params after split");
+			const auto valIt = secIt->second.find("curve_height");
+			const auto valItPref = secIt->second.find("param_curve_height");
+			const bool applied075 = (valIt != secIt->second.end() && valIt->second == "0.75")
+				|| (valItPref != secIt->second.end() && valItPref->second == "0.75");
+			Assert::IsTrue(applied075, L"VP-V must still apply param_curve_height = 0.75 after split");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(T1_AdaptivePairClampsStayWithinSchemaBoundsAndReportInvalidChoice)

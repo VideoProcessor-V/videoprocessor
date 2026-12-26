@@ -5,7 +5,9 @@
 #include "CppUnitTest.h"
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -283,6 +285,144 @@ namespace VpvBatch4DeltaTests
 				Assert::IsFalse(hfSdr.hdrToSdr);
 				Assert::IsTrue(hfSdr.hdrRemainderSpace == ExtendedRange::HdrRemainderSpace::None);
 			}
+		}
+
+		// F53 real GPU ramp picture test (AUDIT-3-8-R2-C §E):
+		// HDR10 -> SDR (YCbCrLimited) and Dolby Vision -> SDR (DvPostReshape) rendered through
+		// ExtendedRangeStage + real libplacebo pl_render_image on WARP (rgba16f source + target).
+		// Verifies BTB (< 0) and WTW (> 1) survive tone mapping when active (and DV enforces non-negative
+		// PQ BTB floor), while the preserve=false negative control clips them to [0, 1].
+		BEGIN_TEST_METHOD_ATTRIBUTE(Hdr10AndDvToSdrRampPreservesBtbAndWtwThroughToneMapping)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Hdr10AndDvToSdrRampPreservesBtbAndWtwThroughToneMapping)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"F53 ramp: could not create libplacebo WARP device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_log log = fixture.Log();
+			pl_renderer rr = pl_renderer_create(log, gpu);
+			Assert::IsNotNull(rr, L"F53 ramp: pl_renderer_create failed");
+			struct RendererGuard { pl_renderer r; ~RendererGuard() { if (r) pl_renderer_destroy(&r); } } rg{ rr };
+
+			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE);
+			Assert::IsNotNull(fmt, L"F53 ramp: float RGBA format unavailable");
+
+			constexpr int kW = 64;
+			constexpr int kH = 4;
+			std::vector<float> srcPx(static_cast<size_t>(kW) * kH * 4u, 1.0f);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					// Ramp spanning BTB (-0.08) -> active [0..1] -> WTW (+1.12).
+					const float v = -0.08f + (1.20f * static_cast<float>(x)) / static_cast<float>(kW - 1);
+					const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
+					srcPx[i + 0u] = v;
+					srcPx[i + 1u] = v;
+					srcPx[i + 2u] = v;
+					srcPx[i + 3u] = 1.0f;
+				}
+			pl_tex_params srcTp{};
+			srcTp.w = kW;
+			srcTp.h = kH;
+			srcTp.format = fmt;
+			srcTp.sampleable = true;
+			srcTp.host_writable = true;
+			pl_tex srcTex = pl_tex_create(gpu, &srcTp);
+			Assert::IsNotNull(srcTex, L"F53 ramp: create source tex");
+			struct TexGuard { pl_gpu g; pl_tex t; ~TexGuard() { if (t) pl_tex_destroy(g, &t); } } sg{ gpu, srcTex };
+			pl_tex_transfer_params ul{};
+			ul.tex = srcTex;
+			ul.ptr = srcPx.data();
+			Assert::IsTrue(pl_tex_upload(gpu, &ul), L"F53 ramp: upload source ramp");
+
+			pl_tex_params dstTp{};
+			dstTp.w = kW;
+			dstTp.h = kH;
+			dstTp.format = fmt;
+			dstTp.renderable = true;
+			dstTp.host_readable = true;
+			dstTp.sampleable = true;
+			pl_tex dstTex = pl_tex_create(gpu, &dstTp);
+			Assert::IsNotNull(dstTex, L"F53 ramp: create target tex");
+			TexGuard dg{ gpu, dstTex };
+
+			auto renderCase = [&](enum pl_color_system sys, enum pl_color_levels levels, bool preserve) -> std::vector<float>
+			{
+				pl_frame img{};
+				img.num_planes = 1;
+				img.planes[0].texture = srcTex;
+				img.planes[0].components = 3;
+				img.planes[0].component_mapping[0] = 0;
+				img.planes[0].component_mapping[1] = 1;
+				img.planes[0].component_mapping[2] = 2;
+				img.color = MakeSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+				img.repr.sys = sys;
+				img.repr.levels = levels;
+				img.repr.bits.color_depth = 16;
+				img.repr.bits.sample_depth = 16;
+
+				pl_frame target{};
+				target.num_planes = 1;
+				target.planes[0].texture = dstTex;
+				target.planes[0].components = 3;
+				target.planes[0].component_mapping[0] = 0;
+				target.planes[0].component_mapping[1] = 1;
+				target.planes[0].component_mapping[2] = 2;
+				target.color = MakeSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+				target.repr.sys = PL_COLOR_SYSTEM_RGB;
+				target.repr.levels = PL_COLOR_LEVELS_FULL;
+				target.repr.bits.color_depth = 16;
+				target.repr.bits.sample_depth = 16;
+
+				const ExtendedRangeStage::Frame hf = ExtendedRangeStage::BuildHostFrame(
+					preserve, true, false, false, false, img, target, true);
+				ExtendedRangeStage::Stage stage;
+				std::vector<const pl_hook*> hooks;
+				const bool active = stage.Prepare(hf, img.color, target.color, hooks);
+				Assert::AreEqual(preserve, active, L"F53 ramp: stage activation must match preserve switch");
+				Assert::IsTrue(img.color.transfer == PL_COLOR_TRC_PQ, L"F53 ramp: HDR source transfer stays PQ for tone mapping");
+
+				pl_render_params rparams = pl_render_default_params;
+				rparams.hooks = hooks.empty() ? nullptr : hooks.data();
+				rparams.num_hooks = static_cast<int>(hooks.size());
+				pl_render_image(rr, &img, &target, &rparams);
+				pl_gpu_finish(gpu);
+
+				std::vector<float> out(static_cast<size_t>(kW) * kH * 4u, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = dstTex;
+				dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"F53 ramp: download target");
+				return out;
+			};
+
+			// Case 1: HDR10 -> SDR (BT.2020 NC limited YCbCr) — preserve=true keeps BTB (< 0) and WTW (> 1).
+			const std::vector<float> hdrOn = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, true);
+			const std::vector<float> hdrOff = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, false);
+			const float hdrOnBtb = hdrOn[0u];
+			const float hdrOnWtw = hdrOn[static_cast<size_t>(kW - 1) * 4u];
+			const float hdrOffBtb = hdrOff[0u];
+			const float hdrOffWtw = hdrOff[static_cast<size_t>(kW - 1) * 4u];
+			Assert::IsTrue(hdrOnBtb < -0.02f,
+				(L"F53 HDR10->SDR ramp must preserve negative BTB through tone mapping, got " + std::to_wstring(hdrOnBtb)).c_str());
+			Assert::IsTrue(hdrOnWtw > 1.02f,
+				(L"F53 HDR10->SDR ramp must preserve WTW > 1.0 through tone mapping, got " + std::to_wstring(hdrOnWtw)).c_str());
+			Assert::IsTrue(hdrOffBtb >= -1e-3f && hdrOffWtw <= 1.001f,
+				L"F53 negative control: preserve=false must clip HDR10->SDR ramp to [0, 1]");
+
+			// Case 2: Dolby Vision -> SDR (DvPostReshape at PL_HOOK_RGB) — preserve=true keeps WTW (> 1) and enforces non-negative PQ BTB floor.
+			const std::vector<float> dvOn = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, true);
+			const std::vector<float> dvOff = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, false);
+			const float dvOnBtb = dvOn[0u];
+			const float dvOnWtw = dvOn[static_cast<size_t>(kW - 1) * 4u];
+			const float dvOffWtw = dvOff[static_cast<size_t>(kW - 1) * 4u];
+			Assert::IsTrue(dvOnBtb >= -1e-3f,
+				(L"F53 DV->SDR ramp must enforce non-negative PQ floor for BTB, got " + std::to_wstring(dvOnBtb)).c_str());
+			Assert::IsTrue(dvOnWtw > 1.02f,
+				(L"F53 DV->SDR ramp must preserve WTW > 1.0 through tone mapping, got " + std::to_wstring(dvOnWtw)).c_str());
+			Assert::IsTrue(dvOffWtw <= 1.001f,
+				L"F53 negative control: preserve=false must clip DV->SDR WTW to <= 1.0");
 		}
 	};
 }

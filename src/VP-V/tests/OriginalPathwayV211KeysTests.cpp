@@ -491,8 +491,9 @@ namespace OriginalPathwayV211KeysTest
 
 		TEST_METHOD(OriginalPathwayOverridesHaveZeroConflictsWithBillV211Keys)
 		{
-			// CF-C AMBIENT: 95 - the retired "ambient_adapt" row (the key does nothing on either pathway now).
-			Assert::AreEqual(size_t(94), OriginalPathway::Overrides().size());
+			// CF-C AMBIENT: 95 - the retired "ambient_adapt" row (the key does nothing on either pathway now)
+			// + sdr_white_headroom = 0 (7af0c0a77, OriginalPathway.h:132).
+			Assert::AreEqual(size_t(95), OriginalPathway::Overrides().size());
 
 			const char* const billV211Keys[] = {
 				"auto_raster_diagnostics",

@@ -367,14 +367,15 @@ namespace SourcePlanesStageTestsNs
 			Assert::IsTrue(okRes.Ok(), L"H-01: offering before Entrance Acquire succeeds on Case (i)");
 			Assert::AreEqual(12, SourcePlanes::SourceBitsOf(okRes), L"Case (i) carries canonical 12-bit sourceBits");
 
-			// Negative control (old inverted order: Acquire before OfferFrame): latches Entry::Declined even after OfferFrame!
+			// Late OfferFrame after an early Acquire: product now retries a declined fill on the late offer
+			// (AUDIT-3-8-R2-A §5 granted waiver: "Acquire after the late offer is Ok with 12 source bits").
 			SourcePlanes::BeginFrame(&host);
 			const AcquireResult earlyMiss = m.Acquire(kP13SourceRing, 51u, AcquireForm::Gpu);
 			Assert::IsTrue(earlyMiss.cause == AcquireCause::OwnerDeclined, L"negative control: pre-offer Acquire declines");
 			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 51u, 1, f));
-			const AcquireResult latchedMiss = m.Acquire(kP13SourceRing, 51u, AcquireForm::Gpu);
-			Assert::IsTrue(latchedMiss.cause == AcquireCause::OwnerDeclined,
-				L"negative control: premature pre-offer Acquire latches Entry::Declined for remainder of frame");
+			const AcquireResult lateOk = m.Acquire(kP13SourceRing, 51u, AcquireForm::Gpu);
+			Assert::IsTrue(lateOk.Ok(), L"Acquire after the late offer is Ok");
+			Assert::AreEqual(12, SourcePlanes::SourceBitsOf(lateOk), L"Acquire after the late offer carries 12 source bits");
 
 			SourcePlanes::Forget(&host);
 		}

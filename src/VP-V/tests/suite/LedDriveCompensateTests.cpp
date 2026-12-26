@@ -1996,10 +1996,21 @@ namespace VideoProcessorTest
 			Assert::IsTrue(module.ProjectorStatus().linkLost, L"5 consecutive failed writes must mark serial linkLost");
 			Assert::IsFalse(module.DrivingProjector(), L"DrivingProjector() must report false while link is lost");
 			Assert::IsTrue(hasLinkFallback(), L"kLinkFallbackId must engage when live serial connection is lost");
-			// AUDIT-3-8-A §5 granted: on link loss, compensation gain uses the lower of the two possible levels
-			// (never above gainBeforeLoss, >= 1.0); notice stays on and link recovers cleanly.
-			Assert::IsTrue(lastGain.gain >= 1.0 && lastGain.gain <= gainBeforeLoss + 1e-9,
-				L"link-loss gain must stay bounded at or below pre-loss gain");
+			// AUDIT-3-8-R2-C §4: on link loss, assert the EXACT lower-of-two-levels gain (LedDriveModule.cpp:2082)
+			// AND the active notice check.
+			const auto stLoss = module.ProjectorStatus();
+			const int confirmedLevel = stLoss.lastLight >= 0 ? stLoss.lastLight : projector->light;
+			const int inFlightLevel = stLoss.lastSentLight >= 0 ? stLoss.lastSentLight : confirmedLevel;
+			auto gainForLevel = [&](int lvl) -> double {
+				const double frac = (std::max)(1e-6, static_cast<double>(lvl) / 255.0);
+				const double raw = CompensationGainForLed(1.0 / frac, ControllerOutput{}, projector->contrast);
+				return std::isfinite(raw) ? (std::max)(1.0, raw) : 1.0;
+			};
+			const double expectedLowerGain = (std::max)(1.0, (std::min)(gainForLevel(confirmedLevel), gainForLevel(inFlightLevel)));
+			Assert::AreEqual(expectedLowerGain, lastGain.gain, 1e-6,
+				L"link-loss gain must equal the exact lower of confirmed and in-flight levels");
+			Assert::AreEqual(expectedLowerGain > 1.0, lastGain.active,
+				L"link-loss CompensationGain::active must match (expectedLowerGain > 1.0)");
 
 			{
 				std::lock_guard<std::mutex> guard(projector->mutex);

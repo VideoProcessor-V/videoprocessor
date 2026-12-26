@@ -245,7 +245,7 @@ namespace SchedulerS2Test
 				case kRefinedField:
 					want = JobClass::Derived;
 					break;
-				case kP12LightLevel: case kP10gGrainLevel: case kFaceMask:
+				case kP12LightLevel: case kP10gGrainLevel: case kFaceMask: case kP10dSingleSplitD:
 					want = JobClass::Derived;
 					jobbed = false;
 					break;

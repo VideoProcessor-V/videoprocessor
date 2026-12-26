@@ -1147,7 +1147,15 @@ namespace VideoProcessorTest
                 Assert::IsTrue(llCfg.Load(llDir.hostPath, ConfigFile::ReadPolicy::Fresh));
                 const auto llEx = Vpv::ProfileQueueAdvice::ResolveQueueExtras(llCfg, "low");
                 Assert::IsTrue(llEx.lowLatencyPath, L"low_latency_path: on enables low-latency path");
-                Assert::IsFalse(llEx.hasTargetLatencyMs, L"low_latency_path: on gives no delay");
+                // AUDIT-3-8-R2-A §5: VpvQueuePolicyBridge sends 0 when low_latency_path is on.
+                const int sentBudgetMs = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(
+                    /*originalPathway=*/false, llEx.lowLatencyPath, llEx.hasTargetLatencyMs, llEx.targetLatencyMs,
+                    /*snapshotHasTargetFrames=*/false, /*profileBaseTargetLatencyMs=*/120);
+                Assert::AreEqual(0, sentBudgetMs, L"low_latency_path: on sends delay 0 through VpvQueuePolicyBridge");
+                const int normalBudgetMs = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(
+                    /*originalPathway=*/false, /*lowLatencyPath=*/false, /*hasTargetLatencyMs=*/false, /*targetLatencyMs=*/0,
+                    /*snapshotHasTargetFrames=*/false, /*profileBaseTargetLatencyMs=*/120);
+                Assert::AreEqual(120, normalBudgetMs, L"negative control: low_latency_path: off inherits 120 ms delay");
             }
             // ...a profile that says nothing about its target inherits it.
             Assert::IsTrue(RendererProfileConfig::ResolveQueue(model, "hdr", resolved, error));
@@ -4112,6 +4120,147 @@ namespace VideoProcessorTest
 				DeleteFileA(hostPath.c_str());
 				RemoveDirectoryA(dir.c_str());
 			}
+		}
+
+		TEST_METHOD(B2_A7ValidateTmpSuffixAllowsSaveAndApplyWhileRejectingOtherSuffixesAndUnregistered)
+		{
+			const std::string mixedValid =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[vpv]\n"
+				"pipeline_original_pathway: off\n"
+				"[vprenderer.Main]\n"
+				"quality: high\n"
+				"dejudder_strength: 0.35\n";
+
+			const std::string mixedBadVpvValue =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[vprenderer.Main]\n"
+				"quality: high\n"
+				"dejudder_strength: not_a_number\n";
+
+			auto writeFile = [](const std::string& p, const std::string& body)
+			{
+				std::ofstream out(p, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.good(), L"failed writing test file");
+				out.write(body.data(), static_cast<std::streamsize>(body.size()));
+			};
+
+			const std::string dir = VpvTestSupport::UniqueTempPath("vpv_b2_validate_tmp");
+			CreateDirectoryA(dir.c_str(), nullptr);
+			const std::string hostPath = dir + "\\VideoProcessor.cfg";
+			const std::string validatePath = hostPath + ".vpconfig-validate.tmp";
+			const std::string wrongSuffix1 = hostPath + ".tmp";
+			const std::string wrongSuffix2 = hostPath + ".vpconfig-validate.tmp.bak";
+			const std::string otherFile = dir + "\\Other.cfg.vpconfig-validate.tmp";
+
+			// Simulate an editor window opening an unsplit VideoProcessor.cfg (registers host path).
+			struct ActiveHostPathGuard
+			{
+				std::string path;
+				bool active = false;
+				explicit ActiveHostPathGuard(std::string p) : path(std::move(p)), active(true)
+				{
+					Vpv::SidecarConfig::RegisterActiveHostConfigPath(path);
+				}
+				void Unregister()
+				{
+					if (active)
+					{
+						Vpv::SidecarConfig::UnregisterActiveHostConfigPath(path);
+						active = false;
+					}
+				}
+				~ActiveHostPathGuard() { Unregister(); }
+			} activeHostGuard(hostPath);
+
+			// 1. Validate copy (<hostPath>.vpconfig-validate.tmp) with one edited Bill key passes Bill's
+			//    validators (Save & calibration Apply path) and keeps VP-V keys in LoadEffective.
+			{
+				const std::string editedMixed =
+					"[general]\n"
+					"renderer: VP Renderer\n"
+					"[vprenderer.Main]\n"
+					"quality: medium\n"
+					"dejudder_strength: 0.35\n"
+					"[vpv]\n"
+					"pipeline_original_pathway: off\n";
+				writeFile(hostPath, mixedValid);
+				writeFile(validatePath, editedMixed);
+
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(validatePath, ConfigFile::ReadPolicy::Fresh), L"validate tmp copy loads");
+				std::string err;
+				Assert::IsTrue(MainConfigSchema::Validate(cfg, err),
+					(L"B2: MainConfigSchema must accept <host>.vpconfig-validate.tmp: " + std::wstring(err.begin(), err.end())).c_str());
+				RendererProfileConfig::Model billModel;
+				Assert::IsTrue(RendererProfileConfig::Read(cfg, billModel, err),
+					(L"B2: RendererProfileConfig must accept <host>.vpconfig-validate.tmp: " + std::wstring(err.begin(), err.end())).c_str());
+
+				// Effective load keeps both edited Bill key and VP-V key.
+				ConfigFile eff;
+				bool usedLegacy = false;
+				std::string effErr;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(cfg, eff, &usedLegacy, &effErr));
+				std::string quality, djVal;
+				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "quality", quality) && quality == "medium");
+				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35");
+
+				// Verify Save preserves VP-V keys in the unsplit file on disk.
+				writeFile(hostPath, editedMixed);
+				ConfigFile reloaded;
+				Assert::IsTrue(reloaded.Load(hostPath, ConfigFile::ReadPolicy::Fresh));
+				ConfigFile reloadedEff;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(reloaded, reloadedEff, &usedLegacy, &effErr));
+				Assert::IsTrue(reloadedEff.TryGetString("vprenderer.Main", "quality", quality) && quality == "medium");
+				Assert::IsTrue(reloadedEff.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35");
+			}
+
+			// 2. Negative controls: wrong suffixes or unregistered base path must NOT extract.
+			for (const std::string& rejected : { wrongSuffix1, wrongSuffix2, otherFile })
+			{
+				writeFile(rejected, mixedValid);
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(rejected, ConfigFile::ReadPolicy::Fresh));
+				std::string djVal;
+				Assert::IsTrue(cfg.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35",
+					L"B2 negative control: non-matching suffix or unregistered path must keep raw VP-V key");
+				std::string err;
+				RendererProfileConfig::Model billModel;
+				Assert::IsFalse(RendererProfileConfig::Read(cfg, billModel, err),
+					L"B2 negative control: Bill validator must reject raw VP-V key on non-matching path");
+				DeleteFileA(rejected.c_str());
+			}
+
+			// 3. Negative control: invalid VP-V value in <host>.vpconfig-validate.tmp is refused by name.
+			{
+				writeFile(validatePath, mixedBadVpvValue);
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(validatePath, ConfigFile::ReadPolicy::Fresh));
+				std::string err;
+				RendererProfileConfig::Model billModel;
+				Assert::IsFalse(RendererProfileConfig::Read(cfg, billModel, err),
+					L"B2 negative control: invalid VP-V value in validate tmp must still be rejected");
+				Assert::IsTrue(err.find("dejudder_strength") != std::string::npos,
+					L"B2 negative control: error must name dejudder_strength");
+			}
+
+			// 4. UnregisterActiveHostConfigPath cleanly removes closed paths.
+			activeHostGuard.Unregister();
+			{
+				writeFile(validatePath, mixedValid);
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(validatePath, ConfigFile::ReadPolicy::Fresh));
+				std::string err;
+				RendererProfileConfig::Model billModel;
+				Assert::IsFalse(RendererProfileConfig::Read(cfg, billModel, err),
+					L"B2: unregistered host path must no longer extract <host>.vpconfig-validate.tmp");
+			}
+
+			DeleteFileA(validatePath.c_str());
+			DeleteFileA(hostPath.c_str());
+			RemoveDirectoryA(dir.c_str());
 		}
 	};
 }

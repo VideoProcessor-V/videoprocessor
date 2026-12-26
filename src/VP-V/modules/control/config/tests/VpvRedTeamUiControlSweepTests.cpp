@@ -338,6 +338,9 @@ namespace
 		if (auto* devToggle = dlg.findChild<QCheckBox*>(QStringLiteral("vpv.developer.toggle")))
 			rtDriveCheck(devToggle, true);
 
+		if (auto* camModel = dlg.findChild<QCheckBox*>(QStringLiteral("vpv.camera.camera_model")))
+			rtDriveCheck(camModel, true);
+
 		const char* const kComboPrereqs[][2] = {
 			{ "vpv.input.intent_content", "on" },
 			{ "vpv.input.latency_mode", "games" },
@@ -367,8 +370,6 @@ namespace
 				rtSelectComboChoice(c, QString::fromLatin1(kComboPrereqs[i][1]));
 		}
 
-		if (auto* camModel = dlg.findChild<QCheckBox*>(QStringLiteral("vpv.camera.camera_model")))
-			rtDriveCheck(camModel, true);
 		if (auto* ledEnabled = dlg.findChild<QCheckBox*>(QStringLiteral("config.led_drive.default.enabled")))
 			rtDriveCheck(ledEnabled, true);
 		if (auto* ftbExp = dlg.findChild<QCheckBox*>(QStringLiteral("config.led_drive.default.ftb_experimental")))
@@ -891,10 +892,18 @@ namespace
 			{
 				ConfigEditorWindow win(hostPath, 0, true);
 				QDialog& dlg = openVpv(win);
+				auto* camModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
 				auto* fo = requireControl<QComboBox>(dlg, QStringLiteral("vpv.motion.fast_objects"));
 				auto* storm = requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.motion.fast_object_storm_ceiling"));
 				rtRecordSwept(swept, fo->objectName());
 				rtRecordSwept(swept, storm->objectName());
+				if (i == 0)
+				{
+					require(!camModel->isChecked() && !fo->isEnabled(),
+						"F23 negative control: fast_objects must be locked while camera_model is off");
+				}
+				rtDriveCheck(camModel, true);
+				require(fo->isEnabled(), "F23: camera_model=on must unlock fast_objects");
 				rtSelectComboChoice(fo, QStringLiteral("on"));
 				require(storm->isEnabled(), "fast_objects=on must enable fast_object_storm_ceiling");
 				rtDriveDoubleSpin(storm, static_cast<double>(kStormSteps[i]));

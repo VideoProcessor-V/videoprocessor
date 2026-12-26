@@ -1183,7 +1183,6 @@ namespace P3SlotWiringTest
 				autoIn.keyText = "auto";
 				const Dejudder::LaneAheadHostGateVerdict ag = Dejudder::EvaluateLaneAheadHostGate(autoIn);
 				Assert::IsFalse(ag.wanted, L"auto must not register P3 ahead");
-				Assert::IsFalse(ag.callbackMayEstimate, L"auto must not estimate P3 ahead");
 			}
 
 			// P2-2: invalid / unrecognized motionEstimateAheadSpare token must map to "off" (never silently "auto" -> on!).

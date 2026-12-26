@@ -10,6 +10,7 @@
 #include <VP-V/core/GapScheduler.h>
 #include <VP-V/core/vprenderer/QueueFlightState.h>
 #include <VP-V/core/vprenderer/QueueTimingPolicy.h>
+#include <VP-V/host/RendererExtension.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/queue_timing/LowLatencyScheduler.h>
@@ -17,6 +18,7 @@
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
+#include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
@@ -259,6 +261,181 @@ namespace VideoProcessorTest
 			Assert::IsTrue(DelayBudget::NextLowerQueueFrames(ladderIn, 3, &lower));
 			Assert::AreEqual(DelayBudget::kMinimumDepth, lower.queueFrames);
 			Assert::IsFalse(DelayBudget::NextLowerQueueFrames(ladderIn, DelayBudget::kMinimumDepth, &lower));
+		}
+
+		TEST_METHOD(F8_ZeroAheadTimelineSteeringTargetsZeroPlusFractionAcrossMatchedRates)
+		{
+			using VpSkeleton::Admission::LatencyMode;
+			const VpQueueTiming::VpFixedBudgetPolicy policy;
+			const double rates[] = { 24000.0 / 1001.0, 24.0, 25.0, 30.0 };
+			for (size_t i = 0; i < 4; ++i)
+			{
+				const double fps = rates[i];
+				const double periodMs = 1000.0 / fps;
+				QueueTimingPolicy::HoldContext hctx;
+				hctx.budgetMs = 200;
+				hctx.hasExplicitBudget = true;
+				hctx.sourceRateHz = fps;
+				hctx.signalRateHz = fps;
+				hctx.displayHz = fps;
+				hctx.queueCapacity = 16;
+				hctx.presentationFrames = 2;
+
+				const QueueTimingPolicy::HoldPlan hold = policy.PlanHoldForMode(hctx, LatencyMode::AvrSafe);
+				Assert::IsTrue(hold.active, L"F8 matched AVR hold must be active");
+				Assert::IsTrue(hold.fixedMs + hold.holdMs <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
+
+				// Exercise REAL TimelinePlanner / OutputPlan allowZeroDesiredDepth wiring (including 0-ahead),
+				// keeping allowZeroDesiredDepth = false as the negative control.
+				struct DummyTimelineSettings { bool generalRateFixes = true; } tlSettings;
+				struct DummyTimelineHost
+				{
+					double displayHz = 24.0;
+					bool TakeReanchor() { return false; }
+					bool TemporalActive() const { return false; }
+					bool VpTimelineWanted() const { return true; }
+					double QpcFrequency() const { return 10000000.0; }
+					uint64_t ReaderGeneration(uint64_t gen, uint64_t) const { return gen; }
+					double TimelineDisplayHz() const { return displayHz; }
+					void LogVpTimeline(const char*) {}
+				} tlHost;
+				tlHost.displayHz = fps;
+
+				VpMotion::DejudderPolicyState fixedState;
+				VpMotion::DejudderPolicyState legacyState;
+				std::vector<double> fixedOuts, fixedPhases, legacyOuts, legacyPhases;
+				RendererExtension::OutputPlan fixedPlan;
+				fixedPlan.generation = 1;
+				fixedPlan.filmHz = fps;
+				fixedPlan.captureHz = fps;
+				fixedPlan.displayHz = fps;
+				fixedPlan.queueDepthAfterDequeue = hold.targetFrames;
+				fixedPlan.desiredDepth = hold.targetFrames;
+				fixedPlan.holdFraction = hold.fraction;
+				fixedPlan.queueTimingFixes = true;
+				fixedPlan.allowZeroDesiredDepth = hold.active && (hold.targetFrames == 0);
+				fixedPlan.outputs = &fixedOuts;
+				fixedPlan.phases = &fixedPhases;
+
+				RendererExtension::OutputPlan legacyPlan = fixedPlan;
+				legacyPlan.allowZeroDesiredDepth = false;
+				legacyPlan.outputs = &legacyOuts;
+				legacyPlan.phases = &legacyPhases;
+
+				for (int f = 0; f < 400; ++f)
+				{
+					fixedPlan.seq = f + 1;
+					fixedPlan.nextSeq = f + 2;
+					fixedPlan.ptsA = static_cast<double>(f) / fps;
+					fixedPlan.ptsB = static_cast<double>(f + 1) / fps;
+					fixedPlan.arrivalQpc = static_cast<int64_t>((static_cast<double>(f) / fps) * 10000000.0);
+					VpMotion::PlanVpTimeline(tlSettings, fixedState, fixedPlan, tlHost);
+
+					legacyPlan.seq = fixedPlan.seq;
+					legacyPlan.nextSeq = fixedPlan.nextSeq;
+					legacyPlan.ptsA = fixedPlan.ptsA;
+					legacyPlan.ptsB = fixedPlan.ptsB;
+					legacyPlan.arrivalQpc = fixedPlan.arrivalQpc;
+					VpMotion::PlanVpTimeline(tlSettings, legacyState, legacyPlan, tlHost);
+				}
+				if (hold.targetFrames == 0)
+				{
+					// Expected steady error at depth 0 is -(0 + fraction) = -fraction (NOT -(1 + fraction)!).
+					Assert::AreEqual(-hold.fraction, fixedState.vpQueueSteering.Error(), 1e-3,
+						L"F8: 0-ahead TimelinePlanner steering must target 0 + fraction, not 1 + fraction");
+					// Negative control: allowZeroDesiredDepth=false normalizes 0 -> 1, biasing error by an extra -1.0 full frame!
+					Assert::AreEqual(-(1.0 + hold.fraction), legacyState.vpQueueSteering.Error(), 1e-3,
+						L"F8 negative control: allowZeroDesiredDepth=false targets 1 + fraction (one full frame too high)");
+				}
+				else
+				{
+					Assert::AreEqual(-hold.fraction, fixedState.vpQueueSteering.Error(), 1e-3,
+						L"F8: non-zero TimelinePlanner steering must target target + fraction");
+				}
+
+				// Verify matched-display delay over 2 hours with +500 ppm clock offset stays steady without creep
+				// and never exceeds the 200 ms AVR budget across 23.976, 24, 25, and 30 Hz.
+				const double srcHz = fps * 1.0005;
+				const double srcPeriodMs = 1000.0 / srcHz;
+				constexpr int64_t kQpcFreq = 10000000LL;
+				const int totalVsyncs = static_cast<int>(std::ceil(fps * 7200.0));
+				DelayBudget::Model trueModel;
+				trueModel.refreshHz = fps;
+				trueModel.swapchainFrames = 2;
+				trueModel.processingMs = DelayBudget::kProcessingAllowanceMs;
+				trueModel.captureTransfer = true;
+				const double downstreamFixedMs = DelayBudget::FixedCostsMs(
+					DelayBudget::InputsFor(200.0, fps, trueModel)) - periodMs;
+				QueueTimingPolicy::TargetContext tctx;
+				tctx.useFrameQueue = true;
+				tctx.configuredDepth = 5;
+				tctx.capacity = 16;
+				tctx.cadenceScaledDepth = 5;
+				tctx.hold = hold;
+				const size_t target = policy.QueueTargetForMode(tctx, LatencyMode::AvrSafe);
+
+				struct SimFrame { double arrivalMs; double enqueueMs; };
+				std::deque<SimFrame> q;
+				QueueTimingPolicy::BacklogRunState run;
+				bool startup = true;
+				int64_t nextSrcIdx = 0;
+				double firstSum = 0.0, lastSum = 0.0;
+				int firstN = 0, lastN = 0;
+				const int settleV = static_cast<int>(fps * 10.0);
+				const int winV = static_cast<int>(fps * 600.0);
+				for (int v = 0; v < totalVsyncs; ++v)
+				{
+					const double nowMs = static_cast<double>(v) * periodMs;
+					while ((static_cast<double>(nextSrcIdx) + 1.0) * srcPeriodMs <= nowMs)
+					{
+						const double arrMs = static_cast<double>(nextSrcIdx) * srcPeriodMs;
+						q.push_back(SimFrame{ arrMs, arrMs + srcPeriodMs });
+						++nextSrcIdx;
+					}
+					if (!AlphaQueuePolicy::CanDequeue(q.size(), target, startup))
+						continue;
+					QueueTimingPolicy::DueContext dctx;
+					dctx.hold = hold;
+					dctx.arrivalQpc = static_cast<int64_t>(q.front().arrivalMs * (static_cast<double>(kQpcFreq) / 1000.0));
+					dctx.arrivalIsFrameStart = true;
+					dctx.enqueueQpc = static_cast<int64_t>(q.front().enqueueMs * (static_cast<double>(kQpcFreq) / 1000.0));
+					dctx.nowQpc = static_cast<int64_t>(nowMs * (static_cast<double>(kQpcFreq) / 1000.0));
+					dctx.qpcFrequency = kQpcFreq;
+					if (policy.TicksUntilDue(dctx) > 0)
+						continue;
+					startup = false;
+					const SimFrame shown = q.front();
+					q.pop_front();
+					const double totalDelayMs = (nowMs - shown.arrivalMs) + downstreamFixedMs;
+					if (v >= settleV && v < settleV + winV) { firstSum += totalDelayMs; ++firstN; }
+					if (v >= totalVsyncs - winV) { lastSum += totalDelayMs; ++lastN; }
+					QueueTimingPolicy::BacklogContext bctx;
+					bctx.hold = hold;
+					bctx.fileSource = false;
+					bctx.qpcAvailable = true;
+					bctx.queueBefore = q.size();
+					bctx.target = target;
+					bctx.headArrivalAgeMs = q.empty() ? 0.0 : (nowMs - q.front().arrivalMs);
+					bctx.headArrivalIsFrameStart = true;
+					bctx.captureRateHz = fps;
+					bctx.measuredSignalRateHz = fps;
+					const auto dec = policy.EvaluateBacklog(bctx, run);
+					if (dec.recover && dec.maxDrop > 0)
+					{
+						size_t n = (std::min)(dec.maxDrop, q.size());
+						while (n-- > 0) q.pop_front();
+					}
+				}
+				Assert::IsTrue(firstN > 0 && lastN > 0);
+				const double firstMean = firstSum / firstN;
+				const double lastMean = lastSum / lastN;
+				// Zero creep: last 10 min stays within 1 frame period of first 10 min.
+				Assert::IsTrue(std::fabs(lastMean - firstMean) <= periodMs + 1.0,
+					L"F8: matched-display delay must not creep over 2 hours");
+				// Within AVR budget + 1 discrete vsync quantization step.
+				Assert::IsTrue(lastMean <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + periodMs + 1.0,
+					L"F8: matched-display mean delay must stay within AVR budget (+1 vsync quantization)");
+			}
 		}
 
 		TEST_METHOD(F8_TwoHourClockOffsetMatchedDisplayDelayStaysSteadyWithoutCreep)
@@ -648,6 +825,28 @@ namespace VideoProcessorTest
 			// Overflow-safe at SIZE_MAX.
 			const size_t maxSz = (std::numeric_limits<size_t>::max)();
 			Assert::AreEqual(size_t{ 6 }, VpQueueTiming::ConversionWindowTargetFor(false, true, maxSz, 6));
+
+			// End-to-end simulated conversion window while head frame waits on delay hold:
+			// queue holds 5 frames (index 0 waiting head, index 4 newest arrival), billTarget = 4.
+			struct SimQueued { bool converted; };
+			auto runConversionPass = [](std::vector<SimQueued>& q, bool holdActive, size_t billTarget) {
+				const size_t windowTarget = VpQueueTiming::ConversionWindowTargetFor(
+					false, holdActive, billTarget, q.size());
+				const size_t depth = AlphaQueuePolicy::ConversionPreparationDepth(q.size(), windowTarget);
+				for (size_t i = 0; i < depth && i < q.size(); ++i)
+					q[i].converted = true;
+			};
+			// Negative control (hold OFF): newest frame 4 stays unconverted!
+			std::vector<SimQueued> qOff(5, SimQueued{ false });
+			runConversionPass(qOff, false, 4);
+			Assert::IsTrue(qOff[3].converted);
+			Assert::IsFalse(qOff[4].converted,
+				L"GRANT-CONVERSION-WINDOW negative control: without hold, newest frame 4 is not converted");
+			// Hold ON: newest frame 4 IS converted while head frame 0 waits!
+			std::vector<SimQueued> qOn(5, SimQueued{ false });
+			runConversionPass(qOn, true, 4);
+			Assert::IsTrue(qOn[4].converted,
+				L"GRANT-CONVERSION-WINDOW: with hold active, newest queued frame 4 MUST convert while head waits");
 		}
 
 		TEST_METHOD(F45_HeldBacklogCutHideDefersUntilCutOrOneSecondAndDS7GuardsArrivalWalk)
@@ -1036,6 +1235,29 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::fabs(bound120 - (1.0 / 120.0)) < 1e-9);
 			// Negative control: must NOT equal a hardcoded 60 Hz period.
 			Assert::IsTrue(std::fabs(bound120 - bound60) > 1e-3);
+		}
+
+		TEST_METHOD(F43_ShouldSkipUnaffordableRecoverySeparatesStalenessFromAffordability)
+		{
+			const double hz = 23.976;
+			const double periodMs = 1000.0 / hz;
+			const size_t depth = 3u;
+			const double budgetMs = static_cast<double>(depth) * periodMs;
+
+			// Non-stale boundary (excessAgeMs == 0.0 and < 0.0): NEVER emits a skip even when draw exceeds budget.
+			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs, depth, hz, budgetMs + 10.0));
+			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs - 5.0, depth, hz, budgetMs + 10.0));
+
+			// Stale (excessAgeMs > 0.0) + affordable draw: does NOT skip.
+			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs + periodMs, depth, hz, budgetMs - 1.0));
+
+			// Stale (excessAgeMs > 0.0) + unaffordable draw: DOES skip.
+			Assert::IsTrue(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs + periodMs, depth, hz, budgetMs + 1.0));
+
+			// Non-finite / invalid inputs fail closed (never emit a spurious skip).
+			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(std::numeric_limits<double>::quiet_NaN(), depth, hz, budgetMs + 10.0));
+			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs + periodMs, depth, 0.0, budgetMs + 10.0));
+			Assert::IsFalse(VpQueueRules::ShouldSkipUnaffordableRecovery(budgetMs + periodMs, depth, hz, -1.0));
 		}
 	};
 }

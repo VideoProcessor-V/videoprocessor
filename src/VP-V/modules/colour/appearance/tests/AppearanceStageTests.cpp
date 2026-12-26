@@ -348,5 +348,41 @@ namespace Tests
 				}
 			}
 		}
+
+		// CO-16 + CO-22: ViewingSettings unifies target brightness / screen white / room type, and
+		// DV ReferenceConditions (mastering peak & curve) surface visibly on Decision::status.
+		TEST_METHOD(Co16ReferenceConditionsAndCo22ViewingSettingsConnectToAppearance)
+		{
+			AppearanceStage::ViewingSettings vs;
+			vs.targetBrightnessNits = 160.0;
+			vs.screenWhiteNits = 52.0;
+			vs.screenWhiteMeasured = true;
+			vs.room = RoomLight::Room::LivingLow;
+
+			AppearanceStage::Inputs in;
+			in.on = true;
+			AppearanceStage::ApplyViewingSettings(in, vs);
+			Assert::AreEqual(160.0, in.sdrTargetNits, 0.0);
+			Assert::AreEqual(52.0, in.screenWhiteNits, 0.0);
+			Assert::IsTrue(in.screenWhiteMeasured);
+			Assert::IsTrue(in.room.room == RoomLight::Room::LivingLow);
+			Assert::AreEqual(160.0, AppearanceStage::ReferenceWhite(in), 0.0);
+
+			// Negative control: without reference conditions, status carries no "(ref ...)" tag.
+			RoomLight::Smoother s0;
+			const AppearanceStage::Decision dNoRef = AppearanceStage::Decide(in, s0);
+			Assert::IsTrue(dNoRef.status.find("(ref ") == std::string::npos);
+
+			// Positive control: connecting DV ReferenceConditions surfaces mastering peak & curve.
+			in.referenceConditionsValid = true;
+			in.masteringPeakNits = 4000.0;
+			in.referenceDolbyStyleCurve = true;
+			in.referenceCurve = "dolby_style";
+			RoomLight::Smoother s1;
+			const AppearanceStage::Decision dRef = AppearanceStage::Decide(in, s1);
+			Assert::IsTrue(dRef.active);
+			Assert::IsTrue(dRef.status.find("(ref dolby_style, master 4000 nits)") != std::string::npos,
+				L"CO-16: DV mastering display & curve must surface visibly in AppearanceStage decision");
+		}
 	};
 }

@@ -2768,7 +2768,9 @@ namespace
 			// F72 + F106: [queue.Three] must have active_picture_lookahead_frames removed (Auto) and must NOT
 			// write target_latency_ms: 0, while [queue.Zero] preserves its explicit 0 from first-save migration.
 			const int threePos = savedVpv.indexOf("[queue.Three]");
-			const QByteArray threeSection = threePos >= 0 ? savedVpv.mid(threePos) : QByteArray();
+			require(threePos >= 0,
+				(std::string("[queue.Three] section missing in vpv.cfg: ") + savedVpv.toStdString()).c_str());
+			const QByteArray threeSection = savedVpv.mid(threePos);
 			require(!threeSection.contains("active_picture_lookahead_frames") && !savedVpv.contains("target_latency_ms: 0"),
 				(std::string("VP-V's Auto did not remove the key on [queue.Three] or preset cleared target_latency_ms in vpv.cfg: ") + savedVpv.toStdString()).c_str());
 			const QByteArray savedHost = readFile(path);
@@ -5980,7 +5982,13 @@ namespace
 			require(Vpv::SameValue(effCombo(fastObjects).toStdString(), "off") &&
 				std::abs(stormCeiling->value() - 4.0) < 1e-6,
 				"T-B1: fast_objects defaults to off and fast_object_storm_ceiling defaults to 4");
+			auto* camModel = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
+			require(!camModel->isChecked() && !fastObjects->isEnabled(),
+				"T-B1 F23 negative control: fast_objects must be locked while camera_model is off");
 			require(!stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must be locked while fast_objects is off");
+			camModel->setChecked(true);
+			QCoreApplication::processEvents();
+			require(fastObjects->isEnabled(), "T-B1 F23: camera_model=on must unlock fast_objects");
 			pickData(fastObjects, "on");
 			require(stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must unlock when fast_objects is on");
 			pickData(fastObjects, "off");
@@ -10182,6 +10190,92 @@ namespace
 				"S9: locked vpv.cfg must remain intact when rename commit fails");
 		}
 	}
+
+	// HIGH #4: Real Qt Config Save test on a mixed unsplit VideoProcessor.cfg.
+	// Opens ConfigEditorWindow, changes one Bill value, saves (exercising real .vpconfig-validate.tmp validation),
+	// verifies VP-V keys stay intact on disk, and verifies a bad VP-V value is refused by name.
+	void testMixedUnsplitHostConfigSavePreservesVpvKeysAndRefusesBadValue()
+	{
+		Vpv::RegisterConfigProviders();
+		VpvTest::ScopedVpvOffscreenFont fontGuard;
+
+		// 1. Valid mixed unsplit VideoProcessor.cfg: edit one Bill key and Save succeeds while keeping VP-V keys intact.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[queue.Normal]\n"
+				"target_frames: 4\n"
+				"[vpv]\n"
+				"pipeline_original_pathway: off\n"
+				"[vprenderer.Main]\n"
+				"quality: high\n"
+				"dejudder_strength: 0.35\n");
+
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+			VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Queue"));
+			QCoreApplication::processEvents();
+
+			auto* billQueueSize = control<QSpinBox>(window, QStringLiteral("config.queue.queue_size"));
+			billQueueSize->setValue(16);
+			QCoreApplication::processEvents();
+
+			auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
+			require(applyBtn->isEnabled(), "Mixed unsplit Save: editing Bill queue_size must enable Apply");
+			applyBtn->click();
+			QCoreApplication::processEvents();
+
+			auto* statusLabel = control<QLabel>(window, QStringLiteral("configurationStatus"));
+			require(!statusLabel->styleSheet().contains(QStringLiteral("#ff8d86")),
+				("Mixed unsplit Save: valid mixed Save must succeed without error status, got: " + S(statusLabel->text())).c_str());
+
+			const std::string savedText = FileText(path);
+			require(savedText.find("queue_size: 16") != std::string::npos || savedText.find("queue_size:16") != std::string::npos,
+				("Mixed unsplit Save: changed Bill key queue_size=16 missing on disk:\n" + savedText).c_str());
+			require(savedText.find("dejudder_strength") != std::string::npos && savedText.find("0.35") != std::string::npos,
+				("Mixed unsplit Save: VP-V key dejudder_strength=0.35 must remain intact on disk:\n" + savedText).c_str());
+			require(savedText.find("pipeline_original_pathway") != std::string::npos,
+				("Mixed unsplit Save: [vpv] key pipeline_original_pathway must remain intact on disk:\n" + savedText).c_str());
+		}
+
+		// 2. Negative control: bad VP-V value in mixed unsplit VideoProcessor.cfg is refused by name during Save.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[queue.Normal]\n"
+				"target_frames: 4\n"
+				"[vprenderer.Main]\n"
+				"quality: high\n"
+				"dejudder_strength: not_a_number\n");
+			const std::string before = FileText(path);
+
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+			VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Queue"));
+			QCoreApplication::processEvents();
+
+			auto* billQueueSize = control<QSpinBox>(window, QStringLiteral("config.queue.queue_size"));
+			billQueueSize->setValue(16);
+			QCoreApplication::processEvents();
+
+			auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
+			require(applyBtn->isEnabled(), "Mixed unsplit bad Save: editing Bill queue_size must enable Apply");
+			applyBtn->click();
+			QCoreApplication::processEvents();
+
+			auto* statusLabel = control<QLabel>(window, QStringLiteral("configurationStatus"));
+			require(statusLabel->styleSheet().contains(QStringLiteral("#ff8d86")),
+				("Mixed unsplit bad Save: invalid VP-V value must fail Save visibly, got: " + S(statusLabel->text())).c_str());
+			require(statusLabel->text().contains(QStringLiteral("dejudder_strength")),
+				("Mixed unsplit bad Save: error status must name dejudder_strength, got: " + S(statusLabel->text())).c_str());
+			require(FileText(path) == before,
+				"Mixed unsplit bad Save: rejected Save must leave on-disk VideoProcessor.cfg untouched");
+		}
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -10269,5 +10363,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Batch 2A audit B10 dither auto and 2A.1 content-gate warnings", testBatch2aAuditB10DitherAutoAndContentGateWarnings);
 	failures += run("VP-V: Batch 2A audit 2A.10 greyed Bill pointer and 5 VP-V shortcuts (CT-02/CT-26)", testBatch2aAuditGreyedBillPointerAndVpvShortcuts);
 	failures += run("VP-V: Batch 2A audit F47 failed backup abort and S9 F46 rename error", testBatch2aAuditFailedBackupAndRenameError);
+	failures += run("VP-V: mixed unsplit VideoProcessor.cfg Save keeps VP-V keys and refuses bad value", testMixedUnsplitHostConfigSavePreservesVpvKeysAndRefusesBadValue);
 	return failures;
 }

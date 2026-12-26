@@ -11,15 +11,18 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/motion/estimation/GapSeed.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -681,6 +684,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(flow10.activeRect[1] > 0 && flow10.activeRect[3] < flow10.gridH);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraGuidanceGpuUsesExactF85GrainCompensatedSubpelLaw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CameraGuidanceGpuUsesExactF85GrainCompensatedSubpelLaw)
 		{
 			// Must-Fix #5 (Test Audit MEDIUM #4): verify CameraGuidanceGpu uses the exact same F85 law
@@ -689,6 +695,8 @@ namespace VideoProcessorTest
 			const std::string body = CameraModel::GuidedPassBodyGlsl();
 			Assert::IsTrue(hdr.find("vpm_subpel_beats") != std::string::npos,
 				L"CameraGuidanceGpu header must include shared vpm_subpel_beats helper");
+			Assert::IsTrue(hdr.find("vpm_subpel_beats_n") != std::string::npos,
+				L"B1 / S8: CameraGuidanceGpu header must provide sample-count-scaled vpm_subpel_beats_n helper");
 			Assert::IsTrue(body.find("vpm_subpel_beats") != std::string::npos && body.find("vpm_block_grain_s2") != std::string::npos,
 				L"CameraGuidanceGpu body must compare candidates with vpm_subpel_beats + vpm_block_grain_s2");
 
@@ -706,6 +714,167 @@ namespace VideoProcessorTest
 			// Negative control: with s == 0, lower raw SAD wins immediately.
 			Assert::IsTrue(VpMotion::SubpelBeats(intSad, 0.0f, 0.0f, intSad, 0.0f, 0.0f, false, halfSad, 0.5f, 0.0f, 0.0f),
 				L"F85 negative control: with s == 0, lower raw SAD wins");
+
+			// Audit B S8: 4x4 split search uses N = 16 samples -> noise margin scales by sqrt(144/16) = 3x.
+			const float margin144 = VpMotion::SubpelOffIntMarginN(0.0f, 0.0f, 0.5f, 0.0f, s2, 144.0f);
+			const float margin16 = VpMotion::SubpelOffIntMarginN(0.0f, 0.0f, 0.5f, 0.0f, s2, 16.0f);
+			Assert::AreEqual(margin144 * 3.0f, margin16, 1e-5f,
+				L"B1 / S8: 16-sample off-integer margin must equal 3x the 144-sample margin");
+			Assert::AreEqual(margin144, VpMotion::SubpelOffIntMargin(0.0f, 0.0f, 0.5f, 0.0f, s2), 1e-6f);
+			// Candidate whose score beats integer base by 2x margin144 passes at N=144 but MUST be rejected at N=16.
+			const float baseSc = VpMotion::SubpelGrainScore(intSad, 0.0f, 0.0f, s2);
+			const float borderSc = baseSc - 2.0f * margin144;
+			const float borderMeanSad = std::sqrt((borderSc - (1.0f - wHalf) * s2)) / 1.253314137f;
+			Assert::IsTrue(VpMotion::SubpelBeatsN(intSad, 0.0f, 0.0f, intSad, 0.0f, 0.0f, false, borderMeanSad, 0.5f, 0.0f, s2, 144.0f),
+				L"B1 / S8 negative control: 2x margin144 improvement beats integer at N=144");
+			Assert::IsFalse(VpMotion::SubpelBeatsN(intSad, 0.0f, 0.0f, intSad, 0.0f, 0.0f, false, borderMeanSad, 0.5f, 0.0f, s2, 16.0f),
+				L"B1 / S8: 2x margin144 improvement must NOT beat integer at N=16 (requires > 3x)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F85NormalSearchAcquiresAndRetainsGrainLevelFromSkeletonMemo)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F85NormalSearchAcquiresAndRetainsGrainLevelFromSkeletonMemo)
+		{
+			// B1 / F85 host-path test: NO hand-set SetGrainLevel or SetGrainSigmaHalf!
+			// Proves normal search (1) reports "grain unknown" and drifts without memo grain,
+			// (2) acquires kP10gGrainLevel through SkeletonMemo when not pre-published before Estimate,
+			// (3) retains the prior frame's kP10gGrainLevel across a Begin-style memo clear for frame t+1.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+
+			const int W = 128, H = 96;
+			const int grainGridW = (W + 15) / 16;
+			const int grainGridH = (H + 15) / 16;
+			const float kFullResSigma10 = 12.0f * (1023.0f / 255.0f); // ~12 codes in 8-bit full-res -> ~6 codes half-res
+			const float kGrainVar10 = kFullResSigma10 * kFullResSigma10;
+
+			std::vector<uint16_t> lumaA(size_t(W) * H), lumaB(size_t(W) * H), lumaC(size_t(W) * H);
+			std::mt19937 rng(0xF850BEEFu);
+			std::normal_distribution<float> grainDist(0.0f, kFullResSigma10);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					const float base = 512.0f;
+					auto clamp10 = [](float v) { return static_cast<uint16_t>((std::max)(64.0f, (std::min)(940.0f, std::round(v)))); };
+					lumaA[size_t(y) * W + x] = clamp10(base + grainDist(rng));
+					lumaB[size_t(y) * W + x] = clamp10(base + grainDist(rng));
+					lumaC[size_t(y) * W + x] = clamp10(base + grainDist(rng));
+				}
+			auto flatChroma = [](int, int) { return uint16_t(512); };
+
+			DejudderGpuPlanes pa, pb, pc;
+			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaA[size_t(y) * W + x]; }, flatChroma), pa);
+			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaB[size_t(y) * W + x]; }, flatChroma), pb);
+			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaC[size_t(y) * W + x]; }, flatChroma), pc);
+			pa.planes.sequence = 10u;
+			pb.planes.sequence = 11u;
+			pc.planes.sequence = 12u;
+
+			Dejudder::Settings s = DejudderTestSettings();
+			s.estCandidates = true;
+			s.estQpel = true;
+			s.estStillZero = false;
+			s.vectorSmooth = false;
+			s.matchTolerance = 20.0f;
+			s.hostReadable = true;
+
+			auto countDrifted = [&](const DejudderField& f, int& total, int& drifted) {
+				total = drifted = 0;
+				for (int by = 1; by < f.blocksY - 1; ++by)
+					for (int bx = 1; bx < f.blocksX - 1; ++bx)
+					{
+						++total;
+						if (std::fabs(f.vx(bx, by)) >= 0.25f || std::fabs(f.vy(bx, by)) >= 0.25f)
+							++drifted;
+					}
+			};
+
+			// 1. Negative control: no skeleton memo bound -> "grain unknown" status visible and grain pulls blocks off (0,0).
+			{
+				Dejudder::MotionWarp warpUnk(fixture.Log(), gpu, s);
+				Assert::IsTrue(warpUnk.Estimate(pa.planes, pb.planes), L"F85 negative control Estimate must succeed");
+				Assert::IsFalse(warpUnk.LastGrainKnown(), L"F85: missing memo must report LastGrainKnown == false");
+				Assert::IsTrue(warpUnk.LastGrainStatus().find("grain unknown") == 0,
+					L"F85: missing grain must visibly report 'grain unknown'");
+				int total = 0, drifted = 0;
+				countDrifted(DownloadField(gpu, warpUnk), total, drifted);
+				Assert::IsTrue(total > 0 && drifted * 2 > total,
+					L"F85 negative control: without grain level, >50% of noisy static blocks drift off (0,0)");
+			}
+
+			// 2. Host path with real SkeletonMemo + kP10gGrainLevel owner fill (NO pre-publish, NO SetGrainLevel/Sigma).
+			std::vector<float> grainTexels(size_t(grainGridW) * grainGridH * 4u, 0.0f);
+			for (size_t i = 0; i < size_t(grainGridW) * grainGridH; ++i)
+				grainTexels[i * 4u] = kGrainVar10;
+			pl_fmt f4 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+			Assert::IsNotNull(f4);
+			pl_tex_params tp{};
+			tp.w = grainGridW; tp.h = grainGridH; tp.format = f4;
+			tp.sampleable = true; tp.initial_data = grainTexels.data();
+			pl_tex grainTex = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(grainTex);
+			struct GrainTexGuard { pl_gpu g; pl_tex t; ~GrainTexGuard() { if (t) pl_tex_destroy(g, &t); } } grainGuard{ gpu, grainTex };
+
+			auto fillCount = std::make_shared<int>(0);
+			auto allowFill = std::make_shared<bool>(true);
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			VpSkeleton::OwnerFill fill;
+			fill.renderThreadOnly = false;
+			fill.view = true;
+			fill.reserveBytes = 0;
+			fill.fill = [grainTex, fillCount, allowFill](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+				if (!*allowFill)
+					return false;
+				++(*fillCount);
+				auto facts = std::make_shared<GrainSplit::LevelGpu::P10gFacts>();
+				facts->sourceBits = 10;
+				facts->blockPx = 16;
+				facts->originPx[0] = facts->originPx[1] = 0;
+				facts->codeToEightBit = GrainSplit::CodeToEightBitOf(10);
+				out.gpu.resource = grainTex;
+				out.gpu.textureSet = GrainSplit::LevelGpu::P10gFactsTag();
+				out.gpu.keepAlive = facts;
+				return true;
+			};
+			const auto reg = memo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, "repair/grain_split", fill);
+			Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			Dejudder::MotionWarp warpHost(fixture.Log(), gpu, s);
+			// Frame pair 10 -> 11: kP10gGrainLevel NOT pre-published -> Estimate acquires seq 10 via SkeletonMemo.
+			warpHost.SetSkeletonMemo(&memo, 11u);
+			Assert::IsTrue(warpHost.Estimate(pa.planes, pb.planes), L"F85 host-path Estimate (10->11) must succeed");
+			Assert::AreEqual(1, *fillCount, L"F85: Estimate must acquire kP10gGrainLevel through SkeletonMemo");
+			Assert::IsTrue(warpHost.LastGrainKnown(), L"F85: host-path Estimate must resolve grain as known");
+			Assert::IsTrue(warpHost.LastGrainStatus().find("grain p10g") == 0,
+				L"F85: host-path status must record p10g source");
+			{
+				int total = 0, drifted = 0;
+				countDrifted(DownloadField(gpu, warpHost), total, drifted);
+				Assert::IsTrue(total > 0 && drifted * 10 <= total,
+					L"F85: acquired kP10gGrainLevel must hold >=90% of noisy static blocks at integer (0,0)");
+			}
+
+			// Frame pair 11 -> 12: simulate Begin pruning the memo (owner fill refuses new work) -> retains seq 10 pin across Begin!
+			*allowFill = false;
+			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());
+			(void)emptyMemo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, "repair/grain_split", fill);
+			warpHost.SetSkeletonMemo(&emptyMemo, 12u);
+			Assert::IsTrue(warpHost.Estimate(pb.planes, pc.planes), L"F85 retained Estimate (11->12) must succeed");
+			Assert::AreEqual(1, *fillCount, L"F85: retained grain pin must be reused without extra owner fill");
+			Assert::IsTrue(warpHost.LastGrainKnown(), L"F85: retained pin across Begin must keep LastGrainKnown == true");
+			Assert::IsTrue(warpHost.LastGrainStatus().find("retained") != std::string::npos,
+				L"F85: status must indicate retained grain level");
+			{
+				int total = 0, drifted = 0;
+				countDrifted(DownloadField(gpu, warpHost), total, drifted);
+				Assert::IsTrue(total > 0 && drifted * 10 <= total,
+					L"F85: retained kP10gGrainLevel must hold >=90% of noisy static blocks at integer (0,0)");
+			}
+			warpHost.SetSkeletonMemo(nullptr, 0u);
 		}
 	};
 }

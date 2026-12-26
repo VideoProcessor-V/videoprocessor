@@ -579,5 +579,36 @@ namespace LedDriveTests
 					L"F132: DynamicDriveHost::StatusText() must not say 'no auto-reopen'");
 			}
 		}
+
+		// F140: DynamicDriveFrame::OnSeekSceneJump restarts LedDriveModule even when resync_event is off.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F140_SeekSceneJumpRestartsDynamicDriveWithoutResyncEvent)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F140_SeekSceneJumpRestartsDynamicDriveWithoutResyncEvent)
+		{
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+
+			LedDrive::ProjectorConfig proj;
+			proj.protocol = "none";
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			led.ledCeiling = 255;
+
+			auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, led);
+			frame.PublishModule(mod);
+			const uint64_t epochBefore = mod->LookaheadEpoch();
+
+			// Negative control: with no seek and resync_event off (OnResync(false, false, ...)), epoch does not advance.
+			Assert::IsFalse(frame.OnResync(false, false, 100, 24.0));
+			Assert::AreEqual(epochBefore, mod->LookaheadEpoch(), L"no seek / no resync must not restart Dynamic Drive");
+
+			// Positive control: seek scene-jump restarts Dynamic Drive even with resync_event off.
+			Assert::IsTrue(frame.OnSeekSceneJump(200, 24.0));
+			Assert::IsTrue(mod->LookaheadEpoch() > epochBefore,
+				L"F140: OnSeekSceneJump must call OnSourceRestart and advance LookaheadEpoch");
+		}
 	};
 }

@@ -4,6 +4,7 @@
 #include "CppUnitTest.h"
 
 #include <ConfigFile.h>
+#include <DebugLog.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
@@ -514,8 +515,9 @@ namespace LedDriveTests
 			double timeMs = clock.Ms();
 			uint64_t seq = 0;
 
-			// 1. Play dark SDR video frames so projector dims to ~60 and gain > 2.0.
-			for (int f = 0; f < 10; ++f)
+			// 1. Play dark SDR video frames long enough for the 100 ms tick loop to settle:
+			//    projector dims below 100 and gain rises above 2.0 (keep tickMs = 100, idleRestoreS = 1).
+			for (int f = 0; f < 30; ++f)
 			{
 				++seq;
 				facts.in.sourceSequence = seq;
@@ -529,8 +531,17 @@ namespace LedDriveTests
 				Assert::IsTrue(clock.Settle());
 			}
 			const int dimmedLight = projector->light;
-			Assert::IsTrue(dimmedLight < 100 && colour.compensation.gain > 2.0,
-				L"F131 precondition: projector must dim (< 100) and gain must be > 2.0 before pause");
+			const double settledGain = colour.compensation.gain;
+			{
+				const std::wstring lightMsg =
+					L"F131 precondition: projector must dim (< 100) before pause; actual dimmedLight=" +
+					std::to_wstring(dimmedLight) + L", gain=" + std::to_wstring(settledGain);
+				Assert::IsTrue(dimmedLight < 100, lightMsg.c_str());
+				const std::wstring gainMsg =
+					L"F131 precondition: gain must be > 2.0 before pause; actual dimmedLight=" +
+					std::to_wstring(dimmedLight) + L", gain=" + std::to_wstring(settledGain);
+				Assert::IsTrue(settledGain > 2.0, gainMsg.c_str());
+			}
 
 			// 2. Pause (NO new video frames). Trigger menu redraws at +400 ms and +700 ms.
 			Assert::IsTrue(clock.Run(400.0, 50.0));
@@ -594,6 +605,334 @@ namespace LedDriveTests
 				L"F131: first resumed video frame with restored level 120 < ceiling 255 must use real gain (~2.125), not forced 1.0");
 
 			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_NeutralRepaintFailureRetriesThenRaisesLight)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F131_NeutralRepaintFailureRetriesThenRaisesLight)
+		{
+			// S1 (F131): if the neutral repaint fails / is never shown (minimised, swap chain refuses,
+			// device lost), the module retries requesting repaint once after 2 control-loop ticks and
+			// then raises projector light anyway so the projector never stays dim forever.
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 120;
+			projector->contrast = 50;
+			TestClock clock;
+			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
+			proj.readBack = true;
+			proj.ledLatencyMs = 0;
+			proj.ledSettleMs = 0;
+			proj.minCommandGapMs = 0;
+			proj.maxLevelsPerCommand = 0;
+
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			led.adaptiveGamma = true;
+			led.ledCeiling = 255;
+			led.ledFloor = 60;
+			led.ledFloorReactive = 60;
+			led.maxCutDip = 0.0;
+			led.rateGainUp = 0.0;
+			led.rateGainDown = 0.0;
+			led.rateUp = 6000.0;
+			led.rateDown = 6000.0;
+			led.aplPersistMs = 0;
+			led.cntrAssist = false;
+			led.lookahead = false;
+			led.idleRestoreS = 1;
+			led.tickMs = 100;
+
+			auto module = std::make_shared<LedDrive::LedDriveModule>(
+				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, *module, projector);
+			module->SetSceneReaderForTesting(NoSceneCuts());
+			ControllerClockStopGuard stopGuard{ *module, clock, 50.0 };
+
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			static pl_hook s_stubCompHook{};
+			CustomHookChain::Loader stubLoader{
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK PREOUTPUT\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return &s_stubCompHook; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, stubLoader);
+			frame.PublishModule(module);
+
+			std::atomic<int> repaintRequests{ 0 };
+			module->SetIdleRepaintCallback([&]
+			{
+				repaintRequests.fetch_add(1, std::memory_order_acq_rel);
+				// Intentionally do NOT call NotifyNeutralRedrawShown() to simulate failed repaint.
+			});
+
+			// Capture DebugLog lines to verify the retry-exhaustion fallback log line is visibly emitted.
+			static std::mutex s_logMu;
+			static std::vector<std::string> s_logLines;
+			{
+				std::lock_guard<std::mutex> lk(s_logMu);
+				s_logLines.clear();
+			}
+			struct ScopedExternalLogSink
+			{
+				ScopedExternalLogSink()
+				{
+					DebugLog::SetExternalSink([](const char* msg) {
+						if (!msg) return;
+						std::lock_guard<std::mutex> lk(s_logMu);
+						s_logLines.emplace_back(msg);
+					});
+				}
+				~ScopedExternalLogSink() { DebugLog::SetExternalSink(nullptr); }
+			} logGuard;
+
+			module->Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module->DrivingProjector() && projector->light == 255; }, 5000.0));
+
+			SimpleFrameInputs facts;
+			OutputSegments::ColourFrame colour;
+			double timeMs = clock.Ms();
+			for (uint64_t s = 1; s <= 30; ++s)
+			{
+				facts.in.sourceSequence = s;
+				facts.in.nonVideoRedraw = false;
+				module->SubmitMeasurement(MakeUniformRaw(20.0), s);
+				timeMs += 1000.0 / 60.0;
+				clock.To(timeMs);
+				colour = OutputSegments::ColourFrame{};
+				frame.DecideFrame(facts.in, colour);
+				frame.CollectMeasurements();
+				Assert::IsTrue(clock.Settle());
+			}
+			const int dimmedLight = projector->light;
+			Assert::IsTrue(dimmedLight < 100,
+				(L"F131 S1 precondition: projector must dim (< 100); actual=" + std::to_wstring(dimmedLight)).c_str());
+
+			// Initial request at ~1 s: still dimmed and awaiting neutral repaint.
+			Assert::IsTrue(clock.RunUntil([&] { return repaintRequests.load() == 1; }, 1500.0, 50.0),
+				L"F131 S1: initial neutral repaint request must fire at idleRestoreS");
+			Assert::AreEqual(dimmedLight, projector->light,
+				L"F131 S1: projector must stay dimmed while awaiting first repaint");
+			Assert::IsTrue(module->IdleRestoreAwaitingNeutralRedraw(),
+				L"F131 S1: awaiting flag must be set after initial request");
+
+			// After 2 ticks (200 ms) without confirmation: retry fires (attempt 2).
+			Assert::IsTrue(clock.RunUntil([&] { return repaintRequests.load() == 2; }, 500.0, 50.0),
+				L"F131 S1: failed neutral repaint must retry after 2 control-loop ticks");
+			Assert::AreEqual(dimmedLight, projector->light,
+				L"F131 S1: projector must still be dimmed immediately upon retry request");
+
+			// After another 2 ticks (200 ms) with retry also unshown: raise light to 120 anyway!
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 120; }, 1000.0, 50.0),
+				L"F131 S1: projector must raise light to restore level (120) after retry fails (never stuck dim)");
+			Assert::IsFalse(module->IdleRestoreAwaitingNeutralRedraw(),
+				L"F131 S1: awaiting flag must clear after fallback light raise");
+			Assert::AreEqual(2, repaintRequests.load(),
+				L"F131 S1: repaint must stop retrying once fallback raises the light");
+
+			bool sawExhaustedLog = false;
+			{
+				std::lock_guard<std::mutex> lk(s_logMu);
+				for (const std::string& line : s_logLines)
+				{
+					if (line.find("neutral idle repaint not shown after 2 attempt(s); raising LED to 120, CNTR 50 anyway") != std::string::npos)
+					{
+						sawExhaustedLog = true;
+						break;
+					}
+				}
+			}
+			Assert::IsTrue(sawExhaustedLog,
+				L"F131 S1: retry exhaustion must emit visible fallback log line naming 2 attempt(s) and LED 120");
+
+			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AuditCS1_ActivePictureFromStatsReleasesOldBarsOnFullFrameAndHoldsDark)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AuditCS1_ActivePictureFromStatsReleasesOldBarsOnFullFrameAndHoldsDark)
+		{
+			// B4 (Audit C S1 / M3): test through real StatsAccumulator -> ActivePictureFromStats ->
+			// ActiveRectSettler (no synthetic valid=true full-frame bypass!).
+			namespace SS = VpUnit::SourceStats;
+			constexpr int kW = 320;
+			constexpr int kH = 180;
+			constexpr uint32_t kHW = kW / 2; // 160
+			constexpr uint32_t kHH = kH / 2; // 90
+
+			auto makeRecord = [&](auto pixelFn) -> SS::Record {
+				std::vector<uint16_t> half(size_t(kHW) * size_t(kHH));
+				for (uint32_t y = 0; y < kHH; ++y)
+					for (uint32_t x = 0; x < kHW; ++x)
+						half[size_t(y) * kHW + x] = static_cast<uint16_t>(pixelFn(x, y));
+				SS::Record rec{};
+				Assert::IsTrue(SS::ComputeRecord(half.data(), kHW, kHH,
+					reinterpret_cast<uint8_t*>(&rec), sizeof(rec)));
+				return rec;
+			};
+
+			// 2.39:1 letterbox: uniform dark bars (8-bit code 16) + bright picture (code 180).
+			const SS::Record scopeRec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				(void)x;
+				return (y < 12u || y >= 78u) ? (16u * 256u) : (180u * 256u);
+			});
+			// Unreadable all-black frame.
+			const SS::Record blackRec = makeRecord([](uint32_t, uint32_t) -> uint32_t { return 0u; });
+			// Unreadable very dark low-contrast frame (p99 - p01 = 2 eight-bit codes <= 8).
+			const SS::Record darkLowContrastRec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				return ((x + y) % 2u == 0u) ? (10u * 256u) : (12u * 256u);
+			});
+			// Small bright title card on uniform dark bars (< 50% active area).
+			const SS::Record titleCardRec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				const bool inCard = (x >= 55u && x < 105u && y >= 32u && y < 58u);
+				return inCard ? (200u * 256u) : (16u * 256u);
+			});
+			// Readable full 16:9 picture with content reaching every edge (no black bars).
+			const SS::Record full16x9Rec = makeRecord([](uint32_t x, uint32_t y) -> uint32_t {
+				return (64u + ((x * 3u + y * 5u) % 140u)) * 256u;
+			});
+
+			const SS::ValidatedActivePicture scopePic = SS::ActivePictureFromStats(scopeRec, kW, kH);
+			Assert::IsTrue(scopePic.valid && !scopePic.readableNoBars && scopePic.top > 0 && scopePic.bottom < kH,
+				L"B4 precondition: 2.39:1 letterbox stats must report valid cropped bars");
+
+			const SS::ValidatedActivePicture blackPic = SS::ActivePictureFromStats(blackRec, kW, kH);
+			Assert::IsFalse(blackPic.valid, L"B4: all-black frame must not report cropped bars");
+			Assert::IsFalse(blackPic.readableNoBars, L"B4: all-black frame must be unreadable (hold old bars)");
+
+			const SS::ValidatedActivePicture darkPic = SS::ActivePictureFromStats(darkLowContrastRec, kW, kH);
+			Assert::IsFalse(darkPic.valid, L"B4: low-contrast dark frame must not report cropped bars");
+			Assert::IsFalse(darkPic.readableNoBars, L"B4: low-contrast dark frame must be unreadable (hold old bars)");
+
+			const SS::ValidatedActivePicture cardPic = SS::ActivePictureFromStats(titleCardRec, kW, kH);
+			Assert::IsFalse(cardPic.valid, L"B4: small title card must not report cropped bars");
+			Assert::IsFalse(cardPic.readableNoBars, L"B4: small title card on uniform dark bars must hold old bars");
+
+			const SS::ValidatedActivePicture fullPic = SS::ActivePictureFromStats(full16x9Rec, kW, kH);
+			Assert::IsFalse(fullPic.valid, L"B4: full 16:9 frame has no bars (valid stays false for bar-crop callers)");
+			Assert::IsTrue(fullPic.readableNoBars, L"B4: full 16:9 frame must be flagged readableNoBars");
+
+			SS::ActiveRectSettler settler;
+			auto feed = [&](const SS::ValidatedActivePicture& pic, bool cut) {
+				return settler.Update(pic.valid, pic.left, pic.top, pic.right, pic.bottom,
+					kW, kH, cut, false, pic.readableNoBars);
+			};
+
+			// Settle 2.39:1 scope bars over 3 frames.
+			SS::ValidatedActivePicture r{};
+			for (int i = 0; i < 3; ++i)
+				r = feed(scopePic, false);
+			Assert::IsTrue(r.valid && r.top == scopePic.top && r.bottom == scopePic.bottom,
+				L"B4: 3 scope frames settle 2.39:1 bars");
+
+			// Negative control: unreadable / dark / title-card frames MUST hold old 2.39:1 bars.
+			r = feed(blackPic, false);
+			Assert::IsTrue(r.valid && r.top == scopePic.top && r.bottom == scopePic.bottom,
+				L"B4: all-black unreadable frame must hold old bars");
+			r = feed(darkPic, false);
+			Assert::IsTrue(r.valid && r.top == scopePic.top && r.bottom == scopePic.bottom,
+				L"B4: dark low-contrast frame must hold old bars");
+			r = feed(cardPic, false);
+			Assert::IsTrue(r.valid && r.top == scopePic.top && r.bottom == scopePic.bottom,
+				L"B4: small lit title card on uniform bars must hold old bars");
+
+			// Full 16:9 without cut: holds on frames 1 & 2, releases on frame 3.
+			r = feed(fullPic, false);
+			Assert::IsTrue(r.top == scopePic.top && r.bottom == scopePic.bottom,
+				L"B4: readable full frame 1 without cut must hold old bars");
+			r = feed(fullPic, false);
+			Assert::IsTrue(r.top == scopePic.top && r.bottom == scopePic.bottom,
+				L"B4: readable full frame 2 without cut must hold old bars");
+			r = feed(fullPic, false);
+			Assert::IsTrue(r.valid && r.left == 0 && r.top == 0 && r.right == kW && r.bottom == kH,
+				L"B4: readable full frame 3 without cut must release old bars to full raster");
+
+			// Re-settle 2.39:1 bars, then confirmed scene cut to full 16:9 releases IMMEDIATELY.
+			r = feed(scopePic, true);
+			Assert::IsTrue(r.valid && r.top == scopePic.top && r.bottom == scopePic.bottom);
+			r = feed(fullPic, true);
+			Assert::IsTrue(r.valid && r.left == 0 && r.top == 0 && r.right == kW && r.bottom == kH,
+				L"B4: confirmed scene cut to readable full frame must release old bars immediately");
+
+			// Host-adapter path check via DynamicDriveFrame::DecideFrame.
+			LedDrive::ProjectorConfig proj;
+			proj.protocol = "none";
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, led);
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			frame.PublishModule(mod);
+
+			SimpleFrameInputs facts;
+			facts.trusted.rasterWidth = kW;
+			facts.trusted.rasterHeight = kH;
+			facts.trusted.available = true;
+			facts.trusted.left = scopePic.left;
+			facts.trusted.top = scopePic.top;
+			facts.trusted.right = scopePic.right;
+			facts.trusted.bottom = scopePic.bottom;
+			OutputSegments::ColourFrame colour;
+			for (uint64_t s = 1; s <= 3; ++s)
+			{
+				facts.in.sourceSequence = s;
+				facts.in.sceneCut = false;
+				facts.in.readableNoBars = false;
+				frame.DecideFrame(facts.in, colour);
+			}
+			Assert::AreEqual(scopePic.top, frame.SettledActivePicture().top);
+
+			// Unreadable frame holds bars.
+			facts.trusted.available = false;
+			facts.in.sourceSequence = 4;
+			facts.in.readableNoBars = blackPic.readableNoBars;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(scopePic.top, frame.SettledActivePicture().top);
+
+			// Full readable frame WITHOUT cut (feeding fullPic.readableNoBars directly from ActivePictureFromStats):
+			// holds on frames 1 & 2, releases on frame 3.
+			facts.trusted.available = fullPic.valid;
+			facts.in.sceneCut = false;
+			facts.in.readableNoBars = fullPic.readableNoBars;
+			facts.in.sourceSequence = 5;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(scopePic.top, frame.SettledActivePicture().top,
+				L"B4 DynamicDriveFrame: readable full frame 1 without cut must hold old bars");
+			facts.in.sourceSequence = 6;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(scopePic.top, frame.SettledActivePicture().top,
+				L"B4 DynamicDriveFrame: readable full frame 2 without cut must hold old bars");
+			facts.in.sourceSequence = 7;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(0, frame.SettledActivePicture().top,
+				L"B4 DynamicDriveFrame: readable full frame 3 without cut must release old bars");
+			Assert::AreEqual(kH, frame.SettledActivePicture().bottom,
+				L"B4 DynamicDriveFrame: readable full frame 3 without cut must restore full bottom");
+
+			// Re-settle 2.39:1 bars, then full readable frame on scene cut releases bars immediately in DynamicDriveFrame.
+			facts.trusted.available = scopePic.valid;
+			facts.trusted.left = scopePic.left;
+			facts.trusted.top = scopePic.top;
+			facts.trusted.right = scopePic.right;
+			facts.trusted.bottom = scopePic.bottom;
+			facts.in.sceneCut = true;
+			facts.in.readableNoBars = scopePic.readableNoBars;
+			facts.in.sourceSequence = 8;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(scopePic.top, frame.SettledActivePicture().top,
+				L"B4 DynamicDriveFrame: scene cut back to 2.39:1 must re-settle bars");
+
+			facts.trusted.available = fullPic.valid;
+			facts.in.sourceSequence = 9;
+			facts.in.sceneCut = true;
+			facts.in.readableNoBars = fullPic.readableNoBars;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(0, frame.SettledActivePicture().top);
+			Assert::AreEqual(kH, frame.SettledActivePicture().bottom);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(F137_ScriptModeHdrHoldSendsCeilingAndCntr50OnceThenNothingUntilRelease)

@@ -354,24 +354,34 @@ namespace SkeletonRegulatorTestsNs
 			Assert::AreEqual(size_t(2), CountAction(r, RegAction::Grow));
 		}
 
-		// REG-1 (doc 91 C 07:45; doc 96 s3.1/s3.4 option B): every product id of the skeleton, all identical with a reduced
-		// mode (the most sheddable a product can be), every tier: only the optional fill ids are ladder steps, and through
-		// floors, cuts, MINOR steps, late windows, overload to the minimum and recovery no core / td.* / P10 product ever
-		// leaves Laned or appears in a shedding trace. Both run kinds.
+		// REG-1 / IN-11 (owner OD:391, OD:720; doc 96 s3.1/s3.4 option B): every product id of the skeleton, all identical
+		// with a reduced mode (the most sheddable a product can be), every tier: only the canonical optional fill ids
+		// (StaticClassOf == Fill, plus owner-fill P12) are ladder steps, and through floors, cuts, MINOR steps, late
+		// windows, overload to the minimum and recovery no core / td.* / non-optional derived product ever leaves Laned
+		// or appears in a shedding trace. Both run kinds.
 		TEST_METHOD(CoreAndTdProductsNeverAppearInTheLadderAtAnyLevel)
 		{
 			using namespace VpIndicator;
 			std::vector<RegProduct> all;
 			size_t fill = 0;
+			size_t expectedFill = 0;
 			for (ProductId id = 0; id < kSkeletonProductEnd; ++id)
 			{
 				if (IsReservedProduct(id))   // R14-97 M4: an absent slot is no regulator product
 					continue;
 				const Tier t = id % 3 == 0 ? Tier::T0 : (id % 3 == 1 ? Tier::T1 : Tier::T2);
 				all.push_back(P(id, t, true, true, 0.5));
+				const StaticClass sc = StaticClassOf(id);
+				const bool wantOpt = sc.classed && (sc.cls == JobClass::Fill || id == kP12LightLevel);
+				if (wantOpt)
+					++expectedFill;
+				Assert::AreEqual(wantOpt, IsOptionalFill(id),
+					L"IN-11 OD:720: IsOptionalFill must match canonical StaticClassOf (+ P12)");
 				fill += IsOptionalFill(id) ? 1u : 0u;
 			}
-			Assert::AreEqual(size_t(5), fill, L"P5, P6, P9, P10c, P12");
+			Assert::AreEqual(expectedFill, fill, L"IN-11 OD:720: optional fill count matches canonical StaticClassOf (+ P12)");
+			Assert::IsTrue(IsOptionalFill(kP10GrainSplit) && IsOptionalFill(kP12LightLevel),
+				L"IN-11 OD:720: P10 is optional fill alongside P12");
 			for (int det = 0; det <= 1; ++det)
 			{
 				Regulator r;
@@ -444,41 +454,48 @@ namespace SkeletonRegulatorTestsNs
 			Assert::IsTrue(r.Notice().find("vector engine") == std::string::npos);
 		}
 
-		// REG-1 (101 row 17): the optional fill set is exactly P5, P6, P9, P10c, P12 (the long pair is a motion service,
-		// not a regulator product); in a mixed set under overload only those are shed, core P2/P4, P10 and td.blocks stay.
+		// REG-1 / IN-11 (owner OD:391, OD:720; F24 reader protection): the optional fill set is the canonical
+		// StaticClassOf == Fill set plus owner-fill P12 (including P10 alongside P12; F24 protects active readers
+		// from eviction/shedding while held). In a mixed set under overload only optional fill is shed; core P2/P4
+		// and td.blocks always stay Laned.
 		TEST_METHOD(OptionalFillOnlyIsShed)
 		{
 			std::vector<ProductId> fill;
+			std::vector<ProductId> want;
 			for (ProductId id = 0; id < kSkeletonProductEnd; ++id)
 			{
 				if (IsReservedProduct(id))
 					Assert::IsFalse(IsOptionalFill(id), L"a reserved id is never optional fill (R14-97 M4)");
+				const StaticClass sc = StaticClassOf(id);
+				if (sc.classed && (sc.cls == JobClass::Fill || id == kP12LightLevel))
+					want.push_back(id);
 				if (IsOptionalFill(id))
 					fill.push_back(id);
 			}
-			const std::vector<ProductId> want = { kP5MonitorTiles, kP6EntranceAhead, kP9CameraSmoothed, kP10cGrainSplitChroma, kP12LightLevel };
-			Assert::IsTrue(fill == want, L"the optional fill set");
+			Assert::IsTrue(fill == want, L"IN-11 OD:720: the optional fill set matches canonical StaticClassOf (+ P12)");
+			Assert::IsTrue(IsOptionalFill(kP10GrainSplit), L"IN-11 OD:720: P10 is optional fill alongside P12");
+			Assert::IsTrue(IsOptionalFill(kP12LightLevel), L"IN-11 OD:391/OD:720: P12 is optional fill");
 			Assert::IsFalse(IsOptionalFill(kNoProduct));
 
 			std::vector<RegProduct> prods;
 			prods.push_back(P(kP2VectorPair, Tier::T0, false, true, 2.0));   // core: reduced mode, would have been dropped
 			prods.push_back(P(kP4SourceStats, Tier::T0, true, false, 1.0));  // core: would have been forced live
-			prods.push_back(P(kP10GrainSplit, Tier::T0, true, true, 1.0));   // TD's input: never shed
+			prods.push_back(P(kP10GrainSplit, Tier::T0, true, true, 1.0));   // IN-11 OD:720: optional fill (active readers protected via F24)
 			prods.push_back(P(kTdBlocks, Tier::T1, true, true, 1.0));        // td.*: never shed
 			prods.push_back(P(kP5MonitorTiles, Tier::T1, true, true, 1.0));  // fill
 			prods.push_back(P(kP12LightLevel, Tier::T2, false, true, 1.0));  // fill
 			Regulator r;
 			r.Configure(prods, kPeriod, false);
-			Assert::AreEqual(uint16_t(2), r.MaxLevel());
+			Assert::AreEqual(uint16_t(3), r.MaxLevel());
 			uint64_t seq = 0;
 			RunPlant(r, prods, 10, 10, 16.6, 10.0, seq);
 			Assert::AreEqual(uint16_t(0), r.Level());
 			const std::vector<ProductId> dropped = r.Dropped();
-			const std::vector<ProductId> expect = { kP5MonitorTiles, kP12LightLevel };
-			Assert::IsTrue(dropped == expect, L"only the fill was dropped");
+			const std::vector<ProductId> expect = { kP5MonitorTiles, kP10GrainSplit, kP12LightLevel };
+			Assert::IsTrue(dropped == expect, L"only the optional fill (P5, P10, P12) was dropped");
 			Assert::IsTrue(r.ForcedLiveIds().empty());
-			for (ProductId id : std::initializer_list<ProductId>{ kP2VectorPair, kP4SourceStats, kP10GrainSplit, kTdBlocks })
-				Assert::IsTrue(r.StateOf(id) == ProductState::Laned, L"core stays laned");
+			for (ProductId id : std::initializer_list<ProductId>{ kP2VectorPair, kP4SourceStats, kTdBlocks })
+				Assert::IsTrue(r.StateOf(id) == ProductState::Laned, L"core and TD stay laned");
 		}
 		// 4. FULL/graph -> floor at the T0 lane steps; MINOR and cut -> one lane
 		// step down, at most once per window.

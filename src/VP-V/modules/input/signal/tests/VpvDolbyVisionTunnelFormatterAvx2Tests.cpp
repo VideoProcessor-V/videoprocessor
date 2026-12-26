@@ -368,5 +368,205 @@ namespace Tests
 			catch (const std::runtime_error&) { threwHigh = true; }
 			Assert::IsTrue(threwHigh, L"negative control: rate above maxHz must throw");
 		}
+
+		// B6 / F81: Mirror Bill's L9 overrun rule on VpvDolbyVisionTunnelFormatter:
+		// an intact L9 header whose declared payload overruns the DM drops L9 and stops parsing
+		// further extensions, keeping core DM and previously parsed extensions (e.g., L1).
+		// Negative control: a non-L9 overrun (e.g. L5) must still reject the DM body.
+		TEST_METHOD(F81_Level9OverrunDropsOnlyL9AndKeepsEarlierMetadata)
+		{
+			auto crc32 = [](const uint8_t* bytes, size_t count) -> uint32_t {
+				uint32_t rem = 0xFFFFFFFFu;
+				for (size_t i = 0; i < count; ++i)
+					for (int bit = 7; bit >= 0; --bit)
+					{
+						const bool fb = ((rem >> 31) ^ ((bytes[i] >> bit) & 1u)) != 0;
+						rem <<= 1;
+						if (fb) rem ^= 0x04C11DB7u;
+					}
+				return rem;
+			};
+			auto put16 = [](std::vector<uint8_t>& b, size_t at, uint16_t v) {
+				b[at] = static_cast<uint8_t>(v >> 8);
+				b[at + 1] = static_cast<uint8_t>(v & 0xFFu);
+			};
+			auto put32 = [](uint8_t* p, uint32_t v) {
+				p[0] = static_cast<uint8_t>(v >> 24);
+				p[1] = static_cast<uint8_t>(v >> 16);
+				p[2] = static_cast<uint8_t>(v >> 8);
+				p[3] = static_cast<uint8_t>(v);
+			};
+			auto makeDmBody = [&](uint16_t sceneMaxPq) -> std::vector<uint8_t> {
+				std::vector<uint8_t> dm(71, 0);
+				dm[1] = 1;
+				const int16_t nl[] = { 8192, -4096, 2048, 0, 8192, -2048, 512, 256, 8192 };
+				const uint16_t lin[] = { 16384, 0, 0, 0, 8192, 0, 0, 0, 4096 };
+				for (size_t i = 0; i < 9; ++i)
+				{
+					put16(dm, 2 + i * 2, static_cast<uint16_t>(nl[i]));
+					put16(dm, 32 + i * 2, lin[i]);
+				}
+				dm[60] = 12; dm[61] = 2; dm[62] = 1; dm[63] = 1;
+				put16(dm, 64, 62); put16(dm, 66, 3696);
+				dm[70] = 1;
+				const size_t at = dm.size();
+				dm.resize(at + 11, 0);
+				put32(dm.data() + at, 6u);
+				dm[at + 4] = 1u;
+				put16(dm, at + 5, 62u);
+				put16(dm, at + 7, sceneMaxPq);
+				put16(dm, at + 9, 1024u);
+				return dm;
+			};
+			auto appendExt = [&](std::vector<uint8_t>& dm, uint8_t level, const std::vector<uint8_t>& payload, uint32_t declaredLen) {
+				++dm[70];
+				const size_t at = dm.size();
+				dm.resize(at + 5 + payload.size());
+				put32(dm.data() + at, declaredLen);
+				dm[at + 4] = level;
+				if (!payload.empty())
+					std::copy(payload.begin(), payload.end(), dm.begin() + at + 5);
+			};
+			auto buildFrame = [&](const std::vector<uint8_t>& body, uint32_t w, uint32_t h, VideoStateComPtr& st, std::vector<BYTE>& buf) {
+				st = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, w, h);
+				std::vector<uint16_t> y(size_t(w) * h), c(size_t(w) * h);
+				buf.assign(st->BytesPerFrame(), 0);
+				const uint32_t stride = st->BytesPerRow();
+				for (size_t i = 0; i < y.size(); ++i)
+				{
+					y[i] = static_cast<uint16_t>(i & 4095u);
+					c[i] = static_cast<uint16_t>((i * 73u + 31u) & 4095u);
+				}
+				std::vector<std::array<uint8_t, 128>> pkts;
+				size_t off = 0;
+				do
+				{
+					std::array<uint8_t, 128> pkt{};
+					const bool first = pkts.empty();
+					const size_t cap = first ? 119u : 121u;
+					const size_t chunk = (std::min)(cap, body.size() - off);
+					const bool last = off + chunk == body.size();
+					const unsigned kind = first ? (last ? 0u : 1u) : (last ? 3u : 2u);
+					pkt[0] = static_cast<uint8_t>(kind << 6);
+					pkt[1] = static_cast<uint8_t>((3u << 4) | 3u);
+					pkt[2] = 0u;
+					if (first) { pkt[3] = static_cast<uint8_t>(body.size() >> 8); pkt[4] = static_cast<uint8_t>(body.size()); }
+					if (chunk) std::copy_n(body.data() + off, chunk, pkt.data() + (first ? 5u : 3u));
+					put32(pkt.data() + 124, crc32(pkt.data(), 124));
+					pkts.push_back(pkt);
+					off += chunk;
+					if (last) break;
+				} while (true);
+				for (size_t p = 0; p < pkts.size(); ++p)
+					for (size_t copy = 0; copy < 3u; ++copy)
+						for (size_t bit = 0; bit < 1024u; ++bit)
+						{
+							const size_t px = p * 3072u + copy * 1024u + bit;
+							const unsigned mbit = (pkts[p][bit / 8u] >> (7u - bit % 8u)) & 1u;
+							unsigned par = 0u;
+							for (unsigned b = 0; b < 12u; ++b)
+							{
+								par ^= (y[px] >> b) & 1u;
+								if (b != 0u) par ^= (c[px] >> b) & 1u;
+							}
+							c[px] = static_cast<uint16_t>((c[px] / 2u) * 2u + (mbit ^ par));
+						}
+				for (size_t i = 0; i < y.size(); ++i)
+				{
+					const uint8_t r8 = static_cast<uint8_t>(c[i] / 16u);
+					const uint8_t g8 = static_cast<uint8_t>(y[i] / 16u);
+					const uint8_t b8 = static_cast<uint8_t>((c[i] % 16u) * 16u + (y[i] % 16u));
+					BYTE* dst = buf.data() + (i / w) * stride + (i % w) * 4u;
+					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, r8, g8, b8);
+				}
+			};
+
+			// Positive case (F81): L1 (sceneMaxPq = 2560) followed by truncated L9 (declared 8 bytes, only 1 present).
+			{
+				auto body = makeDmBody(2560u);
+				appendExt(body, 9u, { 255u }, 8u);
+				VideoStateComPtr st;
+				std::vector<BYTE> buf;
+				buildFrame(body, 130u, 128u, st, buf);
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(st);
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(buf.data(), 1u, 0, nullptr))));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsTrue(md.valid, L"F81: L9 overrun must keep core DM valid");
+				Assert::IsTrue(md.hasSceneMetadata, L"F81: L9 overrun must keep earlier L1 scene metadata");
+				Assert::AreEqual(2560u, static_cast<unsigned>(md.sceneMaxPq), L"F81: earlier L1 sceneMaxPq preserved");
+				Assert::IsTrue(md.sourcePrimariesMalformed, L"F81: L9 overrun must mark sourcePrimariesMalformed");
+				Assert::IsFalse(md.hasSourcePrimaries, L"F81: L9 overrun must discard L9 primaries");
+				Assert::IsFalse(md.hasL9, L"F81: L9 overrun must clear VP-V hasL9");
+			}
+
+			// Negative control: non-L9 extension (L5) overrun must still reject the DM body.
+			{
+				auto badBody = makeDmBody(2560u);
+				appendExt(badBody, 5u, { 0u }, 8u);
+				VideoStateComPtr st;
+				std::vector<BYTE> buf;
+				buildFrame(badBody, 130u, 128u, st, buf);
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(st);
+				(void)fmt.AnalyzeFrame(VideoFrame(buf.data(), 1u, 0, nullptr));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(md.valid, L"F81 negative control: non-L9 overrun must reject the DM body");
+			}
+		}
+
+		// B6 / F82: Apply LooksLikeTunnel BEFORE the first good header lock so a damaged first
+		// tunnel frame is NOT silently passed as normal SDR RGB. Clean SDR RGB negative control
+		// must still allow SDR fallback.
+		TEST_METHOD(F82_DamagedFirstTunnelFrameBlockedFromSdrFallback)
+		{
+			constexpr uint32_t kW = 130u, kH = 128u;
+			VideoStateComPtr st = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			const uint32_t stride = st->BytesPerRow();
+
+			// Clean negative control: ordinary smooth grey/gradient SDR RGB8 (high8 aligned, NO tunnel cue).
+			std::vector<BYTE> cleanSdr(st->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+				{
+					const uint8_t v = static_cast<uint8_t>((x + y) & 0xFFu);
+					BYTE* dst = cleanSdr.data() + y * stride + x * 4u;
+					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, v, v, v);
+				}
+			{
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(st);
+				(void)fmt.AnalyzeFrame(VideoFrame(cleanSdr.data(), 1u, 0, nullptr));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(md.valid, L"F82 negative control: SDR frame has no DV metadata");
+				Assert::IsTrue(md.allowSdrFallback, L"F82 negative control: clean SDR RGB8 must still allow SDR fallback");
+			}
+
+			// Damaged first tunnel frame: tunnel pixel pattern (smooth G = I[11:4], near-neutral R = C[11:4],
+			// noisy low-nibble B) with NO valid CRC header packet (never locked).
+			std::vector<BYTE> damagedTunnel(st->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+				{
+					const uint32_t idx = y * kW + x;
+					const uint16_t intensity = static_cast<uint16_t>((y * 2u) & 4095u); // smooth G
+					const uint16_t chroma = static_cast<uint16_t>(2048u + ((idx & 1u) ? 5u : -5u)); // near-neutral R
+					const uint8_t r8 = static_cast<uint8_t>(chroma / 16u);
+					const uint8_t g8 = static_cast<uint8_t>(intensity / 16u);
+					const uint8_t b8 = static_cast<uint8_t>(((idx * 73u + 19u) & 0x0Fu) * 16u + ((idx * 37u) & 0x0Fu));
+					BYTE* dst = damagedTunnel.data() + y * stride + x * 4u;
+					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, r8, g8, b8);
+				}
+			{
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(st);
+				(void)fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(md.valid, L"F82: damaged first tunnel frame has no valid DM");
+				Assert::IsFalse(md.allowSdrFallback,
+					L"F82: damaged first tunnel frame must NOT be silently passed through as normal SDR RGB");
+			}
+		}
 	};
 }

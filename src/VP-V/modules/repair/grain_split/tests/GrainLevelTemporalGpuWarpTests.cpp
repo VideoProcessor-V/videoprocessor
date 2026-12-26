@@ -52,6 +52,7 @@
 #include <libplacebo/renderer.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -3053,6 +3054,153 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			// Negative control: nScale = 1.0f omits baseScale = 64.0f and injects 63 * base_10 (> 15,000-code) DC pedestal error.
 			Require(meanDBug > 15000.0,
 				"negative control: nScale=1.0f on 16-bit Q6 Compact split must inject >15,000-code DC pedestal error");
+		}
+
+		// F34 A.6 / S7: Measure real 1080p and 4K memory (kept D-plane window vs full-split retention),
+		// pass count, and CPU vector-composing time on the active GPU/CPU (hardware RTX 3050 Ti or WARP).
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWarpF34Cost1080pAnd4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWarpF34Cost1080pAnd4K)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Require(dev.Create(), "GpuWarpF34Cost1080pAnd4K: D3D11 device creation failed");
+			SYSTEM_INFO si{};
+			GetSystemInfo(&si);
+			char hwBuf[256];
+			std::snprintf(hwBuf, sizeof(hwBuf), "F34-COST DEVICE gpu='%s' cpuThreads=%lu",
+				dev.name.c_str(), static_cast<unsigned long>(si.dwNumberOfProcessors));
+			LogMsg(hwBuf);
+
+			struct Case { const char* name; int w; int h; int B; };
+			const Case cases[] = {
+				{ "1080p", 1920, 1080, 16 },
+				{ "4K", 3840, 2160, 32 }
+			};
+
+			for (const Case& c : cases)
+			{
+				const uint64_t fullSplitBytes = GrainSplit::Gpu::VariantOwner::ReserveFor(
+					GrainSplit::Gpu::VariantFor(c.w, c.h, c.B / 16.0, 10));
+				const uint64_t keptDBytes = GrainSplit::Gpu::VariantOwner::SingleSplitDReserveFor(
+					GrainSplit::Gpu::SingleSplitDVariantFor(c.w, c.h, c.B / 16.0, 10));
+				const uint64_t old13FullSplits = fullSplitBytes * 13u;
+				const uint64_t new13KeptD = keptDBytes * 13u;
+				const uint64_t estWorkNoNbCache = GrainSplit::LevelGpu::TemporalEstimator::WorkingBytes(c.w, c.h, c.B, true, 0);
+				const uint64_t estWorkWithNbCache = GrainSplit::LevelGpu::TemporalEstimator::WorkingBytes(c.w, c.h, c.B, true, 12);
+
+				// Measure CPU vector composing time for 8 back + 4 ahead using real VpComposed::Product.
+				struct ConstPairSrc final : VpComposed::IPairSource
+				{
+					int gw = 0, gh = 0;
+					double cell = 16.0;
+					std::vector<float> vx, vy, tr;
+					ConstPairSrc(int w, int h, int step)
+						: gw((w + step - 1) / step), gh((h + step - 1) / step), cell(step),
+						  vx(static_cast<size_t>(gw) * gh, 0.5f),
+						  vy(static_cast<size_t>(gw) * gh, 0.0f),
+						  tr(static_cast<size_t>(gw) * gh, 1.0f) {}
+					bool Adjacent(uint64_t, uint64_t, VpComposed::PairField& out, std::string*) const override
+					{
+						out.gridW = gw;
+						out.gridH = gh;
+						out.cellPx = cell;
+						out.cellPxY = cell;
+						out.vx = vx;
+						out.vy = vy;
+						out.trust = tr;
+						out.valid = true;
+						return true;
+					}
+				} pairSrc(c.w, c.h, c.B);
+
+				VpComposed::Product prod(&pairSrc);
+				prod.SetSourceSize(c.w, c.h);
+				prod.SetMode(false);
+				prod.Activate(VpComposed::Reader::P10gGrainLevel, true);
+				VpComposed::Need nd;
+				nd.back = 8;
+				nd.ahead = 4;
+				prod.SetNeed(VpComposed::Reader::P10gGrainLevel, nd, nd);
+				prod.SetWindow(4, 8);
+
+				const auto t0 = std::chrono::steady_clock::now();
+				VpComposed::PlanePtr plane;
+				int composedOk = 0;
+				for (uint16_t k = 1; k <= 8; ++k)
+					if (prod.Acquire(20, VpComposed::Dir::Back, k, plane, nullptr) == VpComposed::Got::Ok)
+						++composedOk;
+				for (uint16_t k = 1; k <= 4; ++k)
+					if (prod.Acquire(20, VpComposed::Dir::Ahead, k, plane, nullptr) == VpComposed::Got::Ok)
+						++composedOk;
+				const double composeMs = std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0).count();
+
+				// Dispatch a REAL GPU separation pass (Unit-4 split + TemporalEstimator L1/L2) at full resolution
+				// and report real pass count and GPU wall ms.
+				int sepPasses = 0;
+				double sepGpuMs = 0.0;
+				{
+					ScopedSplitter splitter(dev.gpu);
+					ScopedTemporalEstimator te(dev.gpu);
+					const GrainSplit::Params sp = GrainSplit::DefaultParams();
+					const double cu = kCodeUnit10;
+					const GrainSplit::Plane y0 = MakeSyntheticPlane(c.w, c.h, 10, 0.0, 0.0, 2.0, 4100u + static_cast<uint32_t>(c.w));
+					const GrainSplit::Plane y1 = MakeSyntheticPlane(c.w, c.h, 10, 0.5, 0.0, 2.0, 4200u + static_cast<uint32_t>(c.w));
+					GpuSplitFrame gf0 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, y0, 10, cu, c.B, sp, 1u);
+					GpuSplitFrame gf1 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, y1, 10, cu, c.B, sp, 2u);
+					pl_gpu_finish(dev.gpu);
+
+					const auto tGpu0 = std::chrono::steady_clock::now();
+					GrainSplit::LevelGpu::TemporalInput tin0;
+					tin0.curSplit = &gf0.frame;
+					tin0.curLuma = gf0.luma.tex;
+					tin0.curLumaComponent = 0;
+					tin0.curLumaCodeUnit = cu;
+					tin0.sourceHz = 24.0;
+					tin0.activeTier = GrainLevel::ActiveGrainTier::Full;
+					tin0.wantPixelOutputs = true;
+					tin0.params.split = sp;
+					tin0.params.split.sourceBits = 10;
+					GrainSplit::LevelGpu::TemporalResult res0;
+					Require(te.estimator.Compute(dev.gpu, dev.dispatch, tin0, res0) && res0.ok,
+						std::string("GpuWarpF34Cost1080pAnd4K frame 1 failed: ") + res0.error);
+
+					GrainSplit::LevelGpu::TemporalInput tin1 = tin0;
+					tin1.curSplit = &gf1.frame;
+					tin1.curLuma = gf1.luma.tex;
+					GrainSplit::LevelGpu::TemporalResult res1;
+					Require(te.estimator.Compute(dev.gpu, dev.dispatch, tin1, res1) && res1.ok,
+						std::string("GpuWarpF34Cost1080pAnd4K frame 2 failed: ") + res1.error);
+					pl_gpu_finish(dev.gpu);
+					const double wallMs = std::chrono::duration<double, std::milli>(
+						std::chrono::steady_clock::now() - tGpu0).count();
+					sepPasses = res0.temporalDispatches + res1.temporalDispatches;
+					sepGpuMs = res1.hasMeasuredGpuMs ? res1.lastMeasuredGpuMs : (wallMs * 0.5);
+					Require(sepPasses > 0, "GpuWarpF34Cost1080pAnd4K: real GPU separation pass must dispatch > 0 passes");
+					Require(sepGpuMs >= 0.0, "GpuWarpF34Cost1080pAnd4K: measured GPU ms must be non-negative");
+				}
+
+				char line[448];
+				std::snprintf(line, sizeof(line),
+					"F34-COST %s: fullSplit=%.1fMB keptD=%.1fMB (13x full=%.1fMB vs 13x keptD=%.1fMB) estWork(0 nbCache)=%.1fMB estWork(12 nbCache)=%.1fMB compose(8+4)=%.2fms ok=%d sepPasses=%d sepGpuMs=%.2fms",
+					c.name,
+					fullSplitBytes / (1024.0 * 1024.0),
+					keptDBytes / (1024.0 * 1024.0),
+					old13FullSplits / (1024.0 * 1024.0),
+					new13KeptD / (1024.0 * 1024.0),
+					estWorkNoNbCache / (1024.0 * 1024.0),
+					estWorkWithNbCache / (1024.0 * 1024.0),
+					composeMs,
+					composedOk,
+					sepPasses,
+					sepGpuMs);
+				LogMsg(line);
+
+				Require(composedOk == 12, "ComposedVectors must compose all 8+4 planes");
+				Require(new13KeptD < old13FullSplits / 2u, "Kept single-frame D window must save >50% VRAM vs 13x full splits");
+				Require(estWorkNoNbCache < estWorkWithNbCache, "Passing dTex must skip per-slot m_nbDCache VRAM allocation");
+			}
 		}
 	};
 }

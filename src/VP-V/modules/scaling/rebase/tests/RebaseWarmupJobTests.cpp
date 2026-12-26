@@ -721,7 +721,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
 					L"revision change submits background warm-up instead of compiling on render thread");
 				// Wait for the background warm-up to finish and adopt its blob into sharedCache.
-				const std::string revKey = VpRebaseWarmup::MakeKey(8ull, src, dst, 0.5, 0.5, -1);
+				const std::string revKey = VpRebaseWarmup::MakeKey(8ull, src, dst, 0.5, 0.5, -1) +
+					VpRebaseWarmup::ContextEnvSuffix(revCtx);
 				for (int i = 0; i < 600 && !VpWarmCacheMarker::IsSatisfied(sharedCache, "rebase", revKey); ++i)
 				{
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -935,7 +936,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.5, oRev.hold ? oRev.y : 0.5, 1e-12, L"revision change must keep active y=0.5");
 			Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
 				L"revision change must submit background warm-up");
-			const std::string keyRevChange = VpRebaseWarmup::MakeKey(22ull, srcCropped, dst1600, 0.5, 0.5, -1);
+			const std::string keyRevChange = fullKeyOf(ctxRevChange, 0.5, 0.5);
 			for (int i = 0; i < 600 && !VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", keyRevChange); ++i)
 			{
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
