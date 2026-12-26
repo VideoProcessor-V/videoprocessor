@@ -2147,33 +2147,32 @@ namespace F34MultiFrameGrainTests
 			memo.SetGpuDevice(&ownerDev);
 			memo.SetKeepFrames(8u); // verify AheadUntilRender releases right after render, NOT kept 8 frames behind!
 
-			// P13 owner serving cropped 10-bit limited-range luma for frames 1..kTotalFrames.
-			VpSkeleton::OwnerFill p13Fill;
-			p13Fill.view = true;
-			p13Fill.frameScoped = true;
-			p13Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
-				auto sp = std::make_shared<Vpv::Capture::SourcePlaneSet>();
-				sp->seq = req.seq;
-				sp->planes = 1;
-				sp->tex[0] = srcLuma;
-				sp->components[0] = 1;
-				sp->repr.sys = PL_COLOR_SYSTEM_BT_709;
-				sp->repr.levels = PL_COLOR_LEVELS_LIMITED;
-				sp->repr.bits.sample_depth = 16;
-				sp->repr.bits.color_depth = 10;
-				sp->repr.bits.bit_shift = 6;
-				sp->crop = { static_cast<float>(kCrop.x0), static_cast<float>(kCrop.y0),
-					static_cast<float>(kCrop.x1), static_cast<float>(kCrop.y1) };
-				out.scope = VpSkeleton::OwnerFillOutput::Scope::Frame;
-				out.gpu.resource = const_cast<void*>(static_cast<const void*>(srcLuma));
-				out.gpu.textureSet = Vpv::Capture::SourcePlanes::FactsTag();
-				out.gpu.keepAlive = sp;
-				return true;
-			};
+			// REAL P13 SourcePlanes owner serving cropped 10-bit limited-range luma for frames 1..kTotalFrames.
+			struct ScopedSourcePlanesGuard
+			{
+				const void* host;
+				~ScopedSourcePlanesGuard() { if (host) Vpv::Capture::SourcePlanes::Forget(host); }
+			} spGuard{ &hostTag };
 			Assert::IsTrue(
 				memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
-					Vpv::Capture::SourcePlanes::kUnit, std::move(p13Fill))
+					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
 				== VpSkeleton::SkeletonMemo::Registration::Registered);
+			auto offerFramePlanes = [&](uint64_t seq) {
+				Vpv::Capture::SourcePlaneSet sp;
+				sp.seq = seq;
+				sp.planes = 1;
+				sp.tex[0] = srcLuma;
+				sp.components[0] = 1;
+				sp.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				sp.repr.bits.sample_depth = 16;
+				sp.repr.bits.color_depth = 10;
+				sp.repr.bits.bit_shift = 6;
+				sp.crop = { static_cast<float>(kCrop.x0), static_cast<float>(kCrop.y0),
+					static_cast<float>(kCrop.x1), static_cast<float>(kCrop.y1) };
+				sp.hasCropRecord = true;
+				Vpv::Capture::SourcePlanes::Offer(&hostTag, sp);
+			};
 
 			GrainSplit::Gpu::VariantOwner owner;
 			Assert::IsTrue(owner.Register(memo, kW, kH) == VpSkeleton::SkeletonMemo::Registration::Registered);
@@ -2197,13 +2196,17 @@ namespace F34MultiFrameGrainTests
 						L"M2: ahead Compact P10 split must be released immediately after its own render seal");
 				}
 				// Prepare current frame's own D if not already made ahead (only t == 1).
+				offerFramePlanes(t);
 				Assert::IsTrue(memo.Acquire(VpSkeleton::kP10dSingleSplitD, t, VpSkeleton::AcquireForm::Gpu, dKey).Ok());
 				// Prepare 4 ahead frames t+1..t+4 (triggers Compact AheadUntilRender P10 split once per frame).
 				for (int a = 1; a <= kAhead; ++a)
 				{
 					const uint64_t aSeq = t + static_cast<uint64_t>(a);
 					if (aSeq <= kTotalFrames)
+					{
+						offerFramePlanes(aSeq);
 						Assert::IsTrue(memo.Acquire(VpSkeleton::kP10dSingleSplitD, aSeq, VpSkeleton::AcquireForm::Gpu, dKey).Ok());
+					}
 				}
 				// Frame t's own render reads kP10GrainSplit: MUST hit cached Compact split (0 re-split) for t >= 2!
 				const VpSkeleton::AcquireResult curSplit = memo.Acquire(
@@ -2345,9 +2348,10 @@ namespace F34MultiFrameGrainTests
 			};
 			using Fn = int(__cdecl*)(void* outVoid, size_t outSize);
 
+			static int s_moduleAnchor = 0;
 			HMODULE self = nullptr;
 			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCWSTR>(&F34ContractAndTelemetryTests::A7_RealHostOnEntrance_8Plus4_OffersThroughHostEntrance), &self) != FALSE);
+				reinterpret_cast<LPCWSTR>(&s_moduleAnchor), &self) != FALSE);
 			wchar_t modulePath[MAX_PATH] = {};
 			GetModuleFileNameW(self, modulePath, MAX_PATH);
 			const std::wstring fullPath(modulePath);
