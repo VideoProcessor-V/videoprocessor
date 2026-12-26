@@ -87,7 +87,7 @@ constexpr uint32_t kExpectedHalfLumaUnit = 1;
 constexpr uint32_t kExpectedMonitorUnit = 1;
 constexpr uint32_t kExpectedSourceIdentityUnit = 2;   // 2: P14 carries forensic quantStepCodes, effectiveBits, bitDepthOrigin
 constexpr uint32_t kExpectedFocusMapUnit = 2;         // FocusMap (P17 focus_map, job #1 L-FOCUS): input/source_analysis/focus_map/FocusMap.h (v2: the edge law, FOCUS-EDGEMAP-SWITCH)
-constexpr uint32_t kExpectedSourceGeometryUnit = 2;   // SourceGeometry (P14g source_geometry, doc 78 section 6): input/source_analysis/identity/SourceGeometryProduct.h
+constexpr uint32_t kExpectedSourceGeometryUnit = 3;   // SourceGeometry v3: adds 23B ChromaChainRecord (411/512B, 101B headroom)
 // The temporal-detail engine products (doc 72; repair/temporal_detail/products states the same numbers in TdProducts and a test
 // compares them): U13 CodingEvidence, QualityPattern, U15 FieldRefine and U19 TdMapsView at 1.
 constexpr uint32_t kExpectedCodingEvidenceUnit = 1;
@@ -762,9 +762,9 @@ inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
         { uint16_t(kCatalogConsumerIdBase + 25), "TD", "no renderer call site (engine reserved; picture pass not connected)" },
         { uint16_t(kCatalogConsumerIdBase + 26), "TD", "no renderer call site" },
         // L-FOCUS: the temporal-detail focus read path (row 31) is DECLARED ONLY. Wiring waits for the owner's focus rule review.
-        // P6-CATALOG (SCO-S-1): the chroma modules are placeholders (scaling/chroma_upscale: CflModule, BasicChroma); nothing in the renderer calls them.
-        { uint16_t(kCatalogConsumerIdBase + 11), "chroma from luma", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
-        { uint16_t(kCatalogConsumerIdBase + 21), "chroma upscale (TD read path)", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
+        // P6-CATALOG / 2026-12-26 RELEASE: row 11 (CflModule) is preserved non-default (no renderer call site);
+        // row 21 (BasicChroma / Lanczos 3) is now wired in EntranceSegment.cpp as visible fallback & selectable "lanczos3" beside default STEADY.
+        { uint16_t(kCatalogConsumerIdBase + 11), "chroma from luma", "no renderer call site (preserved non-default module: scaling/chroma_upscale)" },
         { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule",
           "no renderer call site (declared read path only; the focus read is wired in shadow, the rule applies at the picture pass)" },
         // FACE-C: declared face.mask readers (rows 32-36), each wired later behind its own switch.

@@ -23,6 +23,10 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/output/EdgeMapStageOrdinal.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
+#include <VP-V/modules/repair/encoding/chroma/ChromaRepairModule.h>
+#include <VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndoGpu.h>
+#include <VP-V/modules/scaling/chroma_upscale/SteadyChromaGpu.h>
+#include <VP-V/modules/scaling/chroma_upscale/basic/BasicChromaGpu.h>
 
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <DebugLog.h>
@@ -117,7 +121,7 @@ namespace EntranceSegment
 		switch (id)
 		{
 		case Id::ScalingRebase: return Stage::Rebase;
-		case Id::RepairEncoding: return Stage::RepairA;
+		case Id::RepairEncoding: return Stage::RepairEncoding;
 		case Id::RepairDeband: return Stage::Deband;
 		case Id::RepairTextureRestore: return Stage::Detail;
 		case Id::RepairTemporalDetail: return Stage::TemporalDetail;
@@ -130,7 +134,8 @@ namespace EntranceSegment
 
 	bool Wired(Stage stage)
 	{
-		return stage == Stage::Rebase || stage == Stage::TemporalDetail || stage == Stage::Deband || stage == Stage::Detail || stage == Stage::Route4k;
+		return stage == Stage::Rebase || stage == Stage::RepairEncoding || stage == Stage::TemporalDetail
+			|| stage == Stage::Deband || stage == Stage::Detail || stage == Stage::Route4k || stage == Stage::Chroma;
 	}
 
 	struct Segment::Route4kState
@@ -153,8 +158,23 @@ namespace EntranceSegment
 		std::string statusLogged;
 	};
 
+	struct Segment::ChromaState
+	{
+		SteadyChroma::Gpu::Module steady;
+		BasicChroma::Gpu::Module basic;
+		Vpv::Chroma::PlayerUpsampleUndoGpu undoGpu;
+		Vpv::Chroma::ChromaRepairModule repairMod;
+		unsigned long long steadyCalls = 0;
+		unsigned long long basicCalls = 0;
+		unsigned long long repairCalls = 0;
+		std::string lastEnlarger = "off";
+		std::string fallbackLogged;
+		bool fallbackEngaged = false;
+		bool gpuAllocated = false;
+	};
+
 	Segment::Segment(Host& host, const Bindings& bindings)
-		: host(host), b(bindings), route4k(new Route4kState()),
+		: host(host), b(bindings), route4k(new Route4kState()), chroma(new ChromaState()),
 		  entranceRingGen(std::make_shared<std::atomic<uint64_t>>(1u)) {}
 
 	Segment::~Segment()
@@ -184,6 +204,42 @@ namespace EntranceSegment
 		route4k->gpuAllocated = false;
 		route4k->statusLogged.clear();
 		++entranceGeneration;
+	}
+
+	unsigned long long Segment::SteadyChromaCalls() const
+	{
+		return chroma ? chroma->steadyCalls : 0ull;
+	}
+
+	unsigned long long Segment::ChromaRepairCalls() const
+	{
+		return chroma ? chroma->repairCalls : 0ull;
+	}
+
+	const std::string& Segment::LastChromaEnlarger() const
+	{
+		static const std::string kOff = "off";
+		return chroma ? chroma->lastEnlarger : kOff;
+	}
+
+	void Segment::ReleaseChromaGpu(pl_gpu gpu)
+	{
+		if (!chroma)
+			return;
+		if (gpu)
+		{
+			chroma->steady.Release(gpu);
+			chroma->basic.Release(gpu);
+			chroma->undoGpu.Release(gpu);
+		}
+		if (chroma->fallbackEngaged)
+		{
+			host.ReleaseFallback("chroma upscale");
+			chroma->fallbackEngaged = false;
+		}
+		chroma->fallbackLogged.clear();
+		chroma->gpuAllocated = false;
+		chroma->lastEnlarger = "off";
 	}
 
 	namespace
@@ -591,6 +647,8 @@ namespace EntranceSegment
 		// Unconditionally mix tdHost->EpochSignature() matching RingKeyFor() so entranceCache
 		// invalidates whenever TD transitions (including Off <-> Shadow where slot is Placeholder).
 		key.Add(b.tdHost ? b.tdHost->EpochSignature() : 0ull);
+		key.Add(b.chromaUpscaleVp ? *b.chromaUpscaleVp : std::string("off"));
+		key.Add(b.chromaRepair ? *b.chromaRepair : std::string("off"));
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
 			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
@@ -643,6 +701,15 @@ namespace EntranceSegment
 			host.ReleaseFallback("4K route");
 			route4k->fallbackEngaged = false;
 		}
+		if (b.bypassLibplaceboChromaShift)
+			*b.bypassLibplaceboChromaShift = false;
+		if (run.path == Path::Main && chroma && chroma->fallbackEngaged && !slots().Runs(Id::ScalingChromaUpscale))
+		{
+			host.ReleaseFallback("chroma upscale");
+			chroma->fallbackLogged.clear();
+			chroma->fallbackEngaged = false;
+			chroma->lastEnlarger = "off";
+		}
 		for (Id id : slots().ActiveEntrance())
 		{
 			const int span = host.BeginStageSpan(PipelineSlots::Get(id).name);   // efficiency timers T2 (WP-5)
@@ -650,13 +717,14 @@ namespace EntranceSegment
 			switch (StageFor(id))
 			{
 			case Stage::Rebase: Rebase(run, frame); break;
+			case Stage::RepairEncoding: RepairEncodingChroma(run, frame); break;
 			case Stage::TemporalDetail: TemporalDetail(run, frame); break;
 			case Stage::Deband: Deband(run, frame); break;
 			case Stage::Detail: Detail(run, frame); break;
 			case Stage::Route4k: Route4k(run, frame); break;
+			case Stage::Chroma: ChromaUpscale(run, frame); break;
 			case Stage::RepairA:   // the held repair (A) slot: a placeholder until the net runner is wired
 			case Stage::Refine:
-			case Stage::Chroma:
 			{
 				// Placeholders: never active without a component (zero cost); if one registers its slot
 				// before its stage exists, the picture passes through unchanged (byte-identical).
@@ -685,11 +753,24 @@ namespace EntranceSegment
 			ReleaseRoute4kGpu();
 		// B3: a picture drawn as itself is A's processed picture, kept (owned) in the ring.
 		const bool once = cacheable && Once();
+		auto syncBypassFromFrame = [&](const pl_frame& f) {
+			if (!b.bypassLibplaceboChromaShift)
+				return;
+			const bool fullSizeZeroShift =
+				!slots().OriginalPathway() &&
+				f.num_planes >= 2 && f.planes[0].texture && f.planes[1].texture &&
+				f.planes[1].texture->params.w == f.planes[0].texture->params.w &&
+				f.planes[1].texture->params.h == f.planes[0].texture->params.h &&
+				std::fabs(f.planes[1].shift_x) < 1e-6f &&
+				std::fabs(f.planes[1].shift_y) < 1e-6f;
+			*b.bypassLibplaceboChromaShift = fullSizeZeroShift;
+		};
 		const uint64_t ringKey = once ? RingKey(frame) : 0;
 		if (once)
 			if (const OwnedEntrance* owned = entranceRing.Find(run.sequence, ringKey, Role::A))
 			{
 				frame = OwnedFrame(*owned, frame);
+				syncBypassFromFrame(frame);
 				++entranceReuses;
 				DetailLookAhead(run);
 				return;
@@ -700,6 +781,7 @@ namespace EntranceSegment
 			if (const pl_frame* hit = entranceCache.Find(run.sequence, epoch))
 			{
 				frame = *hit;
+				syncBypassFromFrame(frame);
 				++entranceReuses;
 				if (once)
 				{
@@ -770,6 +852,7 @@ namespace EntranceSegment
 				route4k->fallbackEngaged = false;
 			}
 		}
+		ReleaseChromaGpu(gpu);
 		++entranceGeneration;
 		debandFailLogged.clear();
 	}
@@ -2466,5 +2549,241 @@ namespace EntranceSegment
 			}
 		}
 		return activePic;
+	}
+
+	// Slot 70 (CR-B Stage 1 / 2026-12-26 RELEASE): log-only player-upsample undo detector + empty bit-exact CR-2 slot.
+	// Delivered planes are NOT modified here while undo remains log-only awaiting approval.
+	void Segment::RepairEncodingChroma(StageRun& /*run*/, pl_frame& frame)
+	{
+		if (!chroma || slots().OriginalPathway() || !b.chromaRepair || *b.chromaRepair != "baseline")
+			return;
+		// Dispatch lightweight metadata/policy pass through ChromaRepairModule in strict log-only mode
+		// (no GPU readback / no pixel mutation on the render thread; CR-2 remains NullPassThroughLaw).
+		Vpv::Chroma::PlaneBufferF32 metaPlane;
+		metaPlane.width = 1;
+		metaPlane.height = 1;
+		metaPlane.stride = 1;
+		metaPlane.data.assign(1, 0.0f);
+
+		Vpv::Chroma::UndoParams up;
+		up.enabled = true;
+		up.logOnly = true;
+		up.chain.logOnly = true;
+		up.lumaWidth = (frame.num_planes > 0 && frame.planes[0].texture) ? frame.planes[0].texture->params.w : 0;
+		up.lumaHeight = (frame.num_planes > 0 && frame.planes[0].texture) ? frame.planes[0].texture->params.h : 0;
+		up.chain.deliveredBitDepth = static_cast<uint8_t>(
+			frame.repr.bits.color_depth > 0 ? frame.repr.bits.color_depth : 10);
+		up.chain.isDolbyVisionTunnel = (frame.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION);
+		up.chain.isBt2020Pq =
+			(frame.repr.sys == PL_COLOR_SYSTEM_BT_2100_PQ ||
+			 (frame.color.primaries == PL_COLOR_PRIM_BT_2020 && frame.color.transfer == PL_COLOR_TRC_PQ));
+		if (frame.repr.sys == PL_COLOR_SYSTEM_RGB || frame.repr.sys == PL_COLOR_SYSTEM_XYZ)
+			up.chain.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Rgb;
+		else if (frame.num_planes >= 2 && frame.planes[0].texture && frame.planes[1].texture)
+		{
+			const int lw = frame.planes[0].texture->params.w;
+			const int lh = frame.planes[0].texture->params.h;
+			const int cw = frame.planes[1].texture->params.w;
+			const int ch = frame.planes[1].texture->params.h;
+			if (cw == lw && ch == lh)
+				up.chain.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv444;
+			else if (cw < lw && ch == lh)
+				up.chain.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv422;
+			else
+				up.chain.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv420;
+		}
+		// Keep native grid until dwell worker confirms player-enlarged with unique filter+siting match.
+		up.chain.gridState = SourceGeometry::ChromaGridState::Native;
+
+		const std::string upMode = b.chromaUpscaleVp ? *b.chromaUpscaleVp : std::string("off");
+		const Vpv::Chroma::ChromaRepairSettings rs =
+			Vpv::Chroma::ParseChromaRepairSettings(*b.chromaRepair, upMode, false);
+		++chroma->repairCalls;
+		(void)chroma->repairMod.ProcessFrame(metaPlane, metaPlane, metaPlane, nullptr, 0.0f, up, rs);
+	}
+
+	// Slot 120 (2026-12-26 RELEASE): ONE colour enlargement.
+	//   - "steady"   (VP-V default ON): SteadyChroma::Gpu::Module -> visible fallback to BasicChroma (Lanczos 3) -> libplacebo.
+	//   - "lanczos3" (selectable):      BasicChroma::Gpu::Module  -> visible fallback to libplacebo.
+	//   - "off" / Original pathway:     no pass, libplacebo runs its configured chroma_upscaler.
+	// On success, outputs full-size CbCr with shift_x = shift_y = 0 and sets *b.bypassLibplaceboChromaShift = true
+	// so libplacebo does NOT enlarge colour a second time.
+	void Segment::ChromaUpscale(StageRun& /*run*/, pl_frame& frame)
+	{
+		auto setBypassShift = [&](bool v) {
+			if (b.bypassLibplaceboChromaShift)
+				*b.bypassLibplaceboChromaShift = v;
+		};
+		auto engageChromaFallback = [&](const std::string& text) {
+			if (!chroma->fallbackEngaged || chroma->fallbackLogged != text)
+			{
+				host.EngageFallback("chroma upscale", text);
+				chroma->fallbackLogged = text;
+				chroma->fallbackEngaged = true;
+			}
+		};
+		auto releaseChromaFallback = [&]() {
+			if (chroma->fallbackEngaged)
+			{
+				host.ReleaseFallback("chroma upscale");
+				chroma->fallbackLogged.clear();
+				chroma->fallbackEngaged = false;
+			}
+		};
+
+		if (!chroma || slots().OriginalPathway())
+		{
+			setBypassShift(false);
+			return;
+		}
+		const std::string mode = b.chromaUpscaleVp ? *b.chromaUpscaleVp : std::string("off");
+		if (mode == "off")
+		{
+			releaseChromaFallback();
+			chroma->lastEnlarger = "off";
+			setBypassShift(false);
+			return;
+		}
+
+		pl_gpu gpu = host.Gpu();
+		pl_dispatch dispatch = host.Dispatch();
+		if (!gpu || !dispatch)
+		{
+			engageChromaFallback("Chroma upscale: libplacebo (no GPU/dispatch)");
+			chroma->lastEnlarger = "libplacebo-fallback";
+			setBypassShift(false);
+			return;
+		}
+
+		const int lumaW = (frame.num_planes > 0 && frame.planes[0].texture) ? frame.planes[0].texture->params.w : 0;
+		const int lumaH = (frame.num_planes > 0 && frame.planes[0].texture) ? frame.planes[0].texture->params.h : 0;
+		const int chromaW = (frame.num_planes > 1 && frame.planes[1].texture) ? frame.planes[1].texture->params.w : 0;
+		const int chromaH = (frame.num_planes > 1 && frame.planes[1].texture) ? frame.planes[1].texture->params.h : 0;
+		if (lumaW > 0 && lumaH > 0 && chromaW == lumaW && chromaH == lumaH)
+		{
+			releaseChromaFallback();
+			chroma->lastEnlarger = "444-passthrough";
+			setBypassShift(true);
+			return;
+		}
+
+		auto tryBasicChromaFallback = [&](const std::string& reasonPrefix) -> bool {
+			if (frame.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION || !pl_color_system_is_ycbcr_like(frame.repr.sys))
+			{
+				engageChromaFallback("Chroma upscale: libplacebo (" + reasonPrefix + "; non-YCbCr / Dolby Vision bypassed)");
+				return false;
+			}
+			if (frame.num_planes != 2 || !frame.planes[1].texture || frame.planes[1].components != 2 ||
+				lumaW <= 0 || lumaH <= 0 || chromaW <= 0 || chromaH <= 0)
+			{
+				engageChromaFallback("Chroma upscale: libplacebo (" + reasonPrefix + "; BasicChroma requires 2-component CbCr)");
+				return false;
+			}
+			const int fx = (lumaW + chromaW - 1) / chromaW;
+			const int fy = (lumaH + chromaH - 1) / chromaH;
+			BasicChroma::Rect active{};
+			if (rebaseActivePicturePx.x1 > rebaseActivePicturePx.x0 && rebaseActivePicturePx.y1 > rebaseActivePicturePx.y0)
+			{
+				active.x0 = (std::max)(0, static_cast<int>(std::floor(rebaseActivePicturePx.x0)));
+				active.y0 = (std::max)(0, static_cast<int>(std::floor(rebaseActivePicturePx.y0)));
+				active.x1 = (std::min)(lumaW, static_cast<int>(std::ceil(rebaseActivePicturePx.x1)));
+				active.y1 = (std::min)(lumaH, static_cast<int>(std::ceil(rebaseActivePicturePx.y1)));
+			}
+			std::string gWhy;
+			const BasicChroma::Geometry geom = BasicChroma::MakeGeometry(
+				lumaW, lumaH, fx, fy, frame.planes[1].shift_x, frame.planes[1].shift_y, active, &gWhy);
+			const std::string checkErr = BasicChroma::Check(geom);
+			if (!checkErr.empty())
+			{
+				engageChromaFallback("Chroma upscale: libplacebo (" + reasonPrefix + "; BasicChroma: " + checkErr + ")");
+				return false;
+			}
+			pl_tex outTex = nullptr;
+			++chroma->basicCalls;
+			chroma->gpuAllocated = true;
+			if (!chroma->basic.Apply(gpu, dispatch, frame.planes[1].texture, geom, outTex) || !outTex)
+			{
+				engageChromaFallback("Chroma upscale: libplacebo (" + reasonPrefix + "; BasicChroma: " + chroma->basic.LastError() + ")");
+				return false;
+			}
+			frame.planes[1].texture = outTex;
+			frame.planes[1].shift_x = 0.0f;
+			frame.planes[1].shift_y = 0.0f;
+			return true;
+		};
+
+		if (mode == "lanczos3")
+		{
+			if (tryBasicChromaFallback("lanczos3"))
+			{
+				releaseChromaFallback();
+				chroma->lastEnlarger = "lanczos3";
+				setBypassShift(true);
+			}
+			else
+			{
+				chroma->lastEnlarger = "libplacebo-fallback";
+				setBypassShift(false);
+			}
+			return;
+		}
+
+		// Default VP-V mode: "steady" (ENLARGE-02 section 7).
+		if (frame.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION || !pl_color_system_is_ycbcr_like(frame.repr.sys))
+		{
+			engageChromaFallback("Chroma upscale: libplacebo (non-YCbCr / Dolby Vision bypassed)");
+			chroma->lastEnlarger = "libplacebo-fallback";
+			setBypassShift(false);
+			return;
+		}
+		SteadyChroma::Gpu::Params sp;
+		sp.colorDepth = frame.repr.bits.color_depth > 0 ? frame.repr.bits.color_depth : 10;
+		if (rebaseActivePicturePx.x1 > rebaseActivePicturePx.x0 && rebaseActivePicturePx.y1 > rebaseActivePicturePx.y0)
+		{
+			sp.active.left = (std::max)(0, static_cast<int>(std::floor(rebaseActivePicturePx.x0)));
+			sp.active.top = (std::max)(0, static_cast<int>(std::floor(rebaseActivePicturePx.y0)));
+			sp.active.right = (std::min)(lumaW, static_cast<int>(std::ceil(rebaseActivePicturePx.x1)));
+			sp.active.bottom = (std::min)(lumaH, static_cast<int>(std::ceil(rebaseActivePicturePx.y1)));
+		}
+		sp.hasExplicitSiting = (b.hasExplicitChromaSiting != nullptr) ? *b.hasExplicitChromaSiting : false;
+		sp.vramUserId = VpSkeleton::kUserSteadyChroma;
+
+		pl_frame outFrame{};
+		++chroma->steadyCalls;
+		chroma->gpuAllocated = true;
+		if (chroma->steady.Apply(gpu, dispatch, frame, sp, outFrame))
+		{
+			// Guarantee zero shift when output chroma matches full luma size so libplacebo never enlarges twice.
+			if (outFrame.num_planes >= 2 && outFrame.planes[0].texture && outFrame.planes[1].texture &&
+				outFrame.planes[1].texture->params.w == outFrame.planes[0].texture->params.w &&
+				outFrame.planes[1].texture->params.h == outFrame.planes[0].texture->params.h)
+			{
+				outFrame.planes[1].shift_x = 0.0f;
+				outFrame.planes[1].shift_y = 0.0f;
+				setBypassShift(true);
+			}
+			else
+			{
+				setBypassShift(false);
+			}
+			frame = outFrame;
+			releaseChromaFallback();
+			chroma->lastEnlarger = "steady";
+			return;
+		}
+
+		// Visible fallback chain: STEADY -> BasicChroma (Lanczos 3) -> libplacebo.
+		const std::string steadyErr = chroma->steady.LastError();
+		if (tryBasicChromaFallback("STEADY failed: " + steadyErr))
+		{
+			engageChromaFallback("Chroma upscale: Lanczos 3 fallback (STEADY failed: " + steadyErr + ")");
+			chroma->lastEnlarger = "lanczos3-fallback";
+			setBypassShift(true);
+		}
+		else
+		{
+			chroma->lastEnlarger = "libplacebo-fallback";
+			setBypassShift(false);
+		}
 	}
 }

@@ -39,7 +39,7 @@
 namespace SourceGeometry
 {
 	// Bump on ANY change of the record layout or of the law behind a field; core/ProductCatalog.h holds the expected number.
-	constexpr uint32_t kUnitVersion = 2;
+	constexpr uint32_t kUnitVersion = 3;
 
 	// The product id is the core catalogue's (VpSkeleton::kSourceGeometry, core/Products.h): a module header declares no descriptor and no
 	// id alias of its own (NoModuleHeaderDefinesItsOwnProductDescriptor); the registry row is core/Products.h AppendSourceGeometryProduct.
@@ -457,6 +457,100 @@ namespace SourceGeometry
 		float conf = 0.0f;
 	};
 
+	// ---- Shared CR-3a/CR-3b chroma chain contract (v3; fact strictly separate from estimate) ----
+	enum class ChromaGridState : uint8_t
+	{
+		Native = 0,
+		PlayerEnlarged = 1,
+		Unknown = 2,
+		Count = 3
+	};
+
+	enum class PlayerChromaFilter : uint8_t
+	{
+		Unknown = 0,
+		NearestRepeat = 1,
+		Bilinear = 2,
+		CubicCatmullRom = 3,
+		CubicMitchell = 4,
+		Lanczos = 5,
+		Count = 6
+	};
+
+	enum class ChromaSitingKind : uint8_t
+	{
+		Unknown = 0,
+		Left = 1,
+		Center = 2,
+		TopLeft = 3,
+		Count = 4
+	};
+
+	enum class ChromaSubsampling : uint8_t
+	{
+		Yuv420 = 0,
+		Yuv422 = 1,
+		Yuv444 = 2,
+		Rgb = 3,
+		Count = 4
+	};
+
+	// 2026-12-26 RELEASE siting rule: use stated siting; if none stated, Left (SDR) / TopLeft (BT.2020 PQ).
+	// Luma inference may ONLY warn, never switch.
+	inline ChromaSitingKind ResolveChromaSiting(ChromaSitingKind statedSiting, bool isBt2020Pq)
+	{
+		if (statedSiting != ChromaSitingKind::Unknown && statedSiting < ChromaSitingKind::Count)
+			return statedSiting;
+		return isBt2020Pq ? ChromaSitingKind::TopLeft : ChromaSitingKind::Left;
+	}
+
+	// Explicit reason/status bits for ChromaChainRecord (Rule 4: no silent fallbacks).
+	constexpr uint32_t kChromaReasonNone                   = 0u;
+	constexpr uint32_t kChromaReasonModeOff                = 1u << 0;  // EstimatorMode::Off
+	constexpr uint32_t kChromaReasonOriginalPathwayBypass  = 1u << 1;  // Original pathway forces Off
+	constexpr uint32_t kChromaReasonTrue422Untouched       = 1u << 2;  // Delivered 4:2:2 stays Native
+	constexpr uint32_t kChromaReasonTrue444Untouched       = 1u << 3;  // Delivered 4:4:4 stays Native
+	constexpr uint32_t kChromaReasonTrueRgbUntouched       = 1u << 4;  // Delivered RGB stays Native
+	constexpr uint32_t kChromaReasonDolbyVisionTunnel      = 1u << 5;  // DV tunnel; abstain from undo
+	constexpr uint32_t kChromaReasonInsufficientDwell      = 1u << 6;  // Waiting for dwell confirmation
+	constexpr uint32_t kChromaReasonHysteresisHold         = 1u << 7;  // Holding previous state during fade
+	constexpr uint32_t kChromaReasonDiscontinuityReset     = 1u << 8;  // Reset on Cut/Blank/ClearWindow/source change
+	constexpr uint32_t kChromaReasonFilterUnsupported      = 1u << 9;  // Estimator family has no exact undo match
+	constexpr uint32_t kChromaReasonDefaultSitingLeftSdr   = 1u << 10; // No stated siting; SDR default = Left
+	constexpr uint32_t kChromaReasonSitingMarginLow        = 1u << 11; // sitingMargin < sitingMarginMin
+	constexpr uint32_t kChromaReasonKernelMarginLow        = 1u << 12; // kernelMargin < kernelMarginMin
+	constexpr uint32_t kChromaReasonDipBelowConfirm        = 1u << 13; // dipScore > dipConfirmThreshold
+	constexpr uint32_t kChromaReasonLineGateFailed         = 1u << 14; // lineGateRatio < lineGateFactor
+	constexpr uint32_t kChromaReasonLogOnlyMode            = 1u << 15; // First-mode shadow/log-only active
+	constexpr uint32_t kChromaReasonStaleOrMissingInput    = 1u << 16; // No valid estimator observation
+	constexpr uint32_t kChromaReasonEnumOutOfRange         = 1u << 17; // Unpack range validation failure
+	constexpr uint32_t kChromaReasonDefaultSitingTopLeftPq = 1u << 18; // No stated siting; BT.2020 PQ default = TopLeft
+	constexpr uint32_t kChromaReasonLumaSitingMismatchWarn = 1u << 19; // Luma inference disagrees (WARN ONLY, never switched)
+	constexpr uint32_t kChromaReasonNotUniqueFilterMatch   = 1u << 20; // >1 or 0 filter+siting candidates matched within rounding
+	constexpr uint32_t kChromaReasonEightBitUndoCaution    = 1u << 21; // 8-bit colour kept separate in undo logs (soft-colour risk)
+
+	struct ChromaChainRecord
+	{
+		// Fact (from capture / ingress metadata — never overwritten by estimator):
+		ChromaSubsampling deliveredSubsampling = ChromaSubsampling::Yuv420;
+		uint8_t deliveredBitDepth = 10;
+		bool deliveredFullRange = false;
+		bool isDolbyVisionTunnel = false;
+		bool isBt2020Pq = false;
+		ChromaSitingKind statedSiting = ChromaSitingKind::Unknown;
+		// Estimate (from dwell worker / luma inference — never conflated with fact):
+		ChromaGridState gridState = ChromaGridState::Native;
+		ChromaSubsampling estimatedCodedSubsampling = ChromaSubsampling::Yuv420;
+		PlayerChromaFilter estimatedPlayerFilter = PlayerChromaFilter::Unknown;
+		ChromaSitingKind estimatedSiting = ChromaSitingKind::Unknown;     // WARN ONLY (never switches!)
+		ChromaSitingKind effectiveSitingForUndo = ChromaSitingKind::Left; // ResolveChromaSiting(statedSiting, isBt2020Pq)
+		float confidence = 0.0f;
+		float sitingConfidence = 0.0f;
+		uint16_t dwellFrames = 0;
+		uint32_t reasonBits = 0;
+		bool logOnly = true;
+	};
+
 	enum RecordFlags : uint16_t
 	{
 		kFlagShadow = 1u << 0           // SHADOW mode: published and logged, the classical decision stands
@@ -482,6 +576,7 @@ namespace SourceGeometry
 		CodedRaster codedRaster = CodedRaster::Unknown;
 		float effectiveBandwidth[2] = { 0.0f, 0.0f };   // cycles / px per axis (reserved, SID-C3)
 		ChromaChain chroma[2];                          // Cb, Cr (reserved, SID-F)
+		ChromaChainRecord chromaChain;                  // v3 shared CR-3a/CR-3b contract
 		float quantStepCodes = 1.0f;
 		float effectiveBits = 10.0f;
 		uint8_t bitDepthOrigin = 0;
@@ -622,6 +717,38 @@ namespace SourceGeometry
 				w.Put(r.chroma[i].siting);
 				w.Put(r.chroma[i].conf);
 			}
+			// v3 packed ChromaChainRecord (exact 23 B using existing detail::Writer):
+			//   [0] deliveredSubsampling  (1 B)
+			//   [1] deliveredBitDepth     (1 B)
+			//   [2] flags                 (1 B: bit0 fullRange, bit1 dvTunnel, bit2 logOnly, bit3 isBt2020Pq)
+			//   [3] gridState             (1 B)
+			//   [4] estimatedCodedSub     (1 B)
+			//   [5] estimatedFilter       (1 B)
+			//   [6] statedSiting          (1 B)
+			//   [7] estimatedSiting       (1 B: WARN ONLY)
+			//   [8] effectiveSiting       (1 B: ResolveChromaSiting)
+			//   [9..12]  confidence       (4 B float)
+			//   [13..16] sitingConf       (4 B float)
+			//   [17..18] dwellFrames      (2 B u16)
+			//   [19..22] reasonBits       (4 B u32)  -- total = 23 B
+			const uint8_t cFlags =
+				(r.chromaChain.deliveredFullRange ? 0x01u : 0x00u) |
+				(r.chromaChain.isDolbyVisionTunnel ? 0x02u : 0x00u) |
+				(r.chromaChain.logOnly ? 0x04u : 0x00u) |
+				(r.chromaChain.isBt2020Pq ? 0x08u : 0x00u);
+			w.Put(static_cast<uint8_t>(r.chromaChain.deliveredSubsampling));
+			w.Put(r.chromaChain.deliveredBitDepth);
+			w.Put(cFlags);
+			w.Put(static_cast<uint8_t>(r.chromaChain.gridState));
+			w.Put(static_cast<uint8_t>(r.chromaChain.estimatedCodedSubsampling));
+			w.Put(static_cast<uint8_t>(r.chromaChain.estimatedPlayerFilter));
+			w.Put(static_cast<uint8_t>(r.chromaChain.statedSiting));
+			w.Put(static_cast<uint8_t>(r.chromaChain.estimatedSiting));
+			w.Put(static_cast<uint8_t>(r.chromaChain.effectiveSitingForUndo));
+			w.Put(r.chromaChain.confidence);
+			w.Put(r.chromaChain.sitingConfidence);
+			w.Put(r.chromaChain.dwellFrames);
+			w.Put(r.chromaChain.reasonBits);
 			w.Put(r.quantStepCodes);
 			w.Put(r.effectiveBits);
 			w.Put(r.bitDepthOrigin);
@@ -633,10 +760,16 @@ namespace SourceGeometry
 		unsigned char bytes[kRecordBytesMax];
 	};
 
-	// The payload byte count: 2 + 8 * 5 + 8 * 2 + 4 + 4 + 4 axis blocks of 65 + area 20 + class 1 + 8 + 2 * 8 = 371 (header 8: 379 of 512).
+	// The payload byte count (v2 = 380 B; v3 adds 23 B packed ChromaChainRecord = 403 B; header 8 B -> 411 of 512 B, 101 B headroom).
 	constexpr size_t kAxisBytes = 1 + 4 * 4 + 1 + 1 + 4 * 3 + (1 + 4 * 3) + (1 + 4 + 4) + 4 + 4 + 4;   // = 65
-	constexpr size_t kPayloadBytes = 2 + 8 * 5 + 8 * 2 + 4 + 4 + 4 * kAxisBytes + 5 * 4 + 1 + 2 * 4 + 2 * 8 + 4 + 4 + 1;
+	constexpr size_t kChromaChainRecordBytes = 1 * 9 + 4 + 4 + 2 + 4;   // = 23 B
+	constexpr size_t kLegacyPayloadBytes = 2 + 8 * 5 + 8 * 2 + 4 + 4 + 4 * kAxisBytes + 5 * 4 + 1 + 2 * 4 + 2 * 8 + 4 + 4 + 1;
+	static_assert(kChromaChainRecordBytes == 23, "v3 ChromaChainRecord wire size must be 23 B");
+	static_assert(kLegacyPayloadBytes == 380, "v2 legacy payload size must remain 380 B");
+	constexpr size_t kPayloadBytes = kLegacyPayloadBytes + kChromaChainRecordBytes;
+	static_assert(kPayloadBytes == 403, "v3 payload size must be 403 B");
 	static_assert(kPayloadBytes <= kPayloadBytesMax, "P14g payload exceeds the 504 B the header leaves");
+	static_assert(kRecordBytesMax - (kHeaderBytes + kPayloadBytes) == 101, "Expected 101 B headroom in 512 B record");
 
 	inline Packed Pack(const Record& r)
 	{
@@ -710,6 +843,55 @@ namespace SourceGeometry
 			t.chroma[i].kernel = rd.Get<int8_t>();
 			t.chroma[i].siting = rd.Get<int8_t>();
 			t.chroma[i].conf = rd.Get<float>();
+		}
+		// v3 ChromaChainRecord decode with strict enum range validation.
+		{
+			const uint8_t dSub = rd.Get<uint8_t>();
+			const uint8_t dBits = rd.Get<uint8_t>();
+			const uint8_t cFlags = rd.Get<uint8_t>();
+			const uint8_t gState = rd.Get<uint8_t>();
+			const uint8_t eSub = rd.Get<uint8_t>();
+			const uint8_t eFilt = rd.Get<uint8_t>();
+			const uint8_t stSite = rd.Get<uint8_t>();
+			const uint8_t eSite = rd.Get<uint8_t>();
+			const uint8_t effSite = rd.Get<uint8_t>();
+			const float conf = rd.Get<float>();
+			const float sConf = rd.Get<float>();
+			const uint16_t dwell = rd.Get<uint16_t>();
+			const uint32_t reasons = rd.Get<uint32_t>();
+			const bool valid =
+				dSub < static_cast<uint8_t>(ChromaSubsampling::Count) &&
+				(cFlags & ~0x0Fu) == 0u &&
+				gState < static_cast<uint8_t>(ChromaGridState::Count) &&
+				eSub < static_cast<uint8_t>(ChromaSubsampling::Count) &&
+				eFilt < static_cast<uint8_t>(PlayerChromaFilter::Count) &&
+				stSite < static_cast<uint8_t>(ChromaSitingKind::Count) &&
+				eSite < static_cast<uint8_t>(ChromaSitingKind::Count) &&
+				effSite < static_cast<uint8_t>(ChromaSitingKind::Count);
+			ok = ok && valid;
+			if (valid)
+			{
+				t.chromaChain.deliveredSubsampling = static_cast<ChromaSubsampling>(dSub);
+				t.chromaChain.deliveredBitDepth = dBits;
+				t.chromaChain.deliveredFullRange = (cFlags & 0x01u) != 0u;
+				t.chromaChain.isDolbyVisionTunnel = (cFlags & 0x02u) != 0u;
+				t.chromaChain.logOnly = (cFlags & 0x04u) != 0u;
+				t.chromaChain.isBt2020Pq = (cFlags & 0x08u) != 0u;
+				t.chromaChain.gridState = static_cast<ChromaGridState>(gState);
+				t.chromaChain.estimatedCodedSubsampling = static_cast<ChromaSubsampling>(eSub);
+				t.chromaChain.estimatedPlayerFilter = static_cast<PlayerChromaFilter>(eFilt);
+				t.chromaChain.statedSiting = static_cast<ChromaSitingKind>(stSite);
+				t.chromaChain.estimatedSiting = static_cast<ChromaSitingKind>(eSite);
+				t.chromaChain.effectiveSitingForUndo = static_cast<ChromaSitingKind>(effSite);
+				t.chromaChain.confidence = conf;
+				t.chromaChain.sitingConfidence = sConf;
+				t.chromaChain.dwellFrames = dwell;
+				t.chromaChain.reasonBits = reasons;
+			}
+			else
+			{
+				t.chromaChain.reasonBits |= kChromaReasonEnumOutOfRange;
+			}
 		}
 		t.quantStepCodes = rd.Get<float>();
 		t.effectiveBits = rd.Get<float>();

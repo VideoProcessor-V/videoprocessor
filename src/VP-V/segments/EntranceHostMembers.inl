@@ -566,8 +566,21 @@ bool VpvHostAccess::DrawFrame(
 	}
 	// Evaluate L2 Stage B contrast-recovery warm-up and post-entrance CfL chroma siting offsets against the final post-entrance frame.
 	applyContrastRecoveryWarmup(frame);
-	ChromaUpscale::ApplyCflHookOffsets(frame, s.frameHooks, s.shaderSelection.requested,
-		s.pipelineSlots.OriginalPathway());
+	// 2026-12-26 RELEASE: suppress libplacebo CfL subsampled chroma shift when slot 120 already delivered
+	// full-size zero-shift chroma, and explicitly zero any stale chroma_offset_x/y on active hooks.
+	if (s.bypassLibplaceboChromaShift)
+	{
+		for (const pl_hook* hook : s.frameHooks)
+		{
+			CustomHookChain::SetHookParameter(hook, "chroma_offset_x", 0.0);
+			CustomHookChain::SetHookParameter(hook, "chroma_offset_y", 0.0);
+		}
+	}
+	else
+	{
+		ChromaUpscale::ApplyCflHookOffsets(frame, s.frameHooks, s.shaderSelection.requested,
+			s.pipelineSlots.OriginalPathway());
+	}
 	if (s.rebaseFade < 1.0 && !s.temporalRenderer.Active())
 	{
 		pl_frame from = unrebased;

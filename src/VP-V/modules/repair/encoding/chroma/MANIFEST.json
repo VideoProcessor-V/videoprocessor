@@ -1,0 +1,33 @@
+{
+  "schema": "vp-module-manifest/1",
+  "id": "repair.encoding.chroma",
+  "parent_slot_id": "repair.encoding",
+  "slot_number": 70,
+  "side": "input",
+  "hook_point": "prepass",
+  "origin": "vp",
+  "status": "baseline-passthrough",
+  "law_status": "passthrough-empty",
+  "governing_decision": "2026-12-26_claude-chroma-enlarger-RELEASE (STEADY default ON; BasicChroma visible fallback; ChromaCfl preserved non-default; undo log-only; siting stated or SDR left / PQ top-left, luma warn-only; CR-2 empty pass-through)",
+  "live_files": [
+    "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndo.h",
+    "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndoGpu.h",
+    "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndoGpu.cpp",
+    "src/VP-V/modules/repair/encoding/chroma/ChromaRepairModule.h",
+    "src/VP-V/modules/repair/encoding/chroma/ChromaRepairModule.cpp"
+  ],
+  "config_keys": [
+    "chroma_repair",
+    "chroma_upscale_vp"
+  ],
+  "products_consumed": [
+    "kSourceGeometry"
+  ],
+  "products_produced": [],
+  "notes": [
+    "BasicChroma (Lanczos 3) stays active as visible fallback and selectable option.",
+    "ChromaCfl is preserved non-default (not deleted).",
+    "PlayerUpsampleUndoGpu uses distinct VRAM user ID kUserChromaUndo (not kUserBasicChroma).",
+    "Player-upsample undo stays log-only until Claude approves figures (8-bit logged separately)."
+  ]
+}

@@ -6442,6 +6442,7 @@ bool IsVpvOnlyKey(const QString& key)
         "capture_upload",
         "catmull",
         "chroma_downsampling",
+        "chroma_repair",
         "chroma_upscale_vp",
         "closing",
         "cnn_residual_stabilise",
@@ -6985,6 +6986,7 @@ bool IsVpvChoiceKey(const QString& key)
         "cadence_class_fixes",
         "capture_path",
         "capture_upload",
+        "chroma_repair",
         "chroma_upscale_vp",
         "cnn_residual_stabilise",
         "cut_soft_reset",
@@ -7207,7 +7209,7 @@ bool VpvRenderingDefault(const QString& key, QString& out)
             { "appearance", "off" }, { "appearance_honour_l11", "on" }, { "appearance_screen_white_measured", "off" }, { "appearance_room", "cinema" },   // CF-1 CAM-4
             { "intent_black", "off" }, { "intent_display", "off" },
             // W4 profile-defaults-parity (GEM-033, defaults verified against VpvRendererFields.h / AdaptiveDownscale.h):
-            { "adaptive_motion", "off" }, { "chroma_upscale_vp", "off" }, { "fbo_float32", "auto" }, { "repeat_render_reuse", "off" }, { "source_resolution_frame_bound", "on" }, { "temporal_dither", "auto" } };
+            { "adaptive_motion", "off" }, { "chroma_repair", "off" }, { "chroma_upscale_vp", "steady" }, { "fbo_float32", "auto" }, { "repeat_render_reuse", "off" }, { "source_resolution_frame_bound", "on" }, { "temporal_dither", "auto" } };
         for (const auto& entry : choiceDefaults)
             if (key == QLatin1String(entry.first)) { out = QString::fromLatin1(entry.second); return true; }
         if ((key.startsWith(QStringLiteral("dejudder_")) || key.startsWith(QStringLiteral("dither_")) ||

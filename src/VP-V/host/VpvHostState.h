@@ -725,6 +725,8 @@ struct VpvHostAccess::ImplState
 	double rebaseFactorX = 1.0;
 	unsigned long long rebaseKernelLastMoments = 0;
 	std::string rebaseLogged;
+	bool bypassLibplaceboChromaShift = false;
+	bool hasExplicitChromaSiting = false;
 	VpRebaseWarmup::Controller rebaseWarmup;
 	// Fix soak-shader: the motion engine's shader warm-up (a worker compiles into the shared pl_cache before the engine's first estimate)
 	// and the render-thread shader-compile counter (cache growth between the frame's Begin and AfterRender, worker jobs excluded).

@@ -770,7 +770,7 @@
     {
       "slot": "repair.encoding",
       "order": 70,
-      "status": "placeholder",
+      "status": "partial",
       "code_location": "none (placeholder)",
       "live_files": [],
       "components": {
@@ -991,7 +991,7 @@
     {
       "slot": "scaling.chroma_upscale",
       "order": 120,
-      "status": "placeholder",
+      "status": "built",
       "code_location": "migrated",
       "live_files": [
         "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h",

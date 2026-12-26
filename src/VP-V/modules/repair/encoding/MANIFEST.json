@@ -3,7 +3,7 @@
   "slot": "repair.encoding",
   "unit": "repair",
   "order": 70,
-  "status": "placeholder",
+  "status": "partial",
   "code_location": "none (placeholder)",
   "live_files": [],
   "components": {

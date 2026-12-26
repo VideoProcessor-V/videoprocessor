@@ -49,6 +49,8 @@ inline const char* VramUserName(uint16_t id)
     case kUserEarlyUpload: return "early-upload pool";
     case kUserNvofCamera: return "camera optical-flow session";
     case kUserFastObjects: return "fast objects";
+    case kUserChromaUndo: return "player chroma upsample undo";
+    case kUserSteadyChroma: return "steady chroma upscale";
     default: break;
     }
     return "";

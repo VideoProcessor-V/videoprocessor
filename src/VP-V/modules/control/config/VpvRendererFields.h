@@ -33,6 +33,8 @@ namespace VpvRenderer
         bool presentEveryVsyncWithheld = false;   // VP-V PresentationOwner: requested, render-ahead owns presentation
 		// motion_engine (owner 2026-10-15): auto | vp | smooth_motion (moved off Bill's MotionConfig::Settings).
 		std::string motionEngine = "auto";
+		std::string chromaRepair = "off";           // CR-B slot 70: off | baseline (log-only undo until approved)
+		std::string chromaUpscaleVp = "steady";     // 2026-12-26 RELEASE slot 120: steady (VP-V default ON) | lanczos3 | off (libplacebo)
 		int saturation = 0;
 		// Stage 6 de-judder: 0 = off (today's path); its own match tolerance.
 		double dejudderStrength = 0.0;

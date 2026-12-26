@@ -1456,6 +1456,9 @@ void VpvHostAccess::OnEntrance(
 	s.dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
 	const Vpv::Capture::PayloadExtension* const capExt =
 		convertedPayload ? Vpv::Capture::CaptureOf(*convertedPayload) : nullptr;
+	s.hasExplicitChromaSiting = (capExt &&
+		capExt->rawChromaLocation > static_cast<int>(PL_CHROMA_UNKNOWN) &&
+		capExt->rawChromaLocation < static_cast<int>(PL_CHROMA_COUNT));
 	ApplySubsampledChromaLocation(renderImage, s.dejudderExtras.vpPlanNativeRgb, state, capExt);
 
 	const double cropSpanX = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))

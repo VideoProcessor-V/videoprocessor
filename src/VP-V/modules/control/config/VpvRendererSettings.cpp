@@ -317,6 +317,8 @@ namespace VpvRendererSettings
 		readChoice("source_range", settings.sourceRange, { "auto", "full", "limited" });
 		readChoice("hdr10_plus", settings.hdr10Plus, { "off", "auto" });
 		readChoice("deband_vp", settings.debandVp, { "off", "auto", "on" });
+		readChoice("chroma_repair", settings.chromaRepair, { "off", "baseline" });
+		readChoice("chroma_upscale_vp", settings.chromaUpscaleVp, { "off", "steady", "lanczos3" });
 		readChoice("low_bitrate_handling", settings.lowBitrateHandling, { "auto", "off", "on" });
 		{
 			size_t tdFieldCount = 0;
@@ -1720,6 +1722,8 @@ namespace VpvRendererSettings
 		settings.sourceResolutionFrameBound = false;       // key=source_resolution_frame_bound
 		settings.sourceGeometryDetect = "all";             // key=source_geometry_detect
 		settings.debandVp = "off";                         // key=deband_vp
+		settings.chromaRepair = "off";                     // key=chroma_repair (Original stays Bill's)
+		settings.chromaUpscaleVp = "off";                  // key=chroma_upscale_vp (Original stays Bill's)
 		settings.debandVpExclusive = false;                // key=deband_vp_exclusive
 		settings.debandGrain = true;                       // key=deband_grain
 		settings.sourceRange = "auto";                     // key=source_range
@@ -1914,6 +1918,8 @@ namespace VpvRendererSettings
 			<< settings.fastObjectStormCeiling << '|'
 			<< settings.sourceResolutionEvidenceSeconds << '|'
 			<< settings.debandVp << '|'
+			<< settings.chromaRepair << '|'
+			<< settings.chromaUpscaleVp << '|'
 			<< settings.lowBitrateHandling << '|'
 			<< settings.pipelineOriginalPathway << '|'
 			<< settings.motionEngine << '|'
@@ -2224,6 +2230,8 @@ namespace VpvRendererSettings
 		currentTransport.fastObjectStormCeiling = next.fastObjectStormCeiling;
 		currentTransport.sourceResolutionEvidenceSeconds = next.sourceResolutionEvidenceSeconds;
 		currentTransport.debandVp = next.debandVp;
+		currentTransport.chromaRepair = next.chromaRepair;
+		currentTransport.chromaUpscaleVp = next.chromaUpscaleVp;
 		currentTransport.lowBitrateHandling = next.lowBitrateHandling;
 		currentTransport.pipelineSlotsOff = next.pipelineSlotsOff;
 		currentTransport.calibrationLutStage = next.calibrationLutStage;
@@ -2337,6 +2345,8 @@ namespace VpvRendererSettings
 		changed(current.fastObjects != next.fastObjects, "fast_objects");
 		changed(current.fastObjectStormCeiling != next.fastObjectStormCeiling, "fast_object_storm_ceiling");
 		changed(current.debandVp != next.debandVp || current.lowBitrateHandling != next.lowBitrateHandling, "deband_vp");
+		changed(current.chromaRepair != next.chromaRepair, "chroma_repair");
+		changed(current.chromaUpscaleVp != next.chromaUpscaleVp, "chroma_upscale_vp");
 		changed(current.temporalDetail != next.temporalDetail, "temporal_detail");
 		changed(current.tdLookaheadFrames != next.tdLookaheadFrames, "td_lookahead_frames");
 		changed(current.tdGamesMode != next.tdGamesMode, "td_games_mode");
@@ -2560,6 +2570,8 @@ namespace VpvRendererSettings
 		<< "fast_objects=" << (s.fastObjects ? "on" : "off") << "\n"
 		<< "fast_object_storm_ceiling=" << s.fastObjectStormCeiling << "\n"
 		<< "deband_vp=" << s.debandVp << "\n"
+		<< "chroma_repair=" << s.chromaRepair << "\n"
+		<< "chroma_upscale_vp=" << s.chromaUpscaleVp << "\n"
 		<< "low_bitrate_handling=" << s.lowBitrateHandling << "\n"
 		<< "cnn_residual_stabilise=" << (s.adaptive.cnnResidualStabilise ? "on" : "off") << "\n"
 		<< "sharp_residual_stabilise=" << (s.adaptive.cnnResidualStabilise ? "on" : "off") << "\n"

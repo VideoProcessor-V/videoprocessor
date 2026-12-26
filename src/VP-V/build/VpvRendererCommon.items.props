@@ -83,6 +83,11 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\shared\ScalerPass.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\route_4k\Route4k.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\chroma_upscale\CflHookOffsets.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\chroma_upscale\SteadyChroma.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\chroma_upscale\SteadyChromaGpu.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\chroma_upscale\basic\BasicChromaGpu.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\encoding\chroma\ChromaRepairModule.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\encoding\chroma\PlayerUpsampleUndoGpu.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\DmPreDeband.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\DvSceneMinPolicy.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\DvHostFidelity.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

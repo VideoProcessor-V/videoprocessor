@@ -1861,7 +1861,11 @@ EntranceSegment::Bindings VpvHostAccess::ImplState::EntranceBindings()
 		&detailPulseInactive,
 		&textureRestoreInactive,
 		&detailPulseAheadSequence,
-		&tdHost
+		&tdHost,
+		&vpvSettings.chromaRepair,
+		&vpvSettings.chromaUpscaleVp,
+		&bypassLibplaceboChromaShift,
+		&hasExplicitChromaSiting
 	};
 }
 

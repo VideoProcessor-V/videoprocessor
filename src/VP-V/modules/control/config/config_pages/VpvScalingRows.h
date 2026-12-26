@@ -109,23 +109,26 @@ namespace Vpv
 				QStringLiteral("VP-V's chroma and scaling light choices in vpv.cfg. Original pathway: Bill's Chroma upscaler on VP Renderer > Scaling / Quality."), body, false });
 		}
 
-		// ---- Scaling unit (Advanced): planned VP chroma upscale ----
+		// ---- Scaling unit (Advanced): VP chroma repair & single enlargement (2026-12-26 RELEASE) ----
 		{
 			auto* body = new QWidget;
 			form = NewForm(body);
-			auto* chromaUpscaleVp = addChoice(QStringLiteral("VP chroma upscale (planned)"),
-				QStringLiteral("chroma_upscale_vp"), { QStringLiteral("off"), QStringLiteral("cfl") });
+			auto* chromaRepair = addChoice(QStringLiteral("Chroma repair (slot 70)"),
+				QStringLiteral("chroma_repair"), { QStringLiteral("off"), QStringLiteral("baseline") });
+			chromaRepair->setToolTip(QStringLiteral(
+				"Player chroma-upscale undo detector (CR-3a..3e, log-only until approved) plus empty bit-exact CR-2 slot. "
+				"Off by default; live switch without restart. Original pathway bypasses unconditionally."));
+			auto* chromaUpscaleVp = addChoice(QStringLiteral("VP chroma upscale"),
+				QStringLiteral("chroma_upscale_vp"), { QStringLiteral("steady"), QStringLiteral("lanczos3"), QStringLiteral("off") });
 			chromaUpscaleVp->setToolTip(QStringLiteral(
-				"CfL predicts colour detail from the grain-free luma inside the active picture; chroma grain is "
-				"kept exactly as the normal upscaler passes it. Off = libplacebo's chroma upscaler (above). "
-				"Planned: not yet active in the renderer."));
-			chromaUpscaleVp->setEnabled(false);
-			body->setEnabled(false);
-			auto* plannedNote = new QLabel(QStringLiteral("Planned: not yet active in the renderer."));
-			plannedNote->setWordWrap(true);
-			form->addRow(plannedNote);
-			cards.push_back({ QStringLiteral("scaling"), QStringLiteral("chroma_planned"), QStringLiteral("VP chroma upscale (planned)"),
-				QStringLiteral("Reserved for VP-V's chroma upscaler; disabled until wired in the renderer."), body, true });
+				"Single colour enlargement (slot 120): STEADY (VP-V default ON), Lanczos 3 (BasicChroma, visible fallback "
+				"and selectable), or Off (use libplacebo's chroma upscaler above). Live switch without restart. "
+				"Original pathway stays Bill's."));
+			chromaRepair->setEnabled(true);
+			chromaUpscaleVp->setEnabled(true);
+			body->setEnabled(true);
+			cards.push_back({ QStringLiteral("scaling"), QStringLiteral("chroma_planned"), QStringLiteral("VP chroma repair and upscale"),
+				QStringLiteral("VP-V slot 70 player-upscale undo (log-only) and slot 120 single colour enlargement (STEADY default ON; Lanczos 3 fallback)."), body, false });
 		}
 
 		// ---- Output unit: dither ----

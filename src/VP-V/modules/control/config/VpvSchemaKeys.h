@@ -155,6 +155,8 @@ namespace ProfileSchemaHooks
 			if (key == "fast_object_storm_ceiling")
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 32));
 			if (key == "deband_vp") return V(IsChoice(value, { "off", "auto", "on" }));
+			// CR-B slot 70: chroma_repair lives in Detail::Input() beside deband_vp (no Detail::Repair() group exists).
+			if (key == "chroma_repair") return V(IsChoice(value, { "off", "baseline" }));
 			if (key == "low_bitrate_handling") return V(IsChoice(value, { "auto", "off", "on" }));
 			// Wave B (T-A3): Game / Competitive low-latency mode (standard | avr_safe | games | competitive; default standard).
 			if (key == "latency_mode") return V(IsChoice(value, { "standard", "avr_safe", "games", "competitive" }));
@@ -346,8 +348,8 @@ namespace ProfileSchemaHooks
 			// owns his 5 choices and exact invalid-value error text (HostOnlyFlag never swallows typos).
 			if (key == "chroma_upscaler" && IsChoice(value, { "auto", "upscaler", "catmull_rom" }))
 				return Verdict::Valid;
-			// VP-V scaling.chroma_upscale (2026-10-31; candidate, off until GPU-validated)
-			if (key == "chroma_upscale_vp") return V(IsChoice(value, { "off", "cfl" }));
+			// 2026-12-26 RELEASE scaling.chroma_upscale (slot 120): STEADY default ON, BasicChroma Lanczos 3 fallback/selectable, off = libplacebo.
+			if (key == "chroma_upscale_vp") return V(IsChoice(value, { "off", "steady", "lanczos3" }));
 			// Stage 8-1: the light domain of downscaling frames.
 			if (key == "downscale_light") return V(IsChoice(value, { "linear", "gamma" }));
 			if (key == "upscale_light") return V(IsChoice(value, { "linear", "gamma" }));

@@ -2735,6 +2735,8 @@ void VpvConfigDialog::buildStagedScalingCards(QWidget* stagingParent)
             else if (key == QStringLiteral("downscale_light") || key == QStringLiteral("upscale_light"))
                 effective = QStringLiteral("linear");
             else if (key == QStringLiteral("chroma_upscale_vp"))
+                effective = QStringLiteral("steady");
+            else if (key == QStringLiteral("chroma_repair"))
                 effective = QStringLiteral("off");
         }
         return effective;

@@ -59,6 +59,8 @@ enum VramUserId : uint16_t {
     // producer's fixed T0 user; also listed in DeclarableVramUsers)
     kUserNvofCamera,           // camera fit's own NVOF session
     kUserFastObjects,          // Wave B: live Fast Objects / Sports Ball D3D11 compute + upload buffers (0 B when off)
+    kUserChromaUndo,           // CR-B CR-3c: PlayerUpsampleUndoGpu textures (distinct from kUserBasicChroma)
+    kUserSteadyChroma,         // 2026-12-26 RELEASE slot 120: SteadyChromaGpu textures (distinct from kUserBasicChroma / kUserChromaUndo)
     kUserProductBase = 0x100,  // + ProductId: skeleton lane products
 };
 

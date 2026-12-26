@@ -123,14 +123,14 @@ namespace Vpv
             t.slotList.push_back({ "input.source_analysis", "Source analysis", "input", "partial", 40, "Source analysis: labels unknown (<reason>)" });
             t.slotList.push_back({ "motion.estimation", "Motion estimation + vector store", "motion", "built", 50, "motion: matcher only (optical flow failed: <error>) / no optical-flow look-ahead (producer stopped: <error>)" });
             t.slotList.push_back({ "scaling.rebase", "Re-base (entrance stage 2a)", "scaling", "built", 60, "re-base precision: <the re-base's float-intermediate note>" });
-            t.slotList.push_back({ "repair.encoding", "Encoding repair (entrance stage 1)", "repair", "placeholder", 70, "Repair: bypassed (net fingerprint mismatch / missing weights / DV IPT input)" });
+            t.slotList.push_back({ "repair.encoding", "Encoding repair (entrance stage 1)", "repair", "partial", 70, "Repair: bypassed (net fingerprint mismatch / missing weights / DV IPT input)" });
             t.slotList.push_back({ "repair.temporal_detail", "Temporal detail (read path)", "repair", "placeholder", 75, "Temporal detail: inactive (<reason>)" });
             t.slotList.push_back({ "repair.deband", "Deband", "repair", "built", 80, "deband: libplacebo deband (VP debander failed: <error>) / VP deband: off on the DV tunnel planes (no deband after decode yet)" });
             t.slotList.push_back({ "colour.dm_pre", "DV display mapping: pre (RGB input)", "colour", "built", 85, "DV deband: off (<reason>)" });
             t.slotList.push_back({ "repair.texture_restore", "Texture restore + breathing add-on", "repair", "built", 90, "Texture restore: inactive (<reason>)" });
             t.slotList.push_back({ "scaling.route_4k", "4K route (entrance stage 2b)", "scaling", "built", 125, "4K route: off (<reason>)" });
             t.slotList.push_back({ "scaling.refine", "Refine net", "scaling", "placeholder", 127, "Refine: bypassed (fingerprint mismatch / group underperforms / low latency)" });
-            t.slotList.push_back({ "scaling.chroma_upscale", "Chroma upscale (placeholder)", "scaling", "placeholder", 120, "Chroma upscale: libplacebo (<reason>)" });
+            t.slotList.push_back({ "scaling.chroma_upscale", "Chroma upscale (STEADY / Lanczos 3)", "scaling", "built", 120, "Chroma upscale: libplacebo (<reason>)" });
             t.slotList.push_back({ "scaling.shared", "Shared scaler unit (ScalerPass)", "scaling", "placeholder", 129, "Scaler pass: caller's own path (<reason>)" });
             t.slotList.push_back({ "motion.vector_delivery", "Vector delivery", "motion", "partial", 130, "motion: matcher (optical flow unavailable)" });
             t.slotList.push_back({ "motion.consumers", "Motion consumers", "motion", "built", 140, "motion consumers: <warp failed | rendered warp failed | interpolation failed>: the source frame is shown instead" });

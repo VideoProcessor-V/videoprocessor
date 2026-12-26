@@ -240,6 +240,11 @@ namespace EntranceSegment
 		std::string* textureRestoreInactive = nullptr;
 		uint64_t* detailPulseAheadSequence = nullptr;
 		TdV2::TdHostConnection* tdHost = nullptr;
+		// 2026-12-26 RELEASE: slot 70 (log-only undo + empty CR-2) & slot 120 (STEADY default ON / BasicChroma fallback).
+		const std::string* chromaRepair = nullptr;
+		const std::string* chromaUpscaleVp = nullptr;
+		bool* bypassLibplaceboChromaShift = nullptr;
+		const bool* hasExplicitChromaSiting = nullptr;
 	};
 
 	// The ONE call per picture.
@@ -273,7 +278,7 @@ namespace EntranceSegment
 	constexpr const char* kS1FallbackId = "entrance segment S1";
 
 	// The stage a slot runs inside S1 (None: a slot outside S1).
-	enum class Stage : uint8_t { None, Rebase, RepairA, Deband, Detail, TemporalDetail, Route4k, Refine, Chroma };
+	enum class Stage : uint8_t { None, Rebase, RepairEncoding, RepairA, Deband, Detail, TemporalDetail, Route4k, Refine, Chroma };
 	Stage StageFor(PipelineSlots::Id id);
 	// Whether the stage has a component wired in commit 1 (repair A, 4K route, refine, chroma: not yet).
 	bool Wired(Stage stage);
@@ -308,6 +313,11 @@ namespace EntranceSegment
 		void ResetRoute4k();
 		// F-20: sync Route4k::Config::cflDownstream with live CustomHookChain submission state after Ensure().
 		void SetRoute4kCflDownstream(bool cflDownstream);
+		// 2026-12-26 RELEASE: slot 70 (log-only) & slot 120 STEADY / Lanczos 3 diagnostics & teardown.
+		unsigned long long SteadyChromaCalls() const;
+		unsigned long long ChromaRepairCalls() const;
+		const std::string& LastChromaEnlarger() const;
+		void ReleaseChromaGpu(pl_gpu gpu = nullptr);
 		// F-09: forward trusted active-picture bounds (source luma pixels) into SourceRebase for bar clamping.
 		void SetActivePicture(const pl_rect2df& lumaPx);
 		double PostScalingFactorX() const;
@@ -361,10 +371,12 @@ namespace EntranceSegment
 		const OwnedEntrance* ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key,
 			double fx, double fy, bool hasKernelOverride = false, int kernelOverride = -1, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
 		void Rebase(StageRun& run, pl_frame& frame);
+		void RepairEncodingChroma(StageRun& run, pl_frame& frame);
 		void TemporalDetail(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
 		void Detail(StageRun& run, pl_frame& frame);
 		void Route4k(StageRun& run, pl_frame& frame); void ReleaseRoute4kGpu();
+		void ChromaUpscale(StageRun& run, pl_frame& frame);
 		void DetailLookAhead(const StageRun& run);
 
 		// Bound host state (commit 1).
@@ -386,6 +398,7 @@ namespace EntranceSegment
 		Host& host;
 		Bindings b;
 		struct Route4kState; std::unique_ptr<Route4kState> route4k;
+		struct ChromaState; std::unique_ptr<ChromaState> chroma;
 
 		EntranceStages::Cache<pl_frame> entranceCache;
 		uint64_t entranceGeneration = 1;
