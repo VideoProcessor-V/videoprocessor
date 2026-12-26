@@ -697,6 +697,7 @@ namespace Dejudder
 		// state start over at the next Estimate.
 		void ForgetHistory()
 		{
+			ClearRetainedGrain();
 			previousValid = false;
 			previousPendingSwap = false;
 			holdResetPending = true;
@@ -739,6 +740,7 @@ namespace Dejudder
 			// lowRes switched: the other path's temporal state is stale.
 			if (value.lowRes != settings.lowRes || value.lowResAll != settings.lowResAll)
 			{
+				ClearRetainedGrain();
 				inner.reset();
 				previousValid = false;
 				previousPendingSwap = false;
@@ -1086,8 +1088,8 @@ namespace Dejudder
 			grainSigmaHalf = (sigmaHalfCodes > 0.0f && sigmaHalfCodes < 1e6f) ? sigmaHalfCodes : 0.0f;
 		}
 		float GrainSigmaHalf() const { return grainSigmaHalf; }
-		// Explicit per-block kP10gGrainLevel texture override for the next Estimate (cleared on Estimate return;
-		// when unset, Estimate peeks kP10gGrainLevel from SkeletonMemo via TryReadPublishedGpu if bound).
+		// F85: explicit per-block kP10gGrainLevel texture override for the next Estimate (cleared on Estimate return;
+		// when unset, Estimate tries TryReadPublishedGpu, retained prior-frame pin across Begin, and Acquire on frame A).
 		void SetGrainLevel(pl_tex levelTex, float codeToEightBit = 255.0f / 1023.0f, int blockPx = 16, int originX = 0, int originY = 0)
 		{
 			givenGrainTex = levelTex;
@@ -1096,6 +1098,9 @@ namespace Dejudder
 			givenGrainOrigin[0] = originX;
 			givenGrainOrigin[1] = originY;
 		}
+		// F85: visible status of the grain level used on the last Estimate ("grain unknown ..." when missing).
+		bool LastGrainKnown() const { return HalvesForSearch() && inner ? inner->LastGrainKnown() : lastGrainKnown; }
+		const std::string& LastGrainStatus() const { return HalvesForSearch() && inner ? inner->LastGrainStatus() : lastGrainStatus; }
 		// U7ACC: shared U7 scene verdict reader seam + diagnostics (propagated to lowRes inner).
 		using SceneVerdictFn = bool (*)(uint64_t seq, bool& cutOut, bool& fadeOut, const char** whyOut);
 		void SetSceneVerdictReader(SceneVerdictFn reader);
@@ -1204,6 +1209,27 @@ namespace Dejudder
 		float activeGrainOrigin[2] = { 0.0f, 0.0f };
 		float activeGrainBlockToSrc = 16.0f;
 		float activeGrainS2 = 0.0f;
+		// F85: last frame's kP10gGrainLevel retained one frame longer across Begin so the normal search
+		// (which runs before OnEntrance publishes frame t's grain level) never drops back to grain = 0.
+		VpSkeleton::AcquireResult retainedGrainPin;
+		pl_gpu retainedGrainGpu = nullptr;
+		uint64_t retainedGrainSeq = 0;
+		pl_tex retainedGrainTex = nullptr;
+		float retainedGrainCodeToEightBit = 255.0f / 1023.0f;
+		int retainedGrainBlockPx = 16;
+		int retainedGrainOrigin[2] = { 0, 0 };
+		bool lastGrainKnown = false;
+		std::string lastGrainStatus = "grain unknown";
+		void ClearRetainedGrain()
+		{
+			retainedGrainPin = VpSkeleton::AcquireResult{};
+			retainedGrainGpu = nullptr;
+			retainedGrainSeq = 0;
+			retainedGrainTex = nullptr;
+			retainedGrainCodeToEightBit = 255.0f / 1023.0f;
+			retainedGrainBlockPx = 16;
+			retainedGrainOrigin[0] = retainedGrainOrigin[1] = 0;
+		}
 		uint32_t ActiveGrainMode() const;
 		const char* ActiveGrainDefine() const;
 		void AppendGrainBindings(pl_shader_desc* descs, int& numDescs, pl_shader_var* vars, int& numVars) const;

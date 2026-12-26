@@ -231,6 +231,24 @@ float sad(ivec2 o, ivec2 v)
     return s;
 }
 
+// F101: Per-block local-change gate so a small object moving in an otherwise still shot breaks open
+// static_scene(). s2 is half-res grain variance (from vpm_block_grain_s2); gate on s2 > 0.0 so unknown/zero
+// grain does not defeat static_scene() on 1-LSB quantization noise.
+// For matched two-frame differences D = A - B with Var(D) = 2 * s^2:
+//   E|D| = (2 / sqrt(pi)) * s = s / VPM_MAD_TO_HALF_SIGMA  (CameraGuidanceGpu.h kHalfNormalSigmaFromMad).
+// Reuses VPM_SMOOTH_NOISE_MARGIN (CameraGuidanceGpu.h kSmoothNoiseMarginCoeff) over the 12x12 = 144 window.
+bool block_has_local_change(ivec2 o, float s2)
+{
+    if (!(s2 > 0.0))
+        return false;
+    const float kWindowSamples = 144.0;
+    float s = sqrt(s2);
+    float zero_motion_sad = sad(o, ivec2(0));
+    float noise_floor = (s / VPM_MAD_TO_HALF_SIGMA) * kWindowSamples;
+    float grain_margin = s * sqrt(kWindowSamples) * VPM_SMOOTH_NOISE_MARGIN;
+    return zero_motion_sad > (noise_floor + grain_margin);
+}
+
 float sad_sub(ivec2 o, vec2 v)
 {
     float s = 0.0;
@@ -274,8 +292,10 @@ float sad_l2(ivec2 c, ivec2 v)
 ivec2 b = ivec2(gl_GlobalInvocationID.xy);
 ivec2 blocks = imageSize(dst);
 if (b.x < blocks.x && b.y < blocks.y) {
-    // 11a E4: a static scene keeps the previous frame's vectors.
-    if (static_scene()) {
+    half_size_ = textureSize(from_half, 0);
+    ivec2 o = b * 8;
+    // 11a E4 + F101: a static scene keeps the previous frame's vectors unless this block shows local change above grain.
+    if (static_scene() && !block_has_local_change(o, vpm_block_grain_s2(b))) {
         imageStore(dst, b, texelFetch(previous, b, 0));
         return;
     }
@@ -287,10 +307,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
         return;
     }
 #endif
-    half_size_ = textureSize(from_half, 0);
     l1_size_ = textureSize(from_l1, 0);
     l2_size_ = textureSize(from_l2, 0);
-    ivec2 o = b * 8;
 
     // Hierarchical: each level refines the one above with a margin that
     // covers its quantisation (one texel above is 4 texels here).
@@ -560,8 +578,10 @@ int li = int(gl_LocalInvocationIndex);
 const int NT = SEARCH_NT;
 bool lead = li == 0;
 bool inside = b.x < blocks.x && b.y < blocks.y;
-// 11a E4: a static scene keeps the previous frame's vectors.
-bool keep = static_scene();
+half_size_ = textureSize(from_half, 0);
+ivec2 o = b * 8;
+// 11a E4 + F101: a static scene keeps the previous frame's vectors unless this block shows local change above grain.
+bool keep = static_scene() && !(inside && block_has_local_change(o, vpm_block_grain_s2(b)));
 if (lead && inside && keep)
     imageStore(dst, b, texelFetch(previous, b, 0));
 #ifdef CAMERA_KEEP
@@ -576,10 +596,8 @@ if (inside && !keep) {
 }
 #endif
 bool run = inside && !keep;
-half_size_ = textureSize(from_half, 0);
 l1_size_ = textureSize(from_l1, 0);
 l2_size_ = textureSize(from_l2, 0);
-ivec2 o = b * 8;
 
 // Level 2 (1/32 source): every vector within +-range texels.
 // Cache the 3x3 from_l2 patch and (2*range+3)^2 to_l2 window in shared memory
@@ -2496,7 +2514,7 @@ void main_split()
                 }
                 if (seen) continue;
                 float s = sad_q(o, v);
-                if (vpm_subpel_beats(base_mean, best, best_sad / 16.0, fbest, moved_half, s / 16.0, v, g_s2)) {
+                if (vpm_subpel_beats_n(base_mean, best, best_sad / 16.0, fbest, moved_half, s / 16.0, v, g_s2, 16.0)) {
                     best_sad = s;
                     fbest = v;
                     moved_half = true;
@@ -2914,6 +2932,7 @@ if (q.x < size.x && q.y < size.y) {
 	MotionWarp::~MotionWarp()
 	{
 		ReleaseBorrowed();   // L-B4: the product's textures are borrowed, never destroyed here; the scratch ones go back to their slots
+		ClearRetainedGrain();
 		for (pl_tex* tex : { &halfA, &halfB, &l1A, &l1B, &l2A, &l2B, &halfK, &l1K, &l2K, &forward, &backward,
 			&field, &frameTrust, &occlusion[0], &occlusion[1], &grainError, &warpedLuma, &warpedChroma, &processedLuma, &processedChroma,
 			&rawField, &globalVector[0], &globalVector[1], &strengthState[0], &strengthState[1], &fillOcclusion,
@@ -5118,6 +5137,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			w->fadeMatchApplied = false;
 			w->cameraValid = false;
 			w->ofWeighted = false;
+			w->lastGrainKnown = false;
+			w->lastGrainStatus = "grain unknown";
 		}
 		grainErrorValid = false;
 		fillReady = false;
@@ -5165,6 +5186,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			previousValid = false;
 			previousPendingSwap = false;
 			holdResetPending = true;
+			ClearRetainedGrain();
 		}
 		if (!EnsureTextures(a)) return false;
 		if (!b.luma || b.luma->params.w != width || b.luma->params.h != height)
@@ -5302,8 +5324,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			pl_tex_destroy(gpu, &fadeState[1]);
 			fadeIndex = 0;
 		}
-		// F85: resolve shared grain level once per Estimate (explicit SetGrainLevel override -> published kP10gGrainLevel
-		// from SkeletonMemo via non-mutating TryReadPublishedGpu -> scalar grainSigmaHalf -> 0 when unknown).
+		// F85: resolve shared grain level once per Estimate:
+		//   1. explicit SetGrainLevel override
+		//   2. published kP10gGrainLevel from SkeletonMemo (TryReadPublishedGpu on a, b, or a-1)
+		//   3. retained prior-frame kP10gGrainLevel pin held across Begin (when !u7Cut and contiguous)
+		//   4. Acquire kP10gGrainLevel for frame a (never b, so F34 frame-t latching is undisturbed)
+		//   5. scalar grainSigmaHalf
+		//   6. otherwise grain = 0 with explicit "grain unknown (...)" status (never silent).
 		{
 			activeGrainTex = nullptr;
 			activeGrainVarScale = 0.0f;
@@ -5311,40 +5338,116 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			activeGrainBlockPxInt = 16;
 			activeGrainOriginInt[0] = activeGrainOriginInt[1] = 0;
 			activeGrainS2 = (std::isfinite(grainSigmaHalf) && grainSigmaHalf > 0.0f) ? (grainSigmaHalf * grainSigmaHalf) : 0.0f;
+			lastGrainKnown = false;
+			lastGrainStatus = "grain unknown";
+			if (retainedGrainGpu != gpu || u7Cut || (retainedGrainSeq != 0 && b.sequence != 0 && retainedGrainSeq > b.sequence) ||
+				(retainedGrainSeq != 0 && a.sequence != 0 && a.sequence > retainedGrainSeq + 1u))
+			{
+				ClearRetainedGrain();
+			}
 			pl_tex resolvedGrainTex = givenGrainTex;
 			float resolvedCodeTo8 = givenGrainCodeToEightBit;
 			int resolvedBlockPx = givenGrainBlockPx;
 			int resolvedOriginX = givenGrainOrigin[0];
 			int resolvedOriginY = givenGrainOrigin[1];
-			if (!resolvedGrainTex && skeletonMemo != nullptr && !warmUpEstimate)
-			{
-				auto trySeq = [&](uint64_t seq) -> bool {
-					if (seq == 0)
-						return false;
-					VpSkeleton::AcquireResult r = skeletonMemo->TryReadPublishedGpu(VpSkeleton::kP10gGrainLevel, seq);
-					if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
-						return false;
-					grainLevelPin = std::move(r);
-					resolvedGrainTex = static_cast<pl_tex>(grainLevelPin.gpu.resource);
-					resolvedCodeTo8 = 255.0f / 1023.0f;
-					resolvedBlockPx = 16;
-					resolvedOriginX = 0;
-					resolvedOriginY = 0;
-					if (const auto* gf = GrainSplit::LevelGpu::FactsOf(grainLevelPin))
-					{
-						if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
-							resolvedCodeTo8 = static_cast<float>(gf->codeToEightBit);
-						if (gf->blockPx > 0)
-							resolvedBlockPx = gf->blockPx;
-						resolvedOriginX = gf->originPx[0];
-						resolvedOriginY = gf->originPx[1];
-					}
-					return true;
-				};
-				if (!trySeq(a.sequence) && !trySeq(b.sequence) &&
-					!u7Cut && prevKeptSeq != 0 && prevKeptSeq == a.sequence && a.sequence > 1)
+			const char* resolvedSource = resolvedGrainTex ? "grain override" : nullptr;
+			std::string grainUnknownWhy;
+			auto extractGrainPin = [&](const VpSkeleton::AcquireResult& r, pl_tex& outTex, float& outCodeTo8,
+				int& outBlockPx, int& outOx, int& outOy) -> bool {
+				if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
+					return false;
+				outTex = static_cast<pl_tex>(r.gpu.resource);
+				outCodeTo8 = 255.0f / 1023.0f;
+				outBlockPx = 16;
+				outOx = 0;
+				outOy = 0;
+				if (const auto* gf = GrainSplit::LevelGpu::FactsOf(r))
 				{
-					(void)trySeq(a.sequence - 1);
+					if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
+						outCodeTo8 = static_cast<float>(gf->codeToEightBit);
+					if (gf->blockPx > 0)
+						outBlockPx = gf->blockPx;
+					outOx = gf->originPx[0];
+					outOy = gf->originPx[1];
+				}
+				return true;
+			};
+			auto retainPin = [&](VpSkeleton::AcquireResult&& r, uint64_t seq, const char* srcLabel) -> bool {
+				pl_tex t = nullptr;
+				float c28 = 255.0f / 1023.0f;
+				int bpx = 16, ox = 0, oy = 0;
+				if (!extractGrainPin(r, t, c28, bpx, ox, oy))
+					return false;
+				grainLevelPin = std::move(r);
+				resolvedGrainTex = t;
+				resolvedCodeTo8 = c28;
+				resolvedBlockPx = bpx;
+				resolvedOriginX = ox;
+				resolvedOriginY = oy;
+				resolvedSource = srcLabel;
+				if (!u7Cut && seq != 0)
+				{
+					retainedGrainPin = grainLevelPin;
+					retainedGrainGpu = gpu;
+					retainedGrainSeq = seq;
+					retainedGrainTex = t;
+					retainedGrainCodeToEightBit = c28;
+					retainedGrainBlockPx = bpx;
+					retainedGrainOrigin[0] = ox;
+					retainedGrainOrigin[1] = oy;
+				}
+				return true;
+			};
+			if (!resolvedGrainTex)
+			{
+				if (warmUpEstimate)
+				{
+					grainUnknownWhy = "warm-up";
+				}
+				else if (skeletonMemo == nullptr)
+				{
+					ClearRetainedGrain();
+					grainUnknownWhy = "no skeleton memo bound";
+				}
+				else
+				{
+					auto tryPublished = [&](uint64_t seq) -> bool {
+						if (seq == 0)
+							return false;
+						return retainPin(skeletonMemo->TryReadPublishedGpu(VpSkeleton::kP10gGrainLevel, seq), seq, "grain p10g");
+					};
+					if (!tryPublished(a.sequence) && !tryPublished(b.sequence) &&
+						!u7Cut && prevKeptSeq != 0 && prevKeptSeq == a.sequence && a.sequence > 1)
+					{
+						(void)tryPublished(a.sequence - 1);
+					}
+					if (!resolvedGrainTex && !u7Cut && retainedGrainTex != nullptr && retainedGrainPin.Ok() &&
+						(retainedGrainSeq == a.sequence || retainedGrainSeq == b.sequence ||
+							(prevKeptSeq != 0 && prevKeptSeq == a.sequence && retainedGrainSeq + 1u == a.sequence)))
+					{
+						grainLevelPin = retainedGrainPin;
+						resolvedGrainTex = retainedGrainTex;
+						resolvedCodeTo8 = retainedGrainCodeToEightBit;
+						resolvedBlockPx = retainedGrainBlockPx;
+						resolvedOriginX = retainedGrainOrigin[0];
+						resolvedOriginY = retainedGrainOrigin[1];
+						resolvedSource = "grain p10g (retained)";
+					}
+					if (!resolvedGrainTex && a.sequence != 0 &&
+						skeletonMemo->HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu))
+					{
+						VpSkeleton::AcquireResult acq = skeletonMemo->Acquire(
+							VpSkeleton::kP10gGrainLevel, a.sequence, VpSkeleton::AcquireForm::Gpu);
+						if (!retainPin(std::move(acq), a.sequence, "grain p10g (acquired)"))
+						{
+							const std::string cause = skeletonMemo->LastCause(VpSkeleton::kP10gGrainLevel);
+							grainUnknownWhy = cause.empty() ? "kP10gGrainLevel acquire failed" : ("kP10gGrainLevel: " + cause);
+						}
+					}
+					else if (!resolvedGrainTex && grainUnknownWhy.empty())
+					{
+						grainUnknownWhy = a.sequence == 0 ? "no frame sequence" : "no kP10gGrainLevel owner fill";
+					}
 				}
 			}
 			if (resolvedGrainTex != nullptr)
@@ -5365,6 +5468,18 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				activeGrainOrigin[0] = static_cast<float>(activeGrainOriginInt[0]);
 				activeGrainOrigin[1] = static_cast<float>(activeGrainOriginInt[1]);
 				activeGrainBlockToSrc = 16.0f / inputScale;
+				lastGrainKnown = true;
+				lastGrainStatus = resolvedSource ? resolvedSource : "grain p10g";
+			}
+			else if (activeGrainS2 > 0.0f)
+			{
+				lastGrainKnown = true;
+				lastGrainStatus = "grain scalar";
+			}
+			else
+			{
+				lastGrainKnown = false;
+				lastGrainStatus = grainUnknownWhy.empty() ? "grain unknown" : ("grain unknown (" + grainUnknownWhy + ")");
 			}
 		}
 		if (!camSeedWanted && HasCameraSeedState())

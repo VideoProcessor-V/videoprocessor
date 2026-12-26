@@ -202,6 +202,15 @@ namespace Calibration
 		return mean > 0.0 ? (hi - lo) / mean : (hi > lo ? 1.0 : 0.0);
 	}
 
+	std::vector<double> ReadingAccumulator::Luminances() const
+	{
+		std::vector<double> ys;
+		ys.reserve(readings.size());
+		for (const Vec3& r : readings)
+			ys.push_back(r[1]);
+		return ys;
+	}
+
 	bool ReadingAccumulator::Done() const
 	{
 		const int n = Count();

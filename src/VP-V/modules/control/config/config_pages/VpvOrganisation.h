@@ -161,7 +161,7 @@ namespace Vpv
 				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off",
 					{ "td_lookahead_frames", "td_limit_kappa", "td_mode", "td_overlay" } } },
 			{ "repair", "grain_separation", "Grain separation",
-				"Grain and fine-texture separation (currently single-frame law; multi-frame neighbours are not yet supplied in this build). Off by default.", false, false, {
+				"Multi-frame grain and fine-texture separation using the skeleton's retained per-frame D planes and composed vectors. Off by default.", false, false, {
 				{ K::Toggle, "grain_separation" } } },
 			{ "repair", "deband", "Deband",
 				"VP's debander: removes banding from compressed sources and leaves film grain alone.", false, false, {
@@ -305,7 +305,7 @@ namespace Vpv
 
 			// ---- Developer: diagnostics, measured internals and drafts ----
 			{ "developer", "input_diagnostics", "Readouts (diagnostics)", "Shown in the stats overlay; they change nothing in the picture.", true, true, {
-				{ K::Row, "intent_display" }, { K::Row, "dv_compare_capture_folder" } } },
+				{ K::Row, "intent_display" }, { K::Row, "dv_compare_capture_folder" }, { K::Row, "source_id_save_suspicious_clips" } } },
 			{ "developer", "motion_internals", "Motion estimator (measured, leave alone)",
 				"The estimator's measured internals. Normal viewing never needs these.", true, true, {
 				{ K::Section, "dejudderEstimation" } } },

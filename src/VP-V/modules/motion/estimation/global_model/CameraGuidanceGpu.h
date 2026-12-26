@@ -46,9 +46,12 @@ namespace VpMotion
 	// where SAD(v) / 144 and s are both in half-res 8-bit matcher code units (255 limited, 219 full range).
 	// When s == 0 (clean or unknown), (1 - w) * s^2 == 0 and margin == 0 -> exact plain SAD comparison.
 	constexpr float kHalfNormalStdFromMad = 1.2533141373155001f;    // sqrt(pi / 2)
-	// Derived 2-SE off-integer variance margin over N = 144 half-normal samples at integer shift (sigma_D^2 = 2 * s^2):
-	// CV(|D|) = sqrt(pi/2 - 1), SE(M_0) = (CV / 12) * sigma_D, delta-method SE(M_0^2) = 2 * sigma_D * SE(M_0) = (CV / 3) * s^2,
-	// so 2 * SE(M_0^2) = (2 * sqrt(pi / 2 - 1) / 3) * s^2 = 0.50367375 * s^2.
+	// Derived 2-SE off-integer variance margin over N half-normal samples at integer shift (sigma_D^2 = 2 * s^2):
+	// CV(|D|) = sqrt(pi/2 - 1), SE(M_0) = (CV / sqrt(N)) * sigma_D, delta-method SE(M_0^2) = (4 * CV / sqrt(N)) * s^2,
+	// so 2 * SE(M_0^2) = (8 * sqrt(pi / 2 - 1) / sqrt(N)) * s^2 = kSubpelOffIntMarginCoeff * sqrt(144 / N) * s^2.
+	// At N = 144 (8x8+2 search/refine/qpel/guidance): 0.50367375 * s^2.
+	// At N = 16 (4x4 split sub-block search, Audit B S8): 3 * 0.50367375 * s^2 = 1.51102126 * s^2.
+	constexpr float kSubpelDefaultSampleCount = 144.0f;
 	constexpr float kSubpelOffIntMarginCoeff = 0.50367375f;
 	// Derived 3-SE MAD comparison noise margin for SMOOTH_BODY (Audit D S9 / F83) over N = 144 samples:
 	// Two distinct displacements share frame-A grain and have independent frame-B grain (Corr(|D1|,|D2|) ~ 1/4):
@@ -86,13 +89,33 @@ namespace VpMotion
 		return std::sqrt(sc > 0.0f ? sc : 0.0f) / kHalfNormalStdFromMad;
 	}
 
-	inline float SubpelOffIntMargin(float baseVx, float baseVy, float candVx, float candVy, float s2)
+	inline float SubpelOffIntMarginN(float baseVx, float baseVy, float candVx, float candVy, float s2, float sampleCount)
 	{
 		if (!(std::isfinite(s2) && s2 > 0.0f))
 			return 0.0f;
+		const float nSafe = (std::isfinite(sampleCount) && sampleCount > 0.0f) ? sampleCount : kSubpelDefaultSampleCount;
 		return (SubpelIsInteger(baseVx, baseVy) && !SubpelIsInteger(candVx, candVy))
-			? (kSubpelOffIntMarginCoeff * s2)
+			? (kSubpelOffIntMarginCoeff * std::sqrt(kSubpelDefaultSampleCount / nSafe) * s2)
 			: 0.0f;
+	}
+
+	inline float SubpelOffIntMargin(float baseVx, float baseVy, float candVx, float candVy, float s2)
+	{
+		return SubpelOffIntMarginN(baseVx, baseVy, candVx, candVy, s2, kSubpelDefaultSampleCount);
+	}
+
+	inline bool SubpelBeatsN(
+		float baseMeanSad, float baseVx, float baseVy,
+		float bestMeanSad, float bestVx, float bestVy, bool moved,
+		float candMeanSad, float candVx, float candVy, float s2, float sampleCount)
+	{
+		if (!(std::isfinite(s2) && s2 > 0.0f))
+			return candMeanSad < bestMeanSad;
+		const float baseSc = SubpelGrainScore(baseMeanSad, baseVx, baseVy, s2);
+		const float bestSc = SubpelGrainScore(bestMeanSad, bestVx, bestVy, s2);
+		const float candSc = SubpelGrainScore(candMeanSad, candVx, candVy, s2);
+		const float margin = SubpelOffIntMarginN(baseVx, baseVy, candVx, candVy, s2, sampleCount);
+		return (candSc + margin < baseSc) && (!moved || candSc < bestSc);
 	}
 
 	inline bool SubpelBeats(
@@ -100,13 +123,8 @@ namespace VpMotion
 		float bestMeanSad, float bestVx, float bestVy, bool moved,
 		float candMeanSad, float candVx, float candVy, float s2)
 	{
-		if (!(std::isfinite(s2) && s2 > 0.0f))
-			return candMeanSad < bestMeanSad;
-		const float baseSc = SubpelGrainScore(baseMeanSad, baseVx, baseVy, s2);
-		const float bestSc = SubpelGrainScore(bestMeanSad, bestVx, bestVy, s2);
-		const float candSc = SubpelGrainScore(candMeanSad, candVx, candVy, s2);
-		const float margin = SubpelOffIntMargin(baseVx, baseVy, candVx, candVy, s2);
-		return (candSc + margin < baseSc) && (!moved || candSc < bestSc);
+		return SubpelBeatsN(baseMeanSad, baseVx, baseVy, bestMeanSad, bestVx, bestVy, moved,
+			candMeanSad, candVx, candVy, s2, kSubpelDefaultSampleCount);
 	}
 
 	inline float SmoothNoiseMargin(float curEquivSad, float tolerance, float s2)
@@ -155,18 +173,29 @@ float vpm_subpel_equiv_sad(float mean_sad, vec2 v, float s2)
     return sqrt(max(vpm_subpel_score(mean_sad, v, s2), 0.0)) / VPM_HALF_NORMAL_C;
 }
 
-bool vpm_subpel_beats(
+bool vpm_subpel_beats_n(
     float base_mean_sad, vec2 base_v,
     float best_mean_sad, vec2 best_v, bool moved,
-    float cand_mean_sad, vec2 cand_v, float s2)
+    float cand_mean_sad, vec2 cand_v, float s2, float sample_count)
 {
     if (!(s2 > 0.0))
         return cand_mean_sad < best_mean_sad;
     float base_sc = vpm_subpel_score(base_mean_sad, base_v, s2);
     float best_sc = vpm_subpel_score(best_mean_sad, best_v, s2);
     float cand_sc = vpm_subpel_score(cand_mean_sad, cand_v, s2);
-    float margin = (vpm_is_int_vec(base_v) && !vpm_is_int_vec(cand_v)) ? (VPM_SUBPEL_OFF_INT_MARGIN * s2) : 0.0;
+    float n_safe = max(sample_count, 1.0);
+    float margin = (vpm_is_int_vec(base_v) && !vpm_is_int_vec(cand_v))
+        ? (VPM_SUBPEL_OFF_INT_MARGIN * sqrt(144.0 / n_safe) * s2)
+        : 0.0;
     return (cand_sc + margin < base_sc) && (!moved || cand_sc < best_sc);
+}
+
+bool vpm_subpel_beats(
+    float base_mean_sad, vec2 base_v,
+    float best_mean_sad, vec2 best_v, bool moved,
+    float cand_mean_sad, vec2 cand_v, float s2)
+{
+    return vpm_subpel_beats_n(base_mean_sad, base_v, best_mean_sad, best_v, moved, cand_mean_sad, cand_v, s2, 144.0);
 }
 
 float vpm_smooth_noise_margin(float cur_equiv_sad, float tol, float s2)

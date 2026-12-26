@@ -1871,6 +1871,19 @@ namespace Vpv
                 wireIntentToggle(display, {});
             }
 
+            // SID-44: suspicious-clip diagnostic saver checkbox (Developer > Readouts (diagnostics)).
+            {
+                const auto saveClips = addIntentToggle(QStringLiteral("Save suspicious source-ID clips (diagnostic)"),
+                    QStringLiteral("source_id_save_suspicious_clips"),
+                    QStringLiteral(
+                        "Default off. Saves short local diagnostic bundles (under a rolling size cap) when source "
+                        "resolution detection sees a suspicious mismatch or low-confidence event. "
+                        "Changes nothing in the picture. Original pathway forces off. "
+                        "(Key: source_id_save_suspicious_clips.)"),
+                    { QStringLiteral("off"), QStringLiteral("on") }, QStringLiteral("on"));
+                wireIntentToggle(saveClips, {});
+            }
+
             // The fade model (owner decision 2026-10-17): shared by motion intent and
             // black protection's LED share; always editable (it changes nothing while both are off).
             addIntentNumber(QStringLiteral("Ease intent changes over"), QStringLiteral("intent_ease_s"),

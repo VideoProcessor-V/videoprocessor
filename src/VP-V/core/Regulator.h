@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Indicator.h"
+#include "LaneSpareWork.h"
 #include "Products.h"
 #include "RobustStats.h"
 
@@ -17,12 +18,14 @@
 
 // Skeleton S5: the analysis-lane regulator (design B8, audit 25a 3.8/3.9). Render thread only.
 //
-// REG-1 (owner 2026-11-11 07:45, doc 91 C; doc 96 s3.1/s3.4 option B): the regulator is ONE overload alarm
-// that can switch off only OPTIONAL FILL (IsOptionalFill below: P5, P6, P9, P10c, P12). The FIXED CORE SET
-// (P1+P2/P2m, camera P7/P8, P3/P3b/P3r, resync/validity, frame quality P15/P16, P4+P11), every td.* product and
-// P10 are never sheddable at any level: they are not steps of the ladder (Sheddable), so no back-off, floor,
-// cut or late window can touch them. There is NO optical-flow quality step-down (the former OFA level is
-// removed: it would change the vectors every consumer is calibrated to, doc 91 D / doc 96 s3.4 item 2).
+// REG-1 / IN-11 (owner OD:391, OD:720; F24 reader protection): the regulator is ONE overload alarm
+// that can switch off only OPTIONAL FILL (IsOptionalFill delegates to canonical StaticClassOf /
+// IsOptionalProduct in LaneSpareWork.h). The FIXED CORE SET (P1+P2/P2m, camera P7/P8, P3/P3b/P3r,
+// resync/validity, frame quality P15/P16, P4+P11) and every td.* product are never sheddable at any
+// level: they are not steps of the ladder (Sheddable), so no back-off, floor, cut or late window can
+// touch them. P10 and P12 are optional (OD:720), never taken from an active reader (F24). There is NO
+// optical-flow quality step-down (the former OFA level is removed: it would change the vectors every
+// consumer is calibrated to, doc 91 D / doc 96 s3.4 item 2).
 // The GapScheduler (ordered lane jobs, transient chunking) is separate and unchanged.
 //
 // It keeps one number, the LANE level: how many steps of the ladder are granted: every sheddable (= optional
@@ -74,13 +77,12 @@ struct RegConfig {
     double emaLongAlpha = 0.1;
 };
 
-// REG-1: the optional fill set (doc 91 C 07:45; doc 96 s3.1 row "P5, P6, P9, P10c, P12, long pair" OPTIONAL
-// FILL). Everything else is core, TD or held state and is never shed by the regulator. The long pair is a
-// motion SERVICE (ProductCatalog.h ServiceProductRows, no ProductId), not a regulator product.
+// REG-1 / IN-11 (owner OD:391, OD:720; F24): canonical optional-fill set delegated to StaticClassOf
+// via IsOptionalProduct (LaneSpareWork.h). Everything else is core, TD or non-optional derived and is
+// never shed by the regulator.
 inline bool IsOptionalFill(ProductId id)
 {
-    return id == kP5MonitorTiles || id == kP6EntranceAhead || id == kP9CameraSmoothed ||
-           id == kP10cGrainSplitChroma || id == kP12LightLevel;
+    return IsOptionalProduct(id);
 }
 
 struct RegTrace {
@@ -416,7 +418,7 @@ private:
         bool lateShed = false;
     };
 
-    // REG-1: only optional fill may be a ladder step; core, td.* and P10 never are (doc 96 s3.4 option B).
+    // REG-1 / IN-11: only optional fill (per canonical StaticClassOf / IsOptionalProduct) may be a ladder step; core and td.* never are.
     bool Sheddable(const RegProduct& p) const
     {
         return IsOptionalFill(p.id) && (p.identical || (p.reducedMode && !det_));

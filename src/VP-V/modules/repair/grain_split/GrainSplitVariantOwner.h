@@ -187,6 +187,8 @@ namespace GrainSplit
 		};
 		using MultiFrameSplitLookupFn = MultiFrameSplitView(*)(const void* host, uint64_t seq);
 		using MultiFrameOfferActiveFn = bool(*)(const void* host, uint64_t seq);
+		// F34 M5: pre-offer hook invoked by EntranceSegment::ProcessB BEFORE the first reader of early frame B (t+1).
+		using PreOfferFrameFn = void(*)(const void* host, const pl_frame& rawB, uint64_t bSeq);
 
 		inline std::atomic<MultiFrameSplitLookupFn>& MultiFrameSplitLookupHook()
 		{
@@ -198,6 +200,41 @@ namespace GrainSplit
 		{
 			static std::atomic<MultiFrameOfferActiveFn> hook{ nullptr };
 			return hook;
+		}
+
+		inline std::atomic<PreOfferFrameFn>& PreOfferFrameHook()
+		{
+			static std::atomic<PreOfferFrameFn> hook{ nullptr };
+			return hook;
+		}
+
+		// F34 M3: kept per-frame single-frame detail band D = Y/codeUnit - base*baseScale (R32F, 4 B/px),
+		// published as kP10dSingleSplitD (id 39) with Scope::Window retention across the declared grain window.
+		struct SingleSplitDFrame
+		{
+			pl_tex dTex = nullptr;
+			int w = 0;
+			int h = 0;
+			ActiveRect active;
+			double codeUnit = 0.0;
+			float baseScale = 1.0f;
+			uint64_t seq = 0;
+			uint8_t range = VpSkeleton::kRangeUnstamped;
+			uint8_t splitLaw = VpSkeleton::kSplitLawSingle;
+		};
+
+		inline VpSkeleton::VariantKey SingleSplitDVariantFor(int w, int h, double scale, int colorDepth,
+			const ActiveRect& rect = ActiveRect{}, uint8_t stage = 0, uint8_t range = VpSkeleton::kRangeLimited)
+		{
+			return VariantFor(w, h, scale, colorDepth, rect, stage, range,
+				VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+		}
+
+		inline const SingleSplitDFrame* SingleSplitDFrameOf(const VpSkeleton::AcquireResult& r)
+		{
+			return r.Ok() && r.gpu.resource != nullptr
+				? static_cast<const SingleSplitDFrame*>(r.gpu.resource)
+				: nullptr;
 		}
 
 		// F34 Review Point 2 (One Form Per Frame): ONE shared helper used by EVERY luma P10 reader
@@ -349,21 +386,83 @@ namespace GrainSplit
 				return demand.RegisterOwnerFill(VpSkeleton::kP10cGrainSplitChroma, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeChromaOwnerFill(maxChromaWidth, maxChromaHeight));
 			}
 
+			static uint32_t SingleSplitDServedAxes()
+			{
+				return VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
+					| VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisRange;
+			}
+
+			// F34 M3: 1x full-res R32F texture (4 B/px; ~33 MB at 4K vs 133 MB full P10 split).
+			static uint64_t SingleSplitDReserveFor(const VpSkeleton::VariantKey& v)
+			{
+				if (v.width == 0 || v.height == 0 || v.width > static_cast<uint32_t>(INT_MAX) || v.height > static_cast<uint32_t>(INT_MAX)
+					|| v.plane != 0 || !ScaleAxisServed(v.scale) || v.splitLaw != VpSkeleton::kSplitLawSingle)
+					return 0;
+				VpSkeleton::TexShape r32;
+				r32.w = v.width;
+				r32.h = v.height;
+				r32.fmt = VpSkeleton::TexFormat::R32F;
+				return VpSkeleton::ShapeBytes(r32);
+			}
+
+			// F34 M3: kept single-frame D-plane owner fill (Scope::Window, historyFrames = keepBackFrames).
+			VpSkeleton::OwnerFill MakeSingleSplitDOwnerFill(int maxWidth = 0, int maxHeight = 0, uint8_t keepBackFrames = 0)
+			{
+				VpSkeleton::OwnerFill f;
+				f.frameScoped = false;
+				f.keepFrames = keepBackFrames;
+				f.historyFrames = keepBackFrames;
+				f.requireRangeStamp = true;
+				f.jobClass = VpSkeleton::JobClass::Derived;
+				f.variantAxes = SingleSplitDServedAxes();
+				f.reserveBytes = (maxWidth > 0 && maxHeight > 0)
+					? SingleSplitDReserveFor(SingleSplitDVariantFor(maxWidth, maxHeight, 1.0, 10))
+					: uint64_t(0);
+				f.reserveFor = &VariantOwner::SingleSplitDReserveFor;
+				f.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) {
+					return FillSingleSplitD(req, m, out);
+				};
+				return f;
+			}
+
+			VpSkeleton::SkeletonMemo::Registration RegisterSingleSplitD(
+				VpSkeleton::SkeletonMemo& memo, int maxWidth = 0, int maxHeight = 0, uint8_t keepBackFrames = 0)
+			{
+				return memo.RegisterOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu, kOwnerUnit,
+					MakeSingleSplitDOwnerFill(maxWidth, maxHeight, keepBackFrames));
+			}
+
+			template <class Demand>
+			VpSkeleton::SkeletonMemo::Registration RegisterSingleSplitDThrough(
+				Demand& demand, int maxWidth = 0, int maxHeight = 0, uint8_t keepBackFrames = 0)
+			{
+				return demand.RegisterOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu, kOwnerUnit,
+					MakeSingleSplitDOwnerFill(maxWidth, maxHeight, keepBackFrames));
+			}
+
 			// Fills run so far (one per (frame, variant): the compute-once counters of this owner).
 			uint64_t Computes() const { std::lock_guard<std::mutex> g(m_mutex); return m_computes; }
+			uint64_t SingleSplitDComputes() const { std::lock_guard<std::mutex> g(m_mutex); return m_singleSplitDComputes; }
 			uint64_t ChromaComputes() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaComputes; }
 			uint64_t ChromaPairComputes() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaPairComputes; }
 			// The last decline's reason (also the decline reason the memo shows with OwnerDeclined).
 			std::string LastError() const { std::lock_guard<std::mutex> g(m_mutex); return m_error; }
+			std::string LastSingleSplitDError() const { std::lock_guard<std::mutex> g(m_mutex); return m_singleSplitDError; }
 			std::string LastChromaError() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaError; }
 			// F153: Real allocated bytes from the last published single-frame fill (`hold.bytes`), for TierInput::actual.
 			uint64_t LastActualBytes() const { return m_lastActualBytes.load(std::memory_order_acquire); }
+			uint64_t LastSingleSplitDActualBytes() const { return m_lastSingleSplitDActualBytes.load(std::memory_order_acquire); }
 			uint64_t LastChromaActualBytes() const { return m_lastChromaActualBytes.load(std::memory_order_acquire); }
 			VpSkeleton::ActualBuffer ActualBufferEntry(VpSkeleton::ProductId id) const
 			{
 				VpSkeleton::ActualBuffer ab;
 				ab.id = id;
-				ab.bytesPerBuffer = (id == VpSkeleton::kP10cGrainSplitChroma) ? LastChromaActualBytes() : LastActualBytes();
+				if (id == VpSkeleton::kP10cGrainSplitChroma)
+					ab.bytesPerBuffer = LastChromaActualBytes();
+				else if (id == VpSkeleton::kP10dSingleSplitD)
+					ab.bytesPerBuffer = LastSingleSplitDActualBytes();
+				else
+					ab.bytesPerBuffer = LastActualBytes();
 				return ab;
 			}
 
@@ -383,6 +482,167 @@ namespace GrainSplit
 				ChromaPairFrame pair;
 				ContextHold textures;
 			};
+
+			struct HeldSingleSplitD
+			{
+				SingleSplitDFrame frame;
+				ContextHold textures;
+			};
+
+			bool DeclineSingleSplitD(VpSkeleton::OwnerFillOutput& out, const std::string& why)
+			{
+				out.declineReason = why;
+				std::lock_guard<std::mutex> g(m_mutex);
+				m_error = why;
+				m_singleSplitDError = why;
+				return false;
+			}
+
+			// F34 M3: extracts D = Y / codeUnit - base * baseScale ONCE per frame from its existing single-frame P10 split
+			// into a kept Scope::Window R32F texture (4 B/px). Full P10 split remains frame-scoped.
+			bool FillSingleSplitD(const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out)
+			{
+				const VpSkeleton::VariantKey& v = req.variant;
+				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
+					return DeclineSingleSplitD(out, "grain split D: no GPU context");
+				if (v.range == VpSkeleton::kRangeUnstamped)
+					return DeclineSingleSplitD(out, "grain split D: range_unstamped");
+				if (v.width == 0 || v.height == 0 || v.plane != 0)
+					return DeclineSingleSplitD(out, "grain split D: luma plane size required");
+				if (!ScaleAxisServed(v.scale))
+					return DeclineSingleSplitD(out, "grain split D: Scale not a whole number of eighths");
+				if (v.splitLaw != VpSkeleton::kSplitLawSingle)
+					return DeclineSingleSplitD(out, "grain split D: only kSplitLawSingle supported");
+
+				const VpRebase::RebasedPlanes::SourceSetRef src =
+					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 1, v.width, v.height);
+				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
+				if (!src.Ok() || facts == nullptr || src.first == nullptr)
+					return DeclineSingleSplitD(out, "grain split D: " + (src.why.empty() ? std::string("missing P13 source plane") : src.why));
+				if (facts->rgb)
+					return DeclineSingleSplitD(out, "grain split D: RGB source has no luma plane");
+				const pl_tex plane = src.first;
+				if (plane->params.format == nullptr)
+					return DeclineSingleSplitD(out, "grain split D: source plane has no texture format");
+				const int w = plane->params.w;
+				const int h = plane->params.h;
+				if (static_cast<uint32_t>(w) != v.width || static_cast<uint32_t>(h) != v.height)
+					return DeclineSingleSplitD(out, "grain split D: source plane size mismatch");
+
+				const double scale = ScaleOfAxis(v.scale);
+				const int B = BlockFor(scale);
+				const int bits = v.codeUnit ? int(v.codeUnit) : DefaultParams().sourceBits;
+				const double cu = VpvGpu::CodeUnit(plane, facts->repr.bits, bits);
+				const ActiveRect rect = RectOfKey(v, w, h);
+
+				const VpSkeleton::VariantKey singleKey = VariantFor(
+					w, h, scale, bits, rect, v.stage, v.range,
+					VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				const VpSkeleton::AcquireResult splitRes = memo.Acquire(
+					VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, singleKey);
+				const Frame* gs = FrameOf(splitRes);
+				if (!splitRes.Ok() || gs == nullptr || gs->splitLaw != VpSkeleton::kSplitLawSingle)
+					return DeclineSingleSplitD(out, "grain split D: single-frame P10 split unavailable");
+
+				float nScale = 1.0f;
+				bool fits = (CheckFit(gs, w, h, B, scale, cu, 0, req.seq, rect) == FitResult::Fits);
+				const bool hasCrop = !IsFull(rect, w, h);
+				if (!fits && splitRes.source == VpSkeleton::AcquireSource::LaneSlot
+					&& (bits == 8 || bits == 12 || bits == 16) && !facts->fullRange && !hasCrop
+					&& plane->params.format->type == PL_FMT_UNORM && plane->params.format->num_components == 1)
+				{
+					const int compDepth = plane->params.format->component_depth[0];
+					const int sampleDepth = facts->repr.bits.sample_depth > 0 ? facts->repr.bits.sample_depth : compDepth;
+					const int bitShift = facts->repr.bits.bit_shift;
+					const double q6Cu = 64.0 / 65535.0;
+					const bool q6Ok =
+						(bits == 16 && compDepth == 16 && sampleDepth == 16 && bitShift == 0 && std::fabs(cu * DepthScale(16) - q6Cu) <= 1e-12) ||
+						(bits == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && std::fabs(cu * DepthScale(12) - q6Cu) <= 1e-12) ||
+						(bits == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && std::fabs(cu * DepthScale(8) - q6Cu) <= 1e-12) ||
+						(bits == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
+					if (q6Ok && CheckFit(gs, w, h, B, scale, q6Cu, 0, req.seq, rect) == FitResult::Fits)
+					{
+						const double ds = DepthScale(bits);
+						nScale = static_cast<float>(ds * ds);
+						fits = true;
+					}
+				}
+				if (!fits)
+					return DeclineSingleSplitD(out, "grain split D: P10 split does not fit source plane");
+
+				const float baseScale = (std::isfinite(nScale) && nScale > 0.0f) ? std::sqrt(nScale) : 1.0f;
+				VpSkeleton::TexShape r32;
+				r32.w = static_cast<uint32_t>(w);
+				r32.h = static_cast<uint32_t>(h);
+				r32.fmt = VpSkeleton::TexFormat::R32F;
+				VpSkeleton::GpuMemoHandle made;
+				std::string why;
+				if (!req.gpu->Allocate(r32, made, why) || made.resource == nullptr)
+					return DeclineSingleSplitD(out, "grain split D: allocate failed: " + why);
+				const pl_tex dstD = static_cast<pl_tex>(made.resource);
+
+				static const char* const kExtractSingleDBody = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x >= GSD_W || p.y >= GSD_H) return;
+if (p.x < gsd_active_rect.x || p.x >= gsd_active_rect.z || p.y < gsd_active_rect.y || p.y >= gsd_active_rect.w)
+{
+    imageStore(gsd_dst, p, vec4(0.0, 0.0, 0.0, 0.0));
+    return;
+}
+float yVal = texelFetch(gsd_luma, p, 0).r;
+if ((floatBitsToUint(yVal) & 0x7f800000u) == 0x7f800000u) yVal = 0.0;
+float yCodes = yVal * gsd_inv_cu;
+float baseRaw = gs_fetch(p).w;
+if ((floatBitsToUint(baseRaw) & 0x7f800000u) == 0x7f800000u) baseRaw = 0.0;
+float dVal = yCodes - baseRaw * gsd_base_scale;
+if ((floatBitsToUint(dVal) & 0x7f800000u) == 0x7f800000u) dVal = 0.0;
+imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
+)GLSL";
+				std::vector<pl_shader_desc> desc;
+				BindView(*gs, desc);
+				desc.push_back(VpvGpu::Sampled("gsd_luma", plane));
+				desc.push_back(VpvGpu::Storage("gsd_dst", dstD));
+				const float invCu = static_cast<float>(1.0 / cu);
+				const int activeRect[4] = { rect.x0, rect.y0, rect.x1, rect.y1 };
+				const pl_shader_var vars[3] = {
+					VpvGpu::Var("gsd_inv_cu", &invCu),
+					VpvGpu::Var("gsd_base_scale", &baseScale),
+					{ pl_var_ivec4("gsd_active_rect"), activeRect, true }
+				};
+				const std::string header = ViewGlsl(gs->storage, gs->codeUnit)
+					+ VpvGpu::DefineInt("GSD_W", w)
+					+ VpvGpu::DefineInt("GSD_H", h);
+				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()),
+					"VP-V grain split: kept single-frame D band", header, kExtractSingleDBody,
+					desc.data(), static_cast<int>(desc.size()), vars, 3,
+					(w + 15) / 16, (h + 15) / 16, 0, 16, 16))
+					return DeclineSingleSplitD(out, "grain split D: GPU extract pass failed");
+
+				const std::shared_ptr<HeldSingleSplitD> held = std::make_shared<HeldSingleSplitD>();
+				held->textures.keep.push_back(std::move(made.keepAlive));
+				held->textures.bytes += made.bytes;
+				held->frame.dTex = dstD;
+				held->frame.w = w;
+				held->frame.h = h;
+				held->frame.active = rect;
+				held->frame.codeUnit = cu;
+				held->frame.baseScale = baseScale;
+				held->frame.seq = req.seq;
+				held->frame.range = v.range;
+				held->frame.splitLaw = VpSkeleton::kSplitLawSingle;
+				m_lastSingleSplitDActualBytes.store(held->textures.bytes, std::memory_order_release);
+				out.scope = VpSkeleton::OwnerFillOutput::Scope::Window;
+				out.gpu.resource = &held->frame;
+				out.gpu.width = static_cast<uint32_t>(w);
+				out.gpu.height = static_cast<uint32_t>(h);
+				out.gpu.bytes = held->textures.bytes;
+				out.gpu.keepAlive = held;
+				{
+					std::lock_guard<std::mutex> g(m_mutex);
+					++m_singleSplitDComputes;
+				}
+				return true;
+			}
 
 			bool Decline(VpSkeleton::OwnerFillOutput& out, const std::string& why)
 			{
@@ -738,11 +998,14 @@ namespace GrainSplit
 
 			mutable std::mutex m_mutex;
 			uint64_t m_computes = 0;
+			uint64_t m_singleSplitDComputes = 0;
 			uint64_t m_chromaComputes = 0;
 			uint64_t m_chromaPairComputes = 0;
 			std::atomic<uint64_t> m_lastActualBytes{ 0 };
+			std::atomic<uint64_t> m_lastSingleSplitDActualBytes{ 0 };
 			std::atomic<uint64_t> m_lastChromaActualBytes{ 0 };
 			std::string m_error;
+			std::string m_singleSplitDError;
 			std::string m_chromaError;
 		};
 
@@ -784,6 +1047,16 @@ namespace GrainSplit
 
 		constexpr const char* kP10UnregisteredId = "grain_split_owner_unregistered";
 		constexpr const char* kP10cUnregisteredId = "grain_split_chroma_owner_unregistered";
+		constexpr const char* kP10dUnregisteredId = "grain_split_d_owner_unregistered";
+
+		inline uint64_t SingleSplitDReserveBytes(VpSkeleton::Dims luma)
+		{
+			constexpr uint32_t kMaxDim = static_cast<uint32_t>(INT_MAX);
+			if (luma.width == 0 || luma.height == 0 || luma.width > kMaxDim || luma.height > kMaxDim)
+				return 0;
+			return VariantOwner::SingleSplitDReserveFor(
+				SingleSplitDVariantFor(static_cast<int>(luma.width), static_cast<int>(luma.height), 1.0, 10));
+		}
 
 		// 15b A1 production owner module: observes source luma + chroma dims at Entrance and registers BOTH
 		// kP10GrainSplit and kP10cGrainSplitChroma owner fills through Skeleton::IExternalDemand, updating ahead-planner
@@ -808,6 +1081,42 @@ namespace GrainSplit
 				const VpSkeleton::ActualBuffer p10c = owner_.ActualBufferEntry(VpSkeleton::kP10cGrainSplitChroma);
 				if (p10c.bytesPerBuffer > 0)
 					out.push_back(p10c);
+				const VpSkeleton::ActualBuffer p10d = owner_.ActualBufferEntry(VpSkeleton::kP10dSingleSplitD);
+				if (p10d.bytesPerBuffer > 0)
+					out.push_back(p10d);
+			}
+			// F34 M3: declare how many back frames of kP10dSingleSplitD `host` requires (0 when grain separation is Off).
+			bool SetSingleSplitDKeepFrames(const void* host, uint8_t keepBackFrames, Vpv::Skeleton::IExternalDemand* demand = nullptr)
+			{
+				if (host == nullptr)
+					return false;
+				std::lock_guard<std::mutex> g(mutex_);
+				bool changed = false;
+				bool found = false;
+				for (HostSize& h : hosts_)
+				{
+					if (h.host == host)
+					{
+						if (h.singleSplitDKeep != keepBackFrames)
+						{
+							h.singleSplitDKeep = keepBackFrames;
+							changed = true;
+						}
+						found = true;
+						break;
+					}
+				}
+				if (!found && hosts_.size() < kMaxHosts)
+				{
+					HostSize h;
+					h.host = host;
+					h.singleSplitDKeep = keepBackFrames;
+					hosts_.push_back(h);
+					changed = true;
+				}
+				if (!changed && singleSplitDSlot_.registered.load(std::memory_order_acquire))
+					return true;
+				return UpdateLocked(demand);
 			}
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
@@ -849,17 +1158,20 @@ namespace GrainSplit
 			}
 			std::vector<std::string> FallbackLines() const
 			{
-				std::string lumaProb, chromaProb;
+				std::string lumaProb, chromaProb, dProb;
 				{
 					std::lock_guard<std::mutex> g(mutex_);
 					lumaProb = lumaSlot_.problem;
 					chromaProb = chromaSlot_.problem;
+					dProb = singleSplitDSlot_.problem;
 				}
 				std::vector<std::string> out;
 				if (!lumaProb.empty())
 					out.push_back(std::string(kP10UnregisteredId) + ": " + lumaProb);
 				if (!chromaProb.empty())
 					out.push_back(std::string(kP10cUnregisteredId) + ": " + chromaProb);
+				if (!dProb.empty())
+					out.push_back(std::string(kP10dUnregisteredId) + ": " + dProb);
 				return out;
 			}
 			bool Observe(const void* host, VpSkeleton::Dims luma, VpSkeleton::Dims chroma = VpSkeleton::Dims{}, Vpv::Skeleton::IExternalDemand* demand = nullptr)
@@ -934,6 +1246,7 @@ namespace GrainSplit
 				VpSkeleton::Dims chroma;
 				uint64_t lumaBytes = 0;
 				uint64_t chromaBytes = 0;
+				uint8_t singleSplitDKeep = 0;
 			};
 			struct SlotState
 			{
@@ -1035,26 +1348,99 @@ namespace GrainSplit
 				}
 				return true;
 			}
+			bool UpdateSingleSplitDSlotLocked(uint64_t wantBytes, VpSkeleton::Dims wantDims, uint8_t wantKeep, Vpv::Skeleton::IExternalDemand*& demand)
+			{
+				SlotState& s = singleSplitDSlot_;
+				const bool ok = s.registered.load(std::memory_order_acquire);
+				if (wantBytes == 0)
+				{
+					s.triedReserve = 0;
+					s.problem.clear();
+					if (ok)
+						s.detached = true;
+					else if (!s.elsewhere.load(std::memory_order_acquire))
+						s.tried = false;
+					return ok;
+				}
+				if (ok && !s.detached && wantBytes <= s.reserve && wantKeep == singleSplitDKeepApplied_)
+				{
+					s.problem.clear();
+					s.triedReserve = s.reserve;
+					return true;
+				}
+				const bool needInit = !s.tried;
+				const bool needReplace = ok && (wantBytes > s.reserve || wantKeep != singleSplitDKeepApplied_ || (s.detached && wantBytes != s.reserve));
+				if (!needInit && !needReplace)
+					return ok || s.elsewhere.load(std::memory_order_acquire);
+				if (demand == nullptr)
+					demand = static_cast<Vpv::Skeleton::IExternalDemand*>(
+						Vpv::Hub::ExtensionHub::Instance().Query(Vpv::Skeleton::kExternalDemandQueryId));
+				if (demand == nullptr)
+				{
+					s.problem = "no skeleton to register with (the skeleton module is not registered yet); retried at the next frame";
+					return ok || s.elsewhere.load(std::memory_order_acquire);
+				}
+				using R = VpSkeleton::SkeletonMemo::Registration;
+				if (needInit)
+				{
+					s.tried = true;
+					const R rs = owner_.RegisterSingleSplitDThrough(*demand, static_cast<int>(wantDims.width), static_cast<int>(wantDims.height), wantKeep);
+					const bool reg = rs == R::Registered;
+					s.reserve = reg ? wantBytes : uint64_t(0);
+					s.triedReserve = reg ? wantBytes : uint64_t(0);
+					singleSplitDKeepApplied_ = reg ? wantKeep : uint8_t(0);
+					s.detached = false;
+					s.registered.store(reg, std::memory_order_release);
+					s.elsewhere.store(rs == R::AlreadyRegistered, std::memory_order_release);
+					s.problem = (reg || rs == R::AlreadyRegistered) ? std::string()
+						: std::string("P10d single-split D owner ") + RegistrationText(rs) + " (kept D Acquires stay NoOwnerFill; not retried)";
+					return reg || rs == R::AlreadyRegistered;
+				}
+				s.triedReserve = wantBytes;
+				VpSkeleton::OwnerFill fill = owner_.MakeSingleSplitDOwnerFill(
+					static_cast<int>(wantDims.width), static_cast<int>(wantDims.height), wantKeep);
+				const R rs = demand->ReplaceOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, std::move(fill));
+				if (rs == R::Replaced || rs == R::Registered)
+				{
+					s.reserve = wantBytes;
+					singleSplitDKeepApplied_ = wantKeep;
+					s.detached = false;
+					s.problem.clear();
+				}
+				else
+				{
+					s.problem = std::string("P10d single-split D owner ") + RegistrationText(rs)
+						+ " (reserve " + std::to_string(wantBytes) + " B; retried at next change)";
+				}
+				return true;
+			}
 			bool UpdateLocked(Vpv::Skeleton::IExternalDemand* demand)
 			{
-				uint64_t wantLuma = 0, wantChroma = 0;
-				VpSkeleton::Dims wantLumaDims{}, wantChromaDims{};
+				uint64_t wantLuma = 0, wantChroma = 0, wantD = 0;
+				VpSkeleton::Dims wantLumaDims{}, wantChromaDims{}, wantDDims{};
+				uint8_t wantDKeep = 0;
 				for (const HostSize& h : hosts_)
 				{
 					if (h.lumaBytes > wantLuma) { wantLuma = h.lumaBytes; wantLumaDims = h.luma; }
 					if (h.chromaBytes > wantChroma) { wantChroma = h.chromaBytes; wantChromaDims = h.chroma; }
+					if (h.singleSplitDKeep > wantDKeep) wantDKeep = h.singleSplitDKeep;
+					const uint64_t dBytes = SingleSplitDReserveBytes(h.luma);
+					if (dBytes > wantD) { wantD = dBytes; wantDDims = h.luma; }
 				}
 				const bool lumaOk = UpdateSlotLocked(lumaSlot_, VpSkeleton::kP10GrainSplit, "P10 variant owner",
 					wantLuma, wantLumaDims, false, demand);
 				const bool chromaOk = UpdateSlotLocked(chromaSlot_, VpSkeleton::kP10cGrainSplitChroma, "P10c chroma variant owner",
 					wantChroma, wantChromaDims, true, demand);
-				return lumaOk && (wantChroma == 0 || chromaOk);
+				const bool dOk = UpdateSingleSplitDSlotLocked(wantD, wantDDims, wantDKeep, demand);
+				return lumaOk && (wantChroma == 0 || chromaOk) && (wantD == 0 || dOk);
 			}
 			mutable std::mutex mutex_;
 			std::vector<HostSize> hosts_;
 			VariantOwner owner_;
 			SlotState lumaSlot_;
 			SlotState chromaSlot_;
+			SlotState singleSplitDSlot_;
+			uint8_t singleSplitDKeepApplied_ = 0;
 		};
 
 		// Start-up only (HubBootstrap), after the skeleton module and P13 source planes, BEFORE GrainLevelModule; idempotent.

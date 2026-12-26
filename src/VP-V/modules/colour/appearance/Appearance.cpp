@@ -613,6 +613,15 @@ namespace AppearanceStage
 			d.status.append(wpBuf, wpChars);
 		if (unmeasuredChars > 0)
 			d.status.append(kStatusUnmeasured, unmeasuredChars);
+		// CO-16: surface connected DV mastering display & curve provenance when valid.
+		if (in.referenceConditionsValid && !in.referenceCurve.empty())
+		{
+			char refBuf[128];
+			const int refLen = std::snprintf(refBuf, sizeof(refBuf), " (ref %s, master %.0f nits)",
+				in.referenceCurve.c_str(), in.masteringPeakNits);
+			if (refLen > 0)
+				d.status.append(refBuf, static_cast<size_t>(refLen) < sizeof(refBuf) ? static_cast<size_t>(refLen) : sizeof(refBuf) - 1u);
+		}
 		return d;
 	}
 }

@@ -156,12 +156,28 @@ namespace VpMotion
 		// stop and restart; a started producer clears it.
 		std::shared_ptr<VpMotion::P2Slot> p2Slot = std::make_shared<VpMotion::P2Slot>(MotionAhead::kP2RingPairs);
 		VpMotion::P2View P2() const { return VpMotion::P2View(p2Slot); }
-		// GEM VE-P2-LIFE: the ONE prune. Keeps kPairsKeptBehind pairs for the frame at the render (the pair (N-1, N) FlowOf(N) reads and
-		// the two before it): pairs ending before renderSeq - (kPairsKeptBehind - 1) go. The AHEAD estimate never calls this with its own
-		// (later) frame: it would drop the render frame's pair.
+		// F34 M1: declared back-retention in pairs (default kPairsKeptBehind = 3; clamped to [kPairsKeptBehind, kMaxPairsKeptBehind]
+		// so 10 back + 6 ahead exactly fits the 16-pair P2 ring when grain separation declares a wider window).
+		std::atomic<int> declaredPairsKeptBehind{ MotionAhead::kPairsKeptBehind };
+		void SetDeclaredPairsKeptBehind(int pairs)
+		{
+			int clamped = (std::max)(MotionAhead::kPairsKeptBehind, pairs);
+			// Ring capacity invariant (kP2RingPairs - kAheadCeiling), not a silent fallback cap.
+			if (clamped > MotionAhead::kMaxPairsKeptBehind)
+				clamped = MotionAhead::kMaxPairsKeptBehind;
+			declaredPairsKeptBehind.store(clamped, std::memory_order_release);
+		}
+		int PairsKeptBehind() const
+		{
+			return declaredPairsKeptBehind.load(std::memory_order_acquire);
+		}
+		// GEM VE-P2-LIFE: the ONE prune. Keeps PairsKeptBehind() pairs for the frame at the render (default 3: pair (N-1, N) and the two
+		// before it; up to 10 when an active reader declares a deeper history): pairs ending before renderSeq - (kept - 1) go.
+		// The AHEAD estimate never calls this with its own (later) frame: it would drop the render frame's pair.
 		void PruneBehindRender(uint64_t renderSeq)
 		{
-			const uint64_t behind = uint64_t(MotionAhead::kPairsKeptBehind - 1);
+			const int kept = PairsKeptBehind();
+			const uint64_t behind = static_cast<uint64_t>((std::max)(1, kept) - 1);
 			P2().Prune(renderSeq > behind ? renderSeq - behind : 0u);
 		}
 		// C2a-F 2 (every P2 reader of the engine): the stored pair (from, to) only when it was published under the current stream

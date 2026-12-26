@@ -60,10 +60,13 @@
 #include <algorithm>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -256,6 +259,9 @@ namespace GrainSplit
 			double fixedCostsMsOverride = -1.0;
 			bool hasSettledWindow = false;
 			GrainLevel::ResolvedWindow settledWindow;
+			GrainLevel::NeighbourMissCounts neighbourMisses;   // F34 S3: real miss causes for Ctrl+I
+			double composingMs = 0.0;                            // F34 S7: CPU vector composing ms included in step-down
+			double neighbourSplitMs = 0.0;                       // F34 S7: neighbour D-plane/split ms included in step-down
 			GrainLevel::Reset reset = GrainLevel::Reset::None;
 			uint16_t epochCause = 0;
 			bool fading = false;
@@ -269,6 +275,7 @@ namespace GrainSplit
 			TemporalFlowInput prevFlow;
 			std::vector<TemporalNeighbourInput> neighbours;
 			bool wantPixelOutputs = false;
+			bool isPreOffer = false;
 			TemporalTargets targets;
 		};
 
@@ -279,11 +286,17 @@ namespace GrainSplit
 			TemporalRuntimeConfig config;
 			GrainLevel::GrainTierLadder ladder;
 			TemporalEstimator estimator;
+			static constexpr size_t kMaxPendingOffers = 4;
+			std::map<uint64_t, TemporalFrameOffer> pendingOffers;   // F34 M5: keyed by seq so early B (t+1) never overwrites A (t)
+			std::function<void(const pl_frame&, uint64_t)> preOfferCallback;
 			uint64_t offerSeq = 0;
 			bool hasOffer = false;
 			TemporalFrameOffer offer;
 			uint64_t lastComputedSeq = 0;
 			bool hasLastComputedSeq = false;
+			bool lastComputedWasPreOffer = false;
+			uint64_t lastRenderSeq = 0;
+			bool hasLastRenderSeq = false;
 			bool lastTemporalRan = false;
 			bool lastOptionBRan = false;
 			int lastUsedNeighbours = 0;
@@ -328,9 +341,13 @@ namespace GrainSplit
 				if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
 				{
 					ladder.Reset();
-					estimator.Forget(); hasOffer = false; offer = TemporalFrameOffer{};
+					estimator.Forget(); hasOffer = false; offer = TemporalFrameOffer{}; pendingOffers.clear();
+					preOfferCallback = nullptr;
 					hasLastComputedSeq = false;
 					lastComputedSeq = 0;
+					lastComputedWasPreOffer = false;
+					hasLastRenderSeq = false;
+					lastRenderSeq = 0;
 					lastTemporalRan = false;
 					lastOptionBRan = false;
 					lastUsedNeighbours = 0;
@@ -360,18 +377,29 @@ namespace GrainSplit
 			void OfferFrame(uint64_t seq, const TemporalFrameOffer& f)
 			{
 				std::lock_guard<std::mutex> g(mutex);
-				offerSeq = seq;
-				offer = f;
-				hasOffer = true;
+				pendingOffers[seq] = f;
+				while (pendingOffers.size() > kMaxPendingOffers)
+					pendingOffers.erase(pendingOffers.begin());
+				// H2: keep offerSeq anchored to render-current frame A (t) so pre-offered early B (t+1)
+				// never perturbs ahead-query classification or fallback offer state.
+				if (!f.isPreOffer || !hasOffer)
+				{
+					offerSeq = seq;
+					offer = f;
+					hasOffer = true;
+				}
 			}
 
 			void ForgetHistory()
 			{
 				std::lock_guard<std::mutex> g(mutex);
 				estimator.Forget();
-				hasOffer = false; offer = TemporalFrameOffer{};
+				hasOffer = false; offer = TemporalFrameOffer{}; pendingOffers.clear();
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastComputedWasPreOffer = false;
+				hasLastRenderSeq = false;
+				lastRenderSeq = 0;
 				lastTemporalRan = false;
 				lastOptionBRan = false;
 				lastUsedNeighbours = 0;
@@ -387,9 +415,12 @@ namespace GrainSplit
 				std::lock_guard<std::mutex> g(mutex);
 				estimator.ForgetGpuHandles();
 				lastDeviceHandle = nullptr;
-				hasOffer = false; offer = TemporalFrameOffer{};
+				hasOffer = false; offer = TemporalFrameOffer{}; pendingOffers.clear();
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastComputedWasPreOffer = false;
+				hasLastRenderSeq = false;
+				lastRenderSeq = 0;
 				lastTemporalRan = false;
 				lastOptionBRan = false;
 				lastUsedNeighbours = 0;
@@ -406,9 +437,12 @@ namespace GrainSplit
 			{
 				std::lock_guard<std::mutex> g(mutex);
 				estimator.Forget();
-				hasOffer = false; offer = TemporalFrameOffer{};
+				hasOffer = false; offer = TemporalFrameOffer{}; pendingOffers.clear();
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastComputedWasPreOffer = false;
+				hasLastRenderSeq = false;
+				lastRenderSeq = 0;
 				lastTemporalRan = false;
 				lastOptionBRan = false;
 				lastUsedNeighbours = 0;
@@ -429,9 +463,13 @@ namespace GrainSplit
 					estimator.ReleaseOpaque(lastDeviceHandle);
 					lastDeviceHandle = nullptr;
 				}
-				hasOffer = false; offer = TemporalFrameOffer{};
+				hasOffer = false; offer = TemporalFrameOffer{}; pendingOffers.clear();
+				preOfferCallback = nullptr;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastComputedWasPreOffer = false;
+				hasLastRenderSeq = false;
+				lastRenderSeq = 0;
 				lastTemporalRan = false;
 				lastOptionBRan = false;
 				lastUsedNeighbours = 0;
@@ -460,8 +498,13 @@ namespace GrainSplit
 				ladder.Reset();
 				hasOffer = false;
 				offer = TemporalFrameOffer{};
+				pendingOffers.clear();
+				preOfferCallback = nullptr;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastComputedWasPreOffer = false;
+				hasLastRenderSeq = false;
+				lastRenderSeq = 0;
 				lastTemporalRan = false;
 				lastOptionBRan = false;
 				lastUsedNeighbours = 0;
@@ -1008,38 +1051,10 @@ if (gv_li == 0u)
 				const int depth = ColorDepthOf(facts->repr.bits, plane->params.format);
 				const double p10Scale = ScaleForHeight(h);
 				const int B = Gpu::BlockFor(p10Scale);
-				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
-				if (w > 0 && h > 0 &&
-					std::isfinite(facts->crop.x0) && std::isfinite(facts->crop.y0) &&
-					std::isfinite(facts->crop.x1) && std::isfinite(facts->crop.y1))
-				{
-					const double wf = static_cast<double>(w);
-					const double hf = static_cast<double>(h);
-					const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::min)(facts->crop.x0, facts->crop.x1))));
-					const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::max)(facts->crop.x0, facts->crop.x1))));
-					const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::min)(facts->crop.y0, facts->crop.y1))));
-					const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::max)(facts->crop.y0, facts->crop.y1))));
-					if (cx1 > cx0 && cy1 > cy0)
-					{
-						ax0 = static_cast<int>(std::floor(cx0 + 1e-6));
-						ay0 = static_cast<int>(std::floor(cy0 + 1e-6));
-						ax1 = static_cast<int>(std::ceil(cx1 - 1e-6));
-						ay1 = static_cast<int>(std::ceil(cy1 - 1e-6));
-					}
-					if (ax1 <= ax0 || ay1 <= ay0)
-					{
-						ax0 = 0; ay0 = 0; ax1 = w; ay1 = h;
-					}
-					else
-					{
-						ax0 = (std::max)(0, (std::min)(w - 1, ax0));
-						ay0 = (std::max)(0, (std::min)(h - 1, ay0));
-						ax1 = (std::max)(ax0 + 1, (std::min)(w, ax1));
-						ay1 = (std::max)(ay0 + 1, (std::min)(h, ay1));
-					}
-				}
 				// E3a: the owner splits exactly the key's rect (no crop = full plane); a full rect is the plain key (IsFull).
-				const Gpu::ActiveRect rect{ ax0, ay0, ax1, ay1 };
+				const Gpu::ActiveRect rect = Gpu::ActiveRectFromCrop(
+					facts->crop.x0, facts->crop.y0, facts->crop.x1, facts->crop.y1, w, h);
+				const int ax0 = rect.x0, ay0 = rect.y0, ax1 = rect.x1, ay1 = rect.y1;
 				// The P10 split of the active rect at ScaleForHeight(h) (hits LaneSlot directly only when uncropped).
 				// F34 Review Point 1 (no self-feeding) + A1/S7: temporal grain separation ALWAYS reads
 				// kSplitLawSingle through the ONE unified VariantFor + RangeStampOf rule (clean = default form).
@@ -1107,6 +1122,9 @@ if (gv_li == 0u)
 						rt->lastDeviceHandle = nullptr;
 						rt->hasLastComputedSeq = false;
 						rt->lastComputedSeq = 0;
+						rt->lastComputedWasPreOffer = false;
+						rt->hasLastRenderSeq = false;
+						rt->lastRenderSeq = 0;
 						rt->lastTemporalRan = false;
 						rt->lastOptionBRan = false;
 						rt->lastUsedNeighbours = 0;
@@ -1128,7 +1146,8 @@ if (gv_li == 0u)
 					else
 					{
 						const bool orig = (req.host != nullptr) && Hub::ExtensionHub::Instance().OriginalPathway(req.host);
-						const bool haveFrameOffer = rt->hasOffer && (rt->offerSeq == req.seq);
+						const auto pendingIt = rt->pendingOffers.find(req.seq);
+						const bool haveFrameOffer = (pendingIt != rt->pendingOffers.end()) || (rt->hasOffer && (rt->offerSeq == req.seq));
 						if (!haveFrameOffer)
 						{
 							// Look-ahead P10g consumers (e.g. FastObjects querying N+1 while offerSeq == N) run single-frame
@@ -1139,6 +1158,9 @@ if (gv_li == 0u)
 								rt->estimator.Forget();
 								rt->hasLastComputedSeq = false;
 								rt->lastComputedSeq = 0;
+								rt->lastComputedWasPreOffer = false;
+								rt->hasLastRenderSeq = false;
+								rt->lastRenderSeq = 0;
 								rt->lastTemporalRan = false;
 								rt->lastOptionBRan = false;
 								rt->lastUsedNeighbours = 0;
@@ -1153,36 +1175,40 @@ if (gv_li == 0u)
 						}
 						else
 						{
+							TemporalFrameOffer& frameOffer = (pendingIt != rt->pendingOffers.end()) ? pendingIt->second : rt->offer;
 							if (rt->lastDeviceHandle != nullptr && rt->lastDeviceHandle == req.gpu->Gpu())
 								rt->estimator.PollMeasuredGpuMsOpaque(req.gpu->Gpu());
 							GrainLevel::GrainTierStepInput stepIn;
 							stepIn.mode = rt->config.mode;
-							stepIn.nowMs = rt->offer.nowMs;
-							stepIn.measuredGpuMs = rt->estimator.LastMeasuredGpuMs();
-							stepIn.hasMeasurement = rt->estimator.HasMeasuredGpuMs();
-							stepIn.sourcePeriodMs = (rt->offer.sourcePeriodMs > 0.0) ? rt->offer.sourcePeriodMs
-								: (rt->offer.sourceHz > 0.0 ? 1000.0 / rt->offer.sourceHz : 0.0);
+							stepIn.nowMs = frameOffer.nowMs;
+							// F34 S7: include CPU vector composing + neighbour split/D-plane time in automatic step-down figure.
+							const double estGpuMs = rt->estimator.HasMeasuredGpuMs() ? rt->estimator.LastMeasuredGpuMs() : 0.0;
+							const double extraHostMs = (std::max)(0.0, frameOffer.composingMs) + (std::max)(0.0, frameOffer.neighbourSplitMs);
+							stepIn.measuredGpuMs = estGpuMs + extraHostMs;
+							stepIn.hasMeasurement = rt->estimator.HasMeasuredGpuMs() || (extraHostMs > 0.0);
+							stepIn.sourcePeriodMs = (frameOffer.sourcePeriodMs > 0.0) ? frameOffer.sourcePeriodMs
+								: (frameOffer.sourceHz > 0.0 ? 1000.0 / frameOffer.sourceHz : 0.0);
 							stepIn.stepdownShare = rt->config.stepdownShare;
-							stepIn.queueAhead = rt->offer.queueAhead;
-							stepIn.lowLatency = rt->offer.lowLatency;
+							stepIn.queueAhead = frameOffer.queueAhead;
+							stepIn.lowLatency = frameOffer.lowLatency;
 							stepIn.originalPathway = orig;
 							stepIn.repeatGateEnabled = rt->config.params.repeatGate;
-							stepIn.delayBudgetMs = rt->offer.delayBudgetMs;
-							stepIn.displayHz = rt->offer.displayHz;
-							stepIn.signalHz = rt->offer.signalHz;
-							stepIn.swapchainFrames = rt->offer.swapchainFrames;
-							stepIn.conversionMs = rt->offer.conversionMs;
-							stepIn.uploadMs = rt->offer.uploadMs;
-							stepIn.motionMs = rt->offer.motionMs;
-							stepIn.fixedCostsMsOverride = rt->offer.fixedCostsMsOverride;
+							stepIn.delayBudgetMs = frameOffer.delayBudgetMs;
+							stepIn.displayHz = frameOffer.displayHz;
+							stepIn.signalHz = frameOffer.signalHz;
+							stepIn.swapchainFrames = frameOffer.swapchainFrames;
+							stepIn.conversionMs = frameOffer.conversionMs;
+							stepIn.uploadMs = frameOffer.uploadMs;
+							stepIn.motionMs = frameOffer.motionMs;
+							stepIn.fixedCostsMsOverride = frameOffer.fixedCostsMsOverride;
 							// Must-Fix #2: never claim multi-frame before neighbours actually run; updated strictly from tres.usedNeighbours below.
-							stepIn.multiFrameNeighboursActive = !rt->offer.neighbours.empty();
-							if (rt->offer.neighbours.empty())
+							stepIn.multiFrameNeighboursActive = !frameOffer.neighbours.empty();
+							if (frameOffer.neighbours.empty())
 								stepIn.singleFrameReason = "no neighbour frames";
 
 							GrainLevel::GrainTierStepResult stepRes = rt->ladder.Step(stepIn);
-							GrainLevel::ResolvedWindow effWindow = rt->offer.hasSettledWindow
-								? rt->offer.settledWindow
+							GrainLevel::ResolvedWindow effWindow = frameOffer.hasSettledWindow
+								? frameOffer.settledWindow
 								: stepRes.window;
 							if (rt->config.hasExplicitNeighbourCap)
 							{
@@ -1203,11 +1229,11 @@ if (gv_li == 0u)
 								// GLV-01: on VSync cadence repeats (same source seq re-acquired across frames because P10g is
 								// frameScoped), replay cached RGBA32F P10g directly without calling Forget(), decaying glt_acc,
 								// or overwriting m_prevD with a zero-motion duplicate pair.
-								const bool sameResetOrNone = (rt->offer.reset == GrainLevel::Reset::None) ||
-									(rt->offer.reset == rt->lastComputedReset);
-								const bool pixelReplayOk = !rt->offer.wantPixelOutputs ||
+								const bool sameResetOrNone = (frameOffer.reset == GrainLevel::Reset::None) ||
+									(frameOffer.reset == rt->lastComputedReset);
+								const bool pixelReplayOk = !frameOffer.wantPixelOutputs ||
 									(rt->lastCleanD != nullptr && rt->lastGrainD != nullptr && rt->lastKeff != nullptr &&
-									 rt->offer.targets.cleanD == nullptr && rt->offer.targets.grainD == nullptr && rt->offer.targets.keff == nullptr);
+									 frameOffer.targets.cleanD == nullptr && frameOffer.targets.grainD == nullptr && frameOffer.targets.keff == nullptr);
 								if (rt->hasLastComputedSeq && req.seq == rt->lastComputedSeq &&
 									sameResetOrNone && pixelReplayOk &&
 									rt->estimator.CanReplayLastP10g(req.gpu->Gpu(), w, h, gs->bw, gs->bh,
@@ -1231,28 +1257,49 @@ if (gv_li == 0u)
 								else
 								{
 									// Non-adjacent sequence gap invalidates saved D_{t-1} and L1 history before temporal compute.
-									// Preserve history across VSync repeat retries (req.seq == rt->lastComputedSeq).
-									if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq && req.seq != rt->lastComputedSeq + 1u)
+									// Preserve history across VSync repeat retries (req.seq == rt->lastComputedSeq) and when
+									// still-in-flight render-current frame A arrives after pre-offered early frame B (H2).
+									const bool inFlightRenderBeforePreOffer =
+										!frameOffer.isPreOffer && rt->lastComputedWasPreOffer &&
+										(req.seq < rt->lastComputedSeq) &&
+										(frameOffer.reset == GrainLevel::Reset::None) &&
+										(!rt->hasLastRenderSeq || req.seq >= rt->lastRenderSeq);
+									if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq && req.seq != rt->lastComputedSeq + 1u &&
+										!inFlightRenderBeforePreOffer)
 										rt->estimator.Forget();
+									// F34 M3: acquire/populate this frame's kept single-frame D plane (kP10dSingleSplitD) ONCE
+									// so subsequent frames reuse it directly without re-splitting or re-extracting.
+									VpSkeleton::AcquireResult curDPin;
+									pl_tex curDTexFromMemo = frameOffer.curD;
+									if (curDTexFromMemo == nullptr && sourceRange != VpSkeleton::kRangeUnstamped
+										&& memo.HasOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu))
+									{
+										const VpSkeleton::VariantKey dKey = Gpu::SingleSplitDVariantFor(
+											w, h, p10Scale, depth, rect, uint8_t(0), sourceRange);
+										curDPin = memo.Acquire(VpSkeleton::kP10dSingleSplitD, req.seq, VpSkeleton::AcquireForm::Gpu, dKey);
+										if (const Gpu::SingleSplitDFrame* df = Gpu::SingleSplitDFrameOf(curDPin))
+											if (df->dTex != nullptr && df->w == w && df->h == h)
+												curDTexFromMemo = df->dTex;
+									}
 									TemporalInput tin;
 									tin.curSplit = gs;
 									tin.curLuma = plane;
 									tin.curLumaComponent = 0;
 									tin.curLumaCodeUnit = cu;
-									tin.curD = rt->offer.curD;
-									tin.prevD = rt->offer.prevD;
-									tin.prevFlow = rt->offer.prevFlow;
-									tin.neighbours = rt->offer.neighbours.empty() ? nullptr : rt->offer.neighbours.data();
-									tin.neighbourCount = rt->offer.neighbours.size();
-									tin.sourceHz = rt->offer.sourceHz;
-									tin.reset = rt->offer.reset;
-									tin.epochCause = rt->offer.epochCause;
-									tin.fading = rt->offer.fading;
-									tin.engineOn = rt->offer.engineOn;
-									tin.pairTrusted = rt->offer.pairTrusted;
-									tin.lagged = rt->offer.lagged;
-									tin.dynamicTexture = rt->offer.dynamicTexture;
-									tin.curEpoch = rt->offer.curEpoch;
+									tin.curD = curDTexFromMemo;
+									tin.prevD = frameOffer.prevD;
+									tin.prevFlow = frameOffer.prevFlow;
+									tin.neighbours = frameOffer.neighbours.empty() ? nullptr : frameOffer.neighbours.data();
+									tin.neighbourCount = frameOffer.neighbours.size();
+									tin.sourceHz = frameOffer.sourceHz;
+									tin.reset = frameOffer.reset;
+									tin.epochCause = frameOffer.epochCause;
+									tin.fading = frameOffer.fading;
+									tin.engineOn = frameOffer.engineOn;
+									tin.pairTrusted = frameOffer.pairTrusted;
+									tin.lagged = frameOffer.lagged;
+									tin.dynamicTexture = frameOffer.dynamicTexture;
+									tin.curEpoch = frameOffer.curEpoch;
 									tin.sourceBits = depth;
 									tin.activeX0 = ax0;
 									tin.activeY0 = ay0;
@@ -1264,35 +1311,46 @@ if (gv_li == 0u)
 									tin.lowLatency = stepIn.lowLatency;
 									tin.hasSettledWindow = true;
 									tin.settledWindow = effWindow;
-									tin.wantPixelOutputs = rt->offer.wantPixelOutputs;
+									tin.wantPixelOutputs = frameOffer.wantPixelOutputs;
 									tin.readbackDiagnostics = false;
 									tin.params = rt->config.params;
 									// Owner 2026-12-25 (F34 point 1 + Audit B S2): apply settled dynamic window (8+4..8+0, 10+0 low latency,
 									// or explicit 6/8/12 cap when user pinned grain_sep_neighbours).
 									tin.params.backFrames = effWindow.back;
 									tin.params.aheadFrames = effWindow.ahead;
-									tin.targets = rt->offer.targets;
+									tin.targets = frameOffer.targets;
 									tin.targets.p10g = dst;
 
+									const GrainLevel::NeighbourMissCounts offerMisses = frameOffer.neighbourMisses;
+									const bool offerWantPixels = frameOffer.wantPixelOutputs;
+									const GrainLevel::Reset offerReset = frameOffer.reset;
+									const bool offerFading = frameOffer.fading;
+									const bool offerIsPreOffer = frameOffer.isPreOffer;
 									TemporalResult tres;
 									const bool computedOk = rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok;
-									rt->offer.prevFlow.flowTex = nullptr;
-									rt->offer.prevFlow.ownedPlane.reset();
-									rt->offer.curD = nullptr;
-									rt->offer.prevD = nullptr;
-									rt->offer.neighbours.clear();
+									frameOffer.prevFlow.flowTex = nullptr;
+									frameOffer.prevFlow.ownedPlane.reset();
+									frameOffer.curD = nullptr;
+									frameOffer.prevD = nullptr;
+									frameOffer.neighbours.clear();
 									if (computedOk)
 									{
 										temporalHandledDst = true;
 										temporalRan = tres.usedTemporal;
 										rt->lastComputedSeq = req.seq;
 										rt->hasLastComputedSeq = true;
+										rt->lastComputedWasPreOffer = offerIsPreOffer;
+										if (!offerIsPreOffer)
+										{
+											rt->lastRenderSeq = req.seq;
+											rt->hasLastRenderSeq = true;
+										}
 										rt->lastTemporalRan = tres.usedTemporal;
 										rt->lastOptionBRan = tres.usedOptionB && (tres.usedNeighbours > 0);
 										rt->lastUsedNeighbours = tres.usedNeighbours;
 										rt->lastUsedBack = tres.usedBack;
 										rt->lastUsedAhead = tres.usedAhead;
-										rt->lastComputedReset = rt->offer.reset;
+										rt->lastComputedReset = offerReset;
 										rt->lastCleanD = tres.cleanD;
 										rt->lastGrainD = tres.grainD;
 										rt->lastKeff = tres.keff;
@@ -1306,38 +1364,58 @@ if (gv_li == 0u)
 										}
 										else
 										{
-											splitLatchReason = !rt->offer.wantPixelOutputs ? "no_pixel_outputs"
+											splitLatchReason = !offerWantPixels ? "no_pixel_outputs"
 												: (tres.usedOptionB ? "zero_neighbours_used" : "single_frame_fallback");
 										}
-										// Must-Fix #2: drive Ctrl+I & status strictly from actual usedNeighbours (never from safeDelayMs > 0 alone).
+										// Must-Fix #2 + S3: drive Ctrl+I strictly from actual usedNeighbours and NEVER claim "full window"
+										// when fewer neighbours were used than wanted.
 										if (tres.usedOptionB && tres.usedNeighbours > 0)
 										{
+											const bool fewerThanWanted = (tres.usedBack < effWindow.back) || (tres.usedAhead < effWindow.ahead);
 											GrainLevel::LookaheadReason shownReason = effWindow.reason;
-											if (rt->config.mode == GrainLevel::GrainSeparationMode::Auto
-												&& stepRes.activeTier != GrainLevel::ActiveGrainTier::Full
-												&& shownReason == GrainLevel::LookaheadReason::FullWindow)
-												shownReason = GrainLevel::LookaheadReason::Load;
+											if (fewerThanWanted && shownReason == GrainLevel::LookaheadReason::FullWindow)
+											{
+												if (rt->config.mode == GrainLevel::GrainSeparationMode::Auto
+													&& stepRes.activeTier != GrainLevel::ActiveGrainTier::Full)
+													shownReason = GrainLevel::LookaheadReason::Load;
+												else if (offerMisses.memory > 0)
+													shownReason = GrainLevel::LookaheadReason::Memory;
+												else if (offerMisses.missingVectors > 0)
+													shownReason = GrainLevel::LookaheadReason::VectorsMissing;
+												else if (offerMisses.pictureNotKept > 0)
+													shownReason = GrainLevel::LookaheadReason::PictureNotKept;
+												else
+													shownReason = GrainLevel::LookaheadReason::NeighboursFiltered;
+											}
 											rt->ctrlIWindowLine = GrainLevel::FormatCtrlIWindowLine(
 												tres.usedBack, tres.usedAhead, shownReason, effWindow.delayBudgetMs);
 											std::string sLine = "grain separation: " + rt->ctrlIWindowLine;
 											if (rt->config.mode == GrainLevel::GrainSeparationMode::Auto)
 												sLine += " [auto]";
-											if (tres.hasMeasuredGpuMs && stepIn.sourcePeriodMs > 0.0)
+											if ((tres.hasMeasuredGpuMs || extraHostMs > 0.0) && stepIn.sourcePeriodMs > 0.0)
 											{
-												char buf[96];
-												const double pct = 100.0 * tres.lastMeasuredGpuMs / stepIn.sourcePeriodMs;
-												std::snprintf(buf, sizeof(buf), " (%.2f ms, %.1f%% of %.1f ms)",
-													tres.lastMeasuredGpuMs, pct, stepIn.sourcePeriodMs);
+												char buf[128];
+												const double totalMs = estGpuMs + extraHostMs;
+												const double pct = 100.0 * totalMs / stepIn.sourcePeriodMs;
+												if (extraHostMs > 0.0)
+													std::snprintf(buf, sizeof(buf), " (%.2f ms [est %.2f + host %.2f], %.1f%% of %.1f ms)",
+														totalMs, estGpuMs, extraHostMs, pct, stepIn.sourcePeriodMs);
+												else
+													std::snprintf(buf, sizeof(buf), " (%.2f ms, %.1f%% of %.1f ms)",
+														totalMs, pct, stepIn.sourcePeriodMs);
 												sLine += buf;
 											}
 											rt->tierStatusLine = std::move(sLine);
 										}
 										else
 										{
-											const char* whySf = !rt->offer.wantPixelOutputs ? "pixel outputs inactive"
-												: (rt->offer.reset != GrainLevel::Reset::None ? "scene/history reset"
-													: (rt->offer.fading ? "fade active"
-														: (tres.offered == 0 ? "no neighbour frames" : "neighbours filtered")));
+											const char* whySf = !offerWantPixels ? "pixel outputs inactive"
+												: (offerReset != GrainLevel::Reset::None ? "scene/history reset"
+													: (offerFading ? "fade active"
+														: (offerMisses.memory > 0 ? "memory"
+															: (offerMisses.missingVectors > 0 ? "vectors missing"
+																: (offerMisses.pictureNotKept > 0 ? "picture not kept"
+																	: (tres.offered == 0 ? "no neighbour frames" : "neighbours filtered"))))));
 											rt->ctrlIWindowLine = std::string("grain single-frame: ") + whySf;
 											std::string sLine = std::string("grain separation: ") + GrainLevel::Token(stepRes.activeTier)
 												+ " (single-frame: " + whySf + ")";
@@ -1359,6 +1437,9 @@ if (gv_li == 0u)
 										rt->estimator.Forget();
 										rt->hasLastComputedSeq = false;
 										rt->lastComputedSeq = 0;
+										rt->lastComputedWasPreOffer = false;
+										rt->hasLastRenderSeq = false;
+										rt->lastRenderSeq = 0;
 										rt->lastTemporalRan = false;
 										rt->lastOptionBRan = false;
 										rt->lastUsedNeighbours = 0;
@@ -1383,6 +1464,9 @@ if (gv_li == 0u)
 									rt->estimator.Forget();
 								rt->hasLastComputedSeq = false;
 								rt->lastComputedSeq = 0;
+								rt->lastComputedWasPreOffer = false;
+								rt->hasLastRenderSeq = false;
+								rt->lastRenderSeq = 0;
 								rt->lastTemporalRan = false;
 								rt->lastOptionBRan = false;
 								rt->lastUsedNeighbours = 0;
@@ -1427,10 +1511,24 @@ if (gv_li == 0u)
 				out.gpu.keepAlive = std::move(lvlFacts);
 				if (!isAheadQuery)
 				{
-					// F34 Review Point 2: latch one immutable splitLaw per frame for all readers of req.seq.
-					memo.LatchFrameSplitForm(req.seq,
+					// F34 Review Point 2 + M5: latch one immutable splitLaw per frame and derive Ctrl+I strictly from the latched form.
+					const VpSkeleton::FrameSplitForm finalForm = memo.LatchFrameSplitForm(req.seq,
 						multiSplitPublished ? VpSkeleton::kSplitLawMulti : VpSkeleton::kSplitLawSingle,
 						multiSplitPublished ? "" : splitLatchReason);
+					if (finalForm.splitLaw != VpSkeleton::kSplitLawMulti && multiSplitPublished)
+					{
+						multiSplitPublished = false;
+						if (rt != nullptr)
+						{
+							std::lock_guard<std::mutex> tg(rt->mutex);
+							const char* whyLatched = finalForm.fallbackReason.empty()
+								? "latched single before multi pass"
+								: finalForm.fallbackReason.c_str();
+							rt->ctrlIWindowLine = std::string("grain single-frame: ") + whyLatched;
+							rt->tierStatusLine = std::string("grain separation: ") + GrainLevel::Token(rt->activeTier)
+								+ " (single-frame: " + whyLatched + ")";
+						}
+					}
 				}
 				if (rt != nullptr)
 				{
@@ -1514,6 +1612,36 @@ if (gv_li == 0u)
 			{
 				Gpu::MultiFrameSplitLookupHook().store(&GrainLevelModule::LookupMultiFrameSplit, std::memory_order_release);
 				Gpu::MultiFrameOfferActiveHook().store(&GrainLevelModule::IsMultiFrameOfferActive, std::memory_order_release);
+				Gpu::PreOfferFrameHook().store(&GrainLevelModule::PreOfferFrame, std::memory_order_release);
+			}
+			static void PreOfferFrame(const void* host, const pl_frame& rawB, uint64_t bSeq)
+			{
+				GrainLevelModule* gm = static_cast<GrainLevelModule*>(
+					Hub::ExtensionHub::Instance().Query(kQueryId));
+				if (!gm)
+					return;
+				const std::shared_ptr<TemporalRuntime> rt = gm->temporalRegistry_->Find(host);
+				if (!rt)
+					return;
+				std::function<void(const pl_frame&, uint64_t)> cb;
+				{
+					std::lock_guard<std::mutex> g(rt->mutex);
+					if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
+						return;
+					cb = rt->preOfferCallback;
+				}
+				if (cb)
+					cb(rawB, bSeq);
+			}
+			void SetPreOfferCallback(const void* host, std::function<void(const pl_frame&, uint64_t)> fn)
+			{
+				const std::shared_ptr<TemporalRuntime> rt = fn
+					? temporalRegistry_->GetOrCreate(host)
+					: temporalRegistry_->Find(host);
+				if (!rt)
+					return;
+				std::lock_guard<std::mutex> g(rt->mutex);
+				rt->preOfferCallback = std::move(fn);
 			}
 			static Gpu::MultiFrameSplitView LookupMultiFrameSplit(const void* host, uint64_t seq)
 			{
@@ -1605,8 +1733,12 @@ if (gv_li == 0u)
 				if (!rt)
 					return false;
 				std::lock_guard<std::mutex> g(rt->mutex);
-				return rt->config.mode != GrainLevel::GrainSeparationMode::Off
-					&& rt->hasOffer && rt->offerSeq == seq && rt->offer.wantPixelOutputs;
+				if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
+					return false;
+				const auto it = rt->pendingOffers.find(seq);
+				if (it != rt->pendingOffers.end())
+					return it->second.wantPixelOutputs;
+				return rt->hasOffer && rt->offerSeq == seq && rt->offer.wantPixelOutputs;
 			}
 			const char* Name() const override { return "repair.grain_split.grain_level"; }
 			void* Query(const char* id) override

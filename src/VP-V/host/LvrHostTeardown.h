@@ -181,5 +181,9 @@ namespace VpvHostTeardown
 		impl.extendedRangeHooks.Release();
 		impl.calibrationHost.ReleaseGpu(gpu);
 		impl.outputFinish.ReleaseGpu(gpu);
+		if (impl.lastPreCompPictureTex)
+			pl_tex_destroy(gpu, &impl.lastPreCompPictureTex);
+		impl.lastPreCompPictureGpu = nullptr;
+		impl.lastPreCompPictureValid = false;
 	}
 }

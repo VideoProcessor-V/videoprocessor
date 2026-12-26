@@ -5243,6 +5243,8 @@ void VpvConfigEditorAccess::SelectDialogPage(QDialog& dialog, const QString& nam
 
 void VpvConfigEditorAccess::OnEditorClosing(ConfigEditorWindow& win)
 {
+    if (!win.configPath_.isEmpty())
+        Vpv::SidecarConfig::UnregisterActiveHostConfigPathW(win.configPath_.toStdWString());
     pendingHostRenamesRegistry().erase(&win);
     hostSaveInProgressSet().erase(&win);
     if (auto* state = VpvEditorInternal::FindState(win))

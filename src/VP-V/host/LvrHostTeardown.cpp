@@ -133,6 +133,7 @@ VpvHostAccess::RendererState::~RendererState()
 	{
 		std::lock_guard<std::mutex> guard(m_idleRepaintBridge->mutex);
 		m_idleRepaintBridge->alive = false;
+		m_idleRepaintBridge->queueMutex = nullptr;
 		m_idleRepaintBridge->queueChanged = nullptr;
 		m_idleRepaintBridge->pending.store(false, std::memory_order_release);
 	}
@@ -320,6 +321,15 @@ namespace VpvHostTeardown
 #endif
 			s->ReleaseFallback("vp_nls_shader");
 			s->ResetLowLatencyState(true);
+			s->vectorEngine.SetDeclaredPairsKeptBehind(MotionAhead::kPairsKeptBehind);
+			if (GrainSplit::Gpu::GrainSplitOwnerModule* ownerMod =
+				static_cast<GrainSplit::Gpu::GrainSplitOwnerModule*>(
+					Vpv::Hub::ExtensionHub::Instance().Query(GrainSplit::Gpu::GrainSplitOwnerModule::kQueryId)))
+			{
+				ownerMod->SetSingleSplitDKeepFrames(s, 0);
+			}
+			if (Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand())
+				demand->ClearExternalDemand(s, &s->grainSeparationHost);
 			s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 			s->ReleaseOutputDepthState();
 			s->linkDepthBackend.Shutdown();
@@ -341,7 +351,12 @@ namespace VpvHostTeardown
 				s->outputMerger.reset();
 			}
 			if (!activeGpu)
+			{
 				s->outputFinish.ReleaseGpu(nullptr);
+				s->lastPreCompPictureTex = nullptr;
+				s->lastPreCompPictureGpu = nullptr;
+				s->lastPreCompPictureValid = false;
+			}
 			s->dejudderExtras.dejudderOutput.Release();
 			s->dejudderExtras.dejudderOutputSwapchain = nullptr;
 			s->dejudderExtras.dejudderOutputFailedSwapchain = nullptr;

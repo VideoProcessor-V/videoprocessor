@@ -274,6 +274,10 @@ if (p.x < sz.x && p.y < sz.y) {
         float foot_q = max(split_foot(pq1, s3, SPLIT_FOOT_ARGS), split_foot(pq2, s4, SPLIT_FOOT_ARGS));
         wo = (foot_o <= foot_bnd) ? 1.0 : 0.0;
         wq = (foot_q <= foot_bnd) ? 1.0 : 0.0;
+        // F117: require genuine monotonic level change across the contour (opposite-pair signed dot < 0.0)
+        // so noise-free thin straight lines are preserved instead of blended away. Strict < 0.0 is NaN-safe.
+        if (!(dot((s1 - base).rgb, (s2 - base).rgb) < 0.0)) wo = 0.0;
+        if (!(dot((s3 - base).rgb, (s4 - base).rgb) < 0.0)) wq = 0.0;
     }
     float wsum = wo + wq;
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : base;
@@ -337,6 +341,11 @@ if (p.x < sz.x && p.y < sz.y) {
     bvec2 keep_q = bvec2(
         ((span_q.x <= 2.0 * thr_local) && (tap_q.x <= 1.5 * thr_local) && (mid_q.x <= thr_local) && (foot_q.x <= 1.5 * thr_local)) || ramp_q.x,
         ((span_q.y <= 2.0 * thr_local) && (tap_q.y <= 1.5 * thr_local) && (mid_q.y <= thr_local) && (foot_q.y <= 1.5 * thr_local)) || ramp_q.y);
+    // F117 (SEMI_CHROMA sibling): per-component signed opposite-tap monotonicity (NaN-safe strict < 0.0).
+    if (!((s1.x - center.x) * (s2.x - center.x) < 0.0)) keep_o.x = false;
+    if (!((s1.y - center.y) * (s2.y - center.y) < 0.0)) keep_o.y = false;
+    if (!((s3.x - center.x) * (s4.x - center.x) < 0.0)) keep_q.x = false;
+    if (!((s3.y - center.y) * (s4.y - center.y) < 0.0)) keep_q.y = false;
     vec2 wo_c = vec2(keep_o.x ? 1.0 : 0.0, keep_o.y ? 1.0 : 0.0);
     vec2 wq_c = vec2(keep_q.x ? 1.0 : 0.0, keep_q.y ? 1.0 : 0.0);
     vec2 wsum_c = wo_c + wq_c;
@@ -400,6 +409,11 @@ if (p.x < sz.x && p.y < sz.y) {
     bool ramp_q = (box_q <= thr_local) && (mid_q <= 0.5 * thr_local) && (span_q <= 3.0 * thr_local) && (tap_q <= 1.75 * thr_local) && (foot_q <= 2.0 * thr_local);
     bool keep_o = ((span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= 1.5 * thr_local)) || ramp_o;
     bool keep_q = ((span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= 1.5 * thr_local)) || ramp_q;
+    // F117: evaluate monotonicity exclusively on signed vec4 opposite-tap differences (never unsigned magnitudes).
+    bool mono_o = (dot((s1 - center).rgb, (s2 - center).rgb) < 0.0);
+    bool mono_q = (dot((s3 - center).rgb, (s4 - center).rgb) < 0.0);
+    if (!mono_o) keep_o = false;
+    if (!mono_q) keep_q = false;
 #ifdef EDGE_MAP
     // kEdgeMap (BusyEdgeGlsl.h) stores 3x3 Sobel |G| = 4 * step in 10-bit codes;
     // normalized edge stop (0.25 * |G|) / (2 * thr_local_codes10) > 0.5 <=> |G| > 4 * thr_local_codes10.
@@ -504,6 +518,9 @@ if (p.x < sz.x && p.y < sz.y) {
 #ifdef SEMI_CHROMA
     if ((floatBitsToUint(w_c.x) & 0x7f800000u) == 0x7f800000u) w_c.x = 0.0;
     if ((floatBitsToUint(w_c.y) & 0x7f800000u) == 0x7f800000u) w_c.y = 0.0;
+    // F116: suppress stale source-measured deband delta on Temporal Detail-repaired frames
+    // until a repaired-domain re-measurement pass is bound (never compute avg - c against source low).
+    if (td_repaired != 0) w_c = vec2(0.0);
     w = 0.5 * (w_c.x + w_c.y);
     if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
 #ifdef SPLIT
@@ -513,6 +530,8 @@ if (p.x < sz.x && p.y < sz.y) {
 #endif
 #else
     if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
+    // F116: suppress stale source-measured deband delta on Temporal Detail-repaired frames.
+    if (td_repaired != 0) w = 0.0;
 #ifdef SPLIT
     vec4 outPix = c + w * (avg - base);
 #else
@@ -583,10 +602,10 @@ float p10_multi_clean_at(vec2 sp, ivec2 hi, float cu)
     ivec2 i0 = ivec2(floor(q));
     ivec2 i1 = min(i0 + ivec2(1), hi);
     vec2 fr = q - vec2(i0);
-    float a = texelFetch(p10_multi_clean_d, i0, 0).x;
-    float b = texelFetch(p10_multi_clean_d, ivec2(i1.x, i0.y), 0).x;
-    float c0 = texelFetch(p10_multi_clean_d, ivec2(i0.x, i1.y), 0).x;
-    float d0 = texelFetch(p10_multi_clean_d, i1, 0).x;
+    float a = gs_clean_d(i0);
+    float b = gs_clean_d(ivec2(i1.x, i0.y));
+    float c0 = gs_clean_d(ivec2(i0.x, i1.y));
+    float d0 = gs_clean_d(i1);
     return mix(mix(a, b, fr.x), mix(c0, d0, fr.x), fr.y) * cu;
 }
 )GLSL";
@@ -2313,9 +2332,11 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 			{
 				if (useP10)
 				{
-					GrainSplit::Gpu::BindView(*p10Frame, descScratch);
-					if (useP10Multi)
-						descScratch.push_back(Sampled("p10_multi_clean_d", p10Frame->EffectiveCleanTex(), false));
+					// F34 M4: unified pixel accessor (reads multiCleanD/multiGrainD when latched Multi, single otherwise).
+					if (!useP10Dual && !useP10Rgb)
+						GrainSplit::Gpu::BindViewPixels(*p10Frame, descScratch);
+					else
+						GrainSplit::Gpu::BindView(*p10Frame, descScratch);
 					if (useP10Dual || useP10Rgb)
 						GrainSplit::Gpu::BindViewCr(*p10FrameCr, descScratch);
 					if (useP10Rgb)
@@ -2332,11 +2353,13 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				}
 			}
 			const int writeW = weightOut ? 1 : 0;
-			pl_shader_var v[38];
+			const int tdRepaired = tdRead.usable ? 1 : 0;
+			pl_shader_var v[39];
 			int nv = 0;
 			v[nv++] = { pl_var_float("thr"), &thr, true };
 			v[nv++] = { pl_var_float("radius"), &radius, true };
 			v[nv++] = { pl_var_int("write_w"), &writeW, true };
+			v[nv++] = { pl_var_int("td_repaired"), &tdRepaired, true };
 			v[nv++] = { pl_var_vec4("active_rect"), activeRect, true };
 			if (useHold || useGrain) v[nv++] = { pl_var_vec2("to_field"), toField, true };
 			if (useHold)
@@ -2460,7 +2483,9 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				if (useP10)
 				{
 					headerScratch += "#define P10_GRAIN 1\n";
-					if (p10Frame->storage == GrainSplit::Storage::Full)
+					if (!useP10Dual && !useP10Rgb)
+						headerScratch += GrainSplit::Gpu::ViewGlslPixels(*p10Frame);
+					else if (p10Frame->storage == GrainSplit::Storage::Full)
 						headerScratch += ViewFullGlsl();
 					else
 						headerScratch += GrainSplit::Gpu::ViewGlsl(p10Frame->storage, p10Frame->codeUnit);

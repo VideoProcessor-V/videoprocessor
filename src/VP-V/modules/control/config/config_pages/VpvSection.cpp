@@ -1308,10 +1308,10 @@ namespace Vpv
 				{
 					const std::string sv(v);
 					shown = sv == "off" ? QStringLiteral("Off (single-frame)")
-						: sv == "auto" ? QStringLiteral("Auto (single-frame law; multi-frame neighbours not supplied yet)")
-						: sv == "full" ? QStringLiteral("Full (single-frame law; multi-frame neighbours not supplied yet)")
-						: sv == "lean" ? QStringLiteral("Lean (single-frame law; multi-frame neighbours not supplied yet)")
-						: sv == "minimal" ? QStringLiteral("Minimal (single-frame law; multi-frame neighbours not supplied yet)") : Q(v);
+						: sv == "auto" ? QStringLiteral("Auto (multi-frame neighbours when retained)")
+						: sv == "full" ? QStringLiteral("Full (multi-frame, 8 back + 4 ahead)")
+						: sv == "lean" ? QStringLiteral("Lean (multi-frame, 8 back)")
+						: sv == "minimal" ? QStringLiteral("Minimal (multi-frame, 6 back)") : Q(v);
 				}
 				else if (std::string(toggle.key) == "grain_sep_repeat_gate")
 				{
@@ -1430,9 +1430,9 @@ namespace Vpv
 				if (k == "fast_objects")
 					return QStringLiteral("Default off. Detects small, fast-moving objects such as sports balls and protects them from motion-smoothing blur or tearing. Uses 0 B of GPU memory and 0 GPU passes when off. Original pathway forces off.\n\n");
 				if (k == "grain_separation")
-					return QStringLiteral("Default off. Temporal grain separation currently runs the single-frame law "
-						"(multi-frame neighbours are not yet supplied in this build). Saved tier values remain accepted "
-						"for forward compatibility. Original pathway forces off.\n\n");
+					return QStringLiteral("Default off. Separates film grain from fine texture using retained per-frame D planes and composed motion vectors "
+						"(falls back visibly to fewer neighbours or single-frame when retention or delay budget limits the window). "
+						"Original pathway forces off.\n\n");
 				if (k == "grain_sep_repeat_gate")
 					return QStringLiteral("Default auto. Filters repeated frames out of the multi-frame grain separation window so repeated cadence frames do not double-count the same grain pattern. Turning it off disables that filter and shows a visible notice under Fallbacks engaged.\n\n");
 				if (k == "grain_sep_neighbours")
@@ -2426,7 +2426,15 @@ namespace Vpv
 					std::string vd = state->Get("vector_demand");
 					if (vd.empty()) vd = TierTable().Default("vector_demand");
 					const bool motionOff = SameValue(vd, "off");
-					const QString why = QStringLiteral("Used only when the motion engine is on.");
+					// F23: fast objects require both the motion engine and the camera model to be enabled
+					// (preserving the F22 hold on camera_fit defaults).
+					const bool cameraModelOn = state->host.value &&
+						state->host.value(QStringLiteral("vpv.camera"), QStringLiteral("camera_model")).trimmed()
+							.compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0;
+					const bool lockFastObj = motionOff || !cameraModelOn;
+					const QString why = motionOff
+						? QStringLiteral("Used only when the motion engine is on.")
+						: QStringLiteral("Needs the camera model enabled first ([vpv.camera] camera_model = on).");
 					auto setLocked = [&](QWidget* w, bool shouldLock)
 					{
 						if (!w) return;
@@ -2455,13 +2463,13 @@ namespace Vpv
 						}
 					};
 					for (const QPointer<QWidget>& wp : *motionOwnControls)
-						setLocked(wp.data(), motionOff);
-					if (motionOff)
+						setLocked(wp.data(), lockFastObj);
+					if (lockFastObj)
 					{
 						for (const QPointer<QWidget>& wp : lock->cachedControls)
 							setLocked(wp.data(), true);
 						lock->locked = true;
-						lock->unusedBecause = QStringLiteral("the motion engine is off");
+						lock->unusedBecause = motionOff ? QStringLiteral("the motion engine is off") : QStringLiteral("the camera model is off");
 						if (lock->note)
 						{
 							lock->note->setText(why);
@@ -7078,6 +7086,7 @@ bool IsVpvChoiceKey(const QString& key)
         "sdr_tone_shape", "sharp_residual_stabilise",
         "source_class",
         "source_coding_fixes",
+        "source_id_save_suspicious_clips",
         "source_range",
         "source_resolution",
         "source_resolution_cut_fixes",
@@ -7121,6 +7130,7 @@ bool VpvRenderingDefault(const QString& key, QString& out)
     if (key == QStringLiteral("grain_sep_neighbours")) { out = QStringLiteral("auto"); return true; }    // F34: auto default
     if (key == QStringLiteral("grain_sep_dct_shifts")) { out = QStringLiteral("4"); return true; }       // F34: 4 shifts default
     if (key == QStringLiteral("grain_sep_kappa")) { out = QStringLiteral("1.0"); return true; }          // F34: 1.0 default
+    if (key == QStringLiteral("source_id_save_suspicious_clips")) { out = QStringLiteral("off"); return true; } // SID-44: off default
     if (key == QStringLiteral("output_depth")) { out = QStringLiteral("auto"); return true; }            // Wave B (T-A5): auto default
     if (key == QStringLiteral("hdr10_plus")) { out = QStringLiteral("off"); return true; }               // Wave B (T-A6): off by default
     if (key == QStringLiteral("td_limit_kappa")) { out = QStringLiteral("1.0"); return true; }           // TD-U3: strict default 1.0

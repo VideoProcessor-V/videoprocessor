@@ -107,13 +107,15 @@ enum : ProductId {
     kFaceMask = 37,       // 37 face.mask: per-16-px-cell face confidence u8 + quarter-res soft mask, lag 0, owner input/source_analysis/face
     // Id 38 (CF-D D1, owner 11-29 OD:1126 / OQ1 option 1; append-only): the planes of the frame AFTER scaling.rebase, owner scaling/rebase.
     kRebasedPlanes = 38,  // 38 rebased_planes: GPU views of the re-based slot planes (0 bytes), keyed per plane at StageAfter(scaling.rebase)
-    kSkeletonProductEnd = 39
+    // Id 39 (F34 M3, 2026-12-26): kept single-frame D band (R32F, 4 B/px) extracted once from P10 per frame for the grain window.
+    kP10dSingleSplitD = 39, // 39 grain.split.d: single-frame R32F D band kept across the declared grain window (full P10 stays frame-scoped)
+    kSkeletonProductEnd = 40
 };
 static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1
               && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kRebasedPlanes == kFaceMask + 1
-              && kSkeletonProductEnd == kRebasedPlanes + 1,
+              && kP10dSingleSplitD == kRebasedPlanes + 1 && kSkeletonProductEnd == kP10dSingleSplitD + 1,
               "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, "
-              "38 rebased_planes, End 39");
+              "38 rebased_planes, 39 grain.split.d, End 40");
 
 // Ids of the fixed table whose product has not landed: the registry has an ABSENT slot there (a default ProductDecl with id kNoProduct: no
 // token, no inputs, no reader row, no catalog row), so ids stay indexes and Size() == kSkeletonProductEnd. Registry::Validate accepts an
@@ -1242,6 +1244,26 @@ inline void AppendRebasedPlanesProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
 }
 
+// grain.split.d (P10d, fixed id 39; F34 M3): the single-frame grain-split detail band D = Y/cu - base*baseScale (R32F, 4 B/px),
+// extracted ONCE per frame from its existing single-frame P10 split and kept across the declared grain window (8..10 back),
+// then released behind the window. Full P10 splits stay frame-scoped so neighbours never re-split every frame.
+inline void AppendGrainSplitDProduct(std::vector<ProductDecl>& decls)
+{
+    using detail::AddInput;
+    using detail::AddTerm;
+    using detail::Make;
+    using namespace VpIndicator;
+    ProductDecl p = Make(kP10dSingleSplitD, "grain.split.d", "single-frame grain-split D band", Backend::GpuCompute, 0,
+                         Tier::T1, Bit(kFull), Bit(kSettingsAnalysis));
+    p.sourceFrame = true;
+    AddInput(p, kP10GrainSplit, 0);
+    AddInput(p, kP13SourceRing, 0);
+    AddTerm(p, 0, 4);   // one R32F texel per full-res luma pixel (4 B/px; ~33 MB at 4K vs 133 MB full P10 split)
+    p.refRenderMs = 0.08f;
+    PadReservedUntil(decls, kP10dSingleSplitD);
+    decls.push_back(p);
+}
+
 // grain.level (P10g, fixed id 35; refs/120 T3, coreplan-C10-15b-PC-grain.md:19): the per-block grain level of the source luma, one
 // RGBA32F texel per 16-px block (shift 4) = {N_b noise variance in codes^2, temporal gate g, retained share f'^2 * N_b, lag-1 correlation}.
 // A per-frame GPU memo filled by the owner fill (grain_split/GrainLevelGpu.h) from the P10 grain split it acquires (variant form); the
@@ -1269,6 +1291,7 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     AppendCameraFitFieldProduct(decls);
     AppendFaceMaskProduct(decls);
     AppendRebasedPlanesProduct(decls);
+    AppendGrainSplitDProduct(decls);
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 

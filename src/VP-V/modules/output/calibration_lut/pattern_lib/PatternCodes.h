@@ -106,6 +106,8 @@ namespace Calibration
 		bool FloorLimited() const;
 		// Relative spread of Y over the readings (0 with one).
 		double SpreadY() const;
+		// F123: copy of individual Y luminance readings for robust median/MAD outlier checking.
+		std::vector<double> Luminances() const;
 
 	private:
 		ReadingPolicy policy;

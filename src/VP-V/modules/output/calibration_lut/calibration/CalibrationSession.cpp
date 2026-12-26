@@ -438,7 +438,46 @@ namespace Calibration
 			{
 			case MeterStatus::Ok:
 			{
-				accumulator.Add(r.xyz);
+				if (!std::isfinite(r.xyz[1]))
+				{
+					failure = "non-finite luminance reading";
+					if (++failures > 2)
+					{
+						if (accumulator.Count() > 0) { acceptPartial = true; break; }
+						entry.patch = patch;
+						entry.codes = codes;
+						entry.status = "unreadable";
+						entry.note = failure;
+						entry.seconds = clock.Now() - start;
+						return true;
+					}
+					break;
+				}
+				// F123: Derived median/MAD outlier check (zero magic luminance constants):
+				// reject isolated > 3-sigma robust spikes when sample count >= 3 and re-read once before committing.
+				bool acceptReading = true;
+				if (accumulator.Count() >= 3 && failures == 0)
+				{
+					std::vector<double> ys = accumulator.Luminances();
+					if (ys.size() >= 3)
+					{
+						const size_t mid = ys.size() / 2;
+						std::nth_element(ys.begin(), ys.begin() + static_cast<std::ptrdiff_t>(mid), ys.end());
+						const double med = ys[mid];
+						for (double& val : ys) val = std::fabs(val - med);
+						std::nth_element(ys.begin(), ys.begin() + static_cast<std::ptrdiff_t>(mid), ys.end());
+						const double mad = ys[mid];
+						const double robustSigma = 1.4826 * mad;
+						if (robustSigma > 0.0 && std::fabs(r.xyz[1] - med) > 3.0 * robustSigma)
+						{
+							++failures;
+							acceptReading = false;
+							break;
+						}
+					}
+				}
+				if (acceptReading)
+					accumulator.Add(r.xyz);
 				std::lock_guard<std::mutex> g(mutex);
 				status.haveReading = true;
 				status.lastXyz = r.xyz;

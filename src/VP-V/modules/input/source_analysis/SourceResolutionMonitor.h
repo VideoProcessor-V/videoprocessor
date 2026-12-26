@@ -546,6 +546,9 @@ namespace SourceResolutionMonitor
 		// The depth hint (coded = decoded stream, output = delivered plane; 0 = unknown) is recorded on every row. Any thread.
 		void SetDiagnosticTag(const std::string& tag);
 		void SetDiagnosticDepths(int codedBits, int outputBits);
+		// SID-44: opt-in suspicious source-ID diagnostic clip saver (source_id_save_suspicious_clips, default false = zero disk writes).
+		void SetSaveSuspiciousClips(bool enabled, const std::string& localDir = std::string());
+		bool SaveSuspiciousClipsEnabled() const { return saveSuspiciousClipsRequested.load(std::memory_order_acquire); }
 		// Tests: reads every analysed frame as a mixed screen (a menu / overlay episode) for the chain window policy ONLY; the trackers and the
 		// classical decision are not affected. Off in every ordinary run.
 		void SetMixedForTest(bool mixed) { mixedForTest.store(mixed, std::memory_order_release); }
@@ -933,6 +936,12 @@ namespace SourceResolutionMonitor
 		SourceIdentity::Diag::File diagFrames, diagAbr;
 		std::atomic<int> diagCodedBits{ 0 }, diagOutputBits{ 0 };
 		uint64_t diagConfounded = 0;   // the detector's confounded count already written
+		// SID-44: opt-in suspicious clip saver (zero disk writes/allocations when off; Original pathway forces off).
+		std::atomic<bool> saveSuspiciousClipsRequested{ false };
+		mutable std::mutex suspiciousClipsMutex;
+		std::string suspiciousClipsDir;
+		SourceIdentity::Diag::SuspiciousClipSaver suspiciousClipSaver;
+		unsigned long long suspiciousLastForensicLowRung = 0;
 		SourceIdentity::RebaseApplier sourceIdRebase;   // render thread
 		mutable std::mutex gateMutex;
 		FallbackCatalog::Decision gateDecision;         // written by AutoFactor(s), read for the status

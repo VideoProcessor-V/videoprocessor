@@ -89,6 +89,7 @@ namespace GrainSplit
 			int activeX0 = 0, activeY0 = 0, activeX1 = 0, activeY1 = 0;            // optional neighbour active rect (empty = inherit split/cur)
 			std::shared_ptr<const void> lumaPin;                                   // optional keep-alive pin for P13 source plane
 			std::shared_ptr<const void> splitPin;                                  // optional keep-alive pin for P10 single split
+			std::shared_ptr<const void> dPin;                                      // optional keep-alive pin for kP10dSingleSplitD (M3)
 		};
 
 		// Optional caller-supplied output textures (null = owned internally when requested, destroyed in Release).

@@ -237,7 +237,8 @@ namespace ResidualCameraAlign
 
 		const bool gridOk = record && record->blocks && record->blocks->gridW == field.gridW &&
 			record->blocks->gridH == field.gridH && record->blocks->blockSize == field.blockSize;
-		const CameraModel::Params activeParams = record ? (record->smoothed ? record->smoothedParams : record->params) : CameraModel::Params();
+		// F147: align pixels using the measured per-pair camera record, never the smoothed display record.
+		const CameraModel::Params activeParams = record ? record->params : CameraModel::Params();
 		const InvHomography inv = (gridOk && CameraModel::ModelUsable(policy, record)) ? InvertModel(activeParams) : InvHomography();
 		const double rawWeight = state.Weight();
 		const double weight = (CameraModel::IsFiniteBits(rawWeight) && rawWeight > 0.0) ? (std::min)(1.0, rawWeight) : 0.0;

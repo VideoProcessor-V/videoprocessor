@@ -822,11 +822,16 @@ void CalibrationPage::OnEditorClosing(ConfigPageHost::ConfigFormApi& api)
 {
     const auto found = states_.find(&api);
     if (found == states_.end()) return;
-    // A status request (bounded by the RPC timeout) is joined before the editor goes.
+    // F51: do NOT block the UI thread on rpcThread->wait() (network timeout). Detach the in-flight
+    // status request cleanly so deleting State/context cannot UAF and the QThread self-deletes on finish.
     if (found->second->rpcThread)
     {
-        found->second->rpcThread->wait();
+        QThread* worker = found->second->rpcThread;
         found->second->rpcThread = nullptr;
+        if (found->second->context)
+            QObject::disconnect(worker, &QThread::finished, found->second->context, nullptr);
+        worker->setParent(nullptr);
+        worker->requestInterruption();
     }
     states_.erase(found);
 }

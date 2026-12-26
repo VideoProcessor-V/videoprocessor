@@ -97,7 +97,7 @@ namespace LedDrive
 			const VpvAnalysisLumaSource* luma = nullptr;
 			QueuedFrameStatistics::PictureRect activePicture{};
 		};
-		size_t RunLookaheadWalk(const AheadWalkEntry* entries, size_t count) const;
+		size_t RunLookaheadWalk(const AheadWalkEntry* entries, size_t count, size_t firstFramesAhead = 1u) const;
 
 	protected:
 		std::shared_ptr<QueuedFrameStatistics::IObserver>& walkObserver;

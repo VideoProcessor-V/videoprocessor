@@ -106,6 +106,7 @@ public:
 	{
 		auto metadata = m_metadata;
 		metadata.allowSdrFallback = !m_tunnelConfirmed &&
+			!m_currentPictureLooksLikeTunnel &&
 			m_sdrRange != TunnelSdrRgbRange::Unknown;
 		metadata.requiresBlackFrame = m_tunnelConfirmed &&
 			(!m_currentPictureHasValidHeader || !metadata.valid);
@@ -189,6 +190,7 @@ private:
 	DvFidelity::FrameExtension m_fidelity;
 	bool m_currentPictureSceneRefresh = false;
 	bool m_currentPictureDmAccepted = true;   // this picture's own DM was accepted (else reused)
+	bool m_currentPictureLooksLikeTunnel = false; // F82: tunnel-content cue on current picture before lock
 	std::shared_ptr<IDolbyVisionMetadataExtension> m_metadataExtension;   // optional (DolbyVisionMetadataExtension.h)
 	VpvDolbyVisionMetadata m_pendingMetadata;
 	DvFidelity::FrameExtension m_pendingFidelity;

@@ -684,6 +684,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // NVOF FlowGlobal, and LED light level) even when Bill's Ctrl+I detector is OFF or has not yet
     // settled at startup, using the shared P4 black-bar validator (SourceStats::IsValidBarRect).
     HdrPeakAnalysisCrop::TrustedPicture effectiveActivePicture = hdrTrustedPicture;
+    bool p4ReadableNoBars = false;
     {
         const pl_tex lumaTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
         const int lumaW = lumaTex ? lumaTex->params.w : 0;
@@ -706,6 +707,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 effectiveActivePicture.top = p4Pic.top;
                 effectiveActivePicture.right = p4Pic.right;
                 effectiveActivePicture.bottom = p4Pic.bottom;
+            }
+            else if (p4Pic.readableNoBars)
+            {
+                p4ReadableNoBars = true;
             }
         }
         h.dejudderPicture = effectiveActivePicture;
@@ -1073,20 +1078,35 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         if (appearance.on)
         {
             appearance.strength = h.vpvSettings.appearanceStrength;
-            appearance.room.room = h.vpvSettings.appearanceRoom == "living_low" ? RoomLight::Room::LivingLow :
+            // CO-22: populate target brightness, screen white, and room type from one ViewingSettings record.
+            AppearanceStage::ViewingSettings viewing;
+            viewing.targetBrightnessNits = h.activeSettings.sdrTargetNits;
+            viewing.screenWhiteNits = h.vpvSettings.appearanceScreenWhiteNits;
+            viewing.screenWhiteMeasured = h.vpvSettings.appearanceScreenWhiteMeasured;
+            viewing.room = h.vpvSettings.appearanceRoom == "living_low" ? RoomLight::Room::LivingLow :
                 h.vpvSettings.appearanceRoom == "living_lit" ? RoomLight::Room::LivingLit :
                 h.vpvSettings.appearanceRoom == "auto" ? RoomLight::Room::Auto : RoomLight::Room::Cinema;
+            AppearanceStage::ApplyViewingSettings(appearance, viewing);
             appearance.room.reflectNitsPerLux = h.vpvSettings.ambientScreenReflect;
             appearance.room.maxBlackNits = h.vpvSettings.ambientMaxBlackNits;
             appearance.room.anchors.luxDark = h.vpvSettings.ambientLuxDark;
             appearance.room.anchors.luxLit = h.vpvSettings.ambientLuxLit;
             appearance.recordAvailable = h.vpv.led.intent.roomLight.ReadLatest(appearance.record);
             appearance.now = static_cast<double>(GetTickCount64()) / 1000.0;
-            appearance.screenWhiteNits = h.vpvSettings.appearanceScreenWhiteNits;
-            appearance.screenWhiteMeasured = h.vpvSettings.appearanceScreenWhiteMeasured;
             appearance.trimApplied = h.dvStage.TrimsWillRun();
             appearance.trimTargetNits = h.dvStage.TrimAuthoredTargetNits();
             appearance.trimSaturationGain = h.dvStage.TrimsSaturationGain();
+            // CO-16: forward DV mastering display and display-mapping curve from ReferenceConditions() to AppearanceStage.
+            const DvDolbyStyle::ReferenceConditions& refCond = h.dvStage.ReferenceConditions();
+            appearance.referenceConditionsValid = refCond.valid;
+            if (refCond.valid)
+            {
+                appearance.masteringPeakNits = refCond.masteringPeakNits;
+                appearance.masteringMinNits = refCond.masteringMinNits;
+                appearance.masteringFromL6 = refCond.masteringFromL6;
+                appearance.referenceDolbyStyleCurve = refCond.dolbyStyleCurve;
+                appearance.referenceCurve = refCond.curve;
+            }
             appearance.toeKnee = h.dynamicDrive.PublishedParams().boostKnee;
             const ExtendedRange::OutputTransfer appTrc = ExtendedRange::DescribeOutputTransfer(target.color);
             appearance.transferSupported = appTrc.supported;
@@ -1108,7 +1128,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             pl_color_space display = target.color;
             pl_color_space_infer(&display);
             appearance.sourceSdr = !pl_color_space_is_hdr(&renderImage.color);
-            appearance.sdrTargetNits = h.activeSettings.sdrTargetNits;
             if (const pl_raw_primaries* prim = pl_raw_primaries_get(display.primaries))
             {
                 const double red[2] = { prim->red.x, prim->red.y };
@@ -1168,6 +1187,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
         led.trustedPicture = &effectiveActivePicture;
+        led.readableNoBars = p4ReadableNoBars;
         led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(
             h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds,
             dvVpMapping,
@@ -1186,14 +1206,25 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         led.measureSlotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedMeasure);
         led.compensationSlotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedCompensation);
         {
+            const bool seekJump = h.ledSeekJumpPending.exchange(false, std::memory_order_acq_rel);
             const VpIndicator::CounterMask ledResync =
                 VpResync::TakeIfDriving(h.resync, h.resyncDrive, VpResync::Reader::LedDrive);
-            h.dynamicDrive.OnResync(
-                (ledResync & VpIndicator::Bit(VpIndicator::kFull)) != 0,
-                (ledResync & VpIndicator::Bit(VpIndicator::kTiming)) != 0,
-                sourceSequence,
-                captureRateHz);
+            const bool fullResync = (ledResync & VpIndicator::Bit(VpIndicator::kFull)) != 0;
+            const bool timingResync = (ledResync & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
+            if (fullResync || !seekJump)
+            {
+                h.dynamicDrive.OnResync(fullResync, timingResync, sourceSequence, captureRateHz);
+            }
+            else
+            {
+                // F140: restart Dynamic Drive on seek/discontinuity even when resync_event is off.
+                h.dynamicDrive.OnSeekSceneJump(sourceSequence, captureRateHz);
+                if (timingResync)
+                    h.dynamicDrive.OnResync(false, true, sourceSequence, captureRateHz);
+            }
         }
+        // B5 S2 (F131): capture pre-compensation picture (gain == 1.0) right before LED compensation runs.
+        colourFrame.preCompCaptureHook = h.dynamicDrive.Module() ? h.PreCompCaptureHook() : nullptr;
         h.dynamicDrive.DecideFrame(led, colourFrame);
     }
     // The user's shaders (the S2 edge) and VP's calibration LUT stage; then S2 adds this

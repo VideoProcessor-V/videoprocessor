@@ -49,8 +49,10 @@ namespace DitherNeed
 			pl_tex precursors[RegionEvidence::kPrecursorTextures] = {};        // s0 .. s4 and aux, grid size
 			pl_tex lut = nullptr;                                              // light_level_lut, 1024 x 1
 			pl_tex lutOut = nullptr;                                           // light_level_out, 1024 x 1
+			int srcW = 0, srcH = 0;                                             // optional source dims for nested P10 grid validation
 			int gridW = 0, gridH = 0;                                          // the block grid
 			int blockPx = 16;                                                  // block edge in source pixels (re_block)
+			int grainBlockPx = 0;                                              // P10 grain block edge in source px (0 = same as blockPx)
 			RegionEvidence::AccessorUniforms derive;                           // RegionEvidence::Uniforms(DeriveParams)
 			Params params;
 			double qOut = 4.0;                                                 // DitherNeed::QOut(colorBits)
@@ -90,13 +92,30 @@ namespace DitherNeed
 			// Tests read the state back.
 			void SetHostReadable(bool on) { m_hostReadable = on; }
 
-			// Input validation (the shared textures must fit the block grid; the LUT tables are 1024 wide): the DitherNeed::Missing bits.
+			// Input validation (precursors fit the block grid; grain blocks match the block grid or an integer-multiple nested P10 grid;
+			// the LUT tables are 1024 wide): the DitherNeed::Missing bits.
 			static unsigned Validate(const Args& a)
 			{
 				unsigned m = 0;
 				auto size = [](pl_tex t, int w, int h) { return t && t->params.w == w && t->params.h == h; };
 				if (!a.gsBlocks) m |= kNoGrain;
-				else if (!size(a.gsBlocks, a.gridW, a.gridH)) m |= kGrainGridMismatch;
+				else
+				{
+					const int effGrainB = a.grainBlockPx > 0 ? a.grainBlockPx : a.blockPx;
+					bool gsFit = false;
+					if (a.blockPx > 0 && effGrainB == a.blockPx)
+					{
+						gsFit = size(a.gsBlocks, a.gridW, a.gridH);
+					}
+					else if (a.blockPx > 0 && effGrainB > a.blockPx && (effGrainB % a.blockPx) == 0 && a.gridW > 0 && a.gridH > 0)
+					{
+						const int w = a.srcW > 0 ? a.srcW : a.gridW * a.blockPx;
+						const int h = a.srcH > 0 ? a.srcH : a.gridH * a.blockPx;
+						const RegionEvidence::Grid expG = RegionEvidence::MakeGrid(w, h, effGrainB);
+						gsFit = size(a.gsBlocks, expG.gw, expG.gh);
+					}
+					if (!gsFit) m |= kGrainGridMismatch;
+				}
 				bool havePre = true, preFit = true;
 				for (pl_tex t : a.precursors)
 				{
@@ -212,6 +231,7 @@ namespace DitherNeed
 				const int reset = (a.reset || fresh) ? 1 : 0, off = 0;
 				const int grid[2] = { a.gridW, a.gridH };
 				const int block = a.blockPx;
+				const int gsBlock = a.grainBlockPx > 0 ? a.grainBlockPx : a.blockPx;
 				const float p0[4] = { static_cast<float>(a.params.aBase), static_cast<float>(a.params.aNeed),
 					static_cast<float>(a.params.aMax), static_cast<float>(a.params.deadband) };
 				const float p1[2] = { static_cast<float>(a.params.visLo), static_cast<float>(a.params.visHi) };
@@ -239,10 +259,11 @@ namespace DitherNeed
 						}
 					}
 				}
-				pl_shader_var vars[16];
+				pl_shader_var vars[17];
 				int nvars = 0;
 				vars[nvars++] = { pl_var_ivec2("re_grid"), grid, true };
 				vars[nvars++] = { pl_var_int("re_block"), &block, true };
+				vars[nvars++] = { pl_var_int("dn_gs_block"), &gsBlock, true };
 				vars[nvars++] = { pl_var_vec4("re_d0"), a.derive.d0, true };
 				vars[nvars++] = { pl_var_vec4("re_d1"), a.derive.d1, true };
 				vars[nvars++] = { pl_var_vec4("re_d2"), a.derive.d2, true };

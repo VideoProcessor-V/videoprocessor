@@ -317,7 +317,8 @@ namespace LedDrive
 					: (in.sourceHeight > 0 ? in.sourceHeight
 					: (srcPlane0 ? srcPlane0->params.h : static_cast<int>(std::lround(image.crop.y1 - image.crop.y0))));
 				const VpUnit::SourceStats::ValidatedActivePicture settledPic = activeRectSettler.Update(
-					actValid, actL, actT, actR, actB, rasterW, rasterH, in.sceneCut, frameUsedL5);
+					actValid, actL, actT, actR, actB, rasterW, rasterH, in.sceneCut, frameUsedL5,
+					in.readableNoBars && !actValid);
 				// GEM-201 (PERF-4): POD measurement settings instead of deep-copying LedDriveConfig's vectors/strings every frame.
 				const LedDriveModule::MeasurementSettings config = led->MeasurementConfig();
 				measurement.SetFrame(ActivePictureRect(settledPic.valid, settledPic.left, settledPic.top,
@@ -655,5 +656,16 @@ namespace LedDrive
 		if (timing)
 			mask |= VpIndicator::Bit(VpIndicator::kTiming);
 		return VpResync::ApplyToLed(*led, mask, sourceSequence, sourceRateHz) != VpResync::ResyncAction::None;
+	}
+
+	// F140: Decoupled seek scene-jump hook so Dynamic Drive restarts even when resync_event is off.
+	bool DynamicDriveFrame::OnSeekSceneJump(uint64_t sourceSequence, double sourceRateHz)
+	{
+		activeRectSettler.Reset();
+		const std::shared_ptr<LedDriveModule> led = Module();
+		if (!led)
+			return false;
+		led->OnSourceRestart(sourceSequence, sourceRateHz);
+		return true;
 	}
 }

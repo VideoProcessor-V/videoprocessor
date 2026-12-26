@@ -474,6 +474,9 @@ namespace AdaptiveDownscale
 		}
 		// True when the last measured frame downscaled (the blend ran on it).
 		bool Active() const { return active; }
+		// F121: callers running non-main passes (e.g. Path::Extra) pass false so residualSequence / rs_prev are never advanced.
+		void SetAllowResidualStore(bool allow) { allowResidualStore = allow; }
+		bool AllowResidualStore() const { return allowResidualStore; }
 		// The newest statistics (meanLuma populated directly from P4 APL in ResolveCut; zero GPU readback).
 		Stats LastStats() const { return stats; }
 		// G9: GPU stats readback ring retired (returns false / 0 for caller compatibility).
@@ -554,6 +557,8 @@ namespace AdaptiveDownscale
 		pl_tex residual[2] = { nullptr, nullptr };   // luma residual: this source frame's and the previous one's
 		int residualIndex = 0, residualW = 0, residualH = 0;   // residual[residualIndex] = residualSequence's; size (audit 2026-10-16)
 		bool residualPrevValid = false, residualCropValid = false;
+		// F121: caller sets false on non-main passes (e.g. Path::Extra) so they never advance residualSequence or overwrite rs_prev.
+		bool allowResidualStore = true;
 		uint64_t residualSequence = 0;
 		pl_rect2df lastResidualCrop = pl_rect2df();    // GEM-070: source crop cached with residual[residualIndex]
 		unsigned long long stabilised = 0;

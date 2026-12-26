@@ -100,6 +100,7 @@ namespace VpSkeleton
 			int top = 0;
 			int right = 0;
 			int bottom = 0;
+			bool readableNoBars = false;
 		};
 		bool AcquireValidatedActivePictureForOwner(const void* owner, uint64_t seq, int rasterW, int rasterH, ActivePictureRect& out);
 

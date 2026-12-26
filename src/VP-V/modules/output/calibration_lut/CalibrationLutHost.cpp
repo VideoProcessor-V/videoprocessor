@@ -299,10 +299,21 @@ namespace CalibrationLutHost
 		reload.NoteLoaded(version.available, version.fileBytes, version.fileWriteTime, nowMs);
 	}
 
+	std::string Adapter::LastCalibrationReloadNotice() const
+	{
+		std::lock_guard<std::mutex> lock(reloadNoticeMutex);
+		return lastCalibrationReloadNotice;
+	}
+
 	bool Adapter::LutReloadDue(const std::string& path, bool enabled, uint64_t nowMs)
 	{
 		if (!path.empty() && enabled && reload.TakeCalibrationReload())
 		{
+			const std::string notice = std::string(ReloadPolicy::CalibrationReloadNotice()) + ": " + FileName(path);
+			{
+				std::lock_guard<std::mutex> lock(reloadNoticeMutex);
+				lastCalibrationReloadNotice = notice;
+			}
 			DebugLog::Log("display calibration LUT: %s: file=%s", ReloadPolicy::CalibrationReloadNotice(), path.c_str());
 			return true;
 		}

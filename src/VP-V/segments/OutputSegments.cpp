@@ -334,6 +334,14 @@ namespace OutputSegments
 		{
 			if (!f.ledBlock)
 				return;
+			// B5 S2 (F131): retain the pre-compensation picture (gain == 1.0) right before LED
+			// compensation runs so idle-restore neutral repaint restores the picture, not black.
+			if (f.preCompCaptureHook != nullptr)
+			{
+				hooks.push_back(f.preCompCaptureHook);
+				tag(hooks.size() - 1, Id::DriveLedCompensation);
+				note(hooks.size() - 1, Id::DriveLedCompensation);
+			}
 			const size_t start = hooks.size();
 			const CompensationParams& c = f.compensation;
 			// GEM-200 (PERF-3, matching shaders/LED compensation.glsl:181-183 & W1B GEM-186):
@@ -990,6 +998,9 @@ namespace OutputSegments
 					grid.gh = gi.gridH;
 					grid.B = gi.blockPx > 0 ? gi.blockPx : 16;
 				}
+				args.grainBlockPx = gi.grainBlockPx;
+				args.srcW = gi.srcW;
+				args.srcH = gi.srcH;
 				if (gi.haveGrain && req.sourceSequence > gi.grainSeq && req.dtSeconds > 0.0)
 					grainAge = static_cast<double>(req.sourceSequence - gi.grainSeq) * req.dtSeconds;
 				if (gi.haveEvidence && req.sourceSequence > gi.evidenceSeq && req.dtSeconds > 0.0)

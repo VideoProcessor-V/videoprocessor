@@ -382,7 +382,25 @@ namespace
 			const uint32_t payloadLength = ReadBigEndian32(dm + extension);
 			const uint8_t level = dm[extension + 4];
 			if (payloadLength > length - extension - 5)
-				return false;
+			{
+				if (level != 9)
+					return false;
+				// F81: match Bill's rule (CRGBDolbyVisionTunnelFormatter.cpp:171-189) — an intact
+				// L9 header whose optional payload overruns the DM discards L9 and stops parsing
+				// further extension blocks (untrusted boundaries), keeping core DM and all
+				// previously validated extensions.
+				parsed.hasSourcePrimaries = false;
+				parsed.hasCustomSourcePrimaries = false;
+				parsed.sourcePrimaryIndex = 0;
+				for (auto& coordinate : parsed.sourcePrimaryCoordinates)
+					coordinate = 0;
+				parsed.sourcePrimariesMalformed = true;
+				parsed.hasL9 = false;
+				parsed.l9SourcePrimaryIndex = 0;
+				parsedFidelity.hasL9CustomPrimaries = false;
+				parsedFidelity.l9CustomPrimaries = {};
+				break;
+			}
 			const size_t end = extension + 5 + payloadLength;
 			if (extensionLevels[level] != (std::numeric_limits<uint16_t>::max)())
 				++extensionLevels[level]; // audit 2026-10-16: block count per level
@@ -818,6 +836,7 @@ void VpvDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 	m_packetLossStartCounter = 0;
 	m_tunnelConfirmed = false;
 	m_currentPictureHasValidHeader = false;
+	m_currentPictureLooksLikeTunnel = false;
 	m_diagnosticFrames = 0;
 	m_crcFailedCopies = 0;
 	m_recoveredPackets = 0;
@@ -1430,6 +1449,10 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 	// On source exit, ordinary RGB/blank pixels must never use cached DV matrices.
 	m_currentPictureHasValidHeader = supportedHeader;
 	m_currentPictureDmAccepted = acceptedMetadata;
+	// F82: detect tunnel-like content on unconfirmed frames BEFORE the first good header lock
+	// so a damaged first tunnel frame is never silently passed through as normal SDR RGB.
+	const bool currentLooksLikeTunnel = !supportedHeader && LooksLikeTunnel(source);
+	m_currentPictureLooksLikeTunnel = currentLooksLikeTunnel;
 	if (acceptedMetadata)
 	{
 		m_missingPacketFrames = 0;
@@ -1511,7 +1534,7 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 	// accepted as SDR. Black is presented throughout the uncertainty window.
 	if (m_tunnelConfirmed && !supportedHeader)
 	{
-		if (LooksLikeTunnel(source))
+		if (currentLooksLikeTunnel)
 			m_sdrSuspect = false;
 		else if (!m_sdrSuspect || counter < m_sdrSuspectStartCounter)
 		{
@@ -1535,6 +1558,7 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 			m_tunnelConfirmed = false;
 			m_sdrSuspect = false;
 			m_currentPictureHasValidHeader = false;
+			m_currentPictureLooksLikeTunnel = false;
 			BeginTitle();
 		}
 	}

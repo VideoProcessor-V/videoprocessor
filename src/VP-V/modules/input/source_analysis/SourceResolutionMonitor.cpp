@@ -1389,7 +1389,10 @@ if (tile < int(tiles) && g.y < ts) {
 		const char* named = kind == 1 || kind == 2 ? NamedHoldName(h, v) : nullptr;
 		if (named != nullptr)
 		{
-			std::snprintf(buf, sizeof(buf), "held: %s (%s re-base parked; H %.4f x V %.4f)", named, kind == 1 ? "single-axis" : "anamorphic", h, v);
+			// F169: inspect both H and V axes directly so asymmetric two-axis HD-in-4K (e.g. 1440x1080 in 2160)
+			// is never mislabelled as single-axis.
+			const bool twoAxes = (h < 1.0 && v < 1.0) || (h > 1.0 && v > 1.0);
+			std::snprintf(buf, sizeof(buf), "held: %s (%s re-base parked; H %.4f x V %.4f)", named, twoAxes ? "anamorphic" : "single-axis", h, v);
 			return buf;
 		}
 		if (kind == 1)
@@ -3131,7 +3134,34 @@ if (tile < int(tiles) && g.y < ts) {
 			FinishSequence(j.sequence);
 		}
 		// Dump v4: the rows built above, written with `mutex` released (the render thread's Read / AutoFactors never wait on the file).
-		if (!diagFrameRow.empty() || diagAbrWanted)
+		const bool wantSuspicious = saveSuspiciousClipsRequested.load(std::memory_order_acquire)
+			&& !originalPathway.load(std::memory_order_acquire);
+		std::string suspiciousReason;
+		std::string suspiciousPayload;
+		if (wantSuspicious)
+		{
+			if (diagAbrWanted && !diagAbrRows.empty())
+				suspiciousReason = "abr_step";
+			else if (snapshot.forensicLowRungAbstains > suspiciousLastForensicLowRung)
+			{
+				suspiciousLastForensicLowRung = snapshot.forensicLowRungAbstains;
+				suspiciousReason = "forensic_low_rung_abstain";
+			}
+			else if (snapshot.codingUnavailable && !snapshot.codingWhy.empty())
+				suspiciousReason = "coding_unavailable";
+			if (!suspiciousReason.empty())
+			{
+				suspiciousPayload = "seq=" + std::to_string(j.sequence)
+					+ " w=" + std::to_string(j.nativeWidth)
+					+ " h=" + std::to_string(j.nativeHeight)
+					+ " ratio=" + std::to_string(snapshot.declaredRatio)
+					+ " conf=" + std::to_string(snapshot.confidence)
+					+ " reason=" + suspiciousReason
+					+ " note=" + snapshot.forensicStatusText
+					+ "\n" + diagAbrRows;
+			}
+		}
+		if (!diagFrameRow.empty() || diagAbrWanted || !suspiciousPayload.empty())
 		{
 			lock.unlock();
 			if (!diagFrameRow.empty() && diagFrames.Ready(diagTag, "a_frames", SourceIdentity::Diag::FramesHeaderV4()))
@@ -3144,6 +3174,60 @@ if (tile < int(tiles) && g.y < ts) {
 				diagAbr.Out() << diagAbrRows;
 				diagAbr.EndRow();
 			}
+			if (!suspiciousPayload.empty())
+			{
+				std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+				if (suspiciousClipSaver.Enabled())
+				{
+					const std::string fileName = "sid_" + std::to_string(j.sequence != 0 ? j.sequence : snapshot.frames) + ".txt";
+					suspiciousClipSaver.SaveBundle(fileName, suspiciousReason, suspiciousPayload.data(),
+						static_cast<uint64_t>(suspiciousPayload.size()));
+				}
+			}
+		}
+	}
+
+	void Monitor::SetSaveSuspiciousClips(bool enabled, const std::string& localDir)
+	{
+		const bool effective = enabled && !originalPathway.load(std::memory_order_acquire);
+		saveSuspiciousClipsRequested.store(effective, std::memory_order_release);
+		std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+		if (!effective)
+		{
+			suspiciousClipSaver.SetEnabled(false);
+			return;
+		}
+		std::string dir = localDir;
+		if (dir.empty())
+			dir = suspiciousClipsDir;
+		if (dir.empty())
+		{
+#ifdef _MSC_VER
+			char* v = nullptr;
+			size_t len = 0;
+			if (_dupenv_s(&v, &len, "VP_SID_SUSPICIOUS_CLIPS_DIR") == 0 && v != nullptr)
+			{
+				dir = v;
+				std::free(v);
+			}
+			if (dir.empty() && _dupenv_s(&v, &len, "LOCALAPPDATA") == 0 && v != nullptr)
+			{
+				dir = std::string(v) + "\\VideoProcessor\\suspicious_clips";
+				std::free(v);
+			}
+#else
+			if (const char* v = std::getenv("VP_SID_SUSPICIOUS_CLIPS_DIR"))
+				dir = v;
+#endif
+		}
+		if (dir != suspiciousClipsDir || !suspiciousClipSaver.Enabled())
+		{
+			suspiciousClipsDir = dir;
+			SourceIdentity::Diag::SuspiciousClipSettings cfg;
+			cfg.enabled = true;
+			cfg.localDir = dir;
+			cfg.logSink = [](const std::string& line) { DebugLog::Log("%s", line.c_str()); };
+			suspiciousClipSaver = SourceIdentity::Diag::SuspiciousClipSaver(cfg);
 		}
 	}
 

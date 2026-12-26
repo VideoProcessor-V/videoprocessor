@@ -794,6 +794,34 @@ namespace Vpv
 			if (st.liveBuilt)
 				ReleaseLive(st);   // another engine, or another Indicator era: rebuild over the new ones
 
+			// F21: Declare kP7CameraFit external demand before waiting for the first verified field so the
+			// skeleton lane pushes IVectorEngine::SetCameraFitWanted(true) even when Temporal Detail and
+			// fast objects are off (breaking the startup deadlock without enabling resync_event).
+			if (st.aheadWanted && !st.demand)
+			{
+				Skeleton::IExternalDemand* demand = static_cast<Skeleton::IExternalDemand*>(
+					Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				if (demand)
+				{
+					const bool wantOnTimeP8 = st.labelsWanted && st.gpu != nullptr;
+					std::vector<VpSkeleton::ConsumerDecl> consumers;
+					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(wantOnTimeP8 || SkeletonDeclaresP8()), consumers);
+					// AUD03-P0-02 / AUD03-P2-06: retain on-time P7 (kSealLag=6 >= P9 kMaxCameraLead=2) and kCameraFitField storage.
+					VpSkeleton::ConsumerDecl retention;
+					retention.id = static_cast<uint16_t>(CameraLink::kCameraConsumerIdBase + CameraLink::kCameraConsumerCount);
+					retention.name = "camera ahead retention";
+					VpSkeleton::AddConsume(retention, VpSkeleton::kP7CameraFit, CameraLink::CameraLane::kSealLag);
+					if (st.labelsWanted)
+						VpSkeleton::AddConsume(retention, VpSkeleton::kCameraFitField, CameraLink::CameraLane::kSealLag);
+					consumers.push_back(retention);
+					std::vector<VpSkeleton::ProductId> outside = { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField };
+					if (wantOnTimeP8 || BindP8Storage(SkeletonDeclaresP8(), demand, host, VpSkeleton::LaneLeaseSource()).publishedOutside)
+						outside.push_back(VpSkeleton::kP8CameraLabels);   // G-A4: on-time P8 fill publishes/live-fills into the skeleton slot
+					demand->SetExternalDemand(host, &st, consumers, outside);
+					st.demand = demand;
+				}
+			}
+
 			// F2: the fit's input is the optical-flow seed (its 16-px source grid sizes the declarations); never FieldOf.
 			const uint64_t latest = engine->LatestVerifiedFieldSeq();
 			VpMotion::SeedField sf;
@@ -809,6 +837,11 @@ namespace Vpv
 			const uint32_t height = static_cast<uint32_t>(sf.sourceGridH) * static_cast<uint32_t>(VpMotion::SeedField::kSourceBlockSize);
 			if (!st.lane.Build(width, height, st.labelsWanted, indicator))
 			{
+				if (st.demand)
+				{
+					st.demand->ClearExternalDemand(st.host, &st);
+					st.demand = nullptr;
+				}
 				st.graphProblem = st.lane.Error();
 				st.graphRefused = true;   // the same registry gives the same answer: shown, not retried every frame
 				return false;
@@ -835,29 +868,11 @@ namespace Vpv
 				st.core->SetP2EpochSource([engine]() { return engine->FieldEra(); });   // any thread (IVectorEngine::FieldEra)
 				st.core->SetAheadConsistency(sf.consistencyPx);
 				// G-A1: the on-time target is the skeleton lane's P7, reached through the skeleton's demand entry (Query, no module include):
-				// the demand makes the lane hold P7 (published outside: the camera fit worker), LeaseFor gives its current lease per use. No
-				// skeleton module / no lane: the lease is empty and every frame is bridged, visibly (camera.ahead.no_target). P8 stays on the
-				// bridge (G-A4: not declared).
-				Skeleton::IExternalDemand* demand = static_cast<Skeleton::IExternalDemand*>(
-					Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
-				if (demand)
+				// the demand was declared above (F21); LeaseFor gives its current lease per use. No skeleton module / no lane: the lease is
+				// empty and every frame is bridged, visibly (camera.ahead.no_target). P8 stays on the bridge (G-A4: not declared).
+				if (st.demand)
 				{
-					const bool wantOnTimeP8 = st.labelsWanted && st.gpu != nullptr;
-					std::vector<VpSkeleton::ConsumerDecl> consumers;
-					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(wantOnTimeP8 || SkeletonDeclaresP8()), consumers);
-					// AUD03-P0-02 / AUD03-P2-06: retain on-time P7 (kSealLag=6 >= P9 kMaxCameraLead=2) and kCameraFitField storage.
-					VpSkeleton::ConsumerDecl retention;
-					retention.id = static_cast<uint16_t>(CameraLink::kCameraConsumerIdBase + CameraLink::kCameraConsumerCount);
-					retention.name = "camera ahead retention";
-					VpSkeleton::AddConsume(retention, VpSkeleton::kP7CameraFit, CameraLink::CameraLane::kSealLag);
-					if (st.labelsWanted)
-						VpSkeleton::AddConsume(retention, VpSkeleton::kCameraFitField, CameraLink::CameraLane::kSealLag);
-					consumers.push_back(retention);
-					std::vector<VpSkeleton::ProductId> outside = { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField };
-					if (wantOnTimeP8 || BindP8Storage(SkeletonDeclaresP8(), demand, host, VpSkeleton::LaneLeaseSource()).publishedOutside)
-						outside.push_back(VpSkeleton::kP8CameraLabels);   // G-A4: on-time P8 fill publishes/live-fills into the skeleton slot
-					demand->SetExternalDemand(host, &st, consumers, outside);
-					st.demand = demand;
+					Skeleton::IExternalDemand* demand = st.demand;
 					st.core->AttachOnTime([demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP7CameraFit); }, "skeleton lane");
 					fieldOnTime = [demand, host]() { return demand->LeaseFor(host, VpSkeleton::kCameraFitField); };
 				}
@@ -1278,9 +1293,9 @@ namespace Vpv
 			const bool deterministic = s.lane.deterministic == VpSkeleton::LaneSettings::Det::On;
 			const bool aheadWanted = fitWanted && cam.AheadFit() && !deterministic;
 			st->aheadDeterministic = fitWanted && cam.AheadFit() && deterministic;
-			if (st->liveBuilt && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
+			if ((st->liveBuilt || st->demand) && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
 				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu() || !(st->liveFit == cam.ActiveProfileFit())))
-				ReleaseLive(*st);   // rebuilt at the next frame over the new wants
+				ReleaseLive(*st);   // rebuilt at the next frame over the new wants (also withdraws hoisted F21 demand)
 			st->fitWanted = fitWanted;
 			st->guideWanted = guideWanted;
 			st->labelsWanted = labelsWanted;

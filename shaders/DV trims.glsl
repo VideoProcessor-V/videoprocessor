@@ -695,11 +695,19 @@ vec4 dv_hook_ext(vec4 color)
             }
         }
         // F57: brightening trim peak-channel guard (constant luminance & hue, never pushes in-range channel above peak).
+        // Smoothly fade out above peak_nits over existing DV_OFFSET_FADE_PQ so 599 vs 601 nits has zero hard step.
         float peak_nits = max(dv_peak_nits, 1e-6);
         float head = max(peak_nits - Y2, 0.0);
+        float fade_w = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
         for (int c = 0; c < 3; c++) {
-            if (L[c] <= peak_nits && C[c] > 0.0)
-                gain = min(gain, head / C[c]);
+            if (C[c] > 0.0) {
+                float tc = pq_from_nits(L[c] > 0.0 ? L[c] : 0.0) / peak_pq;
+                float c_fade = clamp((tc - 1.0) / fade_w, 0.0, 1.0);
+                if (c_fade < 1.0) {
+                    float guarded = min(gain, head / C[c]);
+                    gain = mix(guarded, gain, c_fade);
+                }
+            }
         }
     }
     vec3 outn = vec3(Y2) + gain * C;
@@ -707,9 +715,12 @@ vec4 dv_hook_ext(vec4 color)
         outn += c_ex;
     } else {
         float peak_nits = max(dv_peak_nits, 1e-6);
+        float fade_w = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
         for (int c = 0; c < 3; c++) {
-            if (L[c] <= peak_nits)
-                outn[c] = min(outn[c], peak_nits);
+            float tc = pq_from_nits(L[c] > 0.0 ? L[c] : 0.0) / peak_pq;
+            float c_fade = clamp((tc - 1.0) / fade_w, 0.0, 1.0);
+            if (c_fade < 1.0)
+                outn[c] = mix(min(outn[c], peak_nits), outn[c], c_fade);
         }
     }
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
@@ -1099,11 +1110,19 @@ vec4 hook()
                 gain = min(gain, max(Y2 / -c_in[c], 1.0));
         }
         // F57: brightening trim peak-channel guard (constant luminance & hue, never pushes in-range channel above peak).
+        // Smoothly fade out above peak_nits over existing DV_OFFSET_FADE_PQ so 599 vs 601 nits has zero hard step.
         float peak_nits = max(dv_peak_nits, 1e-6);
         float head = max(peak_nits - Y2, 0.0);
+        float fade_w = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
         for (int c = 0; c < 3; c++) {
-            if (L[c] <= peak_nits && c_in[c] > 0.0)
-                gain = min(gain, head / c_in[c]);
+            if (c_in[c] > 0.0) {
+                float tc = pq_from_nits(L[c] > 0.0 ? L[c] : 0.0) / peak_pq;
+                float c_fade = clamp((tc - 1.0) / fade_w, 0.0, 1.0);
+                if (c_fade < 1.0) {
+                    float guarded = min(gain, head / c_in[c]);
+                    gain = mix(guarded, gain, c_fade);
+                }
+            }
         }
     }
     vec3 outn = vec3(Y2) + gain * c_in;
@@ -1111,9 +1130,12 @@ vec4 hook()
         outn += c_ex;
     } else {
         float peak_nits = max(dv_peak_nits, 1e-6);
+        float fade_w = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
         for (int c = 0; c < 3; c++) {
-            if (L[c] <= peak_nits)
-                outn[c] = min(outn[c], peak_nits);
+            float tc = pq_from_nits(L[c] > 0.0 ? L[c] : 0.0) / peak_pq;
+            float c_fade = clamp((tc - 1.0) / fade_w, 0.0, 1.0);
+            if (c_fade < 1.0)
+                outn[c] = mix(min(outn[c], peak_nits), outn[c], c_fade);
         }
     }
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));

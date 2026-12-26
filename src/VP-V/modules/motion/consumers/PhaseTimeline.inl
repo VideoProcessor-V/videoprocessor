@@ -527,5 +527,19 @@ double VpvHostAccess::RendererState::CurrentQueueHoldFraction() const
 	return m_queueHold.fraction;
 }
 
+bool VpvHostAccess::RendererState::CurrentQueueHoldTarget(size_t& outTarget, double& outFraction) const
+{
+	std::lock_guard<std::mutex> guard(m_queueHoldMutex);
+	if (!m_queueHold.active)
+	{
+		outTarget = 0;
+		outFraction = 0.0;
+		return false;
+	}
+	outTarget = m_queueHold.targetFrames;
+	outFraction = m_queueHold.fraction;
+	return true;
+}
+
 // W2-C8: BuildSigmaDeltaVectorsWithoutExtras (the dither vector chain, renderer side).
 // BuildSigmaDeltaVectorsWithoutExtras now forwards to compiled MotionHostHelpers.cpp via LvrHostAccess.inl.

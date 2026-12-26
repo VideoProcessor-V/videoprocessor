@@ -542,7 +542,7 @@ namespace TdV2
 			s.enableAnchoredCarry = false;
 			s.preferChromaReuseLuma = true;
 			s.enableChroma = false;      // Luma-only local peaks (0 chroma passes)
-			s.realTimeLmOnly = true;     // SC-11: L+M only (skips H-band + Layer-4 guard passes for cheapest working tier)
+			s.realTimeLmOnly = false;    // B7: keep H-band + Layer-4 guard until owner approves measured RTX 3050 Ti numbers
 			s.preferBilinearWarp = true; // SC-09: 1-tap hardware bilinear warp vs 16-tap bicubic
 			s.tdActive = true;
 			break;
@@ -566,7 +566,7 @@ namespace TdV2
 	//   - Band factor: 1.0 for full L+M+H+Layer4 vs 0.75 for L+M-only (realTimeLmOnly skips H-band & Layer-4 guard)
 	//   - Anchor/DPB write pass: 1.0 when enableAnchoredCarry, else 0.0
 	//   - Chroma passes: 1.0 full chroma, 0.5 lean reuse-luma chroma, 0.0 luma-only (LocalPeaksOnly)
-	// Normalized by Full (3*1.0 + 1.0 + 1.0 = 5.0 units): Full=1.00, ReducedAnchor=0.50, LocalPeaksOnly=0.15, OffBudget=0.00.
+	// Normalized by Full (3*1.0 + 1.0 + 1.0 = 5.0 units): Full=1.00, ReducedAnchor=0.50, LocalPeaksOnly=0.20, OffBudget=0.00.
 	inline double EstimatedTierGpuCostRatio(TdTier tier) noexcept
 	{
 		const TierSpec s = SpecForTier(tier);

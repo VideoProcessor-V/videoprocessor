@@ -30,7 +30,16 @@ LedDrive::HostContext VpvHostAccess::RendererState::DynamicDriveContext() const
 			std::lock_guard<std::mutex> guard(bridge->mutex);
 			if (!bridge->alive || !bridge->queueChanged)
 				return;
-			bridge->pending.store(true, std::memory_order_release);
+			if (bridge->queueMutex)
+			{
+				// S1 (F131): set pending under the queue lock so WaitForDequeueLocked never misses a wake-up.
+				std::lock_guard<std::mutex> queueGuard(*bridge->queueMutex);
+				bridge->pending.store(true, std::memory_order_release);
+			}
+			else
+			{
+				bridge->pending.store(true, std::memory_order_release);
+			}
 			bridge->queueChanged->notify_all();
 		};
 	}

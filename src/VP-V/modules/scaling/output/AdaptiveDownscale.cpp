@@ -1476,7 +1476,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		// exist for this frame. A source frame presented again is recomputed
 		// against the same previous residual (never advancing). Kept off under NLS
 		// because rs_prev lives in post-NLS output space.
-		const bool stabiliseWanted = (upscale.on ? settings.cnnResidualStabilise : settings.ssimResidualStabilise) &&
+		// F121: caller supplies allowResidualStore (default true; false on Path::Extra)
+		// so non-main passes never advance residualSequence or overwrite rs_prev.
+		const bool stabiliseWanted = allowResidualStore &&
+			(upscale.on ? settings.cnnResidualStabilise : settings.ssimResidualStabilise) &&
 			motion.field && motion.frameTrust && !motion.nls.valid &&
 			motion.sourceCrop.x1 > motion.sourceCrop.x0 && motion.sourceCrop.y1 > motion.sourceCrop.y0;
 		const bool repeat = residualSequence != 0 && sequence == residualSequence;

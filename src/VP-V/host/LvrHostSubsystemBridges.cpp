@@ -608,20 +608,72 @@ void VpvHostAccess::ImplState::ResetLowLatencyState(bool releaseFallbacks)
 
 void VpvHostAccess::ImplState::SyncGrainSeparationConfig(const RendererSettingsExtension& settings)
 {
+	const int queueAhead = queueAheadCapacity.load(std::memory_order_acquire);
+	const bool lowLatency = EffectiveLowLatency();
 	grainSeparationHost.OnSettingsApplied(
 		this,
 		settings,
 		settings.pipelineOriginalPathway,
-		queueAheadCapacity.load(std::memory_order_acquire),
-		EffectiveLowLatency(),
+		queueAhead,
+		lowLatency,
 		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
+
+	// F34 M1 / M2 / M3 / M5: declared need drives vector pair retention (up to 10 behind in the 16-pair ring),
+	// kept single-frame D-plane window (kP10dSingleSplitD), grain's own ahead demand (independent of motion/TD),
+	// and the early-B pre-offer callback. When Off or Original, restore today's defaults (3 behind, 0 kept D, 0 ahead).
+	const GrainLevel::ResolvedWindow declared = Vpv::GrainSeparationHost::Connection::DeclaredWindowNeed(
+		settings, settings.pipelineOriginalPathway, queueAhead, lowLatency);
+	const bool active = !settings.pipelineOriginalPathway && grainSeparationHost.Active();
+	vectorEngine.SetDeclaredPairsKeptBehind(active ? declared.back : MotionAhead::kPairsKeptBehind);
+	if (GrainSplit::Gpu::GrainSplitOwnerModule* ownerMod =
+		static_cast<GrainSplit::Gpu::GrainSplitOwnerModule*>(
+			Vpv::Hub::ExtensionHub::Instance().Query(GrainSplit::Gpu::GrainSplitOwnerModule::kQueryId)))
+	{
+		ownerMod->SetSingleSplitDKeepFrames(this, active ? static_cast<uint8_t>((std::max)(0, declared.back)) : uint8_t(0));
+	}
+	if (Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand())
+	{
+		if (active && declared.ahead > 0)
+		{
+			VpSkeleton::ConsumerDecl c;
+			c.id = 0x0325;
+			c.name = "grain separation";
+			VpSkeleton::AddConsume(c, VpSkeleton::kP10dSingleSplitD, 0);
+			VpSkeleton::AddConsume(c, VpSkeleton::kComposedVectors, 0);
+			c.aheadDepth = static_cast<uint8_t>((std::min)(declared.ahead, static_cast<int>(VpSkeleton::kAheadCeiling)));
+			demand->SetRaisingExternalDemandWithAhead(
+				this, &grainSeparationHost, { c }, {}, "grain separation",
+				static_cast<uint16_t>(c.aheadDepth), "grain separation");
+		}
+		else
+		{
+			demand->ClearExternalDemand(this, &grainSeparationHost);
+		}
+	}
+	if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
+	{
+		if (active)
+		{
+			gm->SetPreOfferCallback(this, [this](const pl_frame& rawB, uint64_t bSeq) {
+				if (pipelineSlots.OriginalPathway() || !grainSeparationHost.Active())
+					return;
+				const double rateHz = grainSeparationHost.LastOfferRateHz();
+				OfferGrainSeparationFrame(rawB, bSeq, rateHz, false, /*isPreOffer=*/true);
+			});
+		}
+		else
+		{
+			gm->SetPreOfferCallback(this, nullptr);
+		}
+	}
 }
 
 void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 	const pl_frame& renderImage,
 	uint64_t sourceSequence,
 	double sourceRateHz,
-	bool discontinuity)
+	bool discontinuity,
+	bool isPreOffer)
 {
 	if (pipelineSlots.OriginalPathway() || !grainSeparationHost.Active())
 		return;
@@ -638,13 +690,20 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 	{
 		(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
 	}
-	// Audit C S6: request Multi pixel outputs ONLY when a reader of Multi (VP deband grain split) actually runs,
-	// never unconditionally whenever TD is on (saves ~100-200 MB of 4K R32F VRAM when deband is off).
-	const bool wantPixelOutputs =
+	// F34 M4 (audit C S6 withdrawn): produce Multi pixel outputs whenever ANY P10 reader runs
+	// (VP debander with grain guard + split, Temporal Detail, Texture Restore, or Chroma CFL).
+	const bool tdSlotSwitchedOff =
+		((vpvSettings.temporalDetail == "on" || pipelineSlots.HasComponent(PipelineSlots::Id::RepairTemporalDetail)) &&
+			!pipelineSlots.Enabled(PipelineSlots::Id::RepairTemporalDetail));
+	const bool debandSplitRuns =
 		pipelineSlots.Runs(PipelineSlots::Id::RepairDeband) &&
 		vpvSettings.debandVp != "off" &&
 		vpvSettings.debandVpGrainGuard &&
 		vpvSettings.debandVpGrainSplit;
+	const bool tdRuns = vpvSettings.temporalDetail != "off" && !tdSlotSwitchedOff;
+	const bool trRuns = textureRestoreRuns || (vpvSettings.textureRestore && pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore));
+	const bool chromaCflRuns = pipelineSlots.Runs(PipelineSlots::Id::ScalingChromaUpscale);
+	const bool wantPixelOutputs = debandSplitRuns || tdRuns || trRuns || chromaCflRuns;
 	const double nowMs = static_cast<double>(GetTickCount64());
 	const int queueAhead = queueAheadCapacity.load(std::memory_order_acquire);
 	const bool lowLatency = EffectiveLowLatency();
@@ -700,8 +759,8 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 			motionMs = ps.lastPairMs;
 	}
 
-	// Must-Fix #1: preview the exact settled dynamic window and populate TemporalFrameOffer::neighbours through
-	// the real host path (P13 source planes, P10 single splits, kComposedVectors id 34 composed vectors).
+	// Must-Fix #1 + M1/M3/S3/S7: preview the exact settled dynamic window and populate TemporalFrameOffer::neighbours
+	// through the real host path (kComposedVectors id 34, kept kP10dSingleSplitD id 39 first, P13/P10 fallback).
 	const double sourcePeriodMs = (sourceRateHz > 0.0) ? (1000.0 / sourceRateHz) : 0.0;
 	GrainLevel::ResolvedWindow settledWindow;
 	bool hasSettledWindow = false;
@@ -714,12 +773,31 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 			pipelineSlots.OriginalPathway());
 		hasSettledWindow = (settledWindow.Total() > 0);
 	}
+	if (hasSettledWindow)
+	{
+		const GrainLevel::ResolvedWindow declWin = Vpv::GrainSeparationHost::Connection::DeclaredWindowNeed(
+			vpvSettings, pipelineSlots.OriginalPathway(), queueAhead, lowLatency);
+		vectorEngine.SetDeclaredPairsKeptBehind((std::max)(settledWindow.back, declWin.back));
+		if (GrainSplit::Gpu::GrainSplitOwnerModule* ownerMod =
+			static_cast<GrainSplit::Gpu::GrainSplitOwnerModule*>(
+				Vpv::Hub::ExtensionHub::Instance().Query(GrainSplit::Gpu::GrainSplitOwnerModule::kQueryId)))
+		{
+			ownerMod->SetSingleSplitDKeepFrames(this, static_cast<uint8_t>((std::max)(0, (std::max)(settledWindow.back, declWin.back))));
+		}
+	}
 	std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> hostNeighbours;
+	GrainLevel::NeighbourMissCounts neighbourMisses;
+	double composingMs = 0.0;
+	double neighbourSplitMs = 0.0;
 	if (engineOn && wantPixelOutputs && hasSettledWindow && !discontinuity && !confirmedCut && !confirmedFade)
 	{
 		const pl_tex srcTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
 		const int srcW = srcTex ? srcTex->params.w : 0;
 		const int srcH = srcTex ? srcTex->params.h : 0;
+		const int srcBits = GrainSplit::LevelGpu::ColorDepthOf(
+			renderImage.repr.bits, srcTex ? srcTex->params.format : nullptr);
+		const GrainSplit::Gpu::ActiveRect activeRect = GrainSplit::Gpu::ActiveRectFromCrop(
+			renderImage.crop.x0, renderImage.crop.y0, renderImage.crop.x1, renderImage.crop.y1, srcW, srcH);
 		const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(this, sourceSequence);
 		if (fm.Valid() && srcW > 0 && srcH > 0)
 		{
@@ -737,7 +815,13 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 				lowLatency,
 				vpvSettings.dejudderConsistencyPx,
 				settledWindow,
-				hostNeighbours);
+				hostNeighbours,
+				srcBits,
+				&neighbourMisses,
+				&composingMs,
+				&neighbourSplitMs,
+				activeRect,
+				isPreOffer);
 		}
 	}
 
@@ -819,7 +903,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 						conversionMs,
 						std::move(hostNeighbours),
 						hasSettledWindow,
-						settledWindow);
+						settledWindow,
+						neighbourMisses,
+						composingMs,
+						neighbourSplitMs,
+						isPreOffer);
 					return;
 				}
 			}
@@ -866,7 +954,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					conversionMs,
 					std::move(hostNeighbours),
 					hasSettledWindow,
-					settledWindow);
+					settledWindow,
+					neighbourMisses,
+					composingMs,
+					neighbourSplitMs,
+					isPreOffer);
 				return;
 			}
 			if (vf.fwd != nullptr)
@@ -900,7 +992,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					conversionMs,
 					std::move(hostNeighbours),
 					hasSettledWindow,
-					settledWindow);
+					settledWindow,
+					neighbourMisses,
+					composingMs,
+					neighbourSplitMs,
+					isPreOffer);
 				return;
 			}
 		}
@@ -935,7 +1031,11 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 		conversionMs,
 		std::move(hostNeighbours),
 		hasSettledWindow,
-		settledWindow);
+		settledWindow,
+		neighbourMisses,
+		composingMs,
+		neighbourSplitMs,
+		isPreOffer);
 }
 
 void VpvHostAccess::ImplState::SyncGrainSeparationStatusAndFallbacks()
@@ -1528,17 +1628,111 @@ bool VpvHostAccess::ImplState::PresentCalibrationPattern()
 		fallbacks);
 }
 
+pl_hook_res VpvHostAccess::ImplState::CapturePreCompPictureHook(void* priv, const pl_hook_params* params)
+{
+	pl_hook_res none{};
+	none.output = PL_HOOK_SIG_NONE;
+	if (!priv || !params || !params->gpu || !params->tex || params->stage != PL_HOOK_PRE_OUTPUT)
+		return none;
+	ImplState* self = static_cast<ImplState*>(priv);
+	const pl_tex src = params->tex;
+	if (!src->params.blit_src || !src->params.format ||
+		!(src->params.format->caps & PL_FMT_CAP_BLITTABLE) ||
+		src->params.w <= 0 || src->params.h <= 0)
+	{
+		static std::atomic<bool> s_loggedUnsupported{ false };
+		if (!s_loggedUnsupported.exchange(true, std::memory_order_acq_rel))
+			// VPV-FALLBACK none: non-blittable pre-comp texture cannot be copied; idle repaint clears to black with visible log
+			DebugLog::Log("Dynamic Drive: pre-compensation picture capture skipped (source texture not blittable: %dx%d, blit_src=%d)",
+				src->params.w, src->params.h, src->params.blit_src ? 1 : 0);
+		return none;
+	}
+	if (self->lastPreCompPictureGpu != params->gpu)
+	{
+		self->lastPreCompPictureTex = nullptr;
+		self->lastPreCompPictureGpu = params->gpu;
+		self->lastPreCompPictureValid = false;
+	}
+	pl_tex_params dstParams{};
+	dstParams.w = src->params.w;
+	dstParams.h = src->params.h;
+	dstParams.d = 0;
+	dstParams.format = src->params.format;
+	dstParams.blit_src = true;
+	dstParams.blit_dst = true;
+	dstParams.sampleable = true;
+	if (!pl_tex_recreate(params->gpu, &self->lastPreCompPictureTex, &dstParams) || !self->lastPreCompPictureTex)
+	{
+		self->lastPreCompPictureValid = false;
+		return none;
+	}
+	pl_tex_blit_params blit{};
+	blit.src = src;
+	blit.dst = self->lastPreCompPictureTex;
+	blit.src_rc = { 0, 0, 0, src->params.w, src->params.h, 1 };
+	blit.dst_rc = { 0, 0, 0, dstParams.w, dstParams.h, 1 };
+	blit.sample_mode = PL_TEX_SAMPLE_NEAREST;
+	pl_tex_blit(params->gpu, &blit);
+	self->lastPreCompPictureValid = true;
+	return none;
+}
+
+const pl_hook* VpvHostAccess::ImplState::PreCompCaptureHook()
+{
+	if (!preCompCaptureHook.hook)
+	{
+		preCompCaptureHook.stages = PL_HOOK_PRE_OUTPUT;
+		preCompCaptureHook.input = PL_HOOK_SIG_TEX;
+		preCompCaptureHook.priv = this;
+		preCompCaptureHook.hook = &ImplState::CapturePreCompPictureHook;
+		// "VPPCPTR\0"
+		preCompCaptureHook.signature = 0x5650504350545231ull;
+	}
+	return &preCompCaptureHook;
+}
+
 bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
 {
 	const std::shared_ptr<LedDrive::LedDriveModule> led = dynamicDrive.Module();
 	if (!led || !led->IdleRestoreAwaitingNeutralRedraw())
 		return false;
-	// F131: non-video redraw does not reset the idle timer; show a neutral frame BEFORE raising projector light.
+	// F131: non-video redraw does not reset the idle timer; show a neutral frame (gain = 1.0) BEFORE raising projector light.
 	(void)led->BeginNonVideoRedraw();
 	bool presented = false;
+	auto paintNeutralTarget = [this](pl_gpu gpu, pl_tex dstTex, pl_frame& target) -> bool
+	{
+		if (lastPreCompPictureValid && lastPreCompPictureTex &&
+			lastPreCompPictureGpu == gpu &&
+			lastPreCompPictureTex->params.blit_src &&
+			dstTex && dstTex->params.blit_dst &&
+			lastPreCompPictureTex->params.format && dstTex->params.format &&
+			(lastPreCompPictureTex->params.format->caps & PL_FMT_CAP_BLITTABLE) &&
+			(dstTex->params.format->caps & PL_FMT_CAP_BLITTABLE))
+		{
+			pl_tex_blit_params blit{};
+			blit.src = lastPreCompPictureTex;
+			blit.dst = dstTex;
+			blit.src_rc = { 0, 0, 0, lastPreCompPictureTex->params.w, lastPreCompPictureTex->params.h, 1 };
+			blit.dst_rc = { 0, 0, 0, dstTex->params.w, dstTex->params.h, 1 };
+			const bool sameSize = (lastPreCompPictureTex->params.w == dstTex->params.w) &&
+				(lastPreCompPictureTex->params.h == dstTex->params.h);
+			blit.sample_mode = (!sameSize && (lastPreCompPictureTex->params.format->caps & PL_FMT_CAP_LINEAR))
+				? PL_TEX_SAMPLE_LINEAR
+				: PL_TEX_SAMPLE_NEAREST;
+			pl_tex_blit(gpu, &blit);
+			return true;
+		}
+		const float black[3] = { 0.0f, 0.0f, 0.0f };
+		DebugLog::Log("Dynamic Drive: idle restore neutral repaint fell back to black (valid=%d, tex=%p, gpuMatch=%d, dstBlit=%d)",
+			lastPreCompPictureValid ? 1 : 0,
+			static_cast<const void*>(lastPreCompPictureTex),
+			(lastPreCompPictureGpu == gpu) ? 1 : 0,
+			(dstTex && dstTex->params.blit_dst) ? 1 : 0);
+		pl_frame_clear(gpu, &target, black);
+		return true;
+	};
 	if (!outputResourcesRetired && d3d11 && d3d11->gpu)
 	{
-		const float black[3] = { 0.0f, 0.0f, 0.0f };
 		if (vpOwnedSwapchain)
 		{
 			CComPtr<ID3D11Texture2D> backbuffer;
@@ -1553,7 +1747,7 @@ bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
 					frame.fbo = targetTexture;
 					pl_frame target{};
 					pl_frame_from_swapchain(&target, &frame);
-					pl_frame_clear(d3d11->gpu, &target, black);
+					paintNeutralTarget(d3d11->gpu, targetTexture, target);
 					pl_gpu_flush(d3d11->gpu);
 					pl_tex_destroy(d3d11->gpu, &targetTexture);
 					backbuffer.Release();
@@ -1572,7 +1766,7 @@ bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
 			{
 				pl_frame target{};
 				pl_frame_from_swapchain(&target, &swapchainFrame);
-				pl_frame_clear(d3d11->gpu, &target, black);
+				paintNeutralTarget(d3d11->gpu, swapchainFrame.fbo, target);
 				if (pl_swapchain_submit_frame(swapchain))
 				{
 					pl_swapchain_swap_buffers(swapchain);

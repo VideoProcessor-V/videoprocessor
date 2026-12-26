@@ -356,10 +356,10 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			void AddGrainView(const GrainSplit::Gpu::Frame& f, int plane, std::string& glsl, std::vector<pl_shader_desc>& descs,
 				std::vector<pl_shader_var>& vars, float& cuStorage)
 			{
-				static const char* const kNames[3][4] = {
-					{ "gsL_split", "gsL_gblocks", "gsL_a", "gsL_b" },
-					{ "gsB_split", "gsB_gblocks", "gsB_a", "gsB_b" },
-					{ "gsR_split", "gsR_gblocks", "gsR_a", "gsR_b" } };
+				static const char* const kNames[3][6] = {
+					{ "gsL_split", "gsL_gblocks", "gsL_a", "gsL_b", "gsL_multi_clean_d", "gsL_multi_grain_d" },
+					{ "gsB_split", "gsB_gblocks", "gsB_a", "gsB_b", "gsB_multi_clean_d", "gsB_multi_grain_d" },
+					{ "gsR_split", "gsR_gblocks", "gsR_a", "gsR_b", "gsR_multi_clean_d", "gsR_multi_grain_d" } };
 				static const char* const kPfx[3] = { "gsL_", "gsB_", "gsR_" };
 				static const char* const kMacroPfx[3] = { "GSL_", "GSB_", "GSR_" };
 				static const char* const kCuNames[3] = { "gsL_cu", "gsB_cu", "gsR_cu" };
@@ -367,9 +367,12 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					for (size_t at = t.find(from); at != std::string::npos; at = t.find(from, at + to.size()))
 						t.replace(at, from.size(), to);
 				};
-				std::string v = GrainSplit::Gpu::ViewGlsl(f.storage, f.codeUnit);
-				replaceAll(v, "gs_", kPfx[plane]);                                        // gs_fetch, gs_blocks, gs_a, gs_b, gs_cu
-				replaceAll(v, "GS_", kMacroPfx[plane]);                                   // GS_UNIT_VERSION, GS_HAS_ENERGIES
+				// F34 M4: luma plane 0 reads through unified pixel accessor (multi pixels when latched Multi, single otherwise).
+				std::string v = (plane == 0)
+					? GrainSplit::Gpu::ViewGlslPixels(f)
+					: GrainSplit::Gpu::ViewGlsl(f.storage, f.codeUnit);
+				replaceAll(v, "gs_", kPfx[plane]);                                        // gs_fetch, gs_blocks, gs_a, gs_b, gs_cu, gs_multi_*
+				replaceAll(v, "GS_", kMacroPfx[plane]);                                   // GS_UNIT_VERSION, GS_HAS_ENERGIES, GS_HAS_MULTI_PIXELS
 				replaceAll(v, "texelFetch(split,", std::string("texelFetch(") + kNames[plane][0] + ",");   // Full: the sampler names
 				replaceAll(v, "texelFetch(gblocks,", std::string("texelFetch(") + kNames[plane][1] + ",");
 				if (f.storage == GrainSplit::Storage::Compact)
@@ -386,7 +389,10 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				}
 				glsl += v;
 				std::vector<pl_shader_desc> bound;
-				GrainSplit::Gpu::BindView(f, bound);
+				if (plane == 0)
+					GrainSplit::Gpu::BindViewPixels(f, bound);
+				else
+					GrainSplit::Gpu::BindView(f, bound);
 				for (pl_shader_desc& d : bound)
 				{
 					const char* n = d.desc.name;
@@ -394,6 +400,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					else if (!std::strcmp(n, "gblocks")) d.desc.name = kNames[plane][1];
 					else if (!std::strcmp(n, "gs_a")) d.desc.name = kNames[plane][2];
 					else if (!std::strcmp(n, "gs_b")) d.desc.name = kNames[plane][3];
+					else if (!std::strcmp(n, "gs_multi_clean_d")) d.desc.name = kNames[plane][4];
+					else if (!std::strcmp(n, "gs_multi_grain_d")) d.desc.name = kNames[plane][5];
 					descs.push_back(d);
 				}
 			}

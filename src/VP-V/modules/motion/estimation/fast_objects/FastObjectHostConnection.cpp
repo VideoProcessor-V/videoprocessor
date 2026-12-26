@@ -2822,7 +2822,11 @@ namespace FastObjects
 			if (repeatForSeq) job.stageA.abstainReason |= AbstainReason::RepeatFrame;
 			if (!(effDt > 0.0)) job.stageA.abstainReason |= AbstainReason::UnknownPairDuration;
 			job.doResolve = true;
-			job.resolveTargetFrameIndex = seq;
+			// F149: match the normal path (line 2897) so an earlier waiting frame is resolved cleanly
+			// around cuts or bad pairs instead of being stranded behind seq.
+			job.resolveTargetFrameIndex = (!causalTwoBack && hasPrevPushedToWorker_ && prevPushedToWorker_ < seq)
+				? prevPushedToWorker_
+				: seq;
 			if (std::shared_ptr<FastObjectAsyncWorker> worker = AcquireWorker())
 				(void)worker->SubmitStageBJob(job);
 			prevPushedToWorker_ = seq;

@@ -36,6 +36,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -94,6 +95,39 @@ namespace GrainSplit
 			r.x1 = x1;
 			r.y1 = y1;
 			return IsFull(r, pw, ph) ? ActiveRect{} : r;
+		}
+
+		// Converts a floating-point source crop rect (e.g. pl_rect2df) into the clamped integer ActiveRect
+		// used by P10 / kP10dSingleSplitD VariantKeys. Empty/invalid crops normalize to the full plane [0, w) x [0, h).
+		inline ActiveRect ActiveRectFromCrop(float x0, float y0, float x1, float y1, int w, int h)
+		{
+			ActiveRect r{ 0, 0, w, h };
+			if (w <= 0 || h <= 0)
+				return ActiveRect{};
+			if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1))
+			{
+				const double wf = static_cast<double>(w);
+				const double hf = static_cast<double>(h);
+				const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::min)(x0, x1))));
+				const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::max)(x0, x1))));
+				const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::min)(y0, y1))));
+				const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::max)(y0, y1))));
+				if (cx1 > cx0 && cy1 > cy0)
+				{
+					const int rx0 = static_cast<int>(std::floor(cx0 + 1e-6));
+					const int ry0 = static_cast<int>(std::floor(cy0 + 1e-6));
+					const int rx1 = static_cast<int>(std::ceil(cx1 - 1e-6));
+					const int ry1 = static_cast<int>(std::ceil(cy1 - 1e-6));
+					if (rx1 > rx0 && ry1 > ry0)
+					{
+						r.x0 = (std::max)(0, (std::min)(w - 1, rx0));
+						r.y0 = (std::max)(0, (std::min)(h - 1, ry0));
+						r.x1 = (std::max)(r.x0 + 1, (std::min)(w, rx1));
+						r.y1 = (std::max)(r.y0 + 1, (std::min)(h, ry1));
+					}
+				}
+			}
+			return r;
 		}
 
 		// Writes `rect` into a key's crop fields (exactly x0, y0, x1 - x0, y1 - y0, clamped into w x h); nothing when the rect is the
@@ -536,6 +570,13 @@ namespace GrainSplit
 		std::string ViewGlsl(GrainSplit::Storage storage, double codeUnit); std::string ViewGlslCr(GrainSplit::Storage storage, double codeUnit);
 		// Appends the sampled descriptors ViewGlsl reads (Full: split, gblocks; Compact: gs_a, gs_b, gblocks).
 		void BindView(const Frame& f, std::vector<pl_shader_desc>& out); void BindViewCr(const Frame& f, std::vector<pl_shader_desc>& out);
+		// F34 M4: THE ONE unified pixel accessor for every luma P10 pixel reader (VpDebander, TdHost, ChromaCfl).
+		// Returns the PIXELS of the frame's latched form:
+		//   - When f.HasMultiFrameSplit() (kSplitLawMulti): gs_fetch(p) returns (multiCleanD, 0, f, base),
+		//     gs_clean_d(p) returns multiCleanD, and gs_grain_d(p) returns multiGrainD.
+		//   - When Single: gs_fetch(p) returns (s1, s2, f, base), gs_clean_d(p) returns s1 + s2, gs_grain_d(p) returns 0.0.
+		std::string ViewGlslPixels(const Frame& f);
+		void BindViewPixels(const Frame& f, std::vector<pl_shader_desc>& out);
 
 		// THE EXPLICIT FIELD TABLE of both layouts (owner decision: one main map plus small modifier fields). Base = the main
 		// split map (s1, s2, base); Modifiers = what steers a derivation: per-pixel Wiener share f, per-block grain level N,

@@ -907,8 +907,22 @@ void VpvHostAccess::PlanOutputs(
 	plan.discontinuity = frame.IsSourceDiscontinuity();
 	plan.fileFrame = rs.m_currentFrameMeta.fileFrame;
 	plan.queueDepthAfterDequeue = queueDepthAfterDequeue;
-	plan.desiredDepth = desiredQueueDepth;
-	plan.holdFraction = rs.CurrentQueueHoldFraction();
+	size_t holdTarget = 0;
+	double holdFraction = 0.0;
+	if (rs.CurrentQueueHoldTarget(holdTarget, holdFraction))
+	{
+		// F8: pass the real hold target (including 0 for 0-ahead padded holds) so the VP timeline
+		// steers to target + holdFraction (e.g. 0.6) instead of normalized 1 + holdFraction (1.6).
+		plan.desiredDepth = holdTarget;
+		plan.holdFraction = holdFraction;
+		plan.allowZeroDesiredDepth = (holdTarget == 0);
+	}
+	else
+	{
+		plan.desiredDepth = desiredQueueDepth;
+		plan.holdFraction = 0.0;
+		plan.allowZeroDesiredDepth = false;
+	}
 	plan.queueTimingFixes = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
 	plan.outputs = &plannedOutputs;
 	plan.phases = &plannedPhases;

@@ -176,18 +176,40 @@ namespace
 		return reg;
 	}
 
+	// Bill's ConfigEditorCore::ValidateCandidate writes "<config>.vpconfig-validate.tmp" beside the
+	// active config file (ConfigEditorCore.cpp:628). Accept an exact registered path OR a registered
+	// path followed by this exact suffix (nothing else).
+	constexpr const char kConfigValidateTmpSuffix[] = ".vpconfig-validate.tmp";
+
+	bool IsExactOrValidateTmpMatch(const std::string& candidate, const std::string& registered)
+	{
+		if (registered.empty() || candidate.empty())
+			return false;
+		if (candidate == registered)
+			return true;
+		const size_t suffixLen = sizeof(kConfigValidateTmpSuffix) - 1;
+		return candidate.size() == registered.size() + suffixLen &&
+			candidate.compare(0, registered.size(), registered) == 0 &&
+			candidate.compare(registered.size(), suffixLen, kConfigValidateTmpSuffix) == 0;
+	}
+
 	bool IsRegisteredActiveHostConfigPath(const std::string& canonicalKey)
 	{
 		if (canonicalKey.empty())
 			return false;
-		if (!g_scopedActiveHostConfigKey.empty() && g_scopedActiveHostConfigKey == canonicalKey)
+		if (IsExactOrValidateTmpMatch(canonicalKey, g_scopedActiveHostConfigKey))
 			return true;
 		const std::string configuredRenderer = ConfigFile::GetRendererConfigurationPath();
-		if (!configuredRenderer.empty() && FullPathLowerA(configuredRenderer) == canonicalKey)
+		if (!configuredRenderer.empty() && IsExactOrValidateTmpMatch(canonicalKey, FullPathLowerA(configuredRenderer)))
 			return true;
 		ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
 		std::lock_guard<std::mutex> lock(reg.mutex);
-		return reg.keys.find(canonicalKey) != reg.keys.end();
+		for (std::set<std::string>::const_iterator it = reg.keys.begin(); it != reg.keys.end(); ++it)
+		{
+			if (IsExactOrValidateTmpMatch(canonicalKey, *it))
+				return true;
+		}
+		return false;
 	}
 
 	// Delegate to Vpv::SidecarConfig::IsBillIncompatibleVpvKey (defined below) so
@@ -1379,6 +1401,30 @@ namespace Vpv
 			reg.keys.insert(key);
 		}
 
+		void UnregisterActiveHostConfigPath(const std::string& hostConfigPath)
+		{
+			if (hostConfigPath.empty())
+				return;
+			const std::string key = FullPathLowerA(hostConfigPath);
+			if (key.empty())
+				return;
+			ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
+			std::lock_guard<std::mutex> lock(reg.mutex);
+			reg.keys.erase(key);
+		}
+
+		void UnregisterActiveHostConfigPathW(const std::wstring& hostConfigPathW)
+		{
+			if (hostConfigPathW.empty())
+				return;
+			const std::string key = FullPathLowerWToUtf8(hostConfigPathW);
+			if (key.empty())
+				return;
+			ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
+			std::lock_guard<std::mutex> lock(reg.mutex);
+			reg.keys.erase(key);
+		}
+
 		void ClearActiveHostConfigPath()
 		{
 			ActiveHostConfigRegistry& reg = GetActiveHostConfigRegistry();
@@ -1437,7 +1483,8 @@ namespace Vpv
 
 			const std::string canonicalKey = FullPathLowerA(loadedPath);
 			// Rule 1: extract ONLY for the registered active host configuration path
-			// (never arbitrary temp, snippet, validation, or test files).
+			// or its exact ".vpconfig-validate.tmp" validation copy
+			// (never arbitrary temp, snippet, or unrelated test files).
 			if (!IsRegisteredActiveHostConfigPath(canonicalKey))
 				return;
 

@@ -1338,6 +1338,8 @@ namespace LedDrive
 		lastFrameWallMs = NowMs();   // audit 2026-10-16
 		idleRestored = false;
 		idleRestoreAwaitingNeutralRedraw = false;
+		neutralRedrawRequestWallMs = -1.0;
+		neutralRedrawAttempts = 0;
 		scriptIdleRestorePending = false;
 		// Levels the driver wrote since the last frame: they went out during
 		// that frame. Snapshot once and reuse across StepCompensateLocked / StepFadeToBlackLocked (GEM-201).
@@ -2018,6 +2020,8 @@ namespace LedDrive
 			if (!idleRestoreAwaitingNeutralRedraw)
 				return;
 			idleRestoreAwaitingNeutralRedraw = false;
+			neutralRedrawRequestWallMs = -1.0;
+			neutralRedrawAttempts = 0;
 			if (stopping || !live || !driver)
 				return;
 			idleRestored = true;
@@ -2623,6 +2627,8 @@ namespace LedDrive
 					if (idleRepaintCallback && ((compensating && applyGain) || (current.mode == Mode::Script && applyGain)))
 					{
 						idleRestoreAwaitingNeutralRedraw = true;
+						neutralRedrawRequestWallMs = NowMs();
+						neutralRedrawAttempts = 1;
 						repaintToInvoke = idleRepaintCallback;
 					}
 					else
@@ -2637,6 +2643,49 @@ namespace LedDrive
 						}
 						else if (current.mode == Mode::Script && applyGain)
 							restoreScriptIdle = true;
+					}
+				}
+				else if (idle && !idleRestored && idleRestoreAwaitingNeutralRedraw)
+				{
+					// S1 (F131): if the neutral repaint fails or is not shown within 2 control-loop ticks,
+					// retry requesting repaint once, then raise projector light anyway with a visible log line.
+					const double retryIntervalMs =
+						static_cast<double>((std::max)(current.tickMs, 1)) * kNeutralRedrawRetryTicks;
+					const double nowMs = NowMs();
+					if (neutralRedrawRequestWallMs < 0.0)
+						neutralRedrawRequestWallMs = nowMs;
+					if (nowMs - neutralRedrawRequestWallMs >= retryIntervalMs)
+					{
+						if (idleRepaintCallback && neutralRedrawAttempts < kMaxNeutralRedrawAttempts &&
+							((compensating && applyGain) || (current.mode == Mode::Script && applyGain)))
+						{
+							++neutralRedrawAttempts;
+							neutralRedrawRequestWallMs = nowMs;
+							repaintToInvoke = idleRepaintCallback;
+							DebugLog::Log("Dynamic Drive: neutral idle repaint not shown after %.0f ms; retrying (attempt %d of %d, led_idle_restore_s)",
+								retryIntervalMs, neutralRedrawAttempts, kMaxNeutralRedrawAttempts);
+						}
+						else
+						{
+							const int attemptsMade = neutralRedrawAttempts;
+							idleRestoreAwaitingNeutralRedraw = false;
+							neutralRedrawRequestWallMs = -1.0;
+							neutralRedrawAttempts = 0;
+							idleRestored = true;
+							if (compensating && applyGain)
+							{
+								RestoreIdleCompensateLocked();
+								DebugLog::Log("Dynamic Drive: neutral idle repaint not shown after %d attempt(s); raising LED to %d, CNTR 50 anyway (led_idle_restore_s)%s%s",
+									attemptsMade, modelledLevel,
+									restoreStatus.empty() ? "" : "; ", restoreStatus.c_str());
+							}
+							else if (current.mode == Mode::Script && applyGain)
+							{
+								restoreScriptIdle = true;
+								DebugLog::Log("Dynamic Drive: neutral idle repaint not shown after %d attempt(s); restoring projector light anyway (led_idle_restore_s)",
+									attemptsMade);
+							}
+						}
 					}
 				}
 				if (scriptIdleRestorePending)

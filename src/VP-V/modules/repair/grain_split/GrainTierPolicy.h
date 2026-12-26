@@ -188,7 +188,23 @@ namespace GrainLevel
 		DelayBudget = 2,
 		Load = 3,
 		LowLatency = 4,
-		QueueDepth = 5
+		QueueDepth = 5,
+		VectorsMissing = 6,
+		PictureNotKept = 7,
+		Memory = 8,
+		NeighboursFiltered = 9
+	};
+
+	// F34 S3: diagnostic tally of why requested neighbours were unavailable, so Ctrl+I never reports "full window"
+	// when fewer neighbours were actually used than wanted.
+	struct NeighbourMissCounts
+	{
+		int missingVectors = 0;
+		int pictureNotKept = 0;
+		int memory = 0;
+		int filtered = 0;
+
+		bool Any() const { return missingVectors > 0 || pictureNotKept > 0 || memory > 0 || filtered > 0; }
 	};
 
 	// Dynamic F34 look-ahead inputs (Owner 2026-12-25: nothing may assume 200 or 250 ms,
@@ -324,6 +340,18 @@ namespace GrainLevel
 			return std::string(buf);
 		case LookaheadReason::QueueDepth:
 			std::snprintf(buf, sizeof(buf), "grain %d+%d: queue depth", back, ahead);
+			return std::string(buf);
+		case LookaheadReason::VectorsMissing:
+			std::snprintf(buf, sizeof(buf), "grain %d+%d: vectors missing", back, ahead);
+			return std::string(buf);
+		case LookaheadReason::PictureNotKept:
+			std::snprintf(buf, sizeof(buf), "grain %d+%d: picture not kept", back, ahead);
+			return std::string(buf);
+		case LookaheadReason::Memory:
+			std::snprintf(buf, sizeof(buf), "grain %d+%d: memory", back, ahead);
+			return std::string(buf);
+		case LookaheadReason::NeighboursFiltered:
+			std::snprintf(buf, sizeof(buf), "grain %d+%d: neighbours filtered", back, ahead);
 			return std::string(buf);
 		case LookaheadReason::Off:
 		default:

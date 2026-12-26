@@ -25,12 +25,16 @@ namespace SigmaDeltaDomain
 		bool supported = true;
 	};
 
-	inline Domain FromTarget(const pl_color_repr& repr)
+	// F55 / F74: optional linkDepthOverride honours real queried 8-bit link format (F55) or explicit
+	// 8-bit user setting when link bit-depth query fails (F74). 0 = use target repr bit depth.
+	inline Domain FromTarget(const pl_color_repr& repr, int linkDepthOverride = 0)
 	{
 		Domain d;
 		d.full = pl_color_levels_guess(&repr) == PL_COLOR_LEVELS_FULL;
 		d.sample = repr.bits.sample_depth > 0 ? repr.bits.sample_depth : 8;
 		d.color = repr.bits.color_depth > 0 ? repr.bits.color_depth : d.sample;
+		if (linkDepthOverride == 8 || linkDepthOverride == 10 || linkDepthOverride == 12)
+			d.color = (std::min)(d.sample, linkDepthOverride);
 		// GEM-029: only the 8- and 10-bit domains the sigma-delta shader quantises (no 9-bit).
 		d.supported = (d.sample == 8 || d.sample == 10) && (d.color == 8 || d.color == 10) && d.color <= d.sample;
 		return d;

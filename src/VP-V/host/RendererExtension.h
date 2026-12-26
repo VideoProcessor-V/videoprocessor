@@ -196,6 +196,9 @@ namespace RendererExtension
 		// M2 P5b-5 (appended): the frame's capture-arrival QPC (0 = unknown) and the host's queue timing fixes switch.
 		int64_t arrivalQpc = 0;
 		bool queueTimingFixes = false;
+		// F8: true when an active delay budget deliberately targets 0 look-ahead frames
+		// so TimelineQueueSteering steers to 0 + holdFraction rather than normalizing 0 to 1.
+		bool allowZeroDesiredDepth = false;
 	};
 
 	// R11 PlanPresent (take-over; render thread, renderMutex). Default interval 1 = the host's Present(1, 0).

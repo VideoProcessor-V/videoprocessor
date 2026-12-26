@@ -2117,6 +2117,34 @@ if (p.x < GS_W && p.y < GS_H) {
 			out.push_back(VpvGpu::Sampled("gblocks", f.blocks));
 		}
 
+		std::string ViewGlslPixels(const Frame& f)
+		{
+			if (!f.HasMultiFrameSplit())
+				return ViewGlsl(f.storage, f.codeUnit)
+					+ "#define GS_HAS_MULTI_PIXELS 0\n"
+					"float gs_clean_d(ivec2 p) { vec4 s = gs_fetch(p); return s.x + s.y; }\n"
+					"float gs_grain_d(ivec2 p) { return 0.0; }\n";
+			std::string base = ViewGlsl(f.storage, f.codeUnit);
+			const size_t pos = base.find("vec4 gs_fetch(");
+			if (pos != std::string::npos)
+				base.replace(pos, std::strlen("vec4 gs_fetch("), "vec4 gs_fetch_single(");
+			return base
+				+ "#define GS_HAS_MULTI_PIXELS 1\n"
+				"float gs_clean_d(ivec2 p) { return texelFetch(gs_multi_clean_d, p, 0).x; }\n"
+				"float gs_grain_d(ivec2 p) { return texelFetch(gs_multi_grain_d, p, 0).x; }\n"
+				"vec4 gs_fetch(ivec2 p) { vec4 s = gs_fetch_single(p); return vec4(gs_clean_d(p), 0.0, s.z, s.w); }\n";
+		}
+
+		void BindViewPixels(const Frame& f, std::vector<pl_shader_desc>& out)
+		{
+			BindView(f, out);
+			if (f.HasMultiFrameSplit())
+			{
+				out.push_back(VpvGpu::Sampled("gs_multi_clean_d", f.multiCleanD, false));
+				out.push_back(VpvGpu::Sampled("gs_multi_grain_d", f.multiGrainD, false));
+			}
+		}
+
 		std::string ViewGlslCr(GrainSplit::Storage storage, double codeUnit)
 		{
 			if (storage != GrainSplit::Storage::Compact)

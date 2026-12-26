@@ -2273,9 +2273,11 @@ namespace VpMotion
 		VpSkeleton::QueueWindow win;
 		if (board == nullptr || !board->Read(&win))
 			return "vector lease window not fed";   // VE-T5: the single lease, engaged
-		if (win.back > MotionAhead::kPairsKeptBehind || win.ahead > MotionAhead::kRingMaxLead)
-			return "vector lease window capped by the P2 ring: behind " + std::to_string(MotionAhead::kPairsKeptBehind) +
-				" / ahead " + std::to_string(MotionAhead::kRingMaxLead);   // VE-P2-RETENTION (102b, L-B4)
+		const int keptBehind = PairsKeptBehind();
+		const int ringMaxLead = MotionAhead::kP2RingPairs - keptBehind;
+		if (win.back > keptBehind || win.ahead > ringMaxLead)
+			return "vector lease window capped by the P2 ring: behind " + std::to_string(keptBehind) +
+				" / ahead " + std::to_string(ringMaxLead);   // VE-P2-RETENTION (102b, L-B4)
 		return std::string();
 	}
 

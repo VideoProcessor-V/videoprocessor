@@ -100,6 +100,9 @@ namespace LedDrive
 		bool nonVideoRedraw = false;
 		// Audit C S1: true on a confirmed scene cut so ActiveRectSettler adopts a new valid bar rect immediately.
 		bool sceneCut = false;
+		// Audit C S1 / B4: true when P4 stats confirm a readable full-frame picture with no black bars
+		// (releases previously settled bars at a cut or after kDefaultSettleFrames; dark/unreadable stays false).
+		bool readableNoBars = false;
 	};
 
 	class DynamicDriveFrame : public DynamicDriveShared
@@ -130,6 +133,8 @@ namespace LedDrive
 		// event restarts the frame-period smoothing. A continuity slip holds (nothing). Returns
 		// whether a module received it.
 		bool OnResync(bool full, bool timing, uint64_t sourceSequence, double sourceRateHz);
+		// F140: Decoupled seek scene-jump hook so Dynamic Drive restarts even when resync_event is off.
+		bool OnSeekSceneJump(uint64_t sourceSequence, double sourceRateHz);
 		// After S2's Collect, with the compensation hooks it pushed (ColourCounts::ledCompensation)
 		// and optionally how many were loaded (ColourCounts::ledCompensationLoaded, for GEM-200 identity skip):
 		// the compensation-unavailable / measurement-off holds, the gamma-boost entry and the

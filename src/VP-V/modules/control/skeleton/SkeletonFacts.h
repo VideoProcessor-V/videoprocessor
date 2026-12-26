@@ -159,7 +159,7 @@ namespace Vpv
 			static constexpr size_t kPrecursors = 6;
 			const void* gsBlocks = nullptr;
 			const void* precursors[kPrecursors] = {};
-			int srcW = 0, srcH = 0, gridW = 0, gridH = 0, blockPx = 0;
+			int srcW = 0, srcH = 0, gridW = 0, gridH = 0, blockPx = 0, grainBlockPx = 0;
 			uint64_t grainSeq = 0, evidenceSeq = 0;
 			bool haveGrain = false, haveEvidence = false;
 		};

@@ -218,7 +218,7 @@ namespace LedDrive
 		return std::atomic_load(&walkObserver);
 	}
 
-	size_t DynamicDriveShared::RunLookaheadWalk(const AheadWalkEntry* entries, size_t count) const
+	size_t DynamicDriveShared::RunLookaheadWalk(const AheadWalkEntry* entries, size_t count, size_t firstFramesAhead) const
 	{
 		const std::shared_ptr<QueuedFrameStatistics::IObserver> observer = std::atomic_load(&walkObserver);
 		if (!observer)
@@ -230,14 +230,22 @@ namespace LedDrive
 			return 0;
 		}
 		const size_t available = entries ? count : 0;
-		const size_t visitCount = (wanted == LedDriveModule::WHOLE_QUEUE)
-			? available
-			: (std::min)(available, wanted);
-		observer->BeginWalk(visitCount);
+		// firstFramesAhead == 0 means entries[0] is the waiting head frame (0 ahead) and entries[1..]
+		// are future frames; firstFramesAhead == 1 (default) means all entries are future frames.
+		const size_t availableFuture = (firstFramesAhead == 0u)
+			? (available > 1u ? available - 1u : 0u)
+			: available;
+		const size_t futureCount = (wanted == LedDriveModule::WHOLE_QUEUE)
+			? availableFuture
+			: (std::min)(availableFuture, wanted);
+		const size_t visitCount = (firstFramesAhead == 0u)
+			? (available > 0u ? (futureCount + 1u) : 0u)
+			: futureCount;
+		observer->BeginWalk(futureCount);
 		for (size_t i = 0; i < visitCount; ++i)
 		{
 			const AheadWalkEntry& e = entries[i];
-			if (!e.luma)
+			if (!e.luma || e.sourceSequence == 0)
 				continue;
 			if (!observer->WantsFrame(e.sourceSequence))
 				continue;
@@ -249,9 +257,9 @@ namespace LedDrive
 				rect.right = e.luma->width;
 				rect.bottom = e.luma->height;
 			}
-			observer->ObserveFrame(e.sourceSequence, i + 1u, *e.luma, rect);
+			observer->ObserveFrame(e.sourceSequence, i + firstFramesAhead, *e.luma, rect);
 		}
-		return visitCount;
+		return futureCount;
 	}
 
 	DynamicDriveParams DynamicDriveShared::PublishedParams() const

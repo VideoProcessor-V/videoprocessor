@@ -124,6 +124,8 @@ namespace Vpv
 		// files are never altered by ExtractUnsplitVpvFromHostConfig.
 		void RegisterActiveHostConfigPath(const std::string& hostConfigPath);
 		void RegisterActiveHostConfigPathW(const std::wstring& hostConfigPathW);
+		void UnregisterActiveHostConfigPath(const std::string& hostConfigPath);
+		void UnregisterActiveHostConfigPathW(const std::wstring& hostConfigPathW);
 		void ClearActiveHostConfigPath();
 
 		struct ScopedActiveHostConfigPath

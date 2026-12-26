@@ -436,8 +436,13 @@ namespace LedDrive
 		mutable double lastConfirmedGain = 1.0;
 		mutable double inFlightGain = 1.0;
 		// F131: host callback requesting one neutral non-video repaint before raising projector light.
+		// S1: retry once after 2 control-loop ticks if unshown, then raise light anyway with a log line.
+		static constexpr int kMaxNeutralRedrawAttempts = 2; // initial request + 1 retry
+		static constexpr int kNeutralRedrawRetryTicks = 2;  // 2 control-loop ticks round-trip wait
 		IdleRepaintCallback idleRepaintCallback;
 		bool idleRestoreAwaitingNeutralRedraw = false;
+		double neutralRedrawRequestWallMs = -1.0;
+		int neutralRedrawAttempts = 0;
 		bool scriptIdleRestorePending = false;
 		// F132: true while retrying a port missing at startup with exponential back-off.
 		std::atomic<bool> startupRetryingPort{ false };

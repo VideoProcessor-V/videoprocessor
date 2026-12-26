@@ -134,7 +134,8 @@ namespace VpMotion
 			else
 				vpQueueSteering.Update(queueDepthAfterDequeue,desiredQueueDepth,rateHz,
 					plan.queueTimingFixes,
-					plan.holdFraction);
+					plan.holdFraction,
+					plan.allowZeroDesiredDepth);
 			vpTimeline.SetRateTrim(currentFileFrame?1.0:vpQueueSteering.RateTrim());
 			vpTimeline.SetSpanInTime(activeSettings.generalRateFixes);   // fixed-constant batch 2026-10-18
 			const unsigned long long updatesBefore=vpTimeline.Updates();

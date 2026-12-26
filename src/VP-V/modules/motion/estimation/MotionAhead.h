@@ -135,6 +135,10 @@ namespace MotionAhead
 	constexpr int kP2RingPairs = 16;
 	constexpr int kPairsKeptBehind = 3;
 	constexpr int kRingMaxLead = kP2RingPairs - kPairsKeptBehind;
+	// F34 M1: maximum declared back-retention that still fits kAheadCeiling ahead pairs inside the 16-pair P2 ring (16 - 6 = 10).
+	constexpr int kMaxPairsKeptBehind = kP2RingPairs - int(VpSkeleton::kAheadCeiling);
+	static_assert(kMaxPairsKeptBehind >= kPairsKeptBehind && kMaxPairsKeptBehind + int(VpSkeleton::kAheadCeiling) == kP2RingPairs,
+		"10 back + 6 ahead must exactly fit the 16-pair P2 ring");
 	// The cap (BEHAVIOUR-CHANGE OD-11-14-AHEAD-CAP, owner question window 2026-11-14; lead10/design-queue-keyed-products.md s10): the
 	// look-ahead computes at most the ahead-compute ceiling, core/AheadCeiling.h kAheadCeiling 6, ahead of the render. BEFORE it was
 	// kRingMaxLead 13 (every queued frame up to the ring; 217 ms at 60p). The frames further down the queue get their pairs as they

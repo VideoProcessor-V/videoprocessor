@@ -714,6 +714,7 @@ namespace VpSkeleton
 				return false;
 			const VpUnit::SourceStats::ValidatedActivePicture pic =
 				VpUnit::SourceStats::ActivePictureFromStats(rec, rasterW, rasterH);
+			out.readableNoBars = pic.readableNoBars;
 			if (!pic.valid)
 				return false;
 			out.valid = true;

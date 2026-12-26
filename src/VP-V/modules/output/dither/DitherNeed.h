@@ -252,8 +252,23 @@ namespace DitherNeed
 		else
 		{
 			const GrainSplit::Split* s = in.grain->Split();
-			if (!s || s->B != grid.B || s->bw != grid.gw || s->bh != grid.gh || (grid.w > 0 && s->w != grid.w) ||
-				(grid.h > 0 && s->h != grid.h))
+			if (!s || s->B <= 0 || grid.B <= 0)
+				miss |= kGrainGridMismatch;
+			else if ((grid.w > 0 && s->w != grid.w) || (grid.h > 0 && s->h != grid.h))
+				miss |= kGrainGridMismatch;
+			else if (s->B == grid.B)
+			{
+				if (s->bw != grid.gw || s->bh != grid.gh)
+					miss |= kGrainGridMismatch;
+			}
+			else if (s->B > grid.B && (s->B % grid.B) == 0)
+			{
+				// B3 / A2: accept a coarser integer-multiple nested P10 grain lattice (e.g. 16 px vs P11 8 px at <=720p).
+				const RegionEvidence::Grid expG = RegionEvidence::MakeGrid(s->w, s->h, s->B);
+				if (s->bw != expG.gw || s->bh != expG.gh)
+					miss |= kGrainGridMismatch;
+			}
+			else
 				miss |= kGrainGridMismatch;
 		}
 		if (!in.evidence || !in.evidence->Valid()) miss |= kNoPrecursors;
@@ -262,13 +277,17 @@ namespace DitherNeed
 			miss |= kEvidenceGridMismatch;
 		if (miss) return miss;
 
+		const GrainSplit::Split* gs = in.grain->Split();
+		const bool nestedGrain = gs->B > grid.B;
 		out.resize(grid.Count());
 		for (int by = 0; by < grid.gh; ++by)
 			for (int bx = 0; bx < grid.gw; ++bx)
 			{
 				BlockIn& b = out[static_cast<size_t>(by) * grid.gw + bx];
 				const RegionEvidence::Sample s = in.evidence->At(bx, by);
-				b.N = in.grain->Level(bx, by);
+				const int gbx = nestedGrain ? (std::min)((bx * grid.B) / gs->B, gs->bw - 1) : bx;
+				const int gby = nestedGrain ? (std::min)((by * grid.B) / gs->B, gs->bh - 1) : by;
+				b.N = in.grain->Level(gbx, gby);
 				b.meanY = in.evidence->Stat(bx, by, RegionEvidence::kMeanY);
 				b.banding = static_cast<double>(s.banding);
 				b.inPicture = s.InPicture();

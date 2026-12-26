@@ -94,6 +94,7 @@ namespace OutputSegments
 		bool ledMeasure = false;        // led && pipelineSlots.Runs(DriveLedMeasure)
 		bool ledBlock = false;          // led || boost != 1 || shadow lift > 0 (the compensation block)
 		bool ledCompensation = false;   // pipelineSlots.Runs(DriveLedCompensation)
+		const pl_hook* preCompCaptureHook = nullptr;   // B5 S2 (F131): captures pre-comp picture before LED compensation
 		CompensationParams compensation;
 		const std::vector<const pl_hook*>* userPreOutput = nullptr;   // the edge (customHooks.Collect)
 		bool calibrationLut = false;    // calibrationLutStage.Lut() != nullptr

@@ -1409,6 +1409,16 @@ namespace EntranceSegment
 		}
 		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 		VpSkeleton::SkeletonMemo* bMemo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, bSequence).memo.get() : nullptr;
+		// F34 M5: offer and decide/latch early frame B (t+1) with B's own window BEFORE its first reader runs,
+		// so between-frame pictures never pre-latch Single and throw away multi-frame work when B becomes A.
+		if (bMemo != nullptr)
+		{
+			const GrainSplit::Gpu::PreOfferFrameFn preOffer =
+				GrainSplit::Gpu::PreOfferFrameHook().load(std::memory_order_acquire);
+			if (preOffer != nullptr)
+				preOffer(cf.host, rawB, bSequence);
+			(void)GrainSplit::Gpu::FrameSplitFormOf(*bMemo, bSequence);
+		}
 		// W6-CARBON HIGH-01: rescale stateful repair parameters to B's own rebase (fx, fy) and restart plane-sized
 		// temporal histories when B's factors diverge from A's so motion vectors and histories match B's plane size.
 		const bool factorDiverged = (fx != rebaseFactorX() || fy != rebaseFactor());

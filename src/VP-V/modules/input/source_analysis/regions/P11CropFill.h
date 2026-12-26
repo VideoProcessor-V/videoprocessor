@@ -445,7 +445,9 @@ namespace Vpv
 				held->product.bands = p10Blocks != nullptr;
 				held->product.note = p10Blocks != nullptr
 					? std::string("grain-split bands from the P10 crop blocks of this rect (rect-anchored lattice, P10 edge " + std::to_string(p10B)
-						+ "); default display facts for terms 3 zw / 4 z")
+						+ (latchedForm.splitLaw == VpSkeleton::kSplitLawMulti
+							? "; blocks only, multi-frame pixel D not consumed by P11); default display facts for terms 3 zw / 4 z"
+							: "); default display facts for terms 3 zw / 4 z"))
 					: "no grain-split bands for the crop grid (" + bandsWhy + "); default display facts for terms 3 zw / 4 z";
 				if (rgb)
 					held->product.note += "; luma-equivalent Y' of R, G, B, " + rgbHow;

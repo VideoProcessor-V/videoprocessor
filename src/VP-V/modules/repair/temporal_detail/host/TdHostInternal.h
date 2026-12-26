@@ -1075,9 +1075,10 @@ namespace TdV2
 			}
 			if (p10Frame != nullptr)
 			{
+				// F34 M4: unified pixel accessor (reads multiCleanD when latched Multi, single-frame s1+s2 when Single).
 				hdr += VpvGpu::DefineInt("TD_BR_HAS_P10", 1);
-				hdr += GrainSplit::Gpu::ViewGlsl(p10Frame->storage, p10Frame->codeUnit);
-				GrainSplit::Gpu::BindView(*p10Frame, descs);
+				hdr += GrainSplit::Gpu::ViewGlslPixels(*p10Frame);
+				GrainSplit::Gpu::BindViewPixels(*p10Frame, descs);
 				descs.push_back(VpvGpu::Storage("out_clean_y", slot.codeTex));
 			}
 			float uCu = static_cast<float>(codeUnit);

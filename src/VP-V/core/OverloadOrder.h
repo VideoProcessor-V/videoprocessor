@@ -25,6 +25,7 @@
 //    ladder returns to None). The grain split needs no stage of its own: FillOff is its step.
 // Pure C++14.
 
+#include <VP-V/core/LaneSpareWork.h>
 #include <VP-V/core/SchedulerContract.h>
 
 #include <cmath>
@@ -60,6 +61,8 @@ inline const char* OverloadStepLine(OverloadStep s)
 // The gate ladder's question: may render-ahead / de-judder extras run at their own level? (S4: it reads this instead of a second controller.)
 inline bool ExtrasAllowed(const OverloadState& s) { return uint8_t(s.step) < uint8_t(OverloadStep::ExtrasStepDown); }
 inline bool FillAllowed(const OverloadState& s) { return s.step == OverloadStep::None; }
+// IN-11 (owner OD:391, OD:720; F24): query the ONE canonical StaticClassOf list (via IsOptionalProduct).
+inline bool IsOverloadOptionalFill(ProductId id) { return IsOptionalProduct(id); }
 
 // The load signal against the slot budget law (period - period/10). NaN / unmeasured -> 0 (no overload claimed without a measurement).
 inline double OverloadLoad(const SlotBudget& b)

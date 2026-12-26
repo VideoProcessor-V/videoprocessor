@@ -188,6 +188,8 @@ inline const std::vector<ProductRow>& ProductRows()
         { kFaceMask, "input/source_analysis/face", kExpectedFaceMaskUnit, "" },
         // CF-D D1: rebased_planes (id 38), the re-base stage's output planes as views; owner fill = scaling/rebase (RebaseOwnerFills.cpp).
         { kRebasedPlanes, "scaling/rebase", kExpectedRebaseUnit, "" },
+        // F34 M3: grain.split.d (id 39), kept single-frame R32F D band extracted once per frame from P10 for the grain window.
+        { kP10dSingleSplitD, "repair/grain_split", kExpectedGrainSplitUnit, "single-frame D band owner fill (Acquire; kept per grain window)" },
     };
     return rows;
 }
@@ -336,9 +338,9 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(9, "interpolator / hiccup repair", "VP-V/modules/motion/consumers", PathwayUnit::Motion, 40,
                             { kP3AnalysisField, kBandMemo }, own, "product.interpolator"));
         // Repair
-        // F34: standalone temporal grain separation reads kComposedVectors (id 34) via GrainSeparationHostConnection.
+        // F34: standalone temporal grain separation reads kComposedVectors (id 34) and kept single-frame D band kP10dSingleSplitD (id 39).
         r.push_back(MakeRow(37, "grain separation (composed vectors)", "VP-V/modules/repair/grain_split", PathwayUnit::Repair, 8,
-                            { kComposedVectors }, own, "product.composed_vectors"));
+                            { kComposedVectors, kP10dSingleSplitD }, own, "product.composed_vectors"));
         r.back().family = "grain separation";
         r.push_back(MakeRow(10, "temporal detail", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 10,
                             { kP10GrainSplit, kP11RegionBlockStats, kP13SourceRing, kTdAnalysis, kTdRefstore, kTdAdmission, kBandMemo },

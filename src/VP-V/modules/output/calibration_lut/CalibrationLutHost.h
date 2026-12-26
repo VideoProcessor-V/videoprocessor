@@ -184,6 +184,8 @@ namespace CalibrationLutHost
 		// MaybeReloadDisplayLut, render thread, every frame: true = reload the selected LUT now
 		// (auto mode: the file changed in place; any mode: VP's calibration applied a LUT).
 		bool LutReloadDue(const std::string& path, bool enabled, uint64_t nowMs);
+		// OU-03: non-empty notice captured when VP's own calibration triggered a LUT reload without Config Apply.
+		std::string LastCalibrationReloadNotice() const;
 
 		// With the renderer's other GPU resources (before the GPU goes).
 		void ReleaseGpu(pl_gpu gpu);
@@ -239,6 +241,9 @@ namespace CalibrationLutHost
 		bool domainRefused = false;
 		std::string domainRefusedReason;
 		ReloadPolicy reload;
+		// OU-03: last notice recorded when VP's own calibration triggered a LUT reload without Config Apply.
+		mutable std::mutex reloadNoticeMutex;
+		std::string lastCalibrationReloadNotice;
 
 		// Patterns
 		std::mutex lifecycleMutex;

@@ -80,7 +80,8 @@ namespace Vpv
 				{
 					const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> sp =
 						Vpv::Capture::SourcePlanes::Find(host, seq);
-					if (sp && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
+					// TG-X03: only trust sp->crop when it belongs specifically to this queued frame seq.
+					if (sp && sp->hasCropRecord && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
 						std::isfinite(sp->crop.x1) && std::isfinite(sp->crop.y1) &&
 						sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0 &&
 						static_cast<double>(sp->crop.x0) >= -1.0 && static_cast<double>(sp->crop.y0) >= -1.0 &&
@@ -1447,6 +1448,9 @@ namespace Vpv
 			VpLaneProducts::IProductKernel* k = KernelOf(node.id);
 			if (!k)
 				return Fail("no kernel for the product");
+			// F182: guard against stale deferred GPU takeover after a reset / epoch advance.
+			if (job.header != nullptr && job.seq != 0 && job.header->seq != 0 && job.header->seq != job.seq)
+				return Fail("stale takeover stamp");
 			KernelContext c;
 			if (!BuildContext(c, node, job.seq, false, &job, 0u))
 				return Fail(c.error.empty() ? "the product has no textures" : c.error);

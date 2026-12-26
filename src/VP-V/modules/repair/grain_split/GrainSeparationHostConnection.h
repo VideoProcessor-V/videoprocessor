@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -267,6 +268,56 @@ namespace Vpv
 				return status_;
 			}
 
+			// F34 M1/M2: ONE single source of truth for the declared back/ahead retention window of grain separation
+			// (independent of motion or TD asking). Returns 0+0 when Off or on Original pathway.
+			static GrainLevel::ResolvedWindow DeclaredWindowNeed(
+				const VpvRenderer::Fields& settings,
+				bool originalPathway,
+				int queueAhead,
+				bool lowLatency)
+			{
+				GrainLevel::ResolvedWindow w;
+				if (originalPathway || settings.grainSeparation == GrainLevel::GrainSeparationMode::Off)
+					return w;
+				const GrainLevel::ActiveGrainTier tier = GrainLevel::TierForFixedMode(settings.grainSeparation);
+				w = GrainLevel::ResolveWindow(tier, queueAhead, lowLatency);
+				if (settings.grainSepNeighbours == "6")
+				{
+					w.back = (std::min)(w.back, 6);
+					w.ahead = 0;
+				}
+				else if (settings.grainSepNeighbours == "8")
+				{
+					w.back = (std::min)(w.back, 6);
+					w.ahead = (std::min)(w.ahead, 2);
+				}
+				else if (settings.grainSepNeighbours == "12")
+				{
+					w.back = (std::min)(w.back, 8);
+					w.ahead = (std::min)(w.ahead, 4);
+				}
+				return w;
+			}
+
+			double LastOfferRateHz() const noexcept { return lastOfferRateHz_.load(std::memory_order_acquire); }
+			double LastComposingMs() const noexcept { return lastComposingMs_.load(std::memory_order_acquire); }
+			double LastNeighbourSplitMs() const noexcept { return lastNeighbourSplitMs_.load(std::memory_order_acquire); }
+
+			// F34 M6: flush any deferred ForgetHistory / Release clear strictly on the render thread.
+			void FlushPendingComposedClearOnRenderThread() const
+			{
+				if (pendingComposedClear_.exchange(false, std::memory_order_acq_rel))
+				{
+					composedProduct_.Invalidate();
+					lastComposedEpoch_ = -1;
+					lastRenderSeq_.store(0, std::memory_order_release);
+				}
+				if (pendingPairUnbind_.exchange(false, std::memory_order_acq_rel))
+				{
+					pairSource_.Bind(nullptr, nullptr, 2.0f);
+				}
+			}
+
 			static GrainSplit::LevelGpu::TemporalRuntimeConfig BuildTemporalConfig(
 				const VpvRenderer::Fields& settings,
 				bool originalPathway,
@@ -375,6 +426,7 @@ namespace Vpv
 					| VpSkeleton::VariantKey::kAxisParam0
 					| VpSkeleton::VariantKey::kAxisRange;
 				fill.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+					FlushPendingComposedClearOnRenderThread();
 					if (req.variant.range == VpSkeleton::kRangeUnstamped)
 					{
 						out.declineReason = "composed vectors: range_unstamped";
@@ -410,11 +462,11 @@ namespace Vpv
 					VpSkeleton::kComposedVectors, VpSkeleton::AcquireForm::Cpu, kComposedVectorsUnit, std::move(fill));
 			}
 
-			// F34 Must-Fix #1: Populate TemporalFrameOffer::neighbours through the REAL host path:
+			// F34 Must-Fix #1 + M3 + S3 + S7: Populate TemporalFrameOffer::neighbours through the REAL host path:
 			//   - Composed vectors via kComposedVectors (id 34) on SkeletonMemo (VpComposed::Product + VectorEnginePairSource)
-			//   - Neighbour source luma planes from P13 (kP13SourceRing / SourcePlanes::Find)
-			//   - Neighbour single-frame grain splits (kSplitLawSingle) from P10 (kP10GrainSplit) via unified VariantFor
-			// Strictly bounded by the settled window (back, ahead).
+			//   - Kept single-frame D band via kP10dSingleSplitD (id 39, Scope::Window) FIRST — 0 re-splits & 0 P13 lookups on hit!
+			//   - Fallback when kP10dSingleSplitD is unregistered: P13 source luma + P10 single-frame split (kSplitLawSingle).
+			// Strictly bounded by the settled window (back, ahead). Tracks exact miss causes (S3) and composing/split time (S7).
 			void PopulateNeighboursFromHost(
 				const void* host,
 				VpSkeleton::SkeletonMemo* memo,
@@ -429,21 +481,36 @@ namespace Vpv
 				bool lowLatency,
 				double consistencyPx,
 				const GrainLevel::ResolvedWindow& settledWindow,
-				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput>& outNeighbours)
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput>& outNeighbours,
+				int srcBits = 10,
+				GrainLevel::NeighbourMissCounts* outMisses = nullptr,
+				double* outComposingMs = nullptr,
+				double* outNeighbourSplitMs = nullptr,
+				const GrainSplit::Gpu::ActiveRect& activeRect = GrainSplit::Gpu::ActiveRect{},
+				bool isPreOffer = false)
 			{
 				outNeighbours.clear();
+				if (outMisses) *outMisses = GrainLevel::NeighbourMissCounts{};
+				if (outComposingMs) *outComposingMs = 0.0;
+				if (outNeighbourSplitMs) *outNeighbourSplitMs = 0.0;
+				FlushPendingComposedClearOnRenderThread();
 				if (memo == nullptr || engine == nullptr || sourceSequence == 0u || srcW <= 0 || srcH <= 0)
 					return;
 				if (resetOrFade)
 				{
-					composedProduct_.Invalidate();
-					lastComposedEpoch_ = motionEpoch;
+					if (!isPreOffer)
+					{
+						composedProduct_.Invalidate();
+						lastComposedEpoch_ = motionEpoch;
+						lastRenderSeq_.store(0, std::memory_order_release);
+					}
 					return;
 				}
 				if (motionEpoch != lastComposedEpoch_)
 				{
 					composedProduct_.Invalidate();
 					lastComposedEpoch_ = motionEpoch;
+					lastRenderSeq_.store(0, std::memory_order_release);
 				}
 				const int wantBack = (std::max)(0, settledWindow.back);
 				const int wantAhead = lowLatency ? 0 : (std::max)(0, settledWindow.ahead);
@@ -473,6 +540,12 @@ namespace Vpv
 					return;
 				const double p10Scale = GrainSplit::Gpu::LumaSplitScaleForHeight(srcH);
 				const int p10B = GrainSplit::Gpu::BlockFor(p10Scale);
+				const int safeSrcBits = (srcBits >= 1 && srcBits <= 16) ? srcBits : 10;
+				const bool hasKeptD = memo->HasOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu);
+
+				double totalComposingMs = 0.0;
+				double totalSplitMs = 0.0;
+				GrainLevel::NeighbourMissCounts misses;
 
 				auto tryAddNeighbour = [&](VpComposed::Dir dir, int k) -> bool {
 					if (dir == VpComposed::Dir::Back && sourceSequence <= static_cast<uint64_t>(k))
@@ -482,17 +555,72 @@ namespace Vpv
 						: (sourceSequence + static_cast<uint64_t>(k));
 
 					// 1. Acquire composed vectors through the real kComposedVectors (id 34) skeleton memo path.
+					const auto cvT0 = std::chrono::steady_clock::now();
 					const VpSkeleton::VariantKey cvKey = ComposedVectorVariantFor(
 						dir, static_cast<uint16_t>(k), srcW, srcH, cvRange);
 					const VpSkeleton::AcquireResult cvRes = memo->Acquire(
 						VpSkeleton::kComposedVectors, sourceSequence, VpSkeleton::AcquireForm::Cpu, cvKey);
+					totalComposingMs += std::chrono::duration<double, std::milli>(
+						std::chrono::steady_clock::now() - cvT0).count();
 					if (!cvRes.Ok() || cvRes.cpu == nullptr || cvRes.cpuBytes == 0u)
+					{
+						++misses.missingVectors;
 						return false;
+					}
 					VpComposed::PlanePtr composedPlane = DeserializeComposedField(cvRes.cpu, cvRes.cpuBytes);
 					if (!composedPlane || composedPlane->w <= 0 || composedPlane->h <= 0 || composedPlane->step <= 0)
+					{
+						++misses.missingVectors;
 						return false;
+					}
 
-					// 2. Acquire neighbour source luma plane from P13 (memo first, then SourcePlanes::Find).
+					// 2. M3 FAST PATH: Acquire kept single-frame D plane (kP10dSingleSplitD, id 39) directly!
+					// On cache hit: 0 P13 lookups, 0 P10 splits, 0 D-extractions, 0 m_nbDCache allocations.
+					if (hasKeptD)
+					{
+						const auto spT0 = std::chrono::steady_clock::now();
+						const VpSkeleton::VariantKey dKey = GrainSplit::Gpu::SingleSplitDVariantFor(
+							srcW, srcH, p10Scale, safeSrcBits, activeRect, uint8_t(0), cvRange);
+						const VpSkeleton::AcquireResult dRes = memo->Acquire(
+							VpSkeleton::kP10dSingleSplitD, nbSeq, VpSkeleton::AcquireForm::Gpu, dKey);
+						if (dRes.status == VpSkeleton::AcquireStatus::FilledAtRead)
+						{
+							totalSplitMs += std::chrono::duration<double, std::milli>(
+								std::chrono::steady_clock::now() - spT0).count();
+						}
+						const GrainSplit::Gpu::SingleSplitDFrame* df = GrainSplit::Gpu::SingleSplitDFrameOf(dRes);
+						if (dRes.Ok() && df != nullptr && df->dTex != nullptr
+							&& df->w == srcW && df->h == srcH
+							&& df->splitLaw == VpSkeleton::kSplitLawSingle)
+						{
+							GrainSplit::LevelGpu::TemporalNeighbourInput nb;
+							nb.dTex = df->dTex;
+							nb.flow.ownedPlane = composedPlane;
+							nb.flow.flowStepPx = composedPlane->step;
+							nb.flow.bilinear = true;
+							nb.epoch = motionEpoch;
+							nb.offset = (dir == VpComposed::Dir::Back) ? -k : k;
+							nb.repeatFact = GrainLevel::RepeatFact::Unknown;
+							nb.activeX0 = df->active.x0;
+							nb.activeY0 = df->active.y0;
+							nb.activeX1 = df->active.x1;
+							nb.activeY1 = df->active.y1;
+							nb.dPin = dRes.pin;
+							outNeighbours.push_back(std::move(nb));
+							return true;
+						}
+						if (dRes.cause == VpSkeleton::AcquireCause::OverBudget
+							|| dRes.cause == VpSkeleton::AcquireCause::NoLedgerGrant)
+						{
+							++misses.memory;
+							return false;
+						}
+						++misses.pictureNotKept;
+						return false;
+					}
+
+					// 3. Fallback when kP10dSingleSplitD is not registered (e.g. legacy unit test):
+					// acquire neighbour source luma plane from P13 and single-frame P10 split (kSplitLawSingle).
 					pl_tex nbLuma = nullptr;
 					const Vpv::Capture::SourcePlaneSet* nbFacts = nullptr;
 					std::shared_ptr<const void> lumaPin;
@@ -518,46 +646,46 @@ namespace Vpv
 					if (nbLuma == nullptr || nbFacts == nullptr || nbFacts->rgb
 						|| nbLuma->params.w != srcW || nbLuma->params.h != srcH
 						|| nbLuma->params.format == nullptr)
+					{
+						if (p13Res.cause == VpSkeleton::AcquireCause::OverBudget
+							|| p13Res.cause == VpSkeleton::AcquireCause::NoLedgerGrant)
+							++misses.memory;
+						else
+							++misses.pictureNotKept;
 						return false;
+					}
 
-					// 3. Acquire neighbour single-frame P10 split (kSplitLawSingle: never self-feed Multi!).
+					// Acquire neighbour single-frame P10 split (kSplitLawSingle: never self-feed Multi!).
 					const int nbDepth = GrainSplit::LevelGpu::ColorDepthOf(nbFacts->repr.bits, nbLuma->params.format);
 					const uint8_t nbRange = GrainSplit::Gpu::RangeStampOf(nbFacts->repr.levels, nbFacts->fullRange);
 					if (nbRange == VpSkeleton::kRangeUnstamped)
-						return false;
-					GrainSplit::Gpu::ActiveRect nbRect{ 0, 0, srcW, srcH };
-					if (std::isfinite(nbFacts->crop.x0) && std::isfinite(nbFacts->crop.y0)
-						&& std::isfinite(nbFacts->crop.x1) && std::isfinite(nbFacts->crop.y1))
 					{
-						const double wf = static_cast<double>(srcW);
-						const double hf = static_cast<double>(srcH);
-						const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::min)(nbFacts->crop.x0, nbFacts->crop.x1))));
-						const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::max)(nbFacts->crop.x0, nbFacts->crop.x1))));
-						const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::min)(nbFacts->crop.y0, nbFacts->crop.y1))));
-						const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::max)(nbFacts->crop.y0, nbFacts->crop.y1))));
-						if (cx1 > cx0 && cy1 > cy0)
-						{
-							const int rx0 = static_cast<int>(std::floor(cx0 + 1e-6));
-							const int ry0 = static_cast<int>(std::floor(cy0 + 1e-6));
-							const int rx1 = static_cast<int>(std::ceil(cx1 - 1e-6));
-							const int ry1 = static_cast<int>(std::ceil(cy1 - 1e-6));
-							if (rx1 > rx0 && ry1 > ry0)
-							{
-								nbRect.x0 = (std::max)(0, (std::min)(srcW - 1, rx0));
-								nbRect.y0 = (std::max)(0, (std::min)(srcH - 1, ry0));
-								nbRect.x1 = (std::max)(nbRect.x0 + 1, (std::min)(srcW, rx1));
-								nbRect.y1 = (std::max)(nbRect.y0 + 1, (std::min)(srcH, ry1));
-							}
-						}
+						++misses.filtered;
+						return false;
 					}
+					const GrainSplit::Gpu::ActiveRect nbRect = GrainSplit::Gpu::ActiveRectFromCrop(
+						nbFacts->crop.x0, nbFacts->crop.y0, nbFacts->crop.x1, nbFacts->crop.y1, srcW, srcH);
+					const auto spT0 = std::chrono::steady_clock::now();
 					const VpSkeleton::VariantKey nbP10Key = GrainSplit::Gpu::VariantFor(
 						srcW, srcH, p10Scale, nbDepth, nbRect, uint8_t(0), nbRange,
 						VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
 					const VpSkeleton::AcquireResult nbP10Res = memo->Acquire(
 						VpSkeleton::kP10GrainSplit, nbSeq, VpSkeleton::AcquireForm::Gpu, nbP10Key);
+					if (nbP10Res.status == VpSkeleton::AcquireStatus::FilledAtRead)
+					{
+						totalSplitMs += std::chrono::duration<double, std::milli>(
+							std::chrono::steady_clock::now() - spT0).count();
+					}
 					const GrainSplit::Gpu::Frame* nbGs = GrainSplit::Gpu::FrameOf(nbP10Res);
 					if (!nbP10Res.Ok() || nbGs == nullptr || nbGs->splitLaw != VpSkeleton::kSplitLawSingle)
+					{
+						if (nbP10Res.cause == VpSkeleton::AcquireCause::OverBudget
+							|| nbP10Res.cause == VpSkeleton::AcquireCause::NoLedgerGrant)
+							++misses.memory;
+						else
+							++misses.pictureNotKept;
 						return false;
+					}
 
 					const double nbCu = VpvGpu::CodeUnit(nbLuma, nbFacts->repr.bits, nbDepth);
 					float nbNScale = 1.0f;
@@ -582,7 +710,10 @@ namespace Vpv
 						}
 					}
 					if (!nbFits)
+					{
+						++misses.filtered;
 						return false;
+					}
 
 					GrainSplit::LevelGpu::TemporalNeighbourInput nb;
 					nb.lumaTex = nbLuma;
@@ -616,10 +747,34 @@ namespace Vpv
 					if (!tryAddNeighbour(VpComposed::Dir::Ahead, k))
 						break;
 				}
-				const uint64_t keepFrom = (sourceSequence > static_cast<uint64_t>(wantBack + 2))
-					? (sourceSequence - static_cast<uint64_t>(wantBack + 2))
-					: 0u;
-				composedProduct_.Prune(keepFrom, sourceSequence + static_cast<uint64_t>(wantAhead + 2));
+				// H2: keep composedProduct_.Prune watermark anchored to the render-current sourceSequence
+				// so pre-offered early frame B (t+1) never prematurely drops neighbours needed by in-flight frame A (t).
+				if (!isPreOffer)
+				{
+					lastRenderSeq_.store(sourceSequence, std::memory_order_release);
+					const uint64_t keepFrom = (sourceSequence > static_cast<uint64_t>(wantBack + 2))
+						? (sourceSequence - static_cast<uint64_t>(wantBack + 2))
+						: 0u;
+					composedProduct_.Prune(keepFrom, sourceSequence + static_cast<uint64_t>(wantAhead + 2));
+				}
+				else
+				{
+					const uint64_t anchor = lastRenderSeq_.load(std::memory_order_acquire);
+					if (anchor > 0u)
+					{
+						const uint64_t keepFrom = (anchor > static_cast<uint64_t>(wantBack + 2))
+							? (anchor - static_cast<uint64_t>(wantBack + 2))
+							: 0u;
+						const uint64_t keepTo = (std::max)(anchor, sourceSequence) + static_cast<uint64_t>(wantAhead + 2);
+						composedProduct_.Prune(keepFrom, keepTo);
+					}
+				}
+
+				lastComposingMs_.store(totalComposingMs, std::memory_order_release);
+				lastNeighbourSplitMs_.store(totalSplitMs, std::memory_order_release);
+				if (outMisses) *outMisses = misses;
+				if (outComposingMs) *outComposingMs = totalComposingMs;
+				if (outNeighbourSplitMs) *outNeighbourSplitMs = totalSplitMs;
 			}
 
 			const VpComposed::Product& ComposedProduct() const { return composedProduct_; }
@@ -630,8 +785,7 @@ namespace Vpv
 				bool originalPathway,
 				int queueAhead,
 				bool lowLatency,
-				const SyncFallbackFn& syncFallback,
-				pl_gpu gpu = nullptr)
+				const SyncFallbackFn& syncFallback)
 			{
 				const GrainSplit::LevelGpu::TemporalRuntimeConfig cfg =
 					BuildTemporalConfig(settings, originalPathway, queueAhead, lowLatency);
@@ -643,8 +797,10 @@ namespace Vpv
 					gm->SetTemporalConfigForHost(host, cfg);
 					if (originalPathway || cfg.mode == GrainLevel::GrainSeparationMode::Off)
 					{
-						gm->ReleaseTemporalOnOriginalSwitch(host, gpu);
+						gm->SetPreOfferCallback(host, nullptr);
+						gm->ReleaseTemporalOnOriginalSwitch(host, nullptr);
 						gm->ForgetTemporalHistory(host);
+						pendingComposedClear_.store(true, std::memory_order_release);
 					}
 				}
 				if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
@@ -683,10 +839,16 @@ namespace Vpv
 				double conversionMs = 0.0,
 				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> neighbours = {},
 				bool hasSettledWindow = false,
-				GrainLevel::ResolvedWindow settledWindow = {})
+				GrainLevel::ResolvedWindow settledWindow = {},
+				GrainLevel::NeighbourMissCounts neighbourMisses = {},
+				double composingMs = 0.0,
+				double neighbourSplitMs = 0.0,
+				bool isPreOffer = false)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
+				if (sourceRateHz > 0.0)
+					lastOfferRateHz_.store(sourceRateHz, std::memory_order_release);
 				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
 				if (!gm)
 					return;
@@ -698,6 +860,10 @@ namespace Vpv
 				offer.neighbours = std::move(neighbours);
 				offer.hasSettledWindow = hasSettledWindow;
 				offer.settledWindow = settledWindow;
+				offer.neighbourMisses = neighbourMisses;
+				offer.composingMs = composingMs;
+				offer.neighbourSplitMs = neighbourSplitMs;
+				offer.isPreOffer = isPreOffer;
 				if (prevBackwardFlowTex != nullptr)
 				{
 					offer.prevFlow.flowTex = prevBackwardFlowTex;
@@ -739,10 +905,15 @@ namespace Vpv
 				double conversionMs = 0.0,
 				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> neighbours = {},
 				bool hasSettledWindow = false,
-				GrainLevel::ResolvedWindow settledWindow = {})
+				GrainLevel::ResolvedWindow settledWindow = {},
+				GrainLevel::NeighbourMissCounts neighbourMisses = {},
+				double composingMs = 0.0,
+				double neighbourSplitMs = 0.0)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
+				if (sourceRateHz > 0.0)
+					lastOfferRateHz_.store(sourceRateHz, std::memory_order_release);
 				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
 				if (!gm)
 					return;
@@ -759,6 +930,9 @@ namespace Vpv
 				offer.neighbours = std::move(neighbours);
 				offer.hasSettledWindow = hasSettledWindow;
 				offer.settledWindow = settledWindow;
+				offer.neighbourMisses = neighbourMisses;
+				offer.composingMs = composingMs;
+				offer.neighbourSplitMs = neighbourSplitMs;
 				if (validPlane)
 				{
 					const int stepPx = prevBackwardPlane.step;
@@ -769,10 +943,12 @@ namespace Vpv
 				gm->OfferTemporalFrame(host, sourceSequence, offer);
 			}
 
+			// F34 M6: safe to call off the render thread (queue flush/reset/state change). Sets an atomic flag
+			// drained on the render thread at the next offer/frame instead of mutating composedProduct_ unlocked.
 			void ForgetHistory(const void* host) const
 			{
 				prevConfirmedFade_.store(false, std::memory_order_release);
-				composedProduct_.Invalidate();
+				pendingComposedClear_.store(true, std::memory_order_release);
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
@@ -822,12 +998,14 @@ namespace Vpv
 			{
 				mode_.store(GrainLevel::GrainSeparationMode::Off, std::memory_order_release);
 				prevConfirmedFade_.store(false, std::memory_order_release);
-				composedProduct_.Invalidate();
-				pairSource_.Bind(nullptr, nullptr, 2.0f);
+				// F34 M6: defer composedProduct_ map clear & pairSource_ unbind to the render thread via atomic flags.
+				pendingComposedClear_.store(true, std::memory_order_release);
+				pendingPairUnbind_.store(true, std::memory_order_release);
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
 				{
 					GrainSplit::LevelGpu::TemporalRuntimeConfig offCfg;
 					offCfg.mode = GrainLevel::GrainSeparationMode::Off;
+					gm->SetPreOfferCallback(host, nullptr);
 					gm->SetTemporalConfigForHost(host, offCfg);
 					gm->ForgetTemporalHistory(host);
 				}
@@ -851,6 +1029,12 @@ namespace Vpv
 
 			std::atomic<GrainLevel::GrainSeparationMode> mode_{ GrainLevel::GrainSeparationMode::Off };
 			mutable std::atomic<bool> prevConfirmedFade_{ false };
+			mutable std::atomic<bool> pendingComposedClear_{ false };
+			mutable std::atomic<bool> pendingPairUnbind_{ false };
+			std::atomic<double> lastOfferRateHz_{ 0.0 };
+			mutable std::atomic<uint64_t> lastRenderSeq_{ 0 };
+			mutable std::atomic<double> lastComposingMs_{ 0.0 };
+			mutable std::atomic<double> lastNeighbourSplitMs_{ 0.0 };
 			mutable VectorEnginePairSource pairSource_;
 			mutable VpComposed::Product composedProduct_;
 			mutable int lastComposedEpoch_ = -1;

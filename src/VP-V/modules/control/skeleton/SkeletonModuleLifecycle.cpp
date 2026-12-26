@@ -1149,11 +1149,14 @@ namespace Vpv
 				return out;
 			const int B = RegionEvidence::BlockSizeFor(h);
 			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(w, h, B);
+			// B3 / A2: lane P10 uses LumaSplitScaleForHeight(h) >= 1.0 (B=16 at <=720p while P11 stays B=8).
+			const int p10B = GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(h));
 			out.srcW = w;
 			out.srcH = h;
 			out.gridW = g.gw;
 			out.gridH = g.gh;
 			out.blockPx = B;
+			out.grainBlockPx = p10B;
 
 			const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State();
 			auto ringParityOk = [&ls](VpSkeleton::ProductId pid, const VpLaneProducts::GpuProductTextures* set) -> bool {

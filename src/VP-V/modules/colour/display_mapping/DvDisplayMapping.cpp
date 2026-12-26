@@ -281,23 +281,40 @@ namespace DolbyVisionTrims
 				}
 			// F57: brightening trim peak-channel guard — scale chroma uniformly at constant luminance Y2
 			// and constant hue so no in-range channel is ever pushed above safePeak.
+			// Smoothly fade out above safePeak over existing kOffsetFadePq so 599 vs 601 nits has zero hard step.
 			if (peakChannelGuard && t <= 1.0)
 			{
 				const double head = (safePeak > Y2) ? (safePeak - Y2) : 0.0;
+				const double fadeW = (kOffsetFadePq / peakPq) > 1e-6 ? (kOffsetFadePq / peakPq) : 1e-6;
 				for (int c = 0; c < 3; ++c)
-					if (L[c] <= safePeak && Cin[c] > 0.0)
+					if (Cin[c] > 0.0)
 					{
-						const double limit = head / Cin[c];
-						if (limit < gain)
-							gain = limit;
+						const double tc = PqFromNits(L[c] > 0.0 ? L[c] : 0.0) / peakPq;
+						double cFade = (tc - 1.0) / fadeW;
+						if (cFade < 0.0) cFade = 0.0;
+						if (cFade > 1.0) cFade = 1.0;
+						if (cFade < 1.0)
+						{
+							const double limit = head / Cin[c];
+							const double guarded = (limit < gain) ? limit : gain;
+							gain = guarded + (gain - guarded) * cFade;
+						}
 					}
 			}
 		}
 		for (int c = 0; c < 3; ++c)
 		{
 			double ch = t > 1.0 ? Y2 + gain * Cin[c] + Cex[c] : Y2 + gain * Cin[c];
-			if (peakChannelGuard && t <= 1.0 && L[c] <= safePeak && ch > safePeak)
-				ch = safePeak;
+			if (peakChannelGuard && t <= 1.0)
+			{
+				const double fadeW = (kOffsetFadePq / peakPq) > 1e-6 ? (kOffsetFadePq / peakPq) : 1e-6;
+				const double tc = PqFromNits(L[c] > 0.0 ? L[c] : 0.0) / peakPq;
+				double cFade = (tc - 1.0) / fadeW;
+				if (cFade < 0.0) cFade = 0.0;
+				if (cFade > 1.0) cFade = 1.0;
+				if (cFade < 1.0 && ch > safePeak)
+					ch = safePeak + (ch - safePeak) * cFade;
+			}
 			rgb[c] = FromNits(ch, s);
 		}
 	}
@@ -819,23 +836,40 @@ namespace DvTrimSelection
 				}
 			// F57: brightening trim peak-channel guard — scale chroma uniformly at constant luminance Y2
 			// and constant hue so no in-range channel is ever pushed above safePeak.
+			// Smoothly fade out above safePeak over existing kOffsetFadePq so 599 vs 601 nits has zero hard step.
 			if (peakChannelGuard && t <= 1.0)
 			{
 				const double head = (safePeak > Y2) ? (safePeak - Y2) : 0.0;
+				const double fadeW = (DolbyVisionTrims::kOffsetFadePq / peakPq) > 1e-6 ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
 				for (int c = 0; c < 3; ++c)
-					if (L[c] <= safePeak && C[c] > 0.0)
+					if (C[c] > 0.0)
 					{
-						const double limit = head / C[c];
-						if (limit < gain)
-							gain = limit;
+						const double tc = DolbyVisionTrims::PqFromNits(L[c] > 0.0 ? L[c] : 0.0) / peakPq;
+						double cFade = (tc - 1.0) / fadeW;
+						if (cFade < 0.0) cFade = 0.0;
+						if (cFade > 1.0) cFade = 1.0;
+						if (cFade < 1.0)
+						{
+							const double limit = head / C[c];
+							const double guarded = (limit < gain) ? limit : gain;
+							gain = guarded + (gain - guarded) * cFade;
+						}
 					}
 			}
 		}
 		for (int c = 0; c < 3; ++c)
 		{
 			double ch = t > 1.0 ? Y2 + gain * C[c] + Cex[c] : Y2 + gain * C[c];
-			if (peakChannelGuard && t <= 1.0 && L[c] <= safePeak && ch > safePeak)
-				ch = safePeak;
+			if (peakChannelGuard && t <= 1.0)
+			{
+				const double fadeW = (DolbyVisionTrims::kOffsetFadePq / peakPq) > 1e-6 ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
+				const double tc = DolbyVisionTrims::PqFromNits(L[c] > 0.0 ? L[c] : 0.0) / peakPq;
+				double cFade = (tc - 1.0) / fadeW;
+				if (cFade < 0.0) cFade = 0.0;
+				if (cFade > 1.0) cFade = 1.0;
+				if (cFade < 1.0 && ch > safePeak)
+					ch = safePeak + (ch - safePeak) * cFade;
+			}
 			rgb[c] = DolbyVisionTrims::FromNits(ch, s);
 		}
 	}
@@ -1538,6 +1572,10 @@ namespace Hdr10PlusCurve
 			(std::max)(static_cast<double>(params->hdr.scene_max[1]), static_cast<double>(params->hdr.scene_max[2])));
 		if (!(sceneMaxNits > sceneMinNits))
 			sceneMaxNits = toNits(params->input_scaling, params->input_max);
+		// F124: guard degenerate spans (sceneMaxNits <= sceneMinNits even after input_max fallback)
+		// so LUT border evaluation remains finite and continuous across the shadow threshold.
+		if (!(sceneMaxNits > sceneMinNits))
+			sceneMaxNits = sceneMinNits;
 		const double displayMinNits = toNits(params->output_scaling, params->output_min);
 		const double displayPeakNits = toNits(params->output_scaling, params->output_max);
 

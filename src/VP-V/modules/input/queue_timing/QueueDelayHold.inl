@@ -301,8 +301,103 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 	};
 	uint64_t lastArrivalWalkedSeq = 0;
 	size_t lastArrivalWalkedReady = 0;
+	// F20 S4 + C-S4: shared arrival-walk helper usable both inside the hold wait (guarded by
+	// motion + LED measured walk time) and outside it while blocked waiting for CanDequeueLocked().
+	const auto tryRunArrivalWalk = [&](int64_t timeLeftMicros, bool requireMargin) -> bool
+	{
+		if (m_frameQueue.empty())
+			return false;
+		const std::shared_ptr<ImplState> implHold = FindImplShared();
+		ImplState* const impl = implHold.get();
+		if (!impl || impl->pipelineSlots.OriginalPathway())
+			return false;
+		if (requireMargin)
+		{
+			const unsigned long long walkCount =
+				impl->motionHandoffCount.load(std::memory_order_relaxed);
+			const double meanMotionMs = walkCount > 0
+				? (impl->motionHandoffTotalMs.load(std::memory_order_relaxed) /
+					static_cast<double>(walkCount))
+				: 0.0;
+			// F20 S4: include measured Dynamic Drive look-ahead walk time in arrival-walk margin.
+			const unsigned long long ledCount =
+				impl->ledWalkCount.load(std::memory_order_relaxed);
+			const double meanLedMs = ledCount > 0
+				? (impl->ledWalkTotalMs.load(std::memory_order_relaxed) /
+					static_cast<double>(ledCount))
+				: 0.0;
+			const double totalMeanWalkMs = meanMotionMs + meanLedMs;
+			const unsigned long long totalSamples = (walkCount > 0 || ledCount > 0)
+				? (walkCount + ledCount)
+				: 0;
+			if (!VpQueueTiming::ArrivalWalkHasTimeMargin(timeLeftMicros, totalMeanWalkMs, totalSamples))
+				return false;
+		}
+		const auto producer = std::atomic_load(&impl->vectorEngine.motionProducer);
+		const bool motionRunning = producer && producer->Running();
+		const bool ledWanted = impl->dynamicDrive.WantedLookaheadFrames() > 0;
+		if (!motionRunning && !ledWanted)
+			return false;
+		uint64_t newestSeq = 0;
+		size_t convertedReadyCount = 0;
+		for (const auto& qf : m_frameQueue)
+		{
+			if (qf.cadenceRepeat || !qf.state)
+				continue;
+			if (qf.sourceSequence > newestSeq)
+				newestSeq = qf.sourceSequence;
+			// Count converted payloads separately from raw GetData() so ConversionLoop completion
+			// increments convertedReadyCount and immediately triggers an arrival walk.
+			if (qf.converted != nullptr)
+				++convertedReadyCount;
+		}
+		const uint64_t lastSubmitted = motionRunning ? producer->LastSubmitted() : newestSeq;
+		const bool shouldWalk = requireMargin
+			? VpQueueRules::ShouldTriggerArrivalMotionWalk(
+				newestSeq, lastSubmitted, convertedReadyCount,
+				lastArrivalWalkedSeq, lastArrivalWalkedReady)
+			: (newestSeq > lastArrivalWalkedSeq || convertedReadyCount > lastArrivalWalkedReady);
+		if (!shouldWalk)
+			return false;
+		lastArrivalWalkedSeq = newestSeq;
+		lastArrivalWalkedReady = convertedReadyCount;
+		VpvHostAccess::CollectPreviewAheadForArrival(bill);
+		if (!m_motionAheadFrames.empty() || !m_sourceAheadFrames.empty() ||
+			!m_pendingBypassedAnalysis.items.empty() || ledWanted)
+		{
+			{
+				struct RelockGuard
+				{
+					std::unique_lock<std::mutex>& lk;
+					~RelockGuard() noexcept
+					{
+						if (!lk.owns_lock())
+							lk.lock();
+					}
+				} relock{ lock };
+				lock.unlock();
+				VpvHostAccess::RunPreviewAheadWalks(bill);
+			}
+			return true;
+		}
+		ReleasePreviewAheadFrames();
+		m_pendingBypassedAnalysis.Release();
+		return false;
+	};
 	for (;;)
 	{
+		// C-S4: when blocked waiting for CanDequeueLocked() (outside the hold wait), run the
+		// arrival walk as new frames/conversions arrive so predictions are never starved.
+		if (!m_stopRequested && !calibrationActive() && !idleRepaintPending() &&
+			!bill.CanDequeueLocked() && !m_frameQueue.empty())
+		{
+			if (tryRunArrivalWalk(0, false))
+			{
+				if (m_stopRequested || calibrationActive() || idleRepaintPending())
+					return;
+				continue;
+			}
+		}
 		m_queueChanged.wait(lock, [this, &calibrationActive, &idleRepaintPending]()
 		{
 			return m_stopRequested || bill.CanDequeueLocked() || calibrationActive() || idleRepaintPending();
@@ -320,73 +415,15 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 				static_cast<double>(ticks) * 1000000.0 /
 				static_cast<double>(frequency.QuadPart))
 			: 1000;
-		// Owner 2026-12-25 (F34 point 4) + D-S7: While waiting for the head frame's delay hold, start motion
-		// work as soon as a newer frame arrives or finishes conversion — ONLY when time remaining until due
-		// (micros) exceeds the measured motion/walk time so the render thread is never made late.
-		if (!m_frameQueue.empty())
+		// Owner 2026-12-25 (F34 point 4) + D-S7 + F20 S4: While waiting for the head frame's delay hold,
+		// start motion/LED look-ahead work as soon as a newer frame arrives or finishes conversion — ONLY
+		// when time remaining until due exceeds the measured motion + LED walk time.
+		if (tryRunArrivalWalk(micros, true))
 		{
-			if (const std::shared_ptr<ImplState> implHold = FindImplShared())
-			{
-				ImplState* const impl = implHold.get();
-				if (impl && !impl->pipelineSlots.OriginalPathway())
-				{
-					const unsigned long long walkCount =
-						impl->motionHandoffCount.load(std::memory_order_relaxed);
-					const double meanWalkMs = walkCount > 0
-						? (impl->motionHandoffTotalMs.load(std::memory_order_relaxed) /
-							static_cast<double>(walkCount))
-						: 0.0;
-					const auto producer = std::atomic_load(&impl->vectorEngine.motionProducer);
-					if (producer && producer->Running() &&
-						VpQueueTiming::ArrivalWalkHasTimeMargin(micros, meanWalkMs, walkCount))
-					{
-						uint64_t newestSeq = 0;
-						size_t convertedReadyCount = 0;
-						for (const auto& qf : m_frameQueue)
-						{
-							if (qf.cadenceRepeat || !qf.state)
-								continue;
-							if (qf.sourceSequence > newestSeq)
-								newestSeq = qf.sourceSequence;
-							// Count converted payloads separately from raw GetData() so ConversionLoop completion
-							// increments convertedReadyCount and immediately triggers an arrival motion walk.
-							if (qf.converted != nullptr)
-								++convertedReadyCount;
-						}
-						if (VpQueueRules::ShouldTriggerArrivalMotionWalk(
-							newestSeq, producer->LastSubmitted(), convertedReadyCount,
-							lastArrivalWalkedSeq, lastArrivalWalkedReady))
-						{
-							lastArrivalWalkedSeq = newestSeq;
-							lastArrivalWalkedReady = convertedReadyCount;
-							VpvHostAccess::CollectPreviewAheadForArrival(bill);
-							if (!m_motionAheadFrames.empty() || !m_sourceAheadFrames.empty() ||
-								!m_pendingBypassedAnalysis.items.empty())
-							{
-								{
-									struct RelockGuard
-									{
-										std::unique_lock<std::mutex>& lk;
-										~RelockGuard() noexcept
-										{
-											if (!lk.owns_lock())
-												lk.lock();
-										}
-									} relock{ lock };
-									lock.unlock();
-									VpvHostAccess::RunPreviewAheadWalks(bill);
-								}
-								if (m_stopRequested || calibrationActive())
-									return;
-								// Re-check CanDequeueLocked() and recompute fresh ticks instead of sleeping on stale ticks.
-								continue;
-							}
-							ReleasePreviewAheadFrames();
-							m_pendingBypassedAnalysis.Release();
-						}
-					}
-				}
-			}
+			if (m_stopRequested || calibrationActive() || idleRepaintPending())
+				return;
+			// Re-check CanDequeueLocked() and recompute fresh ticks instead of sleeping on stale ticks.
+			continue;
 		}
 		const int64_t waitMicros =
 			(std::max)(int64_t{ 1 }, (std::min)(micros, kDueWaitRecheckMicros));

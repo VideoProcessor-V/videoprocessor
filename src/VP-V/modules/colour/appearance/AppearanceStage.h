@@ -38,6 +38,16 @@ namespace AppearanceStage
 		bool valid = false;
 	};
 
+	// CO-22: Single shared viewing-settings source unifying target brightness, measured screen white
+	// (48 nits until measured), and room type.
+	struct ViewingSettings
+	{
+		double targetBrightnessNits = 0.0;
+		double screenWhiteNits = 48.0;
+		bool screenWhiteMeasured = false;
+		RoomLight::Room room = RoomLight::Room::Auto;
+	};
+
 	struct Inputs
 	{
 		bool on = false;                       // appearance (the VP-V switch)
@@ -63,10 +73,26 @@ namespace AppearanceStage
 		double rgbToXyz[9] = {};               // output primaries, white Y = 1 (row-major); BT.709 / D65 until set
 		bool calibrationLutBefore = false;     // FIX1 MUST 2: libplacebo applies a calibration LUT before this pass (target.lut)
 		bool transferSupported = true; int transferKind = 0; double transferParam = 0.0;   // S2-H2: ExtendedRange::OutputTransfer
+		// CO-16: DV reference conditions (mastering display & display-mapping curve) from DvHostStage::ReferenceConditions().
+		bool referenceConditionsValid = false;
+		double masteringPeakNits = 0.0;
+		double masteringMinNits = 0.0;
+		bool masteringFromL6 = false;
+		bool referenceDolbyStyleCurve = false;
+		std::string referenceCurve;
 
 		// CF1-FIN MUST 1: the default matrix comes from DvMath (the one home of the primaries maths), not a literal.
 		Inputs();
 	};
+
+	// CO-22: apply the single shared ViewingSettings record onto AppearanceStage::Inputs.
+	inline void ApplyViewingSettings(Inputs& in, const ViewingSettings& vs)
+	{
+		in.sdrTargetNits = vs.targetBrightnessNits;
+		in.screenWhiteNits = vs.screenWhiteNits;
+		in.screenWhiteMeasured = vs.screenWhiteMeasured;
+		in.room.room = vs.room;
+	}
 
 	struct Decision
 	{

@@ -1595,15 +1595,16 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			ahead.frame.SourceBufferRelease();
 		rs->m_sourceAheadFrames.clear();
 	}
-	// F20: feed coming queued frames to the Dynamic Drive look-ahead observer (queuedFrameObserver)
-	// directly from the render-thread queue walk (outside m_queueMutex; zero header changes).
+	// F20 S4: feed coming queued frames to the Dynamic Drive look-ahead observer through the ONE
+	// tested loop (DynamicDriveShared::RunLookaheadWalk) and measure its time for the arrival-walk margin.
 	if (const std::shared_ptr<QueuedFrameStatistics::IObserver> ledObserver =
 		s->dynamicDrive.WalkObserver())
 	{
+		const auto ledWalkStarted = SteadyClock::now();
 		const size_t wantedFuture = s->dynamicDrive.WantedLookaheadFrames();
 		if (wantedFuture == 0)
 		{
-			ledObserver->BeginWalk(0);
+			s->dynamicDrive.RunLookaheadWalk(nullptr, 0u, 0u);
 		}
 		else
 		{
@@ -1647,19 +1648,20 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 				if (item.qf.analysis)
 					VpvTrackAnalysisCache(sHold, item.qf.analysis, item.fileNominalRange);
 			}
-			const size_t futureFrames = ledFrames.size() > 1 ? (ledFrames.size() - 1) : 0;
-			ledObserver->BeginWalk(futureFrames);
 			const int rawRangeOvr = s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
 			const AnalysisLumaRange analysisRangeOvr =
 				rawRangeOvr == 2 ? AnalysisLumaRange::Full :
 				rawRangeOvr == 1 ? AnalysisLumaRange::Limited : AnalysisLumaRange::Unknown;
+			std::vector<VpvPreparedAnalysisFrame> preparedFrames(ledFrames.size());
+			std::vector<LedDrive::DynamicDriveShared::AheadWalkEntry> walkEntries(ledFrames.size());
 			for (size_t i = 0; i < ledFrames.size(); ++i)
 			{
 				const auto& qf = ledFrames[i].qf;
+				walkEntries[i].sourceSequence = qf.sourceSequence;
 				if (qf.sourceSequence == 0 || !ledObserver->WantsFrame(qf.sourceSequence))
 					continue;
 				const VideoState& qfState = *qf.state;
-				const VpvPreparedAnalysisFrame prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
+				preparedFrames[i] = VpvHostAccess::ImplState::PrepareFrameAnalysis(
 					qf.frame,
 					qfState,
 					qf.converted,
@@ -1670,28 +1672,27 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 					qfState.dolbyVisionTunnel,
 					nullptr,
 					analysisRangeOvr);
-				if (!prepared.source.IsValid())
+				if (!preparedFrames[i].source.IsValid())
 					continue;
 				const FrameAnalysis::Rect arrivalRect = ResolveArrivalPictureRect(
-					s, qf, prepared.source.width, prepared.source.height);
-				QueuedFrameStatistics::PictureRect pictureRect;
+					s, qf, preparedFrames[i].source.width, preparedFrames[i].source.height);
 				if (arrivalRect.right > arrivalRect.left && arrivalRect.bottom > arrivalRect.top)
 				{
-					pictureRect.left = arrivalRect.left;
-					pictureRect.top = arrivalRect.top;
-					pictureRect.right = arrivalRect.right;
-					pictureRect.bottom = arrivalRect.bottom;
+					walkEntries[i].activePicture.left = arrivalRect.left;
+					walkEntries[i].activePicture.top = arrivalRect.top;
+					walkEntries[i].activePicture.right = arrivalRect.right;
+					walkEntries[i].activePicture.bottom = arrivalRect.bottom;
 				}
-				else
-				{
-					pictureRect.left = 0;
-					pictureRect.top = 0;
-					pictureRect.right = prepared.source.width;
-					pictureRect.bottom = prepared.source.height;
-				}
-				ledObserver->ObserveFrame(qf.sourceSequence, i, prepared.source, pictureRect);
+				walkEntries[i].luma = &preparedFrames[i].source;
 			}
+			(void)s->dynamicDrive.RunLookaheadWalk(walkEntries.data(), walkEntries.size(), 0u);
 		}
+		const double ledWalkMs =
+			std::chrono::duration<double, std::milli>(SteadyClock::now() - ledWalkStarted).count();
+		s->ledWalkTotalMs.store(
+			s->ledWalkTotalMs.load(std::memory_order_relaxed) + ledWalkMs,
+			std::memory_order_relaxed);
+		s->ledWalkCount.fetch_add(1, std::memory_order_relaxed);
 	}
 	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark
 	}
@@ -1775,6 +1776,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
 		}
 		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->ledSeekJumpPending.store(true, std::memory_order_release);   // F140: decouple seek restart from resync_event
 		s->grainSeparationHost.ForgetHistory(s.get());
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
@@ -1810,6 +1812,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
 		}
 		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->ledSeekJumpPending.store(true, std::memory_order_release);   // F140: decouple seek restart from resync_event
 		s->grainSeparationHost.ForgetHistory(s.get());
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
 			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread

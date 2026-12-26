@@ -91,7 +91,10 @@ ivec2 blk = ivec2(gl_GlobalInvocationID.xy);
 if (blk.x < re_grid.x && blk.y < re_grid.y) {
     float e = 0.0;
     if (dn_off == 0) {
-        float N = texelFetch(dn_gs, blk, 0).x;
+        ivec2 gblk = (dn_gs_block > re_block)
+            ? min((blk * re_block) / dn_gs_block, textureSize(dn_gs, 0) - ivec2(1))
+            : blk;
+        float N = texelFetch(dn_gs, gblk, 0).x;
         RegionSample rs = region_evidence(blk);
         float mean_y = rs.brightness;
         float V = light_level_lut_fetch(mean_y).z;

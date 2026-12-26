@@ -876,6 +876,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				}
 				if (f->blocks == nullptr || f->blocks->params.w != f->bw || f->blocks->params.h != f->bh)
 					return false;
+				// F34 M4: TextureRestore reads ONLY block energies (f->blocks), never pixel D.
+				// When latched Multi is returned, declare that visibly via the frame pin's splitLaw check.
 				pin = std::move(res);
 				p10Out = f;
 				fromLaneQ6Out = laneQ6;
@@ -1674,7 +1676,10 @@ if (p.x < sz.x && p.y < sz.y) {
 				{
 					m.localSplit.Release(gpu);
 					++p11EnergyHits;
-					lastP11EnergyFallback.clear();
+					// F34 M4: visibly declare when TextureRestore receives a Multi-latched P10 frame (reads blocks only).
+					lastP11EnergyFallback = (p10Frame != nullptr && p10Frame->HasMultiFrameSplit())
+						? std::string("texture restore: blocks only (multi-frame pixel D not consumed)")
+						: std::string();
 				}
 				const bool fromP10 = (p10Frame != nullptr);
 				const int planeSz[2] = { w, h };

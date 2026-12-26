@@ -180,6 +180,23 @@ namespace VpQueueRules
 			static_cast<double>(NormalizeDesiredDepth(desiredDepth)) * framePeriodMs;
 	}
 
+	// F43: Decide whether a stale backlog should trigger a visible skip rather than letting an
+	// unaffordable draw stall the queue. Strict excessAgeMs > 0.0 ensures non-stale frames never
+	// emit a skip; all inputs are guarded with std::isfinite.
+	inline bool ShouldSkipUnaffordableRecovery(
+		double oldestQueuedAgeMs, size_t desiredDepth, double frameRateHz, double plannedDrawMs)
+	{
+		if (!std::isfinite(oldestQueuedAgeMs) || !std::isfinite(frameRateHz) ||
+			!(frameRateHz > 0.0) || !std::isfinite(plannedDrawMs) || plannedDrawMs < 0.0)
+			return false;
+		const double excessAgeMs = StaleBacklogExcessAgeMs(oldestQueuedAgeMs, desiredDepth, frameRateHz);
+		if (!(excessAgeMs > 0.0))
+			return false;
+		const double framePeriodMs = 1000.0 / frameRateHz;
+		const double recoveryBudgetMs = static_cast<double>(NormalizeDesiredDepth(desiredDepth)) * framePeriodMs;
+		return (recoveryBudgetMs - plannedDrawMs) < 0.0;
+	}
+
 	// The rate of the frames the queue holds (hunt 2 13-timing H1): while a pulldown
 	// lock holds they are film frames (frontFilmHz, ~41.7 ms apart at 3:2 on a 60 Hz
 	// signal); otherwise the signal's frames. Judging a film queue with the signal's
@@ -315,11 +332,17 @@ namespace VpQueueRules
 		// targetFraction (VP-V delay budget, ADR-0020): the sub-frame part of the queue's time
 		// hold (DelayBudget::Plan::holdFraction), so the queue settles at desired + fraction
 		// frames on average and the total delay equals the budget at every rate. 0 = as before.
+		// allowZeroDepth: true when the active delay budget deliberately targets 0 look-ahead
+		// frames (F8 0-ahead padded hold), steering to 0 + targetFraction instead of 1 + targetFraction.
 		double Update(size_t queueDepthAfterDequeue, size_t desiredDepth,
-			double sourceRateHz, bool timeConstant, double targetFraction = 0.0)
+			double sourceRateHz, bool timeConstant, double targetFraction = 0.0,
+			bool allowZeroDepth = false)
 		{
+			const double targetDepth = allowZeroDepth
+				? static_cast<double>(desiredDepth)
+				: static_cast<double>(NormalizeDesiredDepth(desiredDepth));
 			const double sample = static_cast<double>(queueDepthAfterDequeue) -
-				(static_cast<double>(NormalizeDesiredDepth(desiredDepth)) + targetFraction);
+				(targetDepth + targetFraction);
 			m_error += Weight(sourceRateHz, timeConstant) * (sample - m_error);
 			return m_error;
 		}

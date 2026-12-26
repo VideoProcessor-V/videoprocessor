@@ -935,6 +935,9 @@ struct VpvHostAccess::ImplState
 	std::atomic<double>& motionHandoffMaxMs = vectorEngine.motionHandoffMaxMs;
 	std::atomic<double>& motionHandoffTotalMs = vectorEngine.motionHandoffTotalMs;
 	std::atomic<unsigned long long>& motionHandoffCount = vectorEngine.motionHandoffCount;
+	// F20 S4: measured Dynamic Drive look-ahead walk time included in arrival-walk margin guard.
+	std::atomic<double> ledWalkTotalMs{ 0.0 };
+	std::atomic<unsigned long long> ledWalkCount{ 0 };
 	uint64_t& motionInvalidations = vectorEngine.motionInvalidations;
 	VpMotion::EstimateState<ConvertedPayload> vectorEstimate{ vectorEngine };
 	pl_tex (&dejudderNextTextures)[2] = vectorEstimate.dejudderNextTextures;
@@ -1007,6 +1010,13 @@ struct VpvHostAccess::ImplState
 	int sdrToneShapeLogged = -1;
 	pl_tex lastSdrToneShapeTex = nullptr;
 	uint64_t sdrToneShapeTexGen = 0;
+	// B5 S2 (F131): last pre-compensation rendered picture (at gain 1.0) retained for neutral idle repaint.
+	pl_tex lastPreCompPictureTex = nullptr;
+	pl_gpu lastPreCompPictureGpu = nullptr;
+	bool lastPreCompPictureValid = false;
+	pl_hook preCompCaptureHook{};
+	// F140: set by seek/discontinuity resets off the render thread; consumed on the next frame.
+	std::atomic<bool> ledSeekJumpPending{ false };
 	std::vector<const pl_hook*> frameHooks;
 	Vpv::NlsRetry::Hooks nlsRetryHooks;
 	// Wave B (T-A1): VP-V-only vp_NLS.glsl / vp_NLSPlus.glsl substitute hook (never created on Original).
@@ -1258,7 +1268,7 @@ struct VpvHostAccess::ImplState
 		return outputDepthStatus;
 	}
 	void SyncGrainSeparationConfig(const RendererSettingsExtension& settings);
-	void OfferGrainSeparationFrame(const pl_frame& renderImage, uint64_t sourceSequence, double sourceRateHz, bool discontinuity);
+	void OfferGrainSeparationFrame(const pl_frame& renderImage, uint64_t sourceSequence, double sourceRateHz, bool discontinuity, bool isPreOffer = false);
 	void SyncGrainSeparationStatusAndFallbacks();
 	void InvalidateOutputDepthCache();
 	void ReleaseOutputDepthState();
@@ -1434,6 +1444,9 @@ struct VpvHostAccess::ImplState
 	bool PresentCalibrationPattern();
 	// F131: render one neutral non-video frame on the swapchain before raising projector light on idle restore.
 	bool PresentNeutralIdleFrame();
+	// B5 S2 (F131): PRE_OUTPUT hook capturing the pre-compensation picture (gain == 1.0) into lastPreCompPictureTex.
+	static pl_hook_res CapturePreCompPictureHook(void* priv, const pl_hook_params* params);
+	const pl_hook* PreCompCaptureHook();
 	static double RenderAheadNow();
 	void RenderAheadBreak();
 	void ResetRenderAheadGate(const char* why);
@@ -1501,6 +1514,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 		std::mutex mutex;
 		bool alive = true;
 		std::atomic_bool pending{ false };
+		std::mutex* queueMutex = nullptr;
 		std::condition_variable* queueChanged = nullptr;
 	};
 
@@ -1515,6 +1529,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 			&RendererState::QueueTargetThunk,
 			&RendererState::IngressFaultThunk)
 	{
+		m_idleRepaintBridge->queueMutex = &billRenderer.m_queueMutex;
 		m_idleRepaintBridge->queueChanged = &billRenderer.m_queueChanged;
 	}
 
@@ -1737,6 +1752,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	void SetQueueDelayBudget(int totalMs);
 	QueueHold CurrentQueueHold() const;
 	double CurrentQueueHoldFraction() const;
+	bool CurrentQueueHoldTarget(size_t& outTarget, double& outFraction) const;
 	const QueueTimingPolicy::IQueueTimingPolicy& QueuePolicy() const;
 	void UpdateQueueDelayHold(double sourceRateHz, double signalRateHz);
 	int64_t HoldTicksUntilDueLocked() const;
