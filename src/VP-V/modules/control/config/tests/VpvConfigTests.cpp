@@ -2875,8 +2875,9 @@ namespace
 	{
 		// 1. Key membership in IsVpvOnlyKey / IsVpvChoiceKey (sorted binary search).
 		require(Vpv::IsVpvOnlyKey(QStringLiteral("chroma_upscale_vp")), "chroma_upscale_vp in IsVpvOnlyKey");
+		require(Vpv::IsVpvOnlyKey(QStringLiteral("chroma_repair")), "chroma_repair in IsVpvOnlyKey");
 		// CF-C AMBIENT: ambient_adapt (retired) left this list with its Config row.
-		for (const char* k : { "chroma_upscale_vp", "intent_black", "intent_display",
+		for (const char* k : { "chroma_repair", "chroma_upscale_vp", "intent_black", "intent_display",
 			"intent_motion", "sdr_contrast_recovery", "source_resolution_frame_bound",
 			"latency_mode", "td_games_mode", "grain_separation", "grain_sep_repeat_gate",
 			"output_depth", "hdr10_plus", "td_lookahead_frames", "fast_objects" })
@@ -2901,7 +2902,8 @@ namespace
 			"Vpv::Camera::CameraSettings defaults must keep camera_model and camera_ahead_fit OFF");
 		const std::vector<std::pair<const char*, std::string>> expected = {
 			{ "adaptive_motion", fields.adaptive.motionStrength > 0.0f ? "on" : "off" },
-			{ "chroma_upscale_vp", "off" },
+			{ "chroma_repair", "off" },
+			{ "chroma_upscale_vp", "steady" },
 			{ "fbo_float32", fields.fboFloat32 < 0 ? "auto" : (fields.fboFloat32 ? "on" : "off") },
 			{ "repeat_render_reuse", fields.repeatRenderReuse ? "on" : "off" },
 			{ "source_resolution_frame_bound", fields.sourceResolutionFrameBound ? "on" : "off" },
@@ -3071,12 +3073,19 @@ namespace
 		require(!dlg.findChild<QLineEdit*>(Vpv::ObjectName("input.source_resolution_frame_bound")),
 			"source_resolution_frame_bound is no longer a QLineEdit under Input");
 
-		// GEM-039 + 055: chroma_upscale_vp is disabled under Scaling > Advanced (planned).
+		// 2026-12-26 RELEASE: chroma_repair (log-only) and chroma_upscale_vp (STEADY default ON) are live controls under Scaling > Advanced.
 		auto* scalingAdv = control<QWidget>(dlg, Vpv::ObjectName("scaling.advanced"));
 		auto* chromaPlanned = control<QWidget>(dlg, Vpv::ObjectName("scaling.card.chroma_planned.body"));
 		auto* chromaVp = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.scaling.chroma_upscale_vp"));
-		require(scalingAdv->isAncestorOf(chromaPlanned) && chromaPlanned->isAncestorOf(chromaVp) && !chromaVp->isEnabled(),
-			"chroma_upscale_vp is disabled under Scaling > Advanced (planned)");
+		auto* chromaRepair = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.scaling.chroma_repair"));
+		require(scalingAdv->isAncestorOf(chromaPlanned) && chromaPlanned->isAncestorOf(chromaVp) && chromaVp->isEnabled(),
+			"chroma_upscale_vp is enabled under Scaling > Advanced");
+		require(chromaVp->findData(QStringLiteral("steady")) >= 0 &&
+			chromaVp->findData(QStringLiteral("lanczos3")) >= 0 &&
+			chromaVp->findData(QStringLiteral("off")) >= 0,
+			"chroma_upscale_vp exposes steady, lanczos3 (BasicChroma fallback), and off (libplacebo)");
+		require(chromaPlanned->isAncestorOf(chromaRepair) && chromaRepair->isEnabled(),
+			"chroma_repair is enabled under Scaling > Advanced");
 
 		// GEM-056: intent_black lives under Dynamic Drive, not Input > Readouts.
 		auto* driveBlack = control<QWidget>(dlg, Vpv::ObjectName("drive.card.black_protection.body"));

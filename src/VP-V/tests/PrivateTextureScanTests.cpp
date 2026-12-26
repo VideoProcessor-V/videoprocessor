@@ -40,6 +40,10 @@ namespace PrivateTextureScanTestsNs
 		{ "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.cpp", "src/VP-V/modules/scaling/chroma_upscale/README.md" },
 		// BasicChromaGpu::Module::m_out: the stage's OUTPUT texture, handed to the caller and kept across frames (not a per-call temporary).
 		{ "src/VP-V/modules/scaling/chroma_upscale/basic/BasicChromaGpu.cpp", "src/VP-V/modules/scaling/chroma_upscale/README.md" },
+		// SteadyChromaGpu::Module: kept output texture handed to caller plus optional non-arena intermediates (migrates in SA6/SA7/SA8/SA12).
+		{ "src/VP-V/modules/scaling/chroma_upscale/SteadyChromaGpu.cpp", "src/VP-V/modules/scaling/chroma_upscale/README.md" },
+		// PlayerUpsampleUndoGpu: coded-grid UNORM16 + revertedMask storage textures tracked under kUserChromaUndo (migrates in SA6/SA7/SA8/SA12).
+		{ "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndoGpu.cpp", "src/VP-V/modules/repair/encoding/chroma/README.md" },
 		// ScalerPass::Module: the per-slot OUTPUT textures (handed to the caller, kept across frames) and the per-slot two-pass temporary.
 		// Active 102b row SCALERPASS-ARENA: migrate to caller-supplied arena/product-store textures when ScalerPass arena work lands.
 		{ "src/VP-V/modules/scaling/shared/ScalerPass.cpp", "src/VP-V/modules/scaling/shared/README.md" },

@@ -192,10 +192,10 @@ namespace EntranceSegmentTestsNs
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairDeband)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairTextureRestore)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRoute4k)));
-			// Placeholders: the held repair (A) slot until the net runner is wired, refine, chroma.
-			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairEncoding)));
+			// Placeholders: refine only; RepairEncoding (slot 70, log-only undo + empty CR-2) and Chroma (slot 120, STEADY / Lanczos 3) are now wired.
+			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairEncoding)));
 			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRefine)));
-			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingChromaUpscale)));
+			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingChromaUpscale)));
 			Assert::IsFalse(EntranceSegment::Wired(Stage::None));
 		}
 
@@ -254,10 +254,10 @@ namespace EntranceSegmentTestsNs
 			std::string reason;
 			Assert::IsTrue(registry.SetOrderByNames("repair.encoding, scaling.rebase", &reason));
 			std::vector<Stage> plan = EntranceSegment::Plan(registry);
-			Assert::IsTrue(plan.size() >= 2 && plan[0] == Stage::RepairA && plan[1] == Stage::Rebase);
+			Assert::IsTrue(plan.size() >= 2 && plan[0] == Stage::RepairEncoding && plan[1] == Stage::Rebase);
 			Assert::IsTrue(registry.SetOrderByNames("repair.deband > repair.encoding", &reason));
 			plan = EntranceSegment::Plan(registry);
-			Assert::IsTrue(std::find(plan.begin(), plan.end(), Stage::Deband) < std::find(plan.begin(), plan.end(), Stage::RepairA));
+			Assert::IsTrue(std::find(plan.begin(), plan.end(), Stage::Deband) < std::find(plan.begin(), plan.end(), Stage::RepairEncoding));
 		}
 
 		TEST_METHOD(ARejectedReorderLeavesTheWalkUnchanged)

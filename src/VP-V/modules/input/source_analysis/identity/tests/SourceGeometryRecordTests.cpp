@@ -56,6 +56,22 @@ namespace Tests
 			r.effectiveBandwidth[1] = 0.45f;
 			r.chroma[0].originSampling = 1; r.chroma[0].playerUpsampled = 2; r.chroma[0].kernel = 3; r.chroma[0].siting = -2; r.chroma[0].conf = 0.5f;
 			r.chroma[1].conf = 0.25f;
+			r.chromaChain.deliveredSubsampling = G::ChromaSubsampling::Yuv422;
+			r.chromaChain.deliveredBitDepth = 10;
+			r.chromaChain.deliveredFullRange = true;
+			r.chromaChain.isDolbyVisionTunnel = false;
+			r.chromaChain.isBt2020Pq = true;
+			r.chromaChain.statedSiting = G::ChromaSitingKind::TopLeft;
+			r.chromaChain.gridState = G::ChromaGridState::PlayerEnlarged;
+			r.chromaChain.estimatedCodedSubsampling = G::ChromaSubsampling::Yuv420;
+			r.chromaChain.estimatedPlayerFilter = G::PlayerChromaFilter::Bilinear;
+			r.chromaChain.estimatedSiting = G::ChromaSitingKind::Left;
+			r.chromaChain.effectiveSitingForUndo = G::ChromaSitingKind::TopLeft;
+			r.chromaChain.confidence = 0.875f;
+			r.chromaChain.sitingConfidence = 0.625f;
+			r.chromaChain.dwellFrames = 12;
+			r.chromaChain.reasonBits = G::kChromaReasonLogOnlyMode | G::kChromaReasonLumaSitingMismatchWarn;
+			r.chromaChain.logOnly = true;
 			r.quantStepCodes = 4.0f;
 			r.effectiveBits = 8.0f;
 			r.bitDepthOrigin = 2u;
@@ -88,11 +104,23 @@ namespace Tests
 			Assert::IsTrue(u.codedRaster == G::CodedRaster::PlayerUpscaled);
 			Assert::IsTrue(u.effectiveBandwidth[1] == 0.45f);
 			Assert::IsTrue(u.chroma[0].siting == -2 && u.chroma[0].playerUpsampled == 2 && u.chroma[1].conf == 0.25f);
+			Assert::IsTrue(u.chromaChain.deliveredSubsampling == G::ChromaSubsampling::Yuv422);
+			Assert::IsTrue(u.chromaChain.deliveredBitDepth == 10 && u.chromaChain.deliveredFullRange && u.chromaChain.isBt2020Pq);
+			Assert::IsTrue(!u.chromaChain.isDolbyVisionTunnel && u.chromaChain.logOnly);
+			Assert::IsTrue(u.chromaChain.statedSiting == G::ChromaSitingKind::TopLeft);
+			Assert::IsTrue(u.chromaChain.gridState == G::ChromaGridState::PlayerEnlarged);
+			Assert::IsTrue(u.chromaChain.estimatedCodedSubsampling == G::ChromaSubsampling::Yuv420);
+			Assert::IsTrue(u.chromaChain.estimatedPlayerFilter == G::PlayerChromaFilter::Bilinear);
+			Assert::IsTrue(u.chromaChain.estimatedSiting == G::ChromaSitingKind::Left);
+			Assert::IsTrue(u.chromaChain.effectiveSitingForUndo == G::ChromaSitingKind::TopLeft);
+			Assert::IsTrue(u.chromaChain.confidence == 0.875f && u.chromaChain.sitingConfidence == 0.625f);
+			Assert::IsTrue(u.chromaChain.dwellFrames == 12);
+			Assert::IsTrue(u.chromaChain.reasonBits == (G::kChromaReasonLogOnlyMode | G::kChromaReasonLumaSitingMismatchWarn));
 			Assert::IsTrue(u.quantStepCodes == 4.0f && u.effectiveBits == 8.0f && u.bitDepthOrigin == 2u);
 			Assert::IsTrue((u.flags & G::kFlagShadow) != 0);
-			// The layout: header 8 B + payload 380 B, within the skeleton's 512 B bound and 504 B payload bound.
+			// The layout: header 8 B + payload 403 B (v3 adds 23 B ChromaChainRecord), within 512 B bound.
 			Assert::IsTrue(G::kRecordBytesMax == 512 && G::kHeaderBytes == 8);
-			Assert::IsTrue(G::kPayloadBytes == 380 && G::kPayloadBytes <= G::kPayloadBytesMax);
+			Assert::IsTrue(G::kPayloadBytes == 403 && G::kPayloadBytes <= G::kPayloadBytesMax);
 			Assert::IsTrue(G::PayloadBytesUsed() == G::kPayloadBytes, L"Pack writes exactly the declared payload bytes");
 			G::Header h;
 			Assert::IsTrue(G::ReadHeader(p.bytes, sizeof(p.bytes), &h) == G::HeaderStatus::Ok);
@@ -108,10 +136,10 @@ namespace Tests
 			r.evalSeq = 0x0102030405060708ull;
 			const GeoFx::G::Packed p = GeoFx::G::Pack(r);
 			Assert::IsTrue(p.bytes[0] == GeoFx::G::kUnitVersion && p.bytes[1] == GeoFx::G::kMagic, L"unit version in the low byte, the magic above it");
-			Assert::IsTrue(p.bytes[2] == 0x84 && p.bytes[3] == 0x01, L"the length (388) little endian");
+			Assert::IsTrue(p.bytes[2] == 0x9B && p.bytes[3] == 0x01, L"the length (411 = 8 + 403) little endian");
 			// header 8 + flags (2) + streamKey (8) = offset 18: evalSeq little endian.
 			Assert::IsTrue(p.bytes[18] == 0x08 && p.bytes[19] == 0x07 && p.bytes[25] == 0x01);
-			Assert::IsTrue(GeoFx::G::kUnitVersion == 2);
+			Assert::IsTrue(GeoFx::G::kUnitVersion == 3);
 		}
 
 		TEST_METHOD(AnotherHeaderOrACorruptEnumerationIsRefusedWithItsCause)

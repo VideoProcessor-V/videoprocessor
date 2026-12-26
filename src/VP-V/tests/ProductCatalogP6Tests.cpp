@@ -197,12 +197,12 @@ namespace ProductCatalogP6TestsNs
 		return s.compare(0, prefix.size(), prefix) == 0;
 	}
 
-	// The chroma_upscale entry classes and headers (spec: CflModule, BasicChroma::Gpu).
+	// The preserved non-default ChromaCfl entry class and header (row 11 stays unwired; BasicChroma row 21 is now wired as fallback / selectable lanczos3).
 	const Probe& ChromaEntry()
 	{
-		static const Probe p = { std::regex("\\bCflModule\\b|\\bBasicChroma\\s*::\\s*Gpu\\b"),
-		                         std::regex("(^|[\\\\/])(ChromaCflGpu|BasicChromaGpu|BasicChroma)\\.h$"),
-		                         { "CflModule", "BasicChroma", "ChromaCflGpu" } };
+		static const Probe p = { std::regex("\\bCflModule\\b"),
+		                         std::regex("(^|[\\\\/])ChromaCflGpu\\.h$"),
+		                         { "CflModule", "ChromaCflGpu" } };
 		return p;
 	}
 	// The debander's entry class and header (negative control).
@@ -219,11 +219,9 @@ namespace ProductCatalogP6TestsNs
 		{
 			// The scanner can fail: code and includes trip it, comments and string literals do not.
 			Assert::IsTrue(References("ChromaUpscale::Gpu::CflModule cfl;\n", ChromaEntry()), L"a CflModule object trips");
-			Assert::IsTrue(References("BasicChroma::Gpu::Module m;\n", ChromaEntry()), L"a BasicChroma::Gpu object trips");
 			Assert::IsTrue(References("#include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>\n", ChromaEntry()),
 				L"including the CfL GPU header trips");
-			Assert::IsTrue(References("  #include \"basic/BasicChromaGpu.h\"\n", ChromaEntry()), L"a quoted include trips");
-			Assert::IsFalse(References("// CflModule::Apply\n/* BasicChroma::Gpu */ int x;\n", ChromaEntry()),
+			Assert::IsFalse(References("// CflModule::Apply\n/* CflModule */ int x;\n", ChromaEntry()),
 				L"comments are not callers");
 			Assert::IsFalse(References("const char* n = \"ChromaCflGpu.cpp CflModule::Apply\";\n", ChromaEntry()),
 				L"a note string is not a caller");
@@ -257,15 +255,16 @@ namespace ProductCatalogP6TestsNs
 			Assert::IsTrue(hostHelper, L"negative control: the host helpers (control/skeleton/RendererHostHelpers.h) hold the debander");
 			Assert::IsNull(UnwiredConsumerOf(deband.decl.id), L"negative control: the wired debander row is not listed as unwired");
 
-			// The catalog says what the scan shows: both placeholder rows are listed as declared with no renderer call site.
-			for (const ConsumerRow* r : { &cfl, &basic }) {
+			// 2026-12-26 RELEASE: row 11 (CflModule) is preserved non-default (unwired); row 21 (BasicChroma / Lanczos 3) is wired in EntranceSegment.cpp.
+			Assert::IsNull(UnwiredConsumerOf(basic.decl.id), L"wired BasicChroma row 21 is no longer listed as unwired");
+			for (const ConsumerRow* r : { &cfl }) {
 				const UnwiredConsumer* u = UnwiredConsumerOf(r->decl.id);
-				Assert::IsNotNull(u, L"a chroma_upscale placeholder row with no production caller is listed in UnwiredConsumers()");
+				Assert::IsNotNull(u, L"preserved non-default CflModule row 11 remains listed in UnwiredConsumers()");
 				Assert::IsTrue(u->item != nullptr && u->item[0] != '\0', L"the unwired entry names its item");
 				const std::string note(u->note);
 				Assert::IsTrue(note.find("no renderer call site") != std::string::npos, L"the note says there is no renderer call site");
-				Assert::IsTrue(note.find("placeholder") != std::string::npos && note.find("scaling/chroma_upscale") != std::string::npos,
-					L"the note names the placeholder module scaling/chroma_upscale");
+				Assert::IsTrue(note.find("scaling/chroma_upscale") != std::string::npos,
+					L"the note names scaling/chroma_upscale");
 			}
 		}
 
