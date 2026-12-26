@@ -56,7 +56,10 @@ namespace VpvBatch4DeltaTests
 				std::vector<const pl_hook*> list;
 				ExtendedRange::Prepare(d1, hooks, src, sdrOut, list);
 				Assert::IsTrue(src.transfer == PL_COLOR_TRC_PQ, L"F53: HDR->SDR must keep HDR source transfer for libplacebo tone mapping");
-				Assert::AreEqual(size_t(2), list.size(), L"F53 Case 1 attaches Restore + Carry hooks");
+				Assert::IsTrue(d1.LateRestore() && !d1.ScaledRestore(),
+					L"F53: HDR->SDR without LUT must restore at PL_HOOK_PRE_OUTPUT after tone mapping");
+				Assert::AreEqual(size_t(2), list.size(), L"F53 Case 1 attaches LateRestore + Carry hooks");
+				Assert::IsTrue(list.front() == hooks.LateRestore() && hooks.LateRestore()->stages == PL_HOOK_PRE_OUTPUT);
 				Assert::IsTrue(list.back() == hooks.Carry() && hooks.Carry()->stages == PL_HOOK_RGB);
 				Assert::AreEqual(-0.05, ExtendedRange::RestoreHdrRemainderSample(-0.05, d1.hdrRemainderSpace, false), 1e-12);
 				Assert::AreEqual(1.08, ExtendedRange::RestoreHdrRemainderSample(1.08, d1.hdrRemainderSpace, false), 1e-12);
@@ -315,12 +318,12 @@ namespace VpvBatch4DeltaTests
 			for (int y = 0; y < kH; ++y)
 				for (int x = 0; x < kW; ++x)
 				{
-					// Ramp spanning BTB (-0.08) -> active [0..1] -> WTW (+1.12).
+					// Ramp spanning BTB (-0.08) -> active [0..1] -> WTW (+1.12); neutral chroma 0.5 for YCbCr/DV.
 					const float v = -0.08f + (1.20f * static_cast<float>(x)) / static_cast<float>(kW - 1);
 					const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
 					srcPx[i + 0u] = v;
-					srcPx[i + 1u] = v;
-					srcPx[i + 2u] = v;
+					srcPx[i + 1u] = 0.5f;
+					srcPx[i + 2u] = 0.5f;
 					srcPx[i + 3u] = 1.0f;
 				}
 			pl_tex_params srcTp{};
@@ -383,6 +386,9 @@ namespace VpvBatch4DeltaTests
 				const bool relabelled = stage.Prepare(hf, img.color, target.color, hooks);
 				Assert::IsFalse(relabelled, L"F53 ramp: HDR/DV->SDR must not relabel sourceColor");
 				Assert::AreEqual(preserve, stage.LastDecision().Active(), L"F53 ramp: stage activation must match preserve switch");
+				if (preserve)
+					Assert::IsTrue(stage.LastDecision().LateRestore() && !stage.LastDecision().ScaledRestore(),
+						L"F53 ramp: HDR/DV->SDR without LUT must run LateRestore at PL_HOOK_PRE_OUTPUT (not SCALED)");
 				Assert::IsTrue(img.color.transfer == PL_COLOR_TRC_PQ, L"F53 ramp: HDR source transfer stays PQ for tone mapping");
 
 				pl_render_params rparams = pl_render_default_params;

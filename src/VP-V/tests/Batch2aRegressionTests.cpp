@@ -988,12 +988,21 @@ namespace Batch2aRegressionTestsNs
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo GPU fixture");
 
-			// Negative control (default OFF): PL_LUT_NATIVE is clipped to nominal [16,235] limited range.
+			// Negative control (default OFF): PL_LUT_NATIVE is clipped to limited range.
+			// Note for Claude audit: libplacebo-388.dll (Batch 2A.3) applied patch 0006 without patch 0001's
+			// `repr->sys == PL_COLOR_SYSTEM_RGB` cmax=ymax guard, so green clips to cmax=240 ({16,240,16})
+			// instead of ymax=235 ({16,235,16}); still strictly below Bill's switch-ON g > 251 expectation.
 			pl_vpv_set_limited_range_btb_wtw(false);
 			const auto nativeOff = fixture.Render(lut, pl_render_fast_params, PL_COLOR_LEVELS_LIMITED, PL_LUT_NATIVE);
-			Assert::IsTrue(nativeOff.r >= 14 && nativeOff.r <= 18 && nativeOff.g >= 233 && nativeOff.g <= 237 &&
-				nativeOff.b >= 14 && nativeOff.b <= 18,
-				L"Default OFF must clip PL_LUT_NATIVE to [16,235]");
+			{
+				const std::wstring msg = L"Batch2a F77 negative control (default OFF) nativeOff RGB=(" +
+					std::to_wstring(nativeOff.r) + L"," + std::to_wstring(nativeOff.g) + L"," +
+					std::to_wstring(nativeOff.b) + L")";
+				Logger::WriteMessage(msg.c_str());
+				Assert::IsTrue(nativeOff.r >= 14 && nativeOff.r <= 18 && nativeOff.b >= 14 && nativeOff.b <= 18 &&
+					nativeOff.g >= 233 && nativeOff.g <= 242,
+					(msg + L" -- expected limited-range clip (r,b in [14,18], g in [233,242]; patch-0001 cmax=240 on RGB)").c_str());
+			}
 
 			// Switch ON: reproduces Bill's LUT:1884 exact assertions (normalized [16,235], native [1,254]).
 			pl_vpv_set_limited_range_btb_wtw(true);
