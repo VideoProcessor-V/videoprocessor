@@ -313,7 +313,7 @@ namespace GrainSplit
 				if (!shapes.Valid())
 					return 0;
 				VpSkeleton::TexShape compactA = shapes.split;
-				compactA.fmt = VpSkeleton::TexFormat::RG16F;
+				compactA.fmt = VpSkeleton::TexFormat::RG16F; // PRECISION-OK 119#17a: byte-size estimate matching GrainSplitGpu compact split A format
 				VpSkeleton::TexShape compactB = shapes.split;
 				compactB.fmt = VpSkeleton::TexFormat::RG16;
 				return VpSkeleton::ShapeBytes(compactA) + VpSkeleton::ShapeBytes(compactB) + VpSkeleton::ShapeBytes(shapes.blocks);

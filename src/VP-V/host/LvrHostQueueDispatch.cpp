@@ -2045,7 +2045,7 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 					const uint64_t skipsBefore = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
 					VideoFrame dqFrame(nullptr, 0, 0, nullptr);
 					qg.unlock();
-					VpvHostAccess::OnFrameDequeued(*vpv, vs, dqFrame, 1u, gen);
+					VpvHostAccess::OnFrameDequeued(*vpv, static_cast<const void*>(&vs), dqFrame, 1u, gen);
 					qg.lock();
 					skipDeltaOut = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed) - skipsBefore;
 					gapFramesOut = sGap->vpFillGapFrames.load(std::memory_order_acquire);

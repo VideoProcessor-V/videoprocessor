@@ -2228,7 +2228,7 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 		DXGI_SWAP_CHAIN_DESC1 scd{};
 		scd.Width = 16;
 		scd.Height = 16;
-		scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; // PRECISION-OK F131: WARP test-only 8-bit flip-discard swapchain
 		scd.SampleDesc.Count = 1;
 		scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		scd.BufferCount = 2;
@@ -2613,7 +2613,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		DXGI_SWAP_CHAIN_DESC1 scd{};
 		scd.Width = ow;
 		scd.Height = oh;
-		scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; // PRECISION-OK F131: WARP test-only 8-bit flip-discard swapchain
 		scd.SampleDesc.Count = 1;
 		scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		scd.BufferCount = 3;
@@ -2648,27 +2648,27 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		if (!renderer) { out->errStep = 9; return -10; }
 		struct ScopedRenderer { pl_renderer r; ~ScopedRenderer() { if (r) pl_renderer_destroy(&r); } } rendererGuard{ renderer };
 
-		const pl_fmt fmtR8 = pl_find_named_fmt(plD3d->gpu, "r8");
-		const pl_fmt fmtRg8 = pl_find_named_fmt(plD3d->gpu, "rg8");
+		const pl_fmt fmtR16 = pl_find_named_fmt(plD3d->gpu, "r16");
+		const pl_fmt fmtRg16 = pl_find_named_fmt(plD3d->gpu, "rg16");
 		const pl_fmt fmtOut = pl_find_named_fmt(plD3d->gpu, "rgba32f");
-		if (!fmtR8 || !fmtRg8 || !fmtOut) { out->errStep = 10; return -11; }
+		if (!fmtR16 || !fmtRg16 || !fmtOut) { out->errStep = 10; return -11; }
 
 		auto makeLuma = [&](bool checkers) -> pl_tex
 		{
-			std::vector<uint8_t> data(size_t(sw) * sh);
+			std::vector<uint16_t> data(size_t(sw) * sh);
 			for (int y = 0; y < sh; ++y)
 				for (int x = 0; x < sw; ++x)
-					data[size_t(y) * sw + x] = checkers ? ((((x / 2) + (y / 2)) & 1) ? 230u : 25u) : 128u;
+					data[size_t(y) * sw + x] = checkers ? ((((x / 2) + (y / 2)) & 1) ? 59000u : 6500u) : 32768u;
 			pl_tex_params tp{};
-			tp.w = sw; tp.h = sh; tp.format = fmtR8;
+			tp.w = sw; tp.h = sh; tp.format = fmtR16;
 			tp.sampleable = true; tp.initial_data = data.data();
 			return pl_tex_create(plD3d->gpu, &tp);
 		};
 		auto makeChroma = [&]() -> pl_tex
 		{
-			std::vector<uint8_t> data(size_t(sw / 2) * (sh / 2) * 2u, 128u);
+			std::vector<uint16_t> data(size_t(sw / 2) * (sh / 2) * 2u, 32768u);
 			pl_tex_params tp{};
-			tp.w = sw / 2; tp.h = sh / 2; tp.format = fmtRg8;
+			tp.w = sw / 2; tp.h = sh / 2; tp.format = fmtRg16;
 			tp.sampleable = true; tp.initial_data = data.data();
 			return pl_tex_create(plD3d->gpu, &tp);
 		};
