@@ -2139,6 +2139,12 @@ namespace VpvLvrHelpers
 	}
 }
 
+const void* VpvHostAccess::RendererState::EmptyConvertedPayloadPtr() noexcept
+{
+	static const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> s_empty;
+	return &s_empty;
+}
+
 namespace
 {
 	struct NeutralIdleScriptGainOneOut
@@ -2288,7 +2294,8 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 
 		auto clock = std::make_shared<LedDrive::ManualClock>();
 		LedDrive::ProjectorConfig proj;
-		proj.protocol = "none";
+		proj.protocol = "jvc";
+		proj.readBack = false;
 		LedDrive::LedDriveConfig cfg;
 		cfg.enabled = true;
 		cfg.mode = LedDrive::Mode::Script;
@@ -2338,7 +2345,7 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 
 			VpvS3FrameGuard guard = VpvHostAccess::CollectFrameHooks(
 				&hostTag, baseTarget, renderImage, target, 64, 64, false, 1u, 1u, 24.0,
-				state, videoFrame, nullptr, &trustedPic, &relocSub, false, submittedNls, frameParams);
+				state, videoFrame, VpvHostAccess::RendererState::EmptyConvertedPayloadPtr(), &trustedPic, &relocSub, false, submittedNls, frameParams);
 			(void)guard;
 		}
 		const bool presented1 = s.PresentNeutralIdleFrame();
@@ -2416,9 +2423,32 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 		auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, ledCfg);
 		s.dynamicDrive.PublishModule(mod);
 
+		const pl_fmt extraFmt = pl_find_named_fmt(plD3d->gpu, "r16");
+		if (!extraFmt)
+			return -6;
+		auto makeExtraTex = [&]() -> pl_tex
+		{
+			pl_tex_params tp{};
+			tp.w = 64;
+			tp.h = 64;
+			tp.format = extraFmt;
+			tp.sampleable = true;
+			return pl_tex_create(plD3d->gpu, &tp);
+		};
+		pl_tex extraTexA = makeExtraTex();
+		pl_tex extraTexB = makeExtraTex();
+		if (!extraTexA || !extraTexB)
+		{
+			if (extraTexA) pl_tex_destroy(plD3d->gpu, &extraTexA);
+			if (extraTexB) pl_tex_destroy(plD3d->gpu, &extraTexB);
+			return -7;
+		}
 		struct ScopedCleanup
 		{
 			VpvHostAccess::ImplState* st;
+			pl_gpu gpu;
+			pl_tex* texA;
+			pl_tex* texB;
 			~ScopedCleanup()
 			{
 				st->customHooks.Clear();
@@ -2427,9 +2457,11 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 				st->textures[0] = nullptr;
 				st->textures[1] = nullptr;
 				st->vpPhasePlanesValid = false;
+				if (gpu && texA && *texA) pl_tex_destroy(gpu, texA);
+				if (gpu && texB && *texB) pl_tex_destroy(gpu, texB);
 				st->d3d11 = nullptr;
 			}
-		} cleanupGuard{ &s };
+		} cleanupGuard{ &s, plD3d->gpu, &extraTexA, &extraTexB };
 
 		// Configure the real bundled LED compensation and Temporal sigma-delta shaders so
 		// CollectFrameHooks exercises BOTH CoreSegments.inl:1207 and :1390 end-to-end.
@@ -2469,12 +2501,10 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 			renderImage.crop = { 0.0f, 0.0f, 64.0f, 64.0f };
 			renderImage.color = baseTarget.color;
 
-			int dummyTexA = 1;
-			int dummyTexB = 2;
 			if (extraPhase)
 			{
-				s.textures[0] = reinterpret_cast<pl_tex>(&dummyTexA);
-				s.textures[1] = reinterpret_cast<pl_tex>(&dummyTexB);
+				s.textures[0] = extraTexA;
+				s.textures[1] = extraTexB;
 				s.vpPhasePlanesValid = true;
 				renderImage.num_planes = 2;
 				renderImage.planes[0].texture = s.textures[0];
@@ -2497,7 +2527,7 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 
 			VpvS3FrameGuard guard = VpvHostAccess::CollectFrameHooks(
 				&hostTag, baseTarget, renderImage, target, 64, 64, false, 1u, 1u, 24.0,
-				state, videoFrame, nullptr, &trustedPic, &relocSub, false, submittedNls, frameParams);
+				state, videoFrame, VpvHostAccess::RendererState::EmptyConvertedPayloadPtr(), &trustedPic, &relocSub, false, submittedNls, frameParams);
 			outResolvedDepth = s.lastOutputDepthDecision.effectiveColorDepth;
 			outAllowStore = s.adaptiveDownscale.AllowResidualStore();
 			outDitherColor = (s.sigmaDeltaDomainLogged >= 0) ? ((s.sigmaDeltaDomainLogged >> 8) & 0xff) : 0;
@@ -2651,7 +2681,8 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		const pl_fmt fmtR16 = pl_find_named_fmt(plD3d->gpu, "r16");
 		const pl_fmt fmtRg16 = pl_find_named_fmt(plD3d->gpu, "rg16");
 		const pl_fmt fmtOut = pl_find_named_fmt(plD3d->gpu, "rgba32f");
-		if (!fmtR16 || !fmtRg16 || !fmtOut) { out->errStep = 10; return -11; }
+		const pl_fmt fmtR32f = pl_find_named_fmt(plD3d->gpu, "r32f");
+		if (!fmtR16 || !fmtRg16 || !fmtOut || !fmtR32f) { out->errStep = 10; return -11; }
 
 		auto makeLuma = [&](bool checkers) -> pl_tex
 		{
@@ -2679,9 +2710,23 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		pl_tex f2Luma = makeLuma(false);
 		pl_tex chroma = makeChroma();
 		pl_tex outTex = pl_tex_create(plD3d->gpu, &outTp);
+		constexpr int fw = sw / 16, fh = sh / 16;
+		std::vector<float> fieldData(size_t(fw) * fh * 4u, 0.0f);
+		for (size_t idx = 0; idx < size_t(fw) * fh; ++idx)
+			fieldData[idx * 4u + 2u] = 1.0f; // trust = 1.0, zero displacement
+		pl_tex_params fieldTp{};
+		fieldTp.w = fw; fieldTp.h = fh; fieldTp.format = fmtOut;
+		fieldTp.sampleable = true; fieldTp.initial_data = fieldData.data();
+		pl_tex fieldTex = pl_tex_create(plD3d->gpu, &fieldTp);
+		const float trustOne = 1.0f;
+		pl_tex_params trustTp{};
+		trustTp.w = 1; trustTp.h = 1; trustTp.format = fmtR32f;
+		trustTp.sampleable = true; trustTp.initial_data = &trustOne;
+		pl_tex trustTex = pl_tex_create(plD3d->gpu, &trustTp);
 		struct ScopedTex { pl_gpu g; pl_tex t; ~ScopedTex() { if (g && t) pl_tex_destroy(g, &t); } }
-			t1{ plD3d->gpu, f1Luma }, t2{ plD3d->gpu, f2Luma }, t3{ plD3d->gpu, chroma }, t4{ plD3d->gpu, outTex };
-		if (!f1Luma || !f2Luma || !chroma || !outTex) { out->errStep = 11; return -12; }
+			t1{ plD3d->gpu, f1Luma }, t2{ plD3d->gpu, f2Luma }, t3{ plD3d->gpu, chroma }, t4{ plD3d->gpu, outTex },
+			t5{ plD3d->gpu, fieldTex }, t6{ plD3d->gpu, trustTex };
+		if (!f1Luma || !f2Luma || !chroma || !outTex || !fieldTex || !trustTex) { out->errStep = 11; return -12; }
 
 		auto readOut = [&]() -> std::vector<float>
 		{
@@ -2773,12 +2818,20 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		adUp.on = true;
 		adUp.nativeWidth = static_cast<float>(sw);
 		adUp.nativeHeight = static_cast<float>(sh);
+		AdaptiveDownscale::Motion adMotion;
+		adMotion.field = fieldTex;
+		adMotion.frameTrust = trustTex;
+		adMotion.minTrustedShare = 0.25f;
+		adMotion.fieldBlockPx = 16;
+		adMotion.scaleToSourcePx = 1.0f;
+		adMotion.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
 
 		auto renderMain = [&](pl_tex yTex, uint64_t seq) -> std::vector<float>
 		{
 			s.adaptiveDownscale.SetAllowResidualStore(true);
 			s.adaptiveDownscale.SetFrame(adSt, seq, 1.0f / 24.0f);
 			s.adaptiveDownscale.SetUpscale(adUp);
+			s.adaptiveDownscale.SetMotion(adMotion);
 			pl_frame src = makeYuvFrame(yTex);
 			pl_frame tgt = makeOutTarget();
 			const pl_hook* hks[2] = { s.adaptiveDownscale.Measure(), s.adaptiveDownscale.Blend() };
@@ -2810,7 +2863,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		ExtraStoreProbeCtx probeCtx{ &s.adaptiveDownscale, 0, 0 };
 		pl_hook probeHook{};
 		probeHook.stages = PL_HOOK_PRE_OUTPUT;
-		probeHook.input = PL_HOOK_SIG_NONE;
+		probeHook.input = PL_HOOK_SIG_TEX;
 		probeHook.priv = &probeCtx;
 		probeHook.hook = &ExtraStoreProbeHookFn;
 		probeHook.signature = 0x5650463132315052ull;
@@ -2849,6 +2902,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		s.adaptiveDownscale.SetAllowResidualStore(true);
 		s.adaptiveDownscale.SetFrame(adSt, 1u, 1.0f / 24.0f);
 		s.adaptiveDownscale.SetUpscale(adUp);
+		s.adaptiveDownscale.SetMotion(adMotion);
 		(void)VpvLvrHelpers::PresentDejudderExtrasImpl(s, ef);
 		out->extraDrawRan = (probeCtx.calls > 0) ? 1 : 0;
 		out->allowResidualStoreFalseInsideExtra = (probeCtx.calls > 0 && probeCtx.sawTrue == 0) ? 1 : 0;

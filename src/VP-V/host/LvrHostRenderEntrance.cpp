@@ -2269,13 +2269,15 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		struct ScopedHostState
 		{
 			VpvHostAccess::ImplState* st;
+			const void* tag;
 			~ScopedHostState()
 			{
 				if (st->dejudder) st->dejudder.reset();
 				st->grainSeparationHost.Release(st, nullptr);
 				Vpv::Capture::SourcePlanes::Forget(st);
+				VpvHostAccess::OnGpuReleased(const_cast<void*>(tag));
 			}
-		} stateGuard{ &s };
+		} stateGuard{ &s, &hostTag };
 
 		VpvHostAccess::OnGpuCreated(&hostTag, dev.gpu, dev.d3d11->device);
 		const std::shared_ptr<VpSkeleton::SkeletonMemo> realMemo = s.vectorEngine.SkeletonMemoFor(1u);

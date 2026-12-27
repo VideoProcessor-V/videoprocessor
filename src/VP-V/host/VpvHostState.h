@@ -1744,6 +1744,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	static int RunUnaffordableRecoveryForTest(void* outVoid) noexcept;
 	static int RunGrainOnEntranceForTest(void* outVoid, size_t outSize) noexcept;
 	static int RunGrainPinHostForTest(void* outVoid, size_t outSize) noexcept;
+	static const void* EmptyConvertedPayloadPtr() noexcept;
 
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;

@@ -1856,7 +1856,7 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 
 		QueueFlightNoopCallback callback;
 		struct ImplTag { int x = 0; } implHost;
-		const double hz = 23.976;
+		const double hz = 24000.0 / 1001.0;
 		if (!VpvHostAccess::RegisterSceneTestHost(&implHost, hz))
 			return -1;
 		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &implHost };
