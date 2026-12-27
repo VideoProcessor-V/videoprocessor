@@ -52,11 +52,15 @@ namespace InterpolationTimeline
 	// at 240; at least 1 (no gap fill under 12 fps).
 	constexpr double kSpanReferenceRateHz = 24000.0 / 1001.0;   // owner's rate reference (23.976p)
 	constexpr double kMaxSpanSeconds = kMaxSpanFrames / kSpanReferenceRateHz;
+	// Relative measured-rate tolerance (500 ppm, matching WindowedRate.h RateStep and DejudderPolicy.h
+	// 1000/1001 rate-family matching): a measured 23.976 Hz (or minor quartz drift) still yields 4 periods
+	// instead of cliff-flooring to 3 on the sixth digit, while truly slower rates (e.g. 23.0 Hz) stay at 3.
+	constexpr double kMeasuredRateTolerance = 5e-4;
 	inline int MaxSpanFrames(double rateHz, bool inTime = true)
 	{
 		if (!inTime || !(rateHz > 0.0) || !std::isfinite(rateHz))
 			return kMaxSpanFrames;
-		const double frames = std::floor(kMaxSpanSeconds * rateHz + 1e-6);   // 23.976 x span = 4, not 3.999...
+		const double frames = std::floor(kMaxSpanSeconds * rateHz * (1.0 + kMeasuredRateTolerance));
 		return static_cast<int>((std::min)((std::max)(frames, 1.0), 4096.0));
 	}
 	// The span a gap PAIR may use: MaxSpanFrames, and (inTime, display rate known) no more
@@ -68,7 +72,7 @@ namespace InterpolationTimeline
 		const int span = MaxSpanFrames(rateHz, inTime);
 		if (!inTime || !(rateHz > 0.0) || !(displayHz > 0.0) || !std::isfinite(displayHz))
 			return span;
-		const double fit = std::floor(static_cast<double>(kMaxOutputs) * rateHz / displayHz + 1e-6);
+		const double fit = std::floor(static_cast<double>(kMaxOutputs) * rateHz / displayHz * (1.0 + kMeasuredRateTolerance));
 		return (std::min)(span, static_cast<int>((std::max)(fit, 1.0)));
 	}
 
