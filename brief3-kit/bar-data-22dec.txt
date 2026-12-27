@@ -1,0 +1,37 @@
+Vectors, trust and strength: from the real engine (dump). Drawn rows: exact copy of WARP_LUMA_BODY, equal to the real shader to .02 codes on this bar. 10-bit luma, bar 840.
+
+### pair 5: film frame 5->6. Bar in A x 271.09..431.09, in B 296.49..456.49, motion 25.40 px. frame trust 0.87, strength 1.00
+ row y=150 (pattern), LEFT edge, blocks x=208..: [208: v=(25.1,0.0) trust 1]  [224: v=(25.0,-0.0) trust 1]  [240: v=(25.6,0.0) trust 1]  [256: v=(25.4,0.1) trust 1]  [272: v=(25.0,6.2) trust 0]  [288: v=(30.0,6.3) trust 0]  [304: v=(0.0,0.0) trust 1]  [320: v=(0.0,0.0) trust 1]
+ row y=150 (pattern), RIGHT edge, blocks x=368..: [368: v=(0.0,0.0) trust 1]  [384: v=(0.0,0.0) trust 1]  [400: v=(0.0,0.0) trust 1]  [416: v=(24.9,1.2) trust 1]  [432: v=(25.1,0.0) trust 1]  [448: v=(26.1,0.1) trust 1]  [464: v=(25.2,0.2) trust 1]  [480: v=(25.2,0.2) trust 1]
+   shift 0.4: true edges 281.2 and 441.2; drawn bright runs: (282, 442)
+   shift 0.8: true edges 291.4 and 451.4; drawn bright runs: (290, 432), (443, 452)
+   pixel weight m, x from 407 step 4: 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00
+ row y=360 (flat band), LEFT edge, blocks x=208..: [208: v=(0.0,0.0) trust 1]  [224: v=(0.0,0.0) trust 1]  [240: v=(0.0,0.0) trust 1]  [256: v=(25.2,5.0) trust 1]  [272: v=(25.3,7.2) trust 0]  [288: v=(27.6,7.9) trust 0]  [304: v=(0.0,0.0) trust 1]  [320: v=(0.0,0.0) trust 1]
+ row y=360 (flat band), RIGHT edge, blocks x=368..: [368: v=(0.0,0.0) trust 1]  [384: v=(0.0,0.0) trust 1]  [400: v=(0.0,0.0) trust 1]  [416: v=(25.2,6.5) trust 1]  [432: v=(25.6,4.9) trust 0]  [448: v=(27.1,4.9) trust 0]  [464: v=(0.0,0.0) trust 1]  [480: v=(0.0,0.0) trust 1]
+   shift 0.4: true edges 281.2 and 441.2; drawn bright runs: (282, 442)
+   shift 0.8: true edges 291.4 and 451.4; drawn bright runs: (272, 284), (290, 432), (444, 450)
+   pixel weight m, x from 407 step 4: 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 0.00 0.89 1.00 1.00 0.46 1.00 1.00 1.00
+
+### pair 9: film frame 9->10. Bar in A x 367.41..527.41, in B 391.51..551.51, motion 24.11 px. frame trust 0.96, strength 1.00
+ row y=150 (pattern), LEFT edge, blocks x=304..: [304: v=(23.9,-0.1) trust 1]  [320: v=(23.9,-0.1) trust 1]  [336: v=(24.3,-0.2) trust 1]  [352: v=(24.1,-0.2) trust 1]  [368: v=(24.1,2.7) trust 0]  [384: v=(29.0,8.2) trust 0]  [400: v=(0.0,0.0) trust 1]  [416: v=(0.0,0.0) trust 1]
+ row y=150 (pattern), RIGHT edge, blocks x=464..: [464: v=(0.0,0.0) trust 1]  [480: v=(0.0,0.0) trust 1]  [496: v=(0.0,0.0) trust 1]  [512: v=(24.1,0.1) trust 1]  [528: v=(24.1,-0.2) trust 1]  [544: v=(24.1,0.2) trust 1]  [560: v=(24.1,0.0) trust 1]  [576: v=(24.0,0.0) trust 0]
+   shift 0.4: true edges 377.1 and 537.1; drawn bright runs: (378, 537)
+   shift 0.8: true edges 386.7 and 546.7; drawn bright runs: (386, 528), (539, 547)
+   pixel weight m, x from 503 step 4: 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00
+ row y=360 (flat band), LEFT edge, blocks x=304..: [304: v=(0.0,0.0) trust 1]  [320: v=(0.0,0.0) trust 1]  [336: v=(0.0,0.0) trust 1]  [352: v=(24.2,3.4) trust 1]  [368: v=(24.2,8.1) trust 0]  [384: v=(25.1,14.6) trust 0]  [400: v=(0.0,0.0) trust 1]  [416: v=(0.0,0.0) trust 1]
+ row y=360 (flat band), RIGHT edge, blocks x=464..: [464: v=(0.0,0.0) trust 1]  [480: v=(0.0,0.0) trust 1]  [496: v=(0.0,0.0) trust 1]  [512: v=(24.0,9.2) trust 1]  [528: v=(24.0,9.2) trust 0]  [544: v=(26.0,8.3) trust 0]  [560: v=(0.0,0.0) trust 1]  [576: v=(0.0,0.0) trust 1]
+   shift 0.4: true edges 377.1 and 537.1; drawn bright runs: (378, 537)
+   shift 0.8: true edges 386.7 and 546.7; drawn bright runs: (368, 379), (387, 528), (539, 547)
+   pixel weight m, x from 503 step 4: 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00
+
+### pair 12: film frame 12->13. Bar in A x 444.00..604.00, in B 472.91..632.91, motion 28.91 px. frame trust 0.85, strength 1.00
+ row y=150 (pattern), LEFT edge, blocks x=384..: [384: v=(28.2,0.0) trust 1]  [400: v=(28.7,0.0) trust 1]  [416: v=(29.1,0.0) trust 0]  [432: v=(29.3,-0.1) trust 1]  [448: v=(29.2,5.6) trust 0]  [464: v=(28.5,4.9) trust 0]  [480: v=(0.0,0.0) trust 1]  [496: v=(0.0,0.0) trust 1]
+ row y=150 (pattern), RIGHT edge, blocks x=544..: [544: v=(0.0,0.0) trust 1]  [560: v=(0.0,0.0) trust 1]  [576: v=(0.0,0.0) trust 1]  [592: v=(29.0,1.6) trust 1]  [608: v=(29.4,0.0) trust 1]  [624: v=(29.1,0.1) trust 1]  [640: v=(29.1,0.0) trust 1]  [656: v=(28.9,0.0) trust 1]
+   shift 0.4: true edges 455.6 and 615.6; drawn bright runs: (456, 604), (610, 616)
+   shift 0.8: true edges 467.1 and 627.1; drawn bright runs: (468, 604), (623, 628)
+   pixel weight m, x from 580 step 4: 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00
+ row y=360 (flat band), LEFT edge, blocks x=384..: [384: v=(0.0,0.0) trust 1]  [400: v=(0.0,0.0) trust 1]  [416: v=(0.0,0.0) trust 0]  [432: v=(29.0,4.9) trust 1]  [448: v=(29.7,17.2) trust 0]  [464: v=(28.2,22.2) trust 0]  [480: v=(0.0,0.0) trust 1]  [496: v=(0.0,0.0) trust 1]
+ row y=360 (flat band), RIGHT edge, blocks x=544..: [544: v=(0.0,0.0) trust 1]  [560: v=(0.0,0.0) trust 1]  [576: v=(0.0,0.0) trust 0]  [592: v=(28.9,-2.8) trust 1]  [608: v=(29.8,3.9) trust 0]  [624: v=(34.2,2.9) trust 0]  [640: v=(0.0,0.0) trust 1]  [656: v=(0.0,0.0) trust 1]
+   shift 0.4: true edges 455.6 and 615.6; drawn bright runs: (456, 616)
+   shift 0.8: true edges 467.1 and 627.1; drawn bright runs: (445, 447), (468, 604), (607, 628)
+   pixel weight m, x from 580 step 4: 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 0.00 0.35 1.00 1.00 0.00 1.00 1.00 1.00

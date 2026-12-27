@@ -1,0 +1,33 @@
+UNITS (corrected 27 Dec 09:00): forward in source px, BACKWARD IN HALF-SIZE px: multiply the backward vectors below by 2 before comparing.
+
+### 4K soak bar, pair index 4 (block grid 240x135, 16 px). trusted 0.74; largest |vx| 281.8, blocks with trusted |vy|>4: 12; true motion between frames near [20.5, 14.0, 9.1, 6.4, 6.4] (frames 4..8; vertical motion is always 0)
+  block x=608 y=1024: forward (20.6,-4.5) error 0.59; backward [-10.0, -0.5, 1.7]
+  block x=624 y=1024: forward (20.6,-4.5) error 0.59; backward [-10.0, -0.5, 1.7]
+  block x=608 y=1040: forward (20.6,-4.5) error 0.59; backward [-10.0, -0.5, 1.7]
+  block x=624 y=1040: forward (20.6,-4.5) error 0.59; backward [-10.0, -0.5, 1.7]
+  block x=608 y=1056: forward (20.6,-5.2) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=624 y=1056: forward (20.6,-5.2) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=608 y=1072: forward (20.6,-5.2) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=624 y=1072: forward (20.6,-5.2) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=608 y=1088: forward (20.6,-4.9) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=624 y=1088: forward (20.6,-4.9) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=608 y=1104: forward (20.6,-4.9) error 0.59; backward [-9.9, 0.0, 2.4]
+  block x=624 y=1104: forward (20.6,-4.9) error 0.59; backward [-9.9, 0.0, 2.4]
+
+### 4K soak bar, pair index 10 (block grid 240x135, 16 px). trusted 0.86; largest |vx| 512.0, blocks with trusted |vy|>4: 16; true motion between frames near [14.0, 20.5, 27.5, 34.0, 38.9] (frames 10..14; vertical motion is always 0)
+  block x=672 y=1088: forward (13.4,-4.2) error 4.83; backward [-7.4, -4.4, 2.9]
+  block x=688 y=1088: forward (13.4,-4.2) error 4.83; backward [-7.4, -4.4, 2.9]
+  block x=672 y=1104: forward (13.4,-4.2) error 4.83; backward [-7.4, -4.4, 2.9]
+  block x=688 y=1104: forward (13.4,-4.2) error 4.83; backward [-7.4, -4.4, 2.9]
+  block x=672 y=1120: forward (8.8,-7.5) error 4.82; backward [-6.8, -3.9, 2.3]
+  block x=688 y=1120: forward (8.8,-7.5) error 4.82; backward [-6.8, -3.9, 2.3]
+  block x=672 y=1136: forward (8.8,-7.5) error 4.82; backward [-6.8, -3.9, 2.3]
+  block x=688 y=1136: forward (8.8,-7.5) error 4.82; backward [-6.8, -3.9, 2.3]
+  block x=672 y=1152: forward (13.4,-4.2) error 4.83; backward [-6.8, -3.9, 2.3]
+  block x=688 y=1152: forward (13.4,-4.2) error 4.83; backward [-6.8, -3.9, 2.3]
+  block x=672 y=1168: forward (13.4,-4.2) error 4.83; backward [-6.8, -3.9, 2.3]
+  block x=688 y=1168: forward (13.4,-4.2) error 4.83; backward [-6.8, -3.9, 2.3]
+  block x=672 y=1216: forward (13.6,-6.0) error 4.82; backward [-6.8, -1.2, 1.9]
+  block x=688 y=1216: forward (13.6,-6.0) error 4.82; backward [-6.8, -1.2, 1.9]
+  block x=672 y=1232: forward (13.6,-6.0) error 4.82; backward [-6.8, -1.2, 1.9]
+  block x=688 y=1232: forward (13.6,-6.0) error 4.82; backward [-6.8, -1.2, 1.9]
