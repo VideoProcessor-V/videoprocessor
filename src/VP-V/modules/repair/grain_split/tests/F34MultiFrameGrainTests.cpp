@@ -2634,17 +2634,26 @@ namespace F34MultiFrameGrainTests
 						Assert::AreEqual(kAhead, gotAhead, L"M1: retried ahead frame 14 must recover all 4 ahead slots");
 					}
 				}
-				// Negative control: a permanent invalid key (unstamped range) MUST stay declined (not retryable forever).
-				const VpSkeleton::VariantKey badKey = GrainSplit::Gpu::SingleSplitDVariantFor(
-					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeUnstamped);
-				const uint64_t ownerFillsBefore = memo.CountersOf(VpSkeleton::kP10dSingleSplitD).ownerFillCalls;
-				const auto bad1 = memo.Acquire(VpSkeleton::kP10dSingleSplitD, 22u, VpSkeleton::AcquireForm::Gpu, badKey);
-				const auto bad2 = memo.Acquire(VpSkeleton::kP10dSingleSplitD, 22u, VpSkeleton::AcquireForm::Gpu, badKey);
-				Assert::IsFalse(bad1.Ok());
-				Assert::IsFalse(bad2.Ok());
-				Assert::AreEqual(uint64_t(1u),
-					memo.CountersOf(VpSkeleton::kP10dSingleSplitD).ownerFillCalls - ownerFillsBefore,
-					L"M1 negative control: permanent unstamped-range decline must be latched (called once, not retried)");
+				// Negative control: a permanent owner-fill refusal (RGB source, no luma plane) MUST stay latched
+				// (ownerFill called once, NOT retried on a second Acquire).
+				{
+					Vpv::Capture::SourcePlaneSet rgbSp;
+					rgbSp.seq = 27u; rgbSp.planes = 1; rgbSp.tex[0] = srcLuma; rgbSp.components[0] = 3; rgbSp.rgb = true;
+					rgbSp.repr.sys = PL_COLOR_SYSTEM_RGB; rgbSp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+					rgbSp.repr.bits.sample_depth = 16; rgbSp.repr.bits.color_depth = 10; rgbSp.repr.bits.bit_shift = 6;
+					memo.SetWindow(VpSkeleton::DeriveWindow(terms, 27u, 0));
+					memo.OnSeal(27u);
+					Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, rgbSp));
+					const uint64_t ownerFillsBefore = memo.CountersOf(VpSkeleton::kP10dSingleSplitD).ownerFillCalls;
+					const auto bad1 = memo.Acquire(VpSkeleton::kP10dSingleSplitD, 27u, VpSkeleton::AcquireForm::Gpu, dKey);
+					const auto bad2 = memo.Acquire(VpSkeleton::kP10dSingleSplitD, 27u, VpSkeleton::AcquireForm::Gpu, dKey);
+					Assert::IsFalse(bad1.Ok());
+					Assert::IsFalse(bad2.Ok());
+					Assert::AreEqual(uint64_t(1u),
+						memo.CountersOf(VpSkeleton::kP10dSingleSplitD).ownerFillCalls - ownerFillsBefore,
+						L"M1 negative control: permanent RGB-source decline must be latched (called once, not retried)");
+				}
 
 				memo.ReleaseGpuSpots();
 			};
