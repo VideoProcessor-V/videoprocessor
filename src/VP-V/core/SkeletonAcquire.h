@@ -223,6 +223,9 @@ struct OwnerFillOutput {
     // P1-08: transient decline (e.g. EarlyUpload Pending/Uploading) that still reports OwnerDeclined
     // without latching Entry::Declined in memo_ so later intra-frame slices can retry.
     bool retryableDecline = false;
+    // Optional explicit AcquireCause propagated on decline (e.g. OverBudget / NoLedgerGrant / NotPlannedAhead /
+    // LanePending / ReadbackPending from an inner Acquire call) so callers report the real cause instead of OwnerDeclined.
+    AcquireCause declineCause = AcquireCause::None;
     // PER-RESULT lifetime (design s2.3): Frame = a one-render-frame VIEW (released at the next seal, e.g. P13 of the render
     // frame); Window = kept with its frame in the queue (an owned ahead texture); AheadUntilRender = kept ONLY while
     // seq >= lastSeal (until its own render seal passes, never extended behind by keepFrames_); FillDefault = OwnerFill::frameScoped.
@@ -237,6 +240,12 @@ struct OwnerFill {
     uint32_t variantAxes = 0;    // the VariantKey axes this owner serves (0 = the default variant only)
     VariantKey defaults;         // the owner's own form (canonicalisation); defaults.stage must be 0 (the source planes)
     uint64_t reserveBytes = 0;   // GPU: bytes reserved against the ledger grant BEFORE the fill (a larger result re-checks)
+    // Optional GPU bytes planned per AHEAD frame when ahead storage differs from the render frame (e.g. P10 ahead
+    // splits are Compact, once each, whereas the render frame holds Full * fillsPerFrame). 0 = use reserve/measured bytes.
+    uint64_t aheadReserveBytes = 0;
+    // Optional: step this product's ahead depth down frame-by-frame (4, 3, 2, 1, 0) in AheadLadderStates instead of
+    // shedding its entire ahead class at once (e.g. kP10dSingleSplitD kept single-split D band).
+    bool stepDownFrameByFrame = false;
     // GPU, an owner that serves the size / scale axes: the reserve of the ASKED variant (canonical key), in place of reserveBytes
     // for that fill (reserved BEFORE it, and the grant of its OwnerGpuContext). Empty = reserveBytes for every variant. A pure
     // function of the key (it is called under the memo lock); reserveBytes stays the ahead planner's figure until a fill is measured.
@@ -472,6 +481,9 @@ public:
         std::lock_guard<std::mutex> g(mutex_);
         return needVersion_;
     }
+    // True when the ahead plan (memory budget) actually lowered `id`'s planned ahead depth for `seq` below
+    // the window's un-budgeted ahead depth (so callers report "memory" only when the budget cut the plan).
+    bool AheadCutByBudget(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const;
     // OnSeal calls so far (the skeleton seals once per Begin: with the lane after its seal, else directly).
     uint64_t Seals() const
     {

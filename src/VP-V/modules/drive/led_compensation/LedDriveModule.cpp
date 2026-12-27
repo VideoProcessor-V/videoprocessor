@@ -2626,7 +2626,8 @@ namespace LedDrive
 					MsSinceLastFrameLocked() >= current.idleRestoreS * 1000.0;
 				if (idle && !idleRestored && !idleRestoreAwaitingNeutralRedraw)
 				{
-					if (idleRepaintCallback && ((compensating && applyGain) || (current.mode == Mode::Script && applyGain)))
+					const bool alreadyNeutral = lastFrameNeutral.load(std::memory_order_acquire);
+					if (!alreadyNeutral && idleRepaintCallback && ((compensating && applyGain) || (current.mode == Mode::Script && applyGain)))
 					{
 						idleRestoreAwaitingNeutralRedraw = true;
 						neutralRedrawRequestWallMs = NowMs();
@@ -2639,8 +2640,10 @@ namespace LedDrive
 						if (compensating && applyGain)
 						{
 							RestoreIdleCompensateLocked();
-							DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d, CNTR 50 (led_idle_restore_s)%s%s",
-								current.idleRestoreS, modelledLevel,
+							DebugLog::Log("Dynamic Drive: no video for %d s%s; LED back to %d, CNTR 50 (led_idle_restore_s)%s%s",
+								current.idleRestoreS,
+								alreadyNeutral ? " (last frame already neutral; no repaint needed)" : "",
+								modelledLevel,
 								restoreStatus.empty() ? "" : "; ", restoreStatus.c_str());
 						}
 						else if (current.mode == Mode::Script && applyGain)

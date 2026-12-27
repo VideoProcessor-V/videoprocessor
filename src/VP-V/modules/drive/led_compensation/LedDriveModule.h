@@ -174,6 +174,11 @@ namespace LedDrive
 		CompensationGain BeginNonVideoRedraw();
 		// S5 (F131): lock-free check for whether led_idle_restore_s is enabled (> 0).
 		bool IdleRestoreEnabled() const { return idleRestoreEnabledAtomic.load(std::memory_order_acquire); }
+		// Must-Fix #3 (F131): record whether the last rendered frame used identity compensation
+		// (gain == 1, boost == 1, shadowLift * veil == 0). When already neutral, idle restore must
+		// NOT repaint/clear the paused picture to black.
+		void NoteLastFrameNeutral(bool neutral) { lastFrameNeutral.store(neutral, std::memory_order_release); }
+		bool LastFrameWasNeutral() const { return lastFrameNeutral.load(std::memory_order_acquire); }
 		// F131: true after led_idle_restore_s expired and requested a neutral non-video repaint, until
 		// NotifyNeutralRedrawShown() completes the deferred projector light raise (or video resumes).
 		bool IdleRestoreAwaitingNeutralRedraw() const;
@@ -448,6 +453,8 @@ namespace LedDrive
 		bool scriptIdleRestorePending = false;
 		// S5 (F131): lock-free mirror of (led.idleRestoreS > 0) so the host skips pre-comp capture when off.
 		std::atomic<bool> idleRestoreEnabledAtomic{ false };
+		// Must-Fix #3 (F131): true when the last rendered frame had identity compensation (no gain/boost/lift).
+		std::atomic<bool> lastFrameNeutral{ false };
 		// F132: true while retrying a port missing at startup with exponential back-off.
 		std::atomic<bool> startupRetryingPort{ false };
 

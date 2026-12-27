@@ -464,8 +464,8 @@ namespace Vpv
 
 			// F34 Must-Fix #1 + M3 + S3 + S7: Populate TemporalFrameOffer::neighbours through the REAL host path:
 			//   - Composed vectors via kComposedVectors (id 34) on SkeletonMemo (VpComposed::Product + VectorEnginePairSource)
-			//   - Kept single-frame D band via kP10dSingleSplitD (id 39, Scope::Window) FIRST — 0 re-splits & 0 P13 lookups on hit!
-			//   - Fallback when kP10dSingleSplitD is unregistered: P13 source luma + P10 single-frame split (kSplitLawSingle).
+			//   - Kept single-frame D band via kP10dSingleSplitD (id 39, Scope::Window) — 0 re-splits & 0 P13 lookups on hit!
+			//   - When kP10dSingleSplitD is unregistered, refuses visibly instead of re-splitting neighbours (Must-Fix #10 / S2).
 			// Strictly bounded by the settled window (back, ahead). Tracks exact miss causes (S3) and composing/split time (S7).
 			void PopulateNeighboursFromHost(
 				const void* host,
@@ -631,7 +631,8 @@ namespace Vpv
 						}
 						if (dRes.cause == VpSkeleton::AcquireCause::OverBudget
 							|| dRes.cause == VpSkeleton::AcquireCause::NoLedgerGrant
-							|| dRes.cause == VpSkeleton::AcquireCause::NotPlannedAhead)
+							|| (dRes.cause == VpSkeleton::AcquireCause::NotPlannedAhead
+								&& memo->AheadCutByBudget(VpSkeleton::kP10dSingleSplitD, nbSeq, dKey)))
 						{
 							++misses.memory;
 							return false;

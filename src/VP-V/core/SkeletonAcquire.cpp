@@ -207,6 +207,8 @@ uint64_t SkeletonMemo::GpuNeedLevelsInto(std::vector<uint64_t>& out) const
         mix(c.id);
         mix(c.form);
         mix(c.bytesPerFrame);
+        mix(c.aheadBytesPerFrame);
+        mix(c.stepDownFrameByFrame ? 1u : 0u);
         mix(uint64_t(c.cls));
         mix(c.declaredDepth);
         mix(c.hasOwnBack ? 1u : 0u);
@@ -442,6 +444,8 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
             const auto fp = fillsPerFrame_.find(ownerKey);
             const uint64_t fills = fp != fillsPerFrame_.end() && fp->second > 1u ? uint64_t(fp->second) : 1u;
             c.bytesPerFrame = perFill * fills;
+            c.aheadBytesPerFrame = f.aheadReserveBytes;
+            c.stepDownFrameByFrame = f.stepDownFrameByFrame;
             c.measured = measured != 0;
             const uint16_t ownHist = static_cast<uint16_t>(f.DeclaredHistory());
             c.backFrames = baseBack > ownHist ? baseBack : ownHist;
@@ -912,8 +916,9 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     if (!ok) {
         cause = out.lanePending ? AcquireCause::LanePending
               : (out.pending ? AcquireCause::ReadbackPending
-              : (fill.hybridViewOrOwned && gpuContext && gpuContext->OverGrant()
-                 ? AcquireCause::OverBudget : AcquireCause::OwnerDeclined));
+              : (out.declineCause != AcquireCause::None ? out.declineCause
+              : ((gpuContext && gpuContext->OverGrant())
+                 ? AcquireCause::OverBudget : AcquireCause::OwnerDeclined)));
     }
     // W23-SK-M1: if the memo invalidated / bumped epoch / discarded this entry while the fill ran unlocked,
     // refuse the stale result cleanly (never publish stale epoch data, never increment filledAtRead, never call Served).
@@ -937,11 +942,17 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         e->state = Entry::Declined;
         e->cause = cause;
         e->declineReason = out.declineReason;
+        const bool isMemoryCause = (cause == AcquireCause::OverBudget
+            || cause == AcquireCause::NoLedgerGrant
+            || cause == AcquireCause::NotPlannedAhead);
         if (cause == AcquireCause::ReadbackPending
             || cause == AcquireCause::LanePending
-            || (cause == AcquireCause::OwnerDeclined && out.retryableDecline)) {
-            // Non-latched async readback pending (S#1 / R1) or retryable OwnerDeclined (P1-08): erase from memo_ BEFORE
-            // notifying waiters so concurrent waiters see the cause while subsequent Acquire calls retry cleanly.
+            || cause == AcquireCause::PresentsStalled
+            || (cause == AcquireCause::OwnerDeclined && out.retryableDecline)
+            || (isMemoryCause && (e->ahead || out.retryableDecline))) {
+            // Non-latched async readback pending (S#1 / R1), retryable OwnerDeclined (P1-08), or retryable/ahead
+            // memory refusal (Must-Fix #1): erase from memo_ BEFORE notifying waiters so concurrent waiters see
+            // the cause while subsequent Acquire calls retry cleanly.
             const auto self = memo_.find(key);
             if (self != memo_.end() && self->second == e)
                 memo_.erase(self);
@@ -1747,6 +1758,26 @@ bool SkeletonMemo::IsPresentsStalledLocked() const
         && lastSeal_ - presented_ > uint64_t(window_.history) + uint64_t(window_.renderAhead) + 1u + uint64_t(ahead_);
 }
 
+bool SkeletonMemo::AheadCutByBudget(ProductId id, uint64_t seq, VariantKey vIn) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    if (!haveSealed_ || seq <= lastSeal_)
+        return false;
+    if (planSet_) {
+        const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu), vIn);
+        if (ow == nullptr)
+            ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), vIn);
+        const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+        uint16_t d = 0;
+        if (plan_.Has(uint16_t(id), v.Hash(), &d) && seq - lastSeal_ > uint64_t(d)) {
+            if (d < window_.aheadCompute)
+                return true;
+        }
+    }
+    return windowSet_ && window_.aheadBinding == AheadBinding::Budget
+        && seq > lastSeal_ + uint64_t(window_.aheadCompute);
+}
+
 bool SkeletonMemo::CheckAheadAdmittedLocked(ProductId id, uint64_t seq, const VariantKey& v, AcquireCause& causeOut) const
 {
     causeOut = AcquireCause::None;
@@ -1760,7 +1791,7 @@ bool SkeletonMemo::CheckAheadAdmittedLocked(ProductId id, uint64_t seq, const Va
     }
     if (planSet_ && haveSealed_ && seq > lastSeal_) {
         uint16_t d = 0;
-        if (plan_.Has(uint16_t(id), v.Canonical().Hash(), &d) && seq - lastSeal_ > uint64_t(d)) {
+        if (plan_.Has(uint16_t(id), v.Hash(), &d) && seq - lastSeal_ > uint64_t(d)) {
             causeOut = AcquireCause::NotPlannedAhead;
             return false;
         }

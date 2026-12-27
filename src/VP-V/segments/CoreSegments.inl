@@ -1236,6 +1236,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.dynamicDrive.DecideFrame(led, colourFrame);
         const auto& comp = colourFrame.compensation;
         const bool compIdentity = comp.gain == 1.0 && comp.boost == 1.0 && !(comp.shadowLift * comp.veil > 0.0);
+        if (ledModule)
+            ledModule->NoteLastFrameNeutral(!colourFrame.ledCompensation || compIdentity);
         if (idleRestoreOn && colourFrame.ledCompensation && !compIdentity)
         {
             h.lastPreCompTargetCrop = target.crop;

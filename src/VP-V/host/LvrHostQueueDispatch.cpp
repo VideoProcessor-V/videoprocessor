@@ -164,7 +164,7 @@ void VpvHostAccess::OnFrameDequeued(
 		s->dejudderAheadPayload.reset();
 		s->dejudderAheadPayloadSequence = 0;
 		s->vpFillNextSequence = 0;
-		s->vpFillGapFrames = 0;
+		s->vpFillGapFrames.store(0u, std::memory_order_release);
 		s->vpGapFillStandalone = false;
 
 		auto metaOf = [&rs](uint64_t seq) -> const VpvQueuedFrameMeta* {
@@ -226,9 +226,34 @@ void VpvHostAccess::OnFrameDequeued(
 					pairRateHz, s->TimelineDisplayHz(), s->vpvSettings.generalRateFixes);
 				const bool spanOk = pairRateHz > 0.0 && timeA > 0.0 && timeB > timeA &&
 					timeB - timeA <= (maxSpan + 0.25) / pairRateHz;
-				const bool fillGap = InterpolationTimeline::GapFillPair(
+				bool fillGap = InterpolationTimeline::GapFillPair(
 					nextGapBefore, s->vpvSettings.interpolationFillGaps, nextGapFrames, spanOk,
 					s->lowLatencyQueueActive.load(std::memory_order_acquire), maxSpan);
+				// F43: skip planned gap repair visibly (with planned/draw/budget time) when it does not fit
+				// within the queue's recovery budget (desiredDepth * T).
+				if (fillGap && nextGapFrames > 0u && rs.m_queueTimingFixes.load(std::memory_order_relaxed))
+				{
+					const size_t gapTarget = VpQueueRules::NormalizeDesiredDepth(r.m_frameQueueDesiredDepth);
+					const double measuredDrawMs = (std::isfinite(s->lastRenderMs) && s->lastRenderMs > 0.0)
+						? s->lastRenderMs
+						: 0.0;
+					if (!VpQueueRules::CanAffordGapRepair(nextGapFrames, gapTarget, pairRateHz, measuredDrawMs))
+					{
+						const double plannedMs = VpQueueRules::PlannedGapRepairMs(nextGapFrames, pairRateHz);
+						const double budgetMs = static_cast<double>(gapTarget) * (1000.0 / pairRateHz);
+						const uint64_t skips =
+							rs.m_unaffordableRecoverySkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+						if (skips == 1u || (skips % 30u) == 0u)
+						{
+							DebugLog::Log(
+								"Interpolation: gap repair skipped as unaffordable (F43): count=%llu gapFrames=%u plannedMs=%.2f drawMs=%.2f budgetMs=%.2f target=%zu rateHz=%.3f",
+								static_cast<unsigned long long>(skips),
+								static_cast<unsigned>(nextGapFrames),
+								plannedMs, measuredDrawMs, budgetMs, gapTarget, pairRateHz);
+						}
+						fillGap = false;
+					}
+				}
 				const bool gapFillStandalone =
 					InterpolationTimeline::GapFillStandalone(fillGap, interpolatingNow);
 				const bool timeAFromQpc = (dequeuedMeta.filmHz > 0.0 || dequeuedMeta.fileFrame) &&
@@ -268,7 +293,7 @@ void VpvHostAccess::OnFrameDequeued(
 						s->dejudderNextConvertedPayload = next.converted;
 						s->vpFillNextSequence = (fillGap || skipUpdate) ? next.sourceSequence : 0;
 						s->vpFillMaxSpan = maxSpan;
-						s->vpFillGapFrames = fillGap ? nextGapFrames : 0;
+						s->vpFillGapFrames.store(fillGap ? nextGapFrames : 0u, std::memory_order_release);
 						s->vpGapFillStandalone = gapFillStandalone;
 						if (fillGap && ++s->vpGapPairs <= 20)
 						{
@@ -1432,8 +1457,18 @@ bool VpvHostAccess::TryResolveQueueTarget(
 					const double elapsedRenderMs = nowQpc > rs->m_queueFlight.dequeuedRenderStartQpc
 						? static_cast<double>(nowQpc - rs->m_queueFlight.dequeuedRenderStartQpc) * ticksToMs
 						: 0.0;
+					// F43: subtract the active planned gap-repair drawing time from stall time so a planned
+					// 2- or 3-frame gap repair at 24p does not falsely trigger a render_stall flush.
+					uint32_t plannedGapFrames = 0u;
+					if (queueFixes)
+					{
+						if (const std::shared_ptr<ImplState> sGap = rs->FindImplShared())
+							plannedGapFrames = sGap->vpFillGapFrames.load(std::memory_order_acquire);
+					}
+					const double plannedRepairMs = VpQueueRules::PlannedGapRepairMs(plannedGapFrames, evalHz);
+					const double stallElapsedMs = VpQueueRules::StallTimeWithoutPlannedRepairMs(elapsedRenderMs, plannedRepairMs);
 					const bool shouldRecover = queueFixes
-						? VpQueueRules::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, evalHz, /*staleBeyondTarget=*/true)
+						? VpQueueRules::ShouldRecoverBacklog(qSize, out, oldestMs, stallElapsedMs, evalHz, /*staleBeyondTarget=*/true)
 						: AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz);
 					// D-S5 (F45): single timer owner for driftDropCutWaitStartQpc:
 					// - Timed delay hold active: AfterPresent (EvaluateBacklog) is the SOLE owner.
@@ -1455,7 +1490,7 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						out = qSize;
 					}
 					else if (!holdOwnsCutTimer && queueFixes &&
-						VpQueueRules::ShouldSkipUnaffordableRecovery(oldestMs, out, evalHz, elapsedRenderMs))
+						VpQueueRules::ShouldSkipUnaffordableRecovery(oldestMs, out, evalHz, stallElapsedMs))
 					{
 						// F43: stale backlog whose active draw already exceeds the recovery budget cannot afford
 						// a cut-hide deferral; surface the skip visibly and proceed immediately to recovery.
@@ -1465,11 +1500,12 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						if (skips == 1u || (skips % 30u) == 0u)
 						{
 							DebugLog::Log(
-								"VP queue unaffordable recovery skip (F43): count=%llu qSize=%zu target=%zu evalHz=%.3f oldestMs=%.2f renderMs=%.2f",
-								static_cast<unsigned long long>(skips), qSize, out, evalHz, oldestMs, elapsedRenderMs);
+								"VP queue unaffordable recovery skip (F43): count=%llu qSize=%zu target=%zu evalHz=%.3f oldestMs=%.2f renderMs=%.2f plannedRepairMs=%.2f stallMs=%.2f gapFrames=%u",
+								static_cast<unsigned long long>(skips), qSize, out, evalHz, oldestMs, elapsedRenderMs,
+								plannedRepairMs, stallElapsedMs, static_cast<unsigned>(plannedGapFrames));
 						}
 					}
-					else if (!holdOwnsCutTimer && queueFixes && elapsedRenderMs < VpQueueRules::RenderStallThresholdMs(evalHz))
+					else if (!holdOwnsCutTimer && queueFixes && stallElapsedMs < VpQueueRules::RenderStallThresholdMs(evalHz))
 					{
 						// F45: bounded cut-hide wait on non-stall stale/drift backlog drops (frame-count mode;
 						// Original returned above, LowLatency excluded, and timed-hold mode is owned by AfterPresent).
@@ -1551,6 +1587,16 @@ namespace
 		int32_t affordableCutTimerArmed = 0;
 		int32_t targetObserved = 0;
 		int32_t qSizeObserved = 0;
+		int32_t gap2NoFlush = 0;
+		int32_t gap3NoFlush = 0;
+		int32_t gap2NegControlFlushed = 0;
+		int32_t gap3NegControlFlushed = 0;
+		int32_t gap2RealStallStillFlushed = 0;
+		int32_t gap3StaleNoFalseSkip = 0;
+		int32_t gap3StaleSkipCountZero = 0;
+		int32_t gap3StaleCutTimerArmed = 0;
+		int32_t dequeueGap3WithDrawMsSkipped = 0;
+		int32_t dequeueGap3ZeroDrawMsAllowed = 0;
 	};
 
 	struct QueueFlightNoopCallback final : IRendererCallback
@@ -1828,7 +1874,7 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 		};
 		ScopedBindImpl bindGuard(rs, &implHost);
 
-		std::lock_guard<std::mutex> qg(vpv->m_queueMutex);
+		std::unique_lock<std::mutex> qg(vpv->m_queueMutex);
 		// QueuedFrame::frame is default-constructed with an uninitialized VideoFrame::m_sourceBuffer
 		// (VideoFrame.h:28,85). Clear m_frameQueue before ~LibplaceboVideoRenderer() calls
 		// ClearQueue("renderer destruction") -> SourceBufferRelease() -> m_sourceBuffer->Release().
@@ -1903,6 +1949,116 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 			out->affordableNotSkipped = (skipsAfter == skipsBefore) ? 1 : 0;
 			out->affordableDeferred = (okB && resolvedB == qSize) ? 1 : 0;
 			out->affordableCutTimerArmed = (rs.m_queueFlight.driftDropCutWaitStartQpc > 0) ? 1 : 0;
+		}
+
+		// Case C (F43): planned gap repair of 2 and 3 frames at 24p (target 3) must NOT cause a
+		// render_stall flush once planned repair time is subtracted; negative controls with
+		// vpFillGapFrames == 0 on the exact same elapsed render times MUST flush to target.
+		if (const std::shared_ptr<ImplState> sGap = rs.FindImplShared())
+		{
+			struct ScopedResetGap
+			{
+				ImplState* s;
+				~ScopedResetGap()
+				{
+					s->vpFillGapFrames.store(0u, std::memory_order_release);
+					s->lastRenderMs = 0.0;
+				}
+			} gapGuard{ sGap.get() };
+			auto runGapCase = [&](uint32_t gapFrames, double elapsedMs, double ageMs) -> size_t
+			{
+				const int64_t nowQpc = PerformanceCounterNow();
+				sGap->vpFillGapFrames.store(gapFrames, std::memory_order_release);
+				vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>(ageMs * freqPerMs + 0.5);
+				rs.m_queueFlight.dequeuedRenderInFlight = true;
+				rs.m_queueFlight.dequeuedCadenceRepeatInFlight = false;
+				rs.m_queueFlight.dequeuedMeasuredRateHz = hz;
+				rs.m_queueFlight.dequeuedRenderStartQpc = nowQpc - static_cast<int64_t>(elapsedMs * freqPerMs + 0.5);
+				rs.m_queueFlight.driftDropCutWaitStartQpc = 0;
+				rs.m_queueFlight.ArmPostRenderBacklogCheckLocked(false, vpv->m_queueGeneration, ::GetCurrentThreadId());
+				size_t resolved = 0;
+				return VpvHostAccess::TryResolveQueueTarget(*vpv, resolved) ? resolved : 0u;
+			};
+			const double baseDrawMs = 15.0;
+			const double elapsedGap2 = 2.0 * periodMs + baseDrawMs;
+			const double elapsedGap3 = 3.0 * periodMs + baseDrawMs;
+			const double nonStaleAgeMs = budgetMs + periodMs;
+			out->gap2NoFlush = (runGapCase(2u, elapsedGap2, nonStaleAgeMs) == qSize) ? 1 : 0;
+			out->gap2NegControlFlushed = (runGapCase(0u, elapsedGap2, nonStaleAgeMs) == target) ? 1 : 0;
+			out->gap3NoFlush = (runGapCase(3u, elapsedGap3, nonStaleAgeMs) == qSize) ? 1 : 0;
+			out->gap3NegControlFlushed = (runGapCase(0u, elapsedGap3, nonStaleAgeMs) == target) ? 1 : 0;
+			out->gap2RealStallStillFlushed = (runGapCase(2u, 2.0 * periodMs + 100.0, nonStaleAgeMs) == target) ? 1 : 0;
+
+			// Case D (F43 line 1490): stale backlog (oldestMs > budgetMs + 3*T) during a 3-frame gap
+			// repair where raw elapsedRenderMs (3*T + 15 ms) > budgetMs, but stallElapsedMs (15 ms) < budgetMs.
+			// Passing stallElapsedMs must NOT trigger ShouldSkipUnaffordableRecovery; it must defer via cut-hide.
+			{
+				const uint64_t skipsBefore = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+				const double staleAgeMs = budgetMs + 4.0 * periodMs;
+				const size_t resolvedD = runGapCase(3u, elapsedGap3, staleAgeMs);
+				const uint64_t skipsAfter = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+				out->gap3StaleNoFalseSkip = (resolvedD == qSize) ? 1 : 0;
+				out->gap3StaleSkipCountZero = (skipsAfter == skipsBefore) ? 1 : 0;
+				out->gap3StaleCutTimerArmed = (rs.m_queueFlight.driftDropCutWaitStartQpc > 0) ? 1 : 0;
+			}
+
+			// Case E (F43 lines 234-252): OnFrameDequeued visible skip with non-zero measured draw time.
+			// At target=3 and gapFrames=3, plannedMs == 3*T == budgetMs; with lastRenderMs=15.0 ms,
+			// plannedMs + 15.0 > budgetMs so gap repair must skip visibly. Negative control: lastRenderMs=0.0
+			// fits within budgetMs and must keep vpFillGapFrames == 3 with zero skips.
+			{
+				VideoStateComPtr vs(new VideoState());
+				vs->valid = true;
+				vs->videoFrameEncoding = VideoFrameEncoding::NV12;
+				sGap->vpvSettings.interpolationFillGaps = true;
+				sGap->vpvSettings.timingContinuityFixes = false;
+				sGap->lowLatencyQueueActive.store(false, std::memory_order_release);
+				const uint64_t gen = 1u;
+				auto runDequeueGap = [&](double lastRenderMs, uint64_t& skipDeltaOut, uint32_t& gapFramesOut)
+				{
+					const int64_t baseQpc = PerformanceCounterNow();
+					sGap->currentSourceSequence = 0u;
+					sGap->currentFrameGeneration = gen;
+					sGap->lastRenderMs = lastRenderMs;
+					sGap->vpFillGapFrames.store(0u, std::memory_order_release);
+					vpv->m_frameQueue.clear();
+					LibplaceboVideoRenderer::QueuedFrame qf;
+					qf.sourceSequence = 2u;
+					qf.generation = gen;
+					qf.cadenceRepeat = false;
+					qf.state = vs;
+					qf.converted = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>();
+					vpv->m_frameQueue.push_back(std::move(qf));
+					rs.m_queueFlight.frameMeta.clear();
+					VpvQueuedFrameMeta m1;
+					m1.filmHz = hz;
+					m1.fileFrame = true;
+					m1.arrivalQpc = baseQpc;
+					VpvQueuedFrameMeta m2;
+					m2.filmHz = hz;
+					m2.fileFrame = true;
+					m2.arrivalQpc = baseQpc + static_cast<int64_t>(4.0 * periodMs * freqPerMs + 0.5);
+					m2.gapBefore = true;
+					m2.gapFrames = 3u;
+					rs.m_queueFlight.frameMeta[1u] = m1;
+					rs.m_queueFlight.frameMeta[2u] = m2;
+					const uint64_t skipsBefore = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+					VideoFrame dqFrame(nullptr, 0, 0, nullptr);
+					qg.unlock();
+					VpvHostAccess::OnFrameDequeued(*vpv, &vs, dqFrame, 1u, gen);
+					qg.lock();
+					skipDeltaOut = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed) - skipsBefore;
+					gapFramesOut = sGap->vpFillGapFrames.load(std::memory_order_acquire);
+				};
+				uint64_t skipWithDraw = 0, skipZeroDraw = 0;
+				uint32_t gapWithDraw = 99u, gapZeroDraw = 0u;
+				runDequeueGap(15.0, skipWithDraw, gapWithDraw);
+				runDequeueGap(0.0, skipZeroDraw, gapZeroDraw);
+				out->dequeueGap3WithDrawMsSkipped = (skipWithDraw == 1u && gapWithDraw == 0u) ? 1 : 0;
+				out->dequeueGap3ZeroDrawMsAllowed = (skipZeroDraw == 0u && gapZeroDraw == 3u) ? 1 : 0;
+				vpv->m_frameQueue.clear();
+				rs.m_queueFlight.frameMeta.clear();
+			}
 		}
 
 		return 1;

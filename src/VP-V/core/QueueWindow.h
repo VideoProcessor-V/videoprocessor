@@ -197,12 +197,14 @@ struct AheadCost {
     uint8_t form = 0;               // AcquireForm (0 CPU, 1 GPU)
     VariantKey variant;             // the variant costed (owner Q3: luma now, chroma when asked are separate costs; audit S11a)
     uint64_t bytesPerFrame = 0;     // GPU bytes one frame's spot holds (declared reserve, or measured when `measured`)
+    uint64_t aheadBytesPerFrame = 0;// optional: GPU bytes per AHEAD frame when ahead storage is Compact/smaller (0 = bytesPerFrame)
     double msPerFrame = 0.0;        // compute cost from the cost ledger (0 = unknown)
     bool measured = false;
     JobClass cls = JobClass::Core;
     uint16_t declaredDepth = 0;     // the ahead depth the consumers declared (Core keeps at least this)
     uint16_t backFrames = 0;        // per-product retained history (used when hasOwnBack is true)
     bool hasOwnBack = false;
+    bool stepDownFrameByFrame = false; // true: step ahead depth down 4, 3, 2, 1, 0 with Core instead of shedding entire class at once
 };
 
 // S-C asks the DELAY BUDGET for its next LOWER ladder step (core/DelayBudget.h is the ONE owner of the queue length, ADR-0020; design

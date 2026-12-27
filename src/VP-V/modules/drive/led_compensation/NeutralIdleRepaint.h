@@ -49,24 +49,21 @@ namespace LedDrive
 			return out;
 		}
 
-		const int fmtBits = (dstTex->params.format && dstTex->params.format->component_depth[0] > 0)
-			? dstTex->params.format->component_depth[0]
-			: 8;
-		const int sampleBits = targetRepr.bits.sample_depth > 0 ? targetRepr.bits.sample_depth : fmtBits;
-		const int colorBits = targetRepr.bits.color_depth > 0 ? targetRepr.bits.color_depth : sampleBits;
-
-		// pl_frame_clear adjusts the clear color for target.repr (including PL_COLOR_LEVELS_LIMITED,
-		// color_depth, sample_depth, and bit_shift); pass nominal full-range black to avoid double-encoding
-		// limited-range black (16/255 -> ~30/255).
-		const float black[3] = { 0.0f, 0.0f, 0.0f };
-		pl_frame_clear(gpu, &target, black);
-		out.clearedBlack = true;
-
+		// Must-Fix #3 (F131): validate ALL source/target/crop/shader preconditions strictly BEFORE
+		// clearing the target so a missing/invalid pre-comp picture never wipes a paused frame to black.
 		if (!srcValid || !srcTex || srcGpu != gpu || !targetValid ||
 			!srcTex->params.sampleable || !srcTex->params.format ||
-			!dstTex->params.renderable || !dstTex->params.format)
+			srcTex->params.w <= 0 || srcTex->params.h <= 0 ||
+			!dstTex->params.renderable || !dstTex->params.format ||
+			dstTex->params.w <= 0 || dstTex->params.h <= 0)
 		{
 			out.fallbackReason = "pre-comp picture or target metadata unavailable for encoded crop repaint";
+			return out;
+		}
+		if (!std::isfinite(targetCrop.x0) || !std::isfinite(targetCrop.y0) ||
+			!std::isfinite(targetCrop.x1) || !std::isfinite(targetCrop.y1))
+		{
+			out.fallbackReason = "stored target crop is non-finite";
 			return out;
 		}
 
@@ -81,10 +78,6 @@ namespace LedDrive
 			out.fallbackReason = "stored target crop is empty after clamping";
 			return out;
 		}
-		out.dstX0 = x0;
-		out.dstY0 = y0;
-		out.dstX1 = x1;
-		out.dstY1 = y1;
 
 		pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
 		if (!dp)
@@ -121,6 +114,12 @@ namespace LedDrive
 			return out;
 		}
 
+		const int fmtBits = (dstTex->params.format && dstTex->params.format->component_depth[0] > 0)
+			? dstTex->params.format->component_depth[0]
+			: 8;
+		const int sampleBits = targetRepr.bits.sample_depth > 0 ? targetRepr.bits.sample_depth : fmtBits;
+		const int colorBits = targetRepr.bits.color_depth > 0 ? targetRepr.bits.color_depth : sampleBits;
+
 		pl_color_repr encRepr = targetRepr;
 		pl_color_repr_normalize(&encRepr);
 		if (ssrc.components < 4)
@@ -136,6 +135,21 @@ namespace LedDrive
 			ditherParams.temporal = false;
 			pl_shader_dither(sh, colorBits, nullptr, &ditherParams);
 		}
+
+		// Must-Fix #4 (F131): the swapchain target's repr is full or PL_COLOR_LEVELS_UNKNOWN (empty).
+		// Copy targetRepr into target.repr BEFORE pl_frame_clear so bars encode to limited black (16)
+		// instead of full black (0) when target output is limited range.
+		// pl_frame_clear adjusts the clear color for target.repr (including PL_COLOR_LEVELS_LIMITED,
+		// color_depth, sample_depth, and bit_shift); pass nominal full-range black to avoid double-encoding
+		// limited-range black (16/255 -> ~30/255).
+		target.repr = targetRepr;
+		const float black[3] = { 0.0f, 0.0f, 0.0f };
+		pl_frame_clear(gpu, &target, black);
+		out.clearedBlack = true;
+		out.dstX0 = x0;
+		out.dstY0 = y0;
+		out.dstX1 = x1;
+		out.dstY1 = y1;
 
 		pl_dispatch_params dpParams{};
 		dpParams.shader = &sh;

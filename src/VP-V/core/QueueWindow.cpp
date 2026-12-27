@@ -276,7 +276,10 @@ uint64_t AheadBytes(const AheadNeed& n, const std::vector<uint16_t>& depth)
     uint64_t b = 0;
     for (size_t i = 0; i < n.costs.size(); ++i) {
         const uint16_t back = n.costs[i].hasOwnBack ? n.costs[i].backFrames : n.window.back;
-        b += n.costs[i].bytesPerFrame * (1u + uint64_t(back) + uint64_t(depth[i]));
+        const uint64_t aheadPerFrame = n.costs[i].aheadBytesPerFrame > 0u
+            ? n.costs[i].aheadBytesPerFrame
+            : n.costs[i].bytesPerFrame;
+        b += n.costs[i].bytesPerFrame * (1u + uint64_t(back)) + aheadPerFrame * uint64_t(depth[i]);
     }
     return b;
 }
@@ -309,14 +312,15 @@ std::vector<AheadPlan> AheadLadderStates(const AheadNeed& n)
     push(AheadStep::None);
     for (JobClass cls : { JobClass::Fill, JobClass::Derived, JobClass::Slice })   // the shed order, written out (never enum values)
         for (size_t i = 0; i < n.costs.size(); ++i)
-            if (n.costs[i].cls == cls && depth[i] != 0) {
+            if (n.costs[i].cls == cls && !n.costs[i].stepDownFrameByFrame && depth[i] != 0) {
                 depth[i] = 0;
                 push(AheadStep::ReduceEarlyProducts);
             }
     for (uint16_t d = A; d > 0; --d) {
         bool changed = false;
         for (size_t i = 0; i < n.costs.size(); ++i)
-            if (KeepsDeclaredDepth(n.costs[i].cls) && depth[i] >= d && uint32_t(d) - 1u >= n.costs[i].declaredDepth) {
+            if ((KeepsDeclaredDepth(n.costs[i].cls) || n.costs[i].stepDownFrameByFrame)
+                && depth[i] >= d && uint32_t(d) - 1u >= n.costs[i].declaredDepth) {
                 depth[i] = uint16_t(d - 1u);
                 changed = true;
             }

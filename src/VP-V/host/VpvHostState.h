@@ -881,7 +881,7 @@ struct VpvHostAccess::ImplState
 	ULONGLONG uploadReuseLogTick = 0;
 	uint64_t vpFillNextSequence = 0;
 	int vpFillMaxSpan = InterpolationTimeline::kMaxSpanFrames;
-	uint32_t vpFillGapFrames = 0;
+	std::atomic<uint32_t> vpFillGapFrames{ 0 };
 	bool vpGapFillStandalone = false;
 	pl_plane vpUploadedPlanes[2] = {};
 	uint64_t vpUploadedSequence = 0;
@@ -1743,6 +1743,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	static int RunQueueFlightCycleForTest(void* outVoid) noexcept;
 	static int RunUnaffordableRecoveryForTest(void* outVoid) noexcept;
 	static int RunGrainOnEntranceForTest(void* outVoid, size_t outSize) noexcept;
+	static int RunGrainPinHostForTest(void* outVoid, size_t outSize) noexcept;
 
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;

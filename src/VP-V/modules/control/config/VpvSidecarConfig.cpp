@@ -1703,6 +1703,60 @@ namespace Vpv
 			return (it == store.warningsByVpvPath.end()) ? std::string() : it->second;
 		}
 
+		namespace
+		{
+			// Returns true when SplitMixedConfigText must keep a key in Bill's VideoProcessor.cfg
+			// rather than moving it to vpv.cfg:
+			//  - [shader.standard*] keys (Bill's ShaderConfigValidation accepts param_* and cinema_only).
+			//  - dithering (Bill accepts every valid choice including ordered_lut and error_diffusion_*).
+			//  - Bill-known renderer keys shared with VpvSchemaKeys.h (subtitle_hold_ms, subtitle_near_bar_px),
+			//    even when their value is invalid so Bill's validator owns them.
+			//  - Any non-when renderer key+value accepted by Bill's own validator.
+			// VP-V-only keys (including invalid values) return false so they route to vpv.cfg and are
+			// dropped there alone by name instead of making Bill refuse all profiles.
+			bool ShouldKeepInBillOnSplit(
+				const std::string& normSec,
+				const std::string& normKey,
+				const std::string& rawVal)
+			{
+				if (normKey == "when")
+					return false;
+				// Preserve legacy mixed-config migration split semantics for these Bill-owned keys.
+				if ((normSec == "general" || normSec == "command_line") &&
+					normKey == "bounded_invalid_capture_recovery")
+					return false;
+				if (normSec == "decklink" &&
+					(normKey == "rgb_8bit_packing" ||
+					 normKey == "rgb_10bit_packing" ||
+					 normKey == "rgb_12bit_packing"))
+					return false;
+				if (normSec == "shader.standard" || normSec.rfind("shader.standard.", 0) == 0)
+					return true;
+				std::string group;
+				if (RendererSectionGroup(normSec, group))
+				{
+					const bool allowChromaDither = group.empty() || group == "scaling";
+					if (allowChromaDither && normKey == "dithering")
+						return true;
+					if (normKey == "subtitle_hold_ms" || normKey == "subtitle_near_bar_px")
+						return true;
+					std::string billExpected;
+					if (!group.empty() &&
+						RendererProfileConfig::ValidateProfileSetting(group, normKey, rawVal, billExpected))
+					{
+						return true;
+					}
+					if (group.empty() &&
+						(RendererProfileConfig::ValidateBaseSetting(normKey, rawVal) ||
+						 RendererProfileConfig::ValidateCanonicalDisplaySetting(normKey, rawVal)))
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+		}
+
 		void SplitMixedConfigText(
 			const std::string& mixedText,
 			std::string& outBillText,
@@ -1792,21 +1846,13 @@ namespace Vpv
 
 				const std::string normKey = ConfigFile::NormalizeName(parsed.substr(0, separatorPos));
 				const std::string rawVal = ConfigFile::Trim(parsed.substr(separatorPos + 1));
-				// Must-Fix #1: never strip keys/values accepted by Bill's renderer validators
-				// (e.g. dithering ordered_lut / error_diffusion_* or subtitle_hold_ms) from
-				// outBillText; preserve bounded_invalid_capture_recovery and decklink rgb_*_packing
-				// split semantics for legacy mixed-config migration.
-				const bool keepInBillAsAccepted =
-					(normKey != "when") &&
-					!IsBillIncompatibleVpvKey(currentNormSection, normKey, rawVal) &&
-					!((currentNormSection == "general" || currentNormSection == "command_line") &&
-					  normKey == "bounded_invalid_capture_recovery") &&
-					!(currentNormSection == "decklink" &&
-					  (normKey == "rgb_8bit_packing" ||
-					   normKey == "rgb_10bit_packing" ||
-					   normKey == "rgb_12bit_packing"));
+				// Keep Bill-accepted and Bill-known keys in outBillText (dithering, param_*,
+				// subtitle_hold_ms, subtitle_near_bar_px, and any value Bill validates).
+				// Route VP-V-only keys to outVpvText even when their value is invalid so
+				// vpv.cfg drops only that key by name without making Bill refuse all profiles.
+				const bool keepInBill = ShouldKeepInBillOnSplit(currentNormSection, normKey, rawVal);
 				const bool toVpv =
-					!keepInBillAsAccepted &&
+					!keepInBill &&
 					(IsVpvOwnedKey(currentNormSection, normKey, rawVal) ||
 					 (normKey == "when" && WhenUsesVpvVariable(rawVal)));
 				if (toVpv)

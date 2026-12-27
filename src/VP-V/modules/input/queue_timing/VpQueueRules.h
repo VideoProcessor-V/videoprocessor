@@ -180,6 +180,39 @@ namespace VpQueueRules
 			static_cast<double>(NormalizeDesiredDepth(desiredDepth)) * framePeriodMs;
 	}
 
+	// F43: Planned gap-repair drawing time for `gapFrames` missed source frames at `frameRateHz`.
+	inline double PlannedGapRepairMs(uint32_t gapFrames, double frameRateHz)
+	{
+		if (gapFrames == 0u || !std::isfinite(frameRateHz) || !(frameRateHz > 0.0))
+			return 0.0;
+		return static_cast<double>(gapFrames) * (1000.0 / frameRateHz);
+	}
+
+	// F43: Subtract planned repair drawing time from measured render cycle time before comparing
+	// against RenderStallThresholdMs so a planned 2- or 3-frame gap repair at 24p does not falsely
+	// trigger a render_stall flush.
+	inline double StallTimeWithoutPlannedRepairMs(double elapsedRenderMs, double plannedRepairMs)
+	{
+		if (!std::isfinite(elapsedRenderMs) || elapsedRenderMs <= 0.0)
+			return 0.0;
+		if (!std::isfinite(plannedRepairMs) || plannedRepairMs <= 0.0)
+			return elapsedRenderMs;
+		return (std::max)(0.0, elapsedRenderMs - plannedRepairMs);
+	}
+
+	// F43: True when a planned gap repair fits within the queue's recovery budget (desiredDepth * T).
+	inline bool CanAffordGapRepair(
+		uint32_t gapFrames, size_t desiredDepth, double frameRateHz, double baseDrawMs = 0.0)
+	{
+		if (gapFrames == 0u || !std::isfinite(frameRateHz) || !(frameRateHz > 0.0))
+			return false;
+		const double periodMs = 1000.0 / frameRateHz;
+		const double recoveryBudgetMs = static_cast<double>(NormalizeDesiredDepth(desiredDepth)) * periodMs;
+		const double plannedMs = PlannedGapRepairMs(gapFrames, frameRateHz);
+		const double extraMs = (std::isfinite(baseDrawMs) && baseDrawMs > 0.0) ? baseDrawMs : 0.0;
+		return (plannedMs + extraMs) <= recoveryBudgetMs;
+	}
+
 	// F43: Decide whether a stale backlog should trigger a visible skip rather than letting an
 	// unaffordable draw stall the queue. Strict excessAgeMs > 0.0 ensures non-stale frames never
 	// emit a skip; all inputs are guarded with std::isfinite.

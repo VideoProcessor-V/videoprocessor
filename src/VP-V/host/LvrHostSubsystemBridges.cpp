@@ -32,8 +32,10 @@
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_compensation/NeutralIdleRepaint.h>
 
+#include <libplacebo/shaders/custom.h>
 #include <cctype>
 #include <cmath>
+#include <thread>
 
 namespace
 {
@@ -1698,6 +1700,38 @@ bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
 	const std::shared_ptr<LedDrive::LedDriveModule> led = dynamicDrive.Module();
 	if (!led || !led->IdleRestoreAwaitingNeutralRedraw())
 		return false;
+	// Must-Fix #3a (F131): if the last rendered frame was already neutral (gain == 1, boost == 1,
+	// no shadow lift * veil), draw nothing, present nothing, and complete the idle restore at once.
+	if (led->LastFrameWasNeutral())
+	{
+		led->NotifyNeutralRedrawShown();
+		return false;
+	}
+	// Must-Fix #3b (F131): refuse to acquire a swapchain frame, clear, or present unless we have a valid
+	// cached pre-compensation picture and finite non-empty target crop on this GPU.
+	const bool cropValid = lastPreCompTargetValid &&
+		std::isfinite(lastPreCompTargetCrop.x0) && std::isfinite(lastPreCompTargetCrop.y0) &&
+		std::isfinite(lastPreCompTargetCrop.x1) && std::isfinite(lastPreCompTargetCrop.y1) &&
+		std::fabs(lastPreCompTargetCrop.x1 - lastPreCompTargetCrop.x0) > 0.0f &&
+		std::fabs(lastPreCompTargetCrop.y1 - lastPreCompTargetCrop.y0) > 0.0f;
+	const bool prePaintPossible = !outputResourcesRetired && d3d11 && d3d11->gpu &&
+		lastPreCompPictureValid && lastPreCompPictureTex &&
+		lastPreCompPictureGpu == d3d11->gpu &&
+		lastPreCompPictureTex->params.sampleable &&
+		lastPreCompPictureTex->params.format != nullptr &&
+		lastPreCompPictureTex->params.w > 0 && lastPreCompPictureTex->params.h > 0 &&
+		cropValid;
+	if (!prePaintPossible)
+	{
+		DebugLog::Log("Dynamic Drive: idle restore neutral repaint skipped without clearing (valid=%d, tex=%p, gpuMatch=%d, targetValid=%d, cropValid=%d, retired=%d)",
+			lastPreCompPictureValid ? 1 : 0,
+			static_cast<const void*>(lastPreCompPictureTex),
+			(d3d11 && d3d11->gpu && lastPreCompPictureGpu == d3d11->gpu) ? 1 : 0,
+			lastPreCompTargetValid ? 1 : 0,
+			cropValid ? 1 : 0,
+			outputResourcesRetired ? 1 : 0);
+		return false;
+	}
 	// F131: non-video redraw does not reset the idle timer; show a neutral frame (gain = 1.0) BEFORE raising projector light.
 	// Host menu redraw is not connected (only idle-restore neutral repaint calls BeginNonVideoRedraw here).
 	(void)led->BeginNonVideoRedraw();
@@ -1716,58 +1750,57 @@ bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
 			target);
 		if (!r.paintedPicture)
 		{
-			// VPV-FALLBACK none: idle-restore neutral repaint clears to black when cached pre-comp picture cannot be blitted (visible DebugLog; see line 1646)
-			DebugLog::Log("Dynamic Drive: idle restore neutral repaint painted neutral black (%s; valid=%d, tex=%p, gpuMatch=%d, targetValid=%d, dstRender=%d)",
+			DebugLog::Log("Dynamic Drive: idle restore neutral repaint did not paint (%s; cleared=%d, valid=%d, tex=%p, gpuMatch=%d, targetValid=%d, dstRender=%d)",
 				r.fallbackReason.c_str(),
+				r.clearedBlack ? 1 : 0,
 				lastPreCompPictureValid ? 1 : 0,
 				static_cast<const void*>(lastPreCompPictureTex),
 				(lastPreCompPictureGpu == gpu) ? 1 : 0,
 				lastPreCompTargetValid ? 1 : 0,
 				(dstTex && dstTex->params.renderable) ? 1 : 0);
 		}
-		return r.clearedBlack;
+		return r.paintedPicture;
 	};
-	if (!outputResourcesRetired && d3d11 && d3d11->gpu)
+	if (vpOwnedSwapchain)
 	{
-		if (vpOwnedSwapchain)
+		CComPtr<ID3D11Texture2D> backbuffer;
+		if (SUCCEEDED(vpOwnedSwapchain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) && backbuffer)
 		{
-			CComPtr<ID3D11Texture2D> backbuffer;
-			if (SUCCEEDED(vpOwnedSwapchain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) && backbuffer)
+			pl_d3d11_wrap_params wrapParams{};
+			wrapParams.tex = static_cast<ID3D11Resource*>(backbuffer.p);
+			pl_tex targetTexture = pl_d3d11_wrap(d3d11->gpu, &wrapParams);
+			if (targetTexture && targetTexture->params.renderable && targetTexture->params.blit_dst)
 			{
-				pl_d3d11_wrap_params wrapParams{};
-				wrapParams.tex = static_cast<ID3D11Resource*>(backbuffer.p);
-				pl_tex targetTexture = pl_d3d11_wrap(d3d11->gpu, &wrapParams);
-				if (targetTexture && targetTexture->params.renderable && targetTexture->params.blit_dst)
-				{
-					pl_swapchain_frame frame{};
-					frame.fbo = targetTexture;
-					pl_frame target{};
-					pl_frame_from_swapchain(&target, &frame);
-					paintNeutralTarget(d3d11->gpu, targetTexture, target);
+				pl_swapchain_frame frame{};
+				frame.fbo = targetTexture;
+				pl_frame target{};
+				pl_frame_from_swapchain(&target, &frame);
+				const bool painted = paintNeutralTarget(d3d11->gpu, targetTexture, target);
+				if (painted)
 					pl_gpu_flush(d3d11->gpu);
-					pl_tex_destroy(d3d11->gpu, &targetTexture);
-					backbuffer.Release();
+				pl_tex_destroy(d3d11->gpu, &targetTexture);
+				backbuffer.Release();
+				if (painted)
 					presented = SUCCEEDED(vpOwnedSwapchain->Present(1, 0));
-				}
-				else if (targetTexture)
-				{
-					pl_tex_destroy(d3d11->gpu, &targetTexture);
-				}
+			}
+			else if (targetTexture)
+			{
+				pl_tex_destroy(d3d11->gpu, &targetTexture);
 			}
 		}
-		else if (swapchain)
+	}
+	else if (swapchain)
+	{
+		pl_swapchain_frame swapchainFrame{};
+		if (pl_swapchain_start_frame(swapchain, &swapchainFrame))
 		{
-			pl_swapchain_frame swapchainFrame{};
-			if (pl_swapchain_start_frame(swapchain, &swapchainFrame))
+			pl_frame target{};
+			pl_frame_from_swapchain(&target, &swapchainFrame);
+			const bool painted = paintNeutralTarget(d3d11->gpu, swapchainFrame.fbo, target);
+			if (pl_swapchain_submit_frame(swapchain) && painted)
 			{
-				pl_frame target{};
-				pl_frame_from_swapchain(&target, &swapchainFrame);
-				paintNeutralTarget(d3d11->gpu, swapchainFrame.fbo, target);
-				if (pl_swapchain_submit_frame(swapchain))
-				{
-					pl_swapchain_swap_buffers(swapchain);
-					presented = true;
-				}
+				pl_swapchain_swap_buffers(swapchain);
+				presented = true;
 			}
 		}
 	}
@@ -2091,6 +2124,764 @@ namespace VpvLvrHelpers
 			&calls,
 			&i.outputFinish.RepairLatch()
 		};
+		// F121: de-judder extras share frameHooks with the main frame (including source-drawn extras
+		// at DejudderExtrasPresent.cpp:645/~1169 and fallback A-frame redraws at ~1266); wrap the entire
+		// PresentExtras call with the same RAII guard as EntranceHostMembers.inl:368-374 so no extra
+		// pass can advance residualSequence or overwrite rs_prev.
+		const bool prevAllowResidualStore = i.adaptiveDownscale.AllowResidualStore();
+		i.adaptiveDownscale.SetAllowResidualStore(false);
+		struct RestoreResidualStore {
+			AdaptiveDownscale::Module& mod;
+			bool prev;
+			~RestoreResidualStore() { mod.SetAllowResidualStore(prev); }
+		} restoreResidualStore{ i.adaptiveDownscale, prevAllowResidualStore };
 		return Vpv::Dejudder::PresentExtras(host, i.dejudderExtras, f);
+	}
+}
+
+namespace
+{
+	struct NeutralIdleScriptGainOneOut
+	{
+		int32_t neutralReturnedFalse = 0;
+		int32_t neutralClearedAwaiting = 0;
+		int32_t neutralPresentCountUnchanged = 0;
+		int32_t neutralBackbufferUnchanged = 0;
+		int32_t invalidNonNeutralReturnedFalse = 0;
+		int32_t invalidNonNeutralPresentCountUnchanged = 0;
+		int32_t invalidNonNeutralBackbufferUnchanged = 0;
+		int32_t backbufferSampleBefore = -1;
+		int32_t backbufferSampleAfterNeutral = -1;
+		int32_t backbufferSampleAfterInvalid = -1;
+	};
+
+	struct CollectFrameHooksWiringOut
+	{
+		int32_t resolvedDepthEight = 0;
+		int32_t ledCodeSpanEight = 0;
+		int32_t ditherDomainEight = 0;
+		int32_t resolvedDepthTen = 0;
+		int32_t ledCodeSpanTen = 0;
+		int32_t ditherDomainTen = 0;
+		int32_t mainPhaseAllowResidualStoreTrue = 0;
+		int32_t extraPhaseAllowResidualStoreFalse = 0;
+		double observedLedCodeSpanEight = 0.0;
+		double observedLedCodeSpanTen = 0.0;
+		int32_t observedDitherDomainEight = 0;
+		int32_t observedDitherDomainTen = 0;
+	};
+
+	int32_t ReadBackbufferCenterR(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* backbuffer)
+	{
+		if (!dev || !ctx || !backbuffer)
+			return -1;
+		D3D11_TEXTURE2D_DESC desc{};
+		backbuffer->GetDesc(&desc);
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.BindFlags = 0;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		desc.MiscFlags = 0;
+		CComPtr<ID3D11Texture2D> staging;
+		if (FAILED(dev->CreateTexture2D(&desc, nullptr, &staging)) || !staging)
+			return -1;
+		ctx->CopyResource(staging.p, backbuffer);
+		ctx->Flush();
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (FAILED(ctx->Map(staging.p, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData)
+			return -1;
+		const uint8_t* row = static_cast<const uint8_t*>(mapped.pData) + size_t(desc.Height / 2) * mapped.RowPitch;
+		const int32_t r = static_cast<int32_t>(row[(desc.Width / 2) * 4u]);
+		ctx->Unmap(staging.p, 0);
+		return r;
+	}
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t outSize)
+{
+	if (!outVoid || outSize != sizeof(NeutralIdleScriptGainOneOut))
+		return -1;
+	NeutralIdleScriptGainOneOut* out = static_cast<NeutralIdleScriptGainOneOut*>(outVoid);
+	*out = NeutralIdleScriptGainOneOut{};
+	try
+	{
+		HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, nullptr, nullptr);
+		if (!hwnd)
+			return -2;
+		struct ScopedHwnd { HWND h; ~ScopedHwnd() { if (h) DestroyWindow(h); } } hwndGuard{ hwnd };
+
+		D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+		CComPtr<ID3D11Device> dev;
+		CComPtr<ID3D11DeviceContext> ctx;
+		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
+			D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev || !ctx)
+			return -3;
+
+		CComPtr<IDXGIDevice> dxgiDev;
+		CComPtr<IDXGIAdapter> adapter;
+		CComPtr<IDXGIFactory2> factory;
+		if (FAILED(dev.QueryInterface(&dxgiDev)) ||
+			FAILED(dxgiDev->GetAdapter(&adapter)) ||
+			FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || !factory)
+			return -4;
+
+		DXGI_SWAP_CHAIN_DESC1 scd{};
+		scd.Width = 16;
+		scd.Height = 16;
+		scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scd.SampleDesc.Count = 1;
+		scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scd.BufferCount = 2;
+		scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		CComPtr<IDXGISwapChain1> swapchain;
+		if (FAILED(factory->CreateSwapChainForHwnd(dev.p, hwnd, &scd, nullptr, nullptr, &swapchain)) || !swapchain)
+			return -5;
+
+		pl_log_params logParams{};
+		pl_log log = pl_log_create(PL_API_VER, &logParams);
+		if (!log)
+			return -6;
+		struct ScopedLog { pl_log l; ~ScopedLog() { if (l) pl_log_destroy(&l); } } logGuard{ log };
+
+		pl_d3d11_params d3dParams{};
+		d3dParams.device = dev.p;
+		pl_d3d11 plD3d = pl_d3d11_create(log, &d3dParams);
+		if (!plD3d)
+			return -7;
+		struct ScopedPlD3d { pl_d3d11 d; ~ScopedPlD3d() { if (d) pl_d3d11_destroy(&d); } } plD3dGuard{ plD3d };
+
+		CComPtr<ID3D11Texture2D> backbuffer;
+		if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) || !backbuffer)
+			return -8;
+		CComPtr<ID3D11RenderTargetView> rtv;
+		if (FAILED(dev->CreateRenderTargetView(backbuffer.p, nullptr, &rtv)) || !rtv)
+			return -9;
+		const float grey[4] = { 128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f };
+		ctx->ClearRenderTargetView(rtv.p, grey);
+		ctx->Flush();
+		out->backbufferSampleBefore = ReadBackbufferCenterR(dev.p, ctx.p, backbuffer.p);
+		UINT presentBefore = 0;
+		swapchain->GetLastPresentCount(&presentBefore);
+
+		int hostTag = 0;
+		if (!VpvHostAccess::RegisterSceneTestHost(&hostTag, 24.0))
+			return -10;
+		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &hostTag };
+		VpvHostAccess::ImplState& s = VpvHostStore::ImplOf(&hostTag);
+		s.d3d11 = plD3d;
+		s.vpOwnedSwapchain = swapchain;
+		s.outputResourcesRetired = false;
+		struct ScopedHostRes
+		{
+			VpvHostAccess::ImplState* st;
+			~ScopedHostRes()
+			{
+				st->dynamicDrive.PublishModule(nullptr);
+				st->vpOwnedSwapchain.Release();
+				st->d3d11 = nullptr;
+				st->lastPreCompPictureTex = nullptr;
+				st->lastPreCompPictureGpu = nullptr;
+				st->lastPreCompPictureValid = false;
+				st->lastPreCompTargetValid = false;
+			}
+		} hostResGuard{ &s };
+
+		auto clock = std::make_shared<LedDrive::ManualClock>();
+		LedDrive::ProjectorConfig proj;
+		proj.protocol = "none";
+		LedDrive::LedDriveConfig cfg;
+		cfg.enabled = true;
+		cfg.mode = LedDrive::Mode::Script;
+		cfg.idleRestoreS = 1;
+		cfg.tickMs = 20;
+		auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, cfg, nullptr, clock);
+		struct ScopedModStop { std::shared_ptr<LedDrive::LedDriveModule> m; ~ScopedModStop() { if (m) m->Stop(); } } modGuard{ mod };
+		s.dynamicDrive.PublishModule(mod);
+
+		std::atomic<int> cbCount{ 0 };
+		mod->SetIdleRepaintCallback([&]() { cbCount.fetch_add(1, std::memory_order_acq_rel); });
+		mod->Start();
+		// Trigger awaiting neutral redraw (simulating lastFrameNeutral=false at the moment idle fired).
+		mod->NoteLastFrameNeutral(false);
+		(void)mod->BeginFrameAt(1, 0.0, 24.0);
+		clock->Advance(1500.0);
+		for (int i = 0; i < 200 && !mod->IdleRestoreAwaitingNeutralRedraw(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		if (!mod->IdleRestoreAwaitingNeutralRedraw())
+			return -11;
+
+		// Case 1: script mode, gain == 1 (neutral) driven through REAL VpvHostAccess::CollectFrameHooks
+		// (hitting CoreSegments.inl:1240 ledModule->NoteLastFrameNeutral(!colourFrame.ledCompensation || compIdentity))
+		// -> draw nothing, present nothing, call NotifyNeutralRedrawShown().
+		{
+			pl_frame baseTarget{};
+			pl_frame target{};
+			pl_frame renderImage{};
+			baseTarget.repr.sys = PL_COLOR_SYSTEM_RGB;
+			baseTarget.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			baseTarget.repr.bits.sample_depth = 10;
+			baseTarget.repr.bits.color_depth = 10;
+			baseTarget.color.primaries = PL_COLOR_PRIM_BT_709;
+			baseTarget.color.transfer = PL_COLOR_TRC_GAMMA22;
+			baseTarget.crop = { 0.0f, 0.0f, 64.0f, 64.0f };
+			target = baseTarget;
+			renderImage.crop = { 0.0f, 0.0f, 64.0f, 64.0f };
+			renderImage.color = baseTarget.color;
+
+			std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> emptyPayload;
+			HdrPeakAnalysisCrop::TrustedPicture trustedPic;
+			SubtitleCutPasteGeometry relocSub;
+			const pl_hook* submittedNls = nullptr;
+			pl_render_params frameParams = pl_render_default_params;
+			VideoState state;
+			state.valid = true;
+			VideoFrame videoFrame(nullptr, 0, 0, nullptr);
+
+			VpvS3FrameGuard guard = VpvHostAccess::CollectFrameHooks(
+				&hostTag, baseTarget, renderImage, target, 64, 64, false, 1u, 1u, 24.0,
+				state, videoFrame, &emptyPayload, &trustedPic, &relocSub, false, submittedNls, frameParams);
+			(void)guard;
+		}
+		const bool presented1 = s.PresentNeutralIdleFrame();
+		UINT presentAfter1 = 0;
+		swapchain->GetLastPresentCount(&presentAfter1);
+		out->neutralReturnedFalse = presented1 ? 0 : 1;
+		out->neutralClearedAwaiting = mod->IdleRestoreAwaitingNeutralRedraw() ? 0 : 1;
+		out->neutralPresentCountUnchanged = (presentAfter1 == presentBefore) ? 1 : 0;
+		out->backbufferSampleAfterNeutral = ReadBackbufferCenterR(dev.p, ctx.p, backbuffer.p);
+		out->neutralBackbufferUnchanged = (std::abs(out->backbufferSampleAfterNeutral - out->backbufferSampleBefore) <= 1) ? 1 : 0;
+
+		// Case 2 (negative control): non-neutral frame with invalid/missing pre-comp picture must NOT clear or present.
+		mod->NoteLastFrameNeutral(false);
+		(void)mod->BeginFrameAt(2, 100.0, 24.0);
+		clock->Advance(1500.0);
+		for (int i = 0; i < 200 && !mod->IdleRestoreAwaitingNeutralRedraw(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		if (!mod->IdleRestoreAwaitingNeutralRedraw())
+			return -12;
+		s.lastPreCompPictureValid = false;
+		s.lastPreCompPictureTex = nullptr;
+		const bool presented2 = s.PresentNeutralIdleFrame();
+		UINT presentAfter2 = 0;
+		swapchain->GetLastPresentCount(&presentAfter2);
+		out->invalidNonNeutralReturnedFalse = presented2 ? 0 : 1;
+		out->invalidNonNeutralPresentCountUnchanged = (presentAfter2 == presentBefore) ? 1 : 0;
+		out->backbufferSampleAfterInvalid = ReadBackbufferCenterR(dev.p, ctx.p, backbuffer.p);
+		out->invalidNonNeutralBackbufferUnchanged = (std::abs(out->backbufferSampleAfterInvalid - out->backbufferSampleBefore) <= 1) ? 1 : 0;
+		return 1;
+	}
+	catch (...)
+	{
+		return -99;
+	}
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t outSize)
+{
+	if (!outVoid || outSize != sizeof(CollectFrameHooksWiringOut))
+		return -1;
+	CollectFrameHooksWiringOut* out = static_cast<CollectFrameHooksWiringOut*>(outVoid);
+	*out = CollectFrameHooksWiringOut{};
+	try
+	{
+		pl_log_params logParams{};
+		pl_log log = pl_log_create(PL_API_VER, &logParams);
+		if (!log)
+			return -2;
+		struct ScopedLog { pl_log l; ~ScopedLog() { if (l) pl_log_destroy(&l); } } logGuard{ log };
+
+		pl_d3d11_params d3dParams{};
+		d3dParams.allow_software = true;
+		d3dParams.force_software = true;
+		pl_d3d11 plD3d = pl_d3d11_create(log, &d3dParams);
+		if (!plD3d)
+			return -3;
+		struct ScopedPlD3d { pl_d3d11 d; ~ScopedPlD3d() { if (d) pl_d3d11_destroy(&d); } } plD3dGuard{ plD3d };
+
+		int hostTag = 0;
+		if (!VpvHostAccess::RegisterSceneTestHost(&hostTag, 24.0))
+			return -4;
+		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &hostTag };
+		VpvHostAccess::ImplState& s = VpvHostStore::ImplOf(&hostTag);
+		if (s.pipelineSlots.OriginalPathway())
+			return -5;
+		s.d3d11 = plD3d;
+
+		LedDrive::ProjectorConfig proj;
+		proj.protocol = "none";
+		LedDrive::LedDriveConfig ledCfg;
+		ledCfg.enabled = true;
+		ledCfg.mode = LedDrive::Mode::Script;
+		ledCfg.gammaBoost = 2.0; // != displayGamma (2.2) so compensation is non-identity and code_span is pushed
+		auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, ledCfg);
+		s.dynamicDrive.PublishModule(mod);
+
+		struct ScopedCleanup
+		{
+			VpvHostAccess::ImplState* st;
+			~ScopedCleanup()
+			{
+				st->customHooks.Clear();
+				st->dynamicDrive.PublishModule(nullptr);
+				st->dynamicDrive.Release();
+				st->textures[0] = nullptr;
+				st->textures[1] = nullptr;
+				st->vpPhasePlanesValid = false;
+				st->d3d11 = nullptr;
+			}
+		} cleanupGuard{ &s };
+
+		// Configure the real bundled LED compensation and Temporal sigma-delta shaders so
+		// CollectFrameHooks exercises BOTH CoreSegments.inl:1207 and :1390 end-to-end.
+		auto& compChain = s.dynamicDrive.Compensation();
+		ConfiguredShaderRule compRule;
+		compRule.name = "led_compensation";
+		compRule.filename = "LED compensation.glsl";
+		compChain.Configure({ compRule });
+		CustomHookChain::TemplateValues tv;
+		tv.outputWidth = 64; tv.outputHeight = 64;
+		compChain.Ensure(tv);
+
+		ConfiguredShaderRule sdRule;
+		sdRule.name = "sigma_delta";
+		sdRule.filename = "Temporal sigma-delta.glsl";
+		s.customHooks.Configure({ sdRule });
+		s.customHooks.Ensure(tv);
+
+		// Drive real CollectFrameHooks on a 10-bit limited-range target with outputDepth="8" (F55/F74:
+		// code_span must be 219 and dither domain color 8) and then outputDepth="10" (negative control:
+		// code_span must be 876 and dither domain color 10), plus main vs extra phase (F121).
+		auto runCollect = [&](const char* depthMode, bool extraPhase, double& outCodeSpan, int32_t& outDitherColor, int32_t& outResolvedDepth, bool& outAllowStore)
+		{
+			s.vpvSettings.outputDepth = depthMode;
+			s.sigmaDeltaDomainLogged = -1;
+			pl_frame baseTarget{};
+			pl_frame target{};
+			pl_frame renderImage{};
+			baseTarget.repr.sys = PL_COLOR_SYSTEM_RGB;
+			baseTarget.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			baseTarget.repr.bits.sample_depth = 10;
+			baseTarget.repr.bits.color_depth = 10;
+			baseTarget.color.primaries = PL_COLOR_PRIM_BT_709;
+			baseTarget.color.transfer = PL_COLOR_TRC_GAMMA22;
+			baseTarget.crop = { 0.0f, 0.0f, 64.0f, 64.0f };
+			target = baseTarget;
+			renderImage.crop = { 0.0f, 0.0f, 64.0f, 64.0f };
+			renderImage.color = baseTarget.color;
+
+			int dummyTexA = 1;
+			int dummyTexB = 2;
+			if (extraPhase)
+			{
+				s.textures[0] = reinterpret_cast<pl_tex>(&dummyTexA);
+				s.textures[1] = reinterpret_cast<pl_tex>(&dummyTexB);
+				s.vpPhasePlanesValid = true;
+				renderImage.num_planes = 2;
+				renderImage.planes[0].texture = s.textures[0];
+				renderImage.planes[1].texture = s.textures[1];
+			}
+			else
+			{
+				s.textures[0] = nullptr;
+				s.textures[1] = nullptr;
+				s.vpPhasePlanesValid = false;
+			}
+
+			std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> emptyPayload;
+			HdrPeakAnalysisCrop::TrustedPicture trustedPic;
+			SubtitleCutPasteGeometry relocSub;
+			const pl_hook* submittedNls = nullptr;
+			pl_render_params frameParams = pl_render_default_params;
+			VideoState state;
+			state.valid = true;
+			VideoFrame videoFrame(nullptr, 0, 0, nullptr);
+
+			VpvS3FrameGuard guard = VpvHostAccess::CollectFrameHooks(
+				&hostTag, baseTarget, renderImage, target, 64, 64, false, 1u, 1u, 24.0,
+				state, videoFrame, &emptyPayload, &trustedPic, &relocSub, false, submittedNls, frameParams);
+			outResolvedDepth = s.lastOutputDepthDecision.effectiveColorDepth;
+			outAllowStore = s.adaptiveDownscale.AllowResidualStore();
+			outDitherColor = (s.sigmaDeltaDomainLogged >= 0) ? ((s.sigmaDeltaDomainLogged >> 8) & 0xff) : 0;
+			outCodeSpan = 0.0;
+			for (const pl_hook* hk : s.frameHooks)
+			{
+				if (!hk) continue;
+				for (int p = 0; p < hk->num_parameters; ++p)
+				{
+					if (hk->parameters[p].name && hk->parameters[p].data &&
+						std::strcmp(hk->parameters[p].name, "code_span") == 0 &&
+						hk->parameters[p].type == PL_VAR_FLOAT)
+					{
+						outCodeSpan = static_cast<double>(hk->parameters[p].data->f);
+					}
+				}
+			}
+		};
+
+		int32_t res8 = 0, res10 = 0;
+		bool allowMain = false, allowExtra = true;
+		runCollect("8", false, out->observedLedCodeSpanEight, out->observedDitherDomainEight, res8, allowMain);
+		out->resolvedDepthEight = (res8 == 8) ? 1 : 0;
+		out->ledCodeSpanEight = (std::fabs(out->observedLedCodeSpanEight - 219.0) <= 1e-3) ? 1 : 0;
+		out->ditherDomainEight = (out->observedDitherDomainEight == 8) ? 1 : 0;
+		out->mainPhaseAllowResidualStoreTrue = allowMain ? 1 : 0;
+
+		runCollect("10", true, out->observedLedCodeSpanTen, out->observedDitherDomainTen, res10, allowExtra);
+		out->resolvedDepthTen = (res10 == 10) ? 1 : 0;
+		out->ledCodeSpanTen = (std::fabs(out->observedLedCodeSpanTen - 876.0) <= 1e-3) ? 1 : 0;
+		out->ditherDomainTen = (out->observedDitherDomainTen == 10) ? 1 : 0;
+		out->extraPhaseAllowResidualStoreFalse = allowExtra ? 0 : 1;
+		return 1;
+	}
+	catch (...)
+	{
+		return -99;
+	}
+}
+
+namespace
+{
+	struct DejudderExtraResidualGuardOut
+	{
+		int32_t extraDrawRan = 0;
+		int32_t allowResidualStoreFalseInsideExtra = 0;
+		int32_t allowResidualStoreRestoredAfter = 0;
+		int32_t guardedMatchesRef = 0;
+		int32_t unguardedCorrupted = 0;
+		double guardedMaxDiff = 0.0;
+		double unguardedMaxDiff = 0.0;
+		int32_t errStep = 0;
+	};
+
+	struct ExtraStoreProbeCtx
+	{
+		AdaptiveDownscale::Module* mod = nullptr;
+		int32_t calls = 0;
+		int32_t sawTrue = 0;
+	};
+
+	pl_hook_res ExtraStoreProbeHookFn(void* priv, const pl_hook_params* p)
+	{
+		ExtraStoreProbeCtx* ctx = static_cast<ExtraStoreProbeCtx*>(priv);
+		if (ctx && ctx->mod)
+		{
+			++ctx->calls;
+			if (ctx->mod->AllowResidualStore())
+				ctx->sawTrue = 1;
+		}
+		(void)p;
+		pl_hook_res res{};
+		res.output = PL_HOOK_SIG_NONE;
+		return res;
+	}
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t outSize)
+{
+	if (!outVoid || outSize != sizeof(DejudderExtraResidualGuardOut))
+		return -1;
+	DejudderExtraResidualGuardOut* out = static_cast<DejudderExtraResidualGuardOut*>(outVoid);
+	*out = DejudderExtraResidualGuardOut{};
+	try
+	{
+		constexpr int sw = 128, sh = 96, ow = 256, oh = 192;
+		HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, ow, oh, nullptr, nullptr, nullptr, nullptr);
+		if (!hwnd) { out->errStep = 1; return -2; }
+		struct ScopedHwnd { HWND h; ~ScopedHwnd() { if (h) DestroyWindow(h); } } hwndGuard{ hwnd };
+
+		D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+		CComPtr<ID3D11Device> dev;
+		CComPtr<ID3D11DeviceContext> ctx;
+		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
+			D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev || !ctx)
+		{
+			out->errStep = 2;
+			return -3;
+		}
+
+		CComPtr<IDXGIDevice> dxgiDev;
+		CComPtr<IDXGIAdapter> adapter;
+		CComPtr<IDXGIFactory2> factory;
+		if (FAILED(dev.QueryInterface(&dxgiDev)) ||
+			FAILED(dxgiDev->GetAdapter(&adapter)) ||
+			FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || !factory)
+		{
+			out->errStep = 3;
+			return -4;
+		}
+
+		DXGI_SWAP_CHAIN_DESC1 scd{};
+		scd.Width = ow;
+		scd.Height = oh;
+		scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scd.SampleDesc.Count = 1;
+		scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		scd.BufferCount = 3;
+		scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		CComPtr<IDXGISwapChain1> swapchain;
+		if (FAILED(factory->CreateSwapChainForHwnd(dev.p, hwnd, &scd, nullptr, nullptr, &swapchain)) || !swapchain)
+		{
+			out->errStep = 4;
+			return -5;
+		}
+		// Ensure GetLastPresentCount() >= 1 before PresentExtras reads mainPresentId.
+		if (FAILED(swapchain->Present(0, 0))) { out->errStep = 5; return -6; }
+
+		pl_log_params logParams{};
+		pl_log log = pl_log_create(PL_API_VER, &logParams);
+		if (!log) { out->errStep = 6; return -7; }
+		struct ScopedLog { pl_log l; ~ScopedLog() { if (l) pl_log_destroy(&l); } } logGuard{ log };
+
+		pl_d3d11_params d3dParams{};
+		d3dParams.device = dev.p;
+		pl_d3d11 plD3d = pl_d3d11_create(log, &d3dParams);
+		if (!plD3d) { out->errStep = 7; return -8; }
+		struct ScopedPlD3d { pl_d3d11 d; ~ScopedPlD3d() { if (d) pl_d3d11_destroy(&d); } } plD3dGuard{ plD3d };
+
+		pl_d3d11_swapchain_params swParams{};
+		swParams.swapchain = swapchain.p;
+		pl_swapchain plSw = pl_d3d11_create_swapchain(plD3d, &swParams);
+		if (!plSw) { out->errStep = 8; return -9; }
+		struct ScopedPlSw { pl_swapchain s; ~ScopedPlSw() { if (s) pl_swapchain_destroy(&s); } } plSwGuard{ plSw };
+
+		pl_renderer renderer = pl_renderer_create(log, plD3d->gpu);
+		if (!renderer) { out->errStep = 9; return -10; }
+		struct ScopedRenderer { pl_renderer r; ~ScopedRenderer() { if (r) pl_renderer_destroy(&r); } } rendererGuard{ renderer };
+
+		const pl_fmt fmtR8 = pl_find_named_fmt(plD3d->gpu, "r8");
+		const pl_fmt fmtRg8 = pl_find_named_fmt(plD3d->gpu, "rg8");
+		const pl_fmt fmtOut = pl_find_named_fmt(plD3d->gpu, "rgba32f");
+		if (!fmtR8 || !fmtRg8 || !fmtOut) { out->errStep = 10; return -11; }
+
+		auto makeLuma = [&](bool checkers) -> pl_tex
+		{
+			std::vector<uint8_t> data(size_t(sw) * sh);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					data[size_t(y) * sw + x] = checkers ? ((((x / 2) + (y / 2)) & 1) ? 230u : 25u) : 128u;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = fmtR8;
+			tp.sampleable = true; tp.initial_data = data.data();
+			return pl_tex_create(plD3d->gpu, &tp);
+		};
+		auto makeChroma = [&]() -> pl_tex
+		{
+			std::vector<uint8_t> data(size_t(sw / 2) * (sh / 2) * 2u, 128u);
+			pl_tex_params tp{};
+			tp.w = sw / 2; tp.h = sh / 2; tp.format = fmtRg8;
+			tp.sampleable = true; tp.initial_data = data.data();
+			return pl_tex_create(plD3d->gpu, &tp);
+		};
+		pl_tex_params outTp{};
+		outTp.w = ow; outTp.h = oh; outTp.format = fmtOut;
+		outTp.renderable = true; outTp.sampleable = true; outTp.host_readable = true;
+		pl_tex f1Luma = makeLuma(true);
+		pl_tex f2Luma = makeLuma(false);
+		pl_tex chroma = makeChroma();
+		pl_tex outTex = pl_tex_create(plD3d->gpu, &outTp);
+		struct ScopedTex { pl_gpu g; pl_tex t; ~ScopedTex() { if (g && t) pl_tex_destroy(g, &t); } }
+			t1{ plD3d->gpu, f1Luma }, t2{ plD3d->gpu, f2Luma }, t3{ plD3d->gpu, chroma }, t4{ plD3d->gpu, outTex };
+		if (!f1Luma || !f2Luma || !chroma || !outTex) { out->errStep = 11; return -12; }
+
+		auto readOut = [&]() -> std::vector<float>
+		{
+			std::vector<float> px(size_t(ow) * oh * 4u, 0.0f);
+			pl_tex_transfer_params xp{};
+			xp.tex = outTex;
+			xp.ptr = px.data();
+			xp.row_pitch = size_t(ow) * 4u * sizeof(float);
+			pl_tex_download(plD3d->gpu, &xp);
+			return px;
+		};
+		auto makeYuvFrame = [&](pl_tex yTex) -> pl_frame
+		{
+			pl_frame f{};
+			f.num_planes = 2;
+			f.planes[0].texture = yTex; f.planes[0].components = 1; f.planes[0].component_mapping[0] = 0;
+			f.planes[1].texture = chroma; f.planes[1].components = 2;
+			f.planes[1].component_mapping[0] = 1; f.planes[1].component_mapping[1] = 2;
+			f.planes[1].shift_x = 0.5f; f.planes[1].shift_y = 0.5f;
+			f.repr = pl_color_repr_hdtv;
+			f.repr.levels = PL_COLOR_LEVELS_FULL;
+			f.color = pl_color_space_bt709;
+			f.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			return f;
+		};
+		auto makeOutTarget = [&]() -> pl_frame
+		{
+			pl_frame tgt{};
+			tgt.num_planes = 1;
+			tgt.planes[0].texture = outTex;
+			tgt.planes[0].components = 4;
+			tgt.planes[0].component_mapping[0] = 0; tgt.planes[0].component_mapping[1] = 1;
+			tgt.planes[0].component_mapping[2] = 2; tgt.planes[0].component_mapping[3] = 3;
+			tgt.repr = pl_color_repr_rgb;
+			tgt.color = pl_color_space_bt709;
+			tgt.crop = { 0.0f, 0.0f, static_cast<float>(ow), static_cast<float>(oh) };
+			return tgt;
+		};
+
+		int hostTag = 0;
+		if (!VpvHostAccess::RegisterSceneTestHost(&hostTag, 24.0)) { out->errStep = 12; return -13; }
+		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &hostTag };
+		VpvHostAccess::ImplState& s = VpvHostStore::ImplOf(&hostTag);
+		s.log = log;
+		s.d3d11 = plD3d;
+		s.renderer = renderer;
+		s.swapchain = plSw;
+		s.vpOwnedSwapchain = swapchain;
+		s.actualOutput.presentationModel = LibplaceboOutput::PresentationModel::FLIP;
+		s.vpvSettings.renderAhead = true;
+		s.vpvSettings.dejudderWarpRendered = false;
+		s.renderAheadBudgetVeto = false;
+		s.openLoopDisplayConfigHz = 48.0;
+		s.openLoopCandidatesTick = GetTickCount64();
+		s.renderLoadDisplayRefreshHz = 48.0;
+		s.dejudderPolicy.dejudderReason = DejudderPolicy::Reason::Active;
+		s.dejudderPolicy.dejudderEffectiveStrength = 1.0;
+		s.dejudderPolicy.interpolating = false;
+		s.dejudderPolicy.dejudderEvenCycle = 2;
+		s.dejudderEstimatedSequence = 1u;
+		s.dejudderEstimatedEpoch = s.motionValidity.Epoch();
+		s.dejudderExtras.dejudderGeometryValid = false;
+		s.dejudderExtras.dejudderSubtitleComposed = false;
+
+		::Dejudder::Settings ds;
+		s.dejudder.reset(new ::Dejudder::MotionWarp(log, plD3d->gpu, ds));
+		struct ScopedHostCleanup
+		{
+			VpvHostAccess::ImplState* st;
+			~ScopedHostCleanup()
+			{
+				st->adaptiveDownscale.Release();
+				if (st->dejudder) st->dejudder.reset();
+				st->vpOwnedSwapchain.Release();
+				st->swapchain = nullptr;
+				st->renderer = nullptr;
+				st->d3d11 = nullptr;
+				st->log = nullptr;
+				st->textures[0] = nullptr;
+				st->textures[1] = nullptr;
+			}
+		} hostCleanup{ &s };
+
+		AdaptiveDownscale::Settings adSt;
+		adSt.cnnResidualStabilise = true;
+		adSt.motionStrength = 0.0f;
+		adSt.motionSmoothMs = 0.0f;
+		AdaptiveDownscale::Upscale adUp;
+		adUp.on = true;
+		adUp.nativeWidth = static_cast<float>(sw);
+		adUp.nativeHeight = static_cast<float>(sh);
+
+		auto renderMain = [&](pl_tex yTex, uint64_t seq) -> std::vector<float>
+		{
+			s.adaptiveDownscale.SetAllowResidualStore(true);
+			s.adaptiveDownscale.SetFrame(adSt, seq, 1.0f / 24.0f);
+			s.adaptiveDownscale.SetUpscale(adUp);
+			pl_frame src = makeYuvFrame(yTex);
+			pl_frame tgt = makeOutTarget();
+			const pl_hook* hks[2] = { s.adaptiveDownscale.Measure(), s.adaptiveDownscale.Blend() };
+			pl_render_params rp = pl_render_default_params;
+			rp.upscaler = &pl_filter_lanczos;
+			rp.hooks = hks;
+			rp.num_hooks = 2;
+			pl_render_image(renderer, &src, &tgt, &rp);
+			pl_gpu_flush(plD3d->gpu);
+			return readOut();
+		};
+
+		// Reference: pure main frames 1 (checkers) -> 2 (flat) with no extra pass.
+		s.adaptiveDownscale.Release();
+		(void)renderMain(f1Luma, 1u);
+		const std::vector<float> refOut = renderMain(f2Luma, 2u);
+
+		// Guarded (REAL production path): main frame 1 -> PresentDejudderExtrasImpl (flat extra, seq=1) -> main frame 2.
+		s.adaptiveDownscale.Release();
+		(void)renderMain(f1Luma, 1u);
+
+		::Dejudder::Planes estPlanes{};
+		estPlanes.luma = f2Luma;
+		estPlanes.chroma = chroma;
+		estPlanes.chromaShiftX = 1;
+		estPlanes.chromaShiftY = 1;
+		if (!s.dejudder->Estimate(estPlanes, estPlanes)) { out->errStep = 13; return -14; }
+
+		ExtraStoreProbeCtx probeCtx{ &s.adaptiveDownscale, 0, 0 };
+		pl_hook probeHook{};
+		probeHook.stages = PL_HOOK_PRE_OUTPUT;
+		probeHook.input = PL_HOOK_SIG_NONE;
+		probeHook.priv = &probeCtx;
+		probeHook.hook = &ExtraStoreProbeHookFn;
+		probeHook.signature = 0x5650463132315052ull;
+
+		const pl_hook* extraHooks[3] = { s.adaptiveDownscale.Measure(), s.adaptiveDownscale.Blend(), &probeHook };
+		pl_render_params extraParams = pl_render_default_params;
+		extraParams.upscaler = &pl_filter_lanczos;
+		extraParams.hooks = extraHooks;
+		extraParams.num_hooks = 3;
+
+		s.textures[0] = f2Luma;
+		s.textures[1] = chroma;
+		pl_frame extraImg = makeYuvFrame(f2Luma);
+		pl_frame extraTgt = makeOutTarget();
+		LARGE_INTEGER qpcFreq{};
+		QueryPerformanceFrequency(&qpcFreq);
+		LARGE_INTEGER nowLi{};
+		QueryPerformanceCounter(&nowLi);
+		const int64_t qpc = qpcFreq.QuadPart > 0 ? qpcFreq.QuadPart : 10000000ll;
+		std::function<bool()> nextArrived = []() { return false; };
+		Vpv::Dejudder::ExtrasFrame ef;
+		ef.image = &extraImg;
+		ef.target = &extraTgt;
+		ef.params = &extraParams;
+		ef.frameGeneration = 1u;
+		ef.sourceSequence = 1u;
+		ef.nextSourceSequence = 2u;
+		ef.callbackQpc = nowLi.QuadPart - (qpc / 100);
+		ef.mainCallQpc = nowLi.QuadPart - (qpc / 500);
+		ef.swapEndQpc = nowLi.QuadPart;
+		ef.captureRateHz = 24.0;
+		ef.workMs = 2.0;
+		ef.renderMs = 1.0;
+		ef.nextFrameArrived = &nextArrived;
+
+		s.adaptiveDownscale.SetAllowResidualStore(true);
+		s.adaptiveDownscale.SetFrame(adSt, 1u, 1.0f / 24.0f);
+		s.adaptiveDownscale.SetUpscale(adUp);
+		(void)VpvLvrHelpers::PresentDejudderExtrasImpl(s, ef);
+		out->extraDrawRan = (probeCtx.calls > 0) ? 1 : 0;
+		out->allowResidualStoreFalseInsideExtra = (probeCtx.calls > 0 && probeCtx.sawTrue == 0) ? 1 : 0;
+		out->allowResidualStoreRestoredAfter = s.adaptiveDownscale.AllowResidualStore() ? 1 : 0;
+		const std::vector<float> guardedOut = renderMain(f2Luma, 2u);
+
+		// Negative control: same flat extra draw WITHOUT the allowResidualStore=false guard.
+		s.adaptiveDownscale.Release();
+		(void)renderMain(f1Luma, 1u);
+		(void)renderMain(f2Luma, 1u);
+		const std::vector<float> unguardedOut = renderMain(f2Luma, 2u);
+
+		double gErr = 0.0, uErr = 0.0;
+		for (int y = 16; y < oh - 16; ++y)
+		{
+			for (int x = 16; x < ow - 16; ++x)
+			{
+				const size_t idx = (size_t(y) * ow + x) * 4u;
+				gErr = (std::max)(gErr, static_cast<double>(std::fabs(guardedOut[idx] - refOut[idx])));
+				uErr = (std::max)(uErr, static_cast<double>(std::fabs(unguardedOut[idx] - refOut[idx])));
+			}
+		}
+		out->guardedMaxDiff = gErr;
+		out->unguardedMaxDiff = uErr;
+		out->guardedMatchesRef = (gErr <= 1e-4) ? 1 : 0;
+		out->unguardedCorrupted = (uErr > 1e-3) ? 1 : 0;
+		return 1;
+	}
+	catch (...)
+	{
+		out->errStep = 99;
+		return -99;
 	}
 }

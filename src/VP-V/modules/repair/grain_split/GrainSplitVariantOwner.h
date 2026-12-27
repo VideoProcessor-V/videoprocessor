@@ -301,6 +301,24 @@ namespace GrainSplit
 				return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
 			}
 
+			// S3: kept Compact ahead reserve for a single-frame luma split (RG16F A + RG16 B + blocks, once each,
+			// matching GrainSplitGpu.cpp:2267-2270; excludes frame-scoped scratch/intermediates and Multi copies).
+			static uint64_t CompactAheadReserveFor(const VpSkeleton::VariantKey& v)
+			{
+				if (v.width == 0 || v.height == 0 || v.width > static_cast<uint32_t>(INT_MAX) || v.height > static_cast<uint32_t>(INT_MAX)
+					|| v.plane > 3 || !ScaleAxisServed(v.scale) || v.splitLaw != VpSkeleton::kSplitLawSingle)
+					return 0;
+				const ContextShapes shapes = ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height),
+					BlockFor(ScaleOfAxis(v.scale)), DefaultParams());
+				if (!shapes.Valid())
+					return 0;
+				VpSkeleton::TexShape compactA = shapes.split;
+				compactA.fmt = VpSkeleton::TexFormat::RG16F;
+				VpSkeleton::TexShape compactB = shapes.split;
+				compactB.fmt = VpSkeleton::TexFormat::RG16;
+				return VpSkeleton::ShapeBytes(compactA) + VpSkeleton::ShapeBytes(compactB) + VpSkeleton::ShapeBytes(shapes.blocks);
+			}
+
 			// Reserve of a kP10cGrainSplitChroma variant: serves single chroma planes 1 (Cb) and 2 (Cr) (param0 == 0),
 			// and packed semi-planar CbCr pairs (plane == 1, param0 == kChromaPairParam); any other plane or param0
 			// returns 0 and is visibly declined by FillChroma.
@@ -339,6 +357,10 @@ namespace GrainSplit
 				f.reserveBytes = maxWidth > 0 && maxHeight > 0
 					? (std::max)(ReserveFor(VariantFor(maxWidth, maxHeight, 1.0, 10)),
 						ReserveFor(VariantFor(maxWidth, maxHeight, 0.5, 10)))
+					: uint64_t(0);
+				f.aheadReserveBytes = maxWidth > 0 && maxHeight > 0
+					? (std::max)(CompactAheadReserveFor(VariantFor(maxWidth, maxHeight, 1.0, 10)),
+						CompactAheadReserveFor(VariantFor(maxWidth, maxHeight, 0.5, 10)))
 					: uint64_t(0);
 				f.reserveFor = &VariantOwner::ReserveFor;
 				f.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) {
@@ -414,6 +436,7 @@ namespace GrainSplit
 				f.historyFrames = keepBackFrames;
 				f.requireRangeStamp = true;
 				f.jobClass = VpSkeleton::JobClass::Derived;
+				f.stepDownFrameByFrame = true;
 				f.variantAxes = SingleSplitDServedAxes();
 				f.reserveBytes = (maxWidth > 0 && maxHeight > 0)
 					? SingleSplitDReserveFor(SingleSplitDVariantFor(maxWidth, maxHeight, 1.0, 10))
@@ -490,9 +513,43 @@ namespace GrainSplit
 				ContextHold textures;
 			};
 
-			bool DeclineSingleSplitD(VpSkeleton::OwnerFillOutput& out, const std::string& why)
+			static bool IsMemoryAcquireCause(VpSkeleton::AcquireCause c)
+			{
+				return c == VpSkeleton::AcquireCause::OverBudget
+					|| c == VpSkeleton::AcquireCause::NoLedgerGrant
+					|| c == VpSkeleton::AcquireCause::NotPlannedAhead;
+			}
+
+			static bool IsPropagatedAcquireCause(VpSkeleton::AcquireCause c)
+			{
+				return IsMemoryAcquireCause(c)
+					|| c == VpSkeleton::AcquireCause::LanePending
+					|| c == VpSkeleton::AcquireCause::ReadbackPending
+					|| c == VpSkeleton::AcquireCause::PresentsStalled;
+			}
+
+			static bool IsTransientDeclineReason(const std::string& why)
+			{
+				return why.find("not attached yet") != std::string::npos
+					|| why.find("not offered") != std::string::npos;
+			}
+
+			static bool IsTransientSourceDecline(VpSkeleton::SkeletonMemo& memo, uint64_t seq,
+				const VpRebase::RebasedPlanes::SourceSetRef& src)
+			{
+				if (memo.AheadOfSeal(seq) || IsMemoryAcquireCause(src.res.cause) || IsPropagatedAcquireCause(src.res.cause))
+					return true;
+				if (src.res.cause == VpSkeleton::AcquireCause::OwnerDeclined)
+					return IsTransientDeclineReason(src.why);
+				return false;
+			}
+
+			bool DeclineSingleSplitD(VpSkeleton::OwnerFillOutput& out, const std::string& why,
+				bool retryable = false, VpSkeleton::AcquireCause cause = VpSkeleton::AcquireCause::None)
 			{
 				out.declineReason = why;
+				out.retryableDecline = retryable;
+				out.declineCause = cause;
 				std::lock_guard<std::mutex> g(m_mutex);
 				m_error = why;
 				m_singleSplitDError = why;
@@ -519,7 +576,15 @@ namespace GrainSplit
 					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 1, v.width, v.height);
 				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
 				if (!src.Ok() || facts == nullptr || src.first == nullptr)
-					return DeclineSingleSplitD(out, "grain split D: " + (src.why.empty() ? std::string("missing P13 source plane") : src.why));
+				{
+					const bool mem = IsMemoryAcquireCause(src.res.cause);
+					const bool retryable = IsTransientSourceDecline(memo, req.seq, src);
+					const VpSkeleton::AcquireCause cause = IsPropagatedAcquireCause(src.res.cause)
+						? src.res.cause : VpSkeleton::AcquireCause::None;
+					const std::string detail = src.why.empty() ? std::string("missing P13 source plane") : src.why;
+					return DeclineSingleSplitD(out,
+						std::string("grain split D: ") + (mem ? "memory: " : "") + detail, retryable, cause);
+				}
 				if (facts->rgb)
 					return DeclineSingleSplitD(out, "grain split D: RGB source has no luma plane");
 				const pl_tex plane = src.first;
@@ -543,7 +608,29 @@ namespace GrainSplit
 					VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, singleKey);
 				const Frame* gs = splitRes.Ok() ? static_cast<const Frame*>(splitRes.gpu.resource) : nullptr;
 				if (!splitRes.Ok() || gs == nullptr || gs->splitLaw != VpSkeleton::kSplitLawSingle)
-					return DeclineSingleSplitD(out, "grain split D: single-frame P10 split unavailable");
+				{
+					const bool mem = IsMemoryAcquireCause(splitRes.cause);
+					bool transientOwnerDecline = false;
+					if (splitRes.cause == VpSkeleton::AcquireCause::OwnerDeclined)
+					{
+						const std::string splitWhy = memo.LastCause(VpSkeleton::kP10GrainSplit);
+						const std::string seqTag = ", frame " + std::to_string(req.seq);
+						transientOwnerDecline = splitWhy.find(seqTag) != std::string::npos &&
+							IsTransientDeclineReason(splitWhy);
+					}
+					const bool retryable = memo.AheadOfSeal(req.seq) || mem
+						|| IsPropagatedAcquireCause(splitRes.cause)
+						|| transientOwnerDecline;
+					const VpSkeleton::AcquireCause cause = IsPropagatedAcquireCause(splitRes.cause)
+						? splitRes.cause : VpSkeleton::AcquireCause::None;
+					const std::string causeStr = (!splitRes.Ok() && splitRes.cause != VpSkeleton::AcquireCause::None)
+						? (std::string(" (") + VpSkeleton::Token(splitRes.cause) + ")")
+						: std::string();
+					return DeclineSingleSplitD(out,
+						std::string("grain split D: ") + (mem ? "memory: " : "")
+						+ "single-frame P10 split unavailable" + causeStr,
+						retryable, cause);
+				}
 
 				float nScale = 1.0f;
 				bool fits = (CheckFit(gs, w, h, B, scale, cu, 0, req.seq, rect) == FitResult::Fits);
@@ -579,7 +666,13 @@ namespace GrainSplit
 				VpSkeleton::GpuMemoHandle made;
 				std::string why;
 				if (!req.gpu->Allocate(r32, made, why) || made.resource == nullptr)
-					return DeclineSingleSplitD(out, "grain split D: allocate failed: " + why);
+				{
+					const bool overGrant = req.gpu->OverGrant();
+					return DeclineSingleSplitD(out,
+						std::string("grain split D: ") + (overGrant ? "memory: " : "") + "allocate failed: " + why,
+						overGrant || memo.AheadOfSeal(req.seq),
+						overGrant ? VpSkeleton::AcquireCause::OverBudget : VpSkeleton::AcquireCause::None);
+				}
 				const pl_tex dstD = static_cast<pl_tex>(made.resource);
 
 				static const char* const kExtractSingleDBody = R"GLSL(
@@ -645,17 +738,23 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 				return true;
 			}
 
-			bool Decline(VpSkeleton::OwnerFillOutput& out, const std::string& why)
+			bool Decline(VpSkeleton::OwnerFillOutput& out, const std::string& why,
+				bool retryable = false, VpSkeleton::AcquireCause cause = VpSkeleton::AcquireCause::None)
 			{
 				out.declineReason = why;
+				out.retryableDecline = retryable;
+				out.declineCause = cause;
 				std::lock_guard<std::mutex> g(m_mutex);
 				m_error = why;
 				return false;
 			}
 
-			bool DeclineChroma(VpSkeleton::OwnerFillOutput& out, const std::string& why)
+			bool DeclineChroma(VpSkeleton::OwnerFillOutput& out, const std::string& why,
+				bool retryable = false, VpSkeleton::AcquireCause cause = VpSkeleton::AcquireCause::None)
 			{
 				out.declineReason = why;
+				out.retryableDecline = retryable;
+				out.declineCause = cause;
 				std::lock_guard<std::mutex> g(m_mutex);
 				m_error = why;
 				m_chromaError = why;
@@ -758,7 +857,13 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 1, v.width, v.height);
 				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
 				if (!src.Ok())
-					return Decline(out, "grain split variant: " + src.why);
+				{
+					const bool mem = IsMemoryAcquireCause(src.res.cause);
+					const bool retryable = IsTransientSourceDecline(memo, req.seq, src);
+					const VpSkeleton::AcquireCause cause = IsPropagatedAcquireCause(src.res.cause)
+						? src.res.cause : VpSkeleton::AcquireCause::None;
+					return Decline(out, std::string("grain split variant: ") + (mem ? "memory: " : "") + src.why, retryable, cause);
+				}
 				// CF-D D3: a one-plane RGB frame has no luma; its R, G, B are split one component at a time on the same law (plane 1..3).
 				if (facts->rgb && v.plane == 0)
 					return Decline(out, "grain split variant: RGB source has no luma plane (ask plane 1..3 = the R, G, B component)");
@@ -840,7 +945,16 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 				if (facts != nullptr && facts->rgb)
 					return DeclineChroma(out, "grain split chroma variant: RGB source has no chroma plane");
 				if (facts == nullptr || !src.Ok())
-					return DeclineChroma(out, "grain split chroma variant: " + (src.why.empty() ? std::string("missing source chroma plane") : src.why));
+				{
+					const bool mem = IsMemoryAcquireCause(src.res.cause);
+					const bool retryable = IsTransientSourceDecline(memo, req.seq, src);
+					const VpSkeleton::AcquireCause cause = IsPropagatedAcquireCause(src.res.cause)
+						? src.res.cause : VpSkeleton::AcquireCause::None;
+					return DeclineChroma(out,
+						std::string("grain split chroma variant: ") + (mem ? "memory: " : "")
+						+ (src.why.empty() ? std::string("missing source chroma plane") : src.why),
+						retryable, cause);
+				}
 				if (facts->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
 					return DeclineChroma(out, "p10c: dv_chroma_unsupported");
 				const pl_tex firstChromaTex = src.first != nullptr ? src.first : facts->tex[1];
@@ -945,7 +1059,15 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 					{
 						srcPlane3 = VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 3, v.width, v.height);
 						if (!srcPlane3.Ok())
-							return DeclineChroma(out, "grain split chroma variant: " + srcPlane3.why);
+						{
+							const bool mem = IsMemoryAcquireCause(srcPlane3.res.cause);
+							const bool retryable = IsTransientSourceDecline(memo, req.seq, srcPlane3);
+							const VpSkeleton::AcquireCause cause = IsPropagatedAcquireCause(srcPlane3.res.cause)
+								? srcPlane3.res.cause : VpSkeleton::AcquireCause::None;
+							return DeclineChroma(out,
+								std::string("grain split chroma variant: ") + (mem ? "memory: " : "") + srcPlane3.why,
+								retryable, cause);
+						}
 						chromaTex = srcPlane3.first;
 					}
 					else if (facts->tex[2] != nullptr)

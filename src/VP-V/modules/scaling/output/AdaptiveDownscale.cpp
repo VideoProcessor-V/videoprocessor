@@ -1498,7 +1498,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		if (oneAxisUpscale)
 		{
 			readIndex = -1;
-			residualPrevValid = false;
+			if (allowResidualStore) residualPrevValid = false;
 		}
 		if (readIndex >= 0 && readIndex != 1 - writeIndex)
 			readIndex = -1;   // (never: the previous residual is always the other texture)
@@ -1510,10 +1510,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		if (w != residualW || h != residualH || residualCropChanged)
 		{
 			readIndex = -1;
-			residualPrevValid = false;   // GEM-W1B V3 MUST-2: no valid previous residual for this size/crop (repeats included)
+			if (allowResidualStore) residualPrevValid = false;   // GEM-W1B V3 MUST-2: no valid previous residual for this size/crop (repeats included)
 		}
-		residualW = w;
-		residualH = h;
+		if (allowResidualStore)
+		{
+			residualW = w;
+			residualH = h;
+		}
 		const float prevValid = stabilise && readIndex >= 0 ? 1.0f : 0.0f;
 		const float rsCrop[4] = { motion.sourceCrop.x0, motion.sourceCrop.y0,
 			motion.sourceCrop.x1 - motion.sourceCrop.x0, motion.sourceCrop.y1 - motion.sourceCrop.y0 };
@@ -1789,7 +1792,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			residualCropValid = true;
 			if (prevValid > 0.5f) ++stabilised;
 		}
-		else if (!repeat)
+		else if (!repeat && allowResidualStore)
 		{
 			residualSequence = 0;
 			residualPrevValid = false;
