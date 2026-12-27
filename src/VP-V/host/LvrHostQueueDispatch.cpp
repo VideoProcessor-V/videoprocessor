@@ -230,10 +230,17 @@ void VpvHostAccess::OnFrameDequeued(
 					nextGapBefore, s->vpvSettings.interpolationFillGaps, nextGapFrames, spanOk,
 					s->lowLatencyQueueActive.load(std::memory_order_acquire), maxSpan);
 				// F43: skip planned gap repair visibly (with planned/draw/budget time) when it does not fit
-				// within the queue's recovery budget (desiredDepth * T).
+				// within the queue's recovery budget (activeTarget * T), using the resolved depth in force
+				// (accounting for time-delay hold, pulldown scaling, and credit) rather than only raw desired depth.
 				if (fillGap && nextGapFrames > 0u && rs.m_queueTimingFixes.load(std::memory_order_relaxed))
 				{
-					const size_t gapTarget = VpQueueRules::NormalizeDesiredDepth(r.m_frameQueueDesiredDepth);
+					size_t billGapTarget = 0;
+					{
+						const QueueTargetResolvingScope scope;
+						billGapTarget = r.PrefillTargetLocked();
+					}
+					const size_t gapTarget = VpQueueRules::NormalizeDesiredDepth(
+						ResolveSteadyQueueTarget(&r, billGapTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize));
 					const double measuredDrawMs = (std::isfinite(s->lastRenderMs) && s->lastRenderMs > 0.0)
 						? s->lastRenderMs
 						: 0.0;
