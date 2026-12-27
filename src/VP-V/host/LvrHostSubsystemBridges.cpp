@@ -2216,11 +2216,12 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 			return -2;
 		struct ScopedHwnd { HWND h; ~ScopedHwnd() { if (h) DestroyWindow(h); } } hwndGuard{ hwnd };
 
+		const D3D_FEATURE_LEVEL fls[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 		D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
 		CComPtr<ID3D11Device> dev;
 		CComPtr<ID3D11DeviceContext> ctx;
-		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
-			D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev || !ctx)
+		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2,
+			D3D11_SDK_VERSION, &dev, &fl, &ctx)) || !dev || !ctx)
 			return -3;
 
 		CComPtr<IDXGIDevice> dxgiDev;
@@ -2428,13 +2429,17 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 		s.renderer = renderer;
 
 		LedDrive::ProjectorConfig proj;
-		proj.protocol = "none";
+		proj.protocol = "jvc";
+		proj.readBack = false;
 		LedDrive::LedDriveConfig ledCfg;
 		ledCfg.enabled = true;
 		ledCfg.mode = LedDrive::Mode::Script;
 		ledCfg.gammaBoost = 2.0; // != displayGamma (2.2) so compensation is non-identity and code_span is pushed
 		auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, ledCfg);
 		s.dynamicDrive.PublishModule(mod);
+		LedDrive::DynamicDriveParams ddp;
+		ddp.gammaBoost = 2.0;
+		s.dynamicDrive.PublishParams(ddp);
 
 		const pl_fmt extraFmt = pl_find_named_fmt(plD3d->gpu, "r16");
 		if (!extraFmt)
@@ -2465,6 +2470,7 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 			~ScopedCleanup()
 			{
 				st->customHooks.Clear();
+				st->dynamicDrive.PublishParams(LedDrive::DynamicDriveParams{});
 				st->dynamicDrive.PublishModule(nullptr);
 				st->dynamicDrive.Release();
 				st->textures[0] = nullptr;
@@ -2594,6 +2600,7 @@ namespace
 		double guardedMaxDiff = 0.0;
 		double unguardedMaxDiff = 0.0;
 		int32_t errStep = 0;
+		char holdReason[128] = {};
 	};
 
 	struct ExtraStoreProbeCtx
@@ -2633,11 +2640,12 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		if (!hwnd) { out->errStep = 1; return -2; }
 		struct ScopedHwnd { HWND h; ~ScopedHwnd() { if (h) DestroyWindow(h); } } hwndGuard{ hwnd };
 
+		const D3D_FEATURE_LEVEL fls[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 		D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
 		CComPtr<ID3D11Device> dev;
 		CComPtr<ID3D11DeviceContext> ctx;
-		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
-			D3D11_SDK_VERSION, &dev, nullptr, &ctx)) || !dev || !ctx)
+		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2,
+			D3D11_SDK_VERSION, &dev, &fl, &ctx)) || !dev || !ctx)
 		{
 			out->errStep = 2;
 			return -3;
@@ -2671,7 +2679,18 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		// Ensure GetLastPresentCount() >= 1 before PresentExtras reads mainPresentId.
 		if (FAILED(swapchain->Present(0, 0))) { out->errStep = 5; return -6; }
 
+		std::string plErrMsg;
 		pl_log_params logParams{};
+		logParams.log_level = PL_LOG_ERR;
+		logParams.log_priv = &plErrMsg;
+		logParams.log_cb = [](void* priv, enum pl_log_level, const char* msg) {
+			auto* s = static_cast<std::string*>(priv);
+			if (s && msg && s->size() < 96u)
+			{
+				if (!s->empty()) *s += " | ";
+				*s += msg;
+			}
+		};
 		pl_log log = pl_log_create(PL_API_VER, &logParams);
 		if (!log) { out->errStep = 6; return -7; }
 		struct ScopedLog { pl_log l; ~ScopedLog() { if (l) pl_log_destroy(&l); } } logGuard{ log };
@@ -2791,8 +2810,11 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		s.vpOwnedSwapchain = swapchain;
 		s.actualOutput.presentationModel = LibplaceboOutput::PresentationModel::FLIP;
 		s.vpvSettings.renderAhead = true;
+		s.vpvSettings.renderAheadQueueCredit = true;
 		s.vpvSettings.dejudderWarpRendered = false;
 		s.renderAheadBudgetVeto = false;
+		s.renderAheadPresenter.activeQueueTarget.store(4u, std::memory_order_release);
+		s.earlyUploadQueueTarget.store(4u, std::memory_order_release);
 		s.openLoopDisplayConfigHz = 48.0;
 		s.openLoopCandidatesTick = GetTickCount64();
 		s.renderLoadDisplayRefreshHz = 48.0;
@@ -2828,6 +2850,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		} hostCleanup{ &s };
 
 		AdaptiveDownscale::Settings adSt;
+		adSt.float32Picture = true;
 		adSt.cnnResidualStabilise = true;
 		adSt.motionStrength = 0.0f;
 		adSt.motionSmoothMs = 0.0f;
@@ -2835,6 +2858,8 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		adUp.on = true;
 		adUp.nativeWidth = static_cast<float>(sw);
 		adUp.nativeHeight = static_cast<float>(sh);
+		adUp.hasSafeFilter = true;
+		adUp.safeFilter.kind = ScalerKernels::Kind::CatmullRom;
 		AdaptiveDownscale::Motion adMotion;
 		adMotion.field = fieldTex;
 		adMotion.frameTrust = trustTex;
@@ -2843,6 +2868,24 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		adMotion.scaleToSourcePx = 1.0f;
 		adMotion.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
 
+		auto initRenderParams = [&](const pl_hook* const* hksPtr, int numHks) -> pl_render_params
+		{
+			pl_render_params rp = pl_render_default_params;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			rp.fbo_float32 = true;
+#endif
+			rp.dither_params = nullptr;
+			rp.error_diffusion = nullptr;
+			rp.sigmoid_params = nullptr;
+			rp.deband_params = nullptr;
+			rp.disable_linear_scaling = true;
+			rp.upscaler = &pl_filter_lanczos;
+			rp.downscaler = &pl_filter_lanczos;
+			rp.antiringing_strength = 0.5f;
+			rp.hooks = hksPtr;
+			rp.num_hooks = numHks;
+			return rp;
+		};
 		auto renderMain = [&](pl_tex yTex, uint64_t seq) -> std::vector<float>
 		{
 			s.adaptiveDownscale.SetAllowResidualStore(true);
@@ -2852,12 +2895,9 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 			pl_frame src = makeYuvFrame(yTex);
 			pl_frame tgt = makeOutTarget();
 			const pl_hook* hks[2] = { s.adaptiveDownscale.Measure(), s.adaptiveDownscale.Blend() };
-			pl_render_params rp = pl_render_default_params;
-			rp.upscaler = &pl_filter_lanczos;
-			rp.hooks = hks;
-			rp.num_hooks = 2;
-			pl_render_image(renderer, &src, &tgt, &rp);
-			pl_gpu_flush(plD3d->gpu);
+			pl_render_params rp = initRenderParams(hks, 2);
+			(void)pl_render_image(renderer, &src, &tgt, &rp);
+			pl_gpu_finish(plD3d->gpu);
 			return readOut();
 		};
 
@@ -2886,10 +2926,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		probeHook.signature = 0x5650463132315052ull;
 
 		const pl_hook* extraHooks[3] = { s.adaptiveDownscale.Measure(), s.adaptiveDownscale.Blend(), &probeHook };
-		pl_render_params extraParams = pl_render_default_params;
-		extraParams.upscaler = &pl_filter_lanczos;
-		extraParams.hooks = extraHooks;
-		extraParams.num_hooks = 3;
+		pl_render_params extraParams = initRenderParams(extraHooks, 3);
 
 		s.textures[0] = f2Luma;
 		s.textures[1] = chroma;
@@ -2916,11 +2953,20 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		ef.renderMs = 1.0;
 		ef.nextFrameArrived = &nextArrived;
 
+		s.openLoopDisplayConfigHz = 48.0;
+		s.openLoopCandidatesTick = GetTickCount64();
 		s.adaptiveDownscale.SetAllowResidualStore(true);
 		s.adaptiveDownscale.SetFrame(adSt, 1u, 1.0f / 24.0f);
 		s.adaptiveDownscale.SetUpscale(adUp);
 		s.adaptiveDownscale.SetMotion(adMotion);
 		(void)VpvLvrHelpers::PresentDejudderExtrasImpl(s, ef);
+		if (!s.dejudderExtras.dejudderExtraStats.lastHold.empty())
+		{
+			const std::string& hold = s.dejudderExtras.dejudderExtraStats.lastHold;
+			const size_t n = (std::min)(hold.size(), sizeof(out->holdReason) - 1u);
+			std::memcpy(out->holdReason, hold.data(), n);
+			out->holdReason[n] = '\0';
+		}
 		out->extraDrawRan = (probeCtx.calls > 0) ? 1 : 0;
 		out->allowResidualStoreFalseInsideExtra = (probeCtx.calls > 0 && probeCtx.sawTrue == 0) ? 1 : 0;
 		out->allowResidualStoreRestoredAfter = s.adaptiveDownscale.AllowResidualStore() ? 1 : 0;
@@ -2946,6 +2992,17 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		out->unguardedMaxDiff = uErr;
 		out->guardedMatchesRef = (gErr <= 1e-4) ? 1 : 0;
 		out->unguardedCorrupted = (uErr > 1e-3) ? 1 : 0;
+		if (out->holdReason[0] == '\0' && uErr <= 1e-3)
+		{
+			const pl_render_errors rerr = pl_renderer_get_errors(renderer);
+			std::snprintf(out->holdReason, sizeof(out->holdReason),
+				"a=%d f=%llu s=%llu e=0x%x %s",
+				s.adaptiveDownscale.Active() ? 1 : 0,
+				static_cast<unsigned long long>(s.adaptiveDownscale.Failures()),
+				static_cast<unsigned long long>(s.adaptiveDownscale.StabilisedFrames()),
+				static_cast<unsigned>(rerr.errors),
+				plErrMsg.c_str());
+		}
 		return 1;
 	}
 	catch (...)

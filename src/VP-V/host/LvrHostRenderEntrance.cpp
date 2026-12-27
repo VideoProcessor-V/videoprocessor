@@ -2191,6 +2191,8 @@ namespace
 		int32_t errStep;
 		char unknownReason[128];
 		char secondPairStatus[128];
+		uint32_t firstSingleSeq;
+		char firstSingleDiag[192];
 	};
 }
 
@@ -2505,6 +2507,10 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 			offer.engineOn = true;
 			offer.pairTrusted = true;
 			offer.wantPixelOutputs = true;
+			// Phase A primed frame 1's kP10dSingleSplitD without running Acquire(kP10gGrainLevel, 1),
+			// so seed offer.prevD on t == 2 only; frames t >= 3 exercise production GrainLevelTemporalGpu::m_prevD.
+			if (t == 2u)
+				offer.prevD = pdf->dTex;
 			offer.prevFlow.ownedPlane = zeroFlow;
 			offer.prevFlow.flowStepPx = zeroFlow->step;
 			offer.prevFlow.bilinear = true;
@@ -2530,7 +2536,20 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 			if (!p10g.Ok()) { out->errStep = 13; return -14; }
 			const VpSkeleton::FrameSplitForm form = realMemo->FrameSplitFormOf(t);
 			if (form.splitLaw == VpSkeleton::kSplitLawMulti)
+			{
 				++out->multiFrames;
+			}
+			else if (out->firstSingleSeq == 0u)
+			{
+				out->firstSingleSeq = static_cast<uint32_t>(t);
+				const std::string diag = std::string("reason=")
+					+ (form.fallbackReason ? form.fallbackReason : "")
+					+ " | ctrlI=" + gm->CtrlIWindowLine(&s)
+					+ " | tier=" + gm->TierStatusLine(&s);
+				const size_t n = (std::min)(diag.size(), sizeof(out->firstSingleDiag) - 1u);
+				if (n > 0) std::memcpy(out->firstSingleDiag, diag.data(), n);
+				out->firstSingleDiag[n] = '\0';
+			}
 
 			VpvHostAccess::AfterRender(&hostTag, t, t, true, false, 0u);
 			if (t == 3u)

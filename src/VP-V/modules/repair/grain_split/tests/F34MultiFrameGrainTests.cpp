@@ -2684,6 +2684,8 @@ namespace F34MultiFrameGrainTests
 				int32_t errStep;
 				char unknownReason[128];
 				char secondPairStatus[128];
+				uint32_t firstSingleSeq;
+				char firstSingleDiag[192];
 			};
 			using Fn = int(__cdecl*)(void* outVoid, size_t outSize);
 
@@ -2716,6 +2718,13 @@ namespace F34MultiFrameGrainTests
 			Assert::AreEqual(int32_t(1), out.unknownAfterKnownReleased,
 				L"M2: 'motion.grain_level' fallback must release once a grain level is known");
 			Assert::AreEqual(uint32_t(30), out.framesRun, L"M2: all 30 frames must run OnEntrance + AfterRender");
+			if (out.multiFrames != 30u)
+			{
+				char diagBuf[320];
+				std::snprintf(diagBuf, sizeof(diagBuf), "M2 multiFrames=%u firstSingleSeq=%u diag=%s\n",
+					out.multiFrames, out.firstSingleSeq, out.firstSingleDiag);
+				Logger::WriteMessage(diagBuf);
+			}
 			Assert::AreEqual(uint32_t(30), out.multiFrames, L"M2: all 30 frames must publish Multi splitLaw");
 			Assert::AreEqual(int32_t(1), out.secondPairEstimateOk, L"M2: second pair Estimate must succeed");
 			Assert::AreEqual(int32_t(1), out.secondPairGrainKnown,

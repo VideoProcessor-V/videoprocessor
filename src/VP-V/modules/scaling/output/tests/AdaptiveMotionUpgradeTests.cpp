@@ -4129,6 +4129,7 @@ namespace VideoProcessorTest
 				double guardedMaxDiff = 0.0;
 				double unguardedMaxDiff = 0.0;
 				int32_t errStep = 0;
+				char holdReason[128] = {};
 			};
 			using Fn = int(__cdecl*)(void*, size_t);
 			constexpr const char* kExport = "VideoProcessorLibplaceboDejudderExtraResidualGuardForTest";
@@ -4156,12 +4157,12 @@ namespace VideoProcessorTest
 					L"renderer DLL must export VideoProcessorLibplaceboDejudderExtraResidualGuardForTest");
 				DejudderExtraResidualGuardOut out;
 				const int rc = fn(&out, sizeof(out));
-				char msg[256];
+				char msg[384];
 				std::snprintf(msg, sizeof(msg),
-					"F121 host PresentExtras (beta=%d): rc=%d err=%d ran=%d falseInExtra=%d restored=%d gDiff=%.6f uDiff=%.6f\n",
+					"F121 host PresentExtras (beta=%d): rc=%d err=%d ran=%d falseInExtra=%d restored=%d gDiff=%.6f uDiff=%.6f hold='%s'\n",
 					beta ? 1 : 0, rc, out.errStep, out.extraDrawRan,
 					out.allowResidualStoreFalseInsideExtra, out.allowResidualStoreRestoredAfter,
-					out.guardedMaxDiff, out.unguardedMaxDiff);
+					out.guardedMaxDiff, out.unguardedMaxDiff, out.holdReason);
 				Logger::WriteMessage(msg);
 				Assert::AreEqual(1, rc, L"VideoProcessorLibplaceboDejudderExtraResidualGuardForTest must succeed");
 				Assert::AreEqual(1, out.extraDrawRan,
