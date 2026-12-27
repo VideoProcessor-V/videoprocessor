@@ -697,7 +697,10 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 				desc.push_back(VpvGpu::Sampled("gsd_luma", plane));
 				desc.push_back(VpvGpu::Storage("gsd_dst", dstD));
 				const float invCu = static_cast<float>(1.0 / cu);
-				const int activeRect[4] = { rect.x0, rect.y0, rect.x1, rect.y1 };
+				// RectOfKey returns {0,0,0,0} when the key has no crop; normalize full-plane rect to [0,w)x[0,h)
+				// so gsd_active_rect does not zero every pixel of uncropped frames.
+				const ActiveRect effectiveRect = IsFull(rect, w, h) ? ActiveRect{ 0, 0, w, h } : rect;
+				const int activeRect[4] = { effectiveRect.x0, effectiveRect.y0, effectiveRect.x1, effectiveRect.y1 };
 				const pl_shader_var vars[3] = {
 					VpvGpu::Var("gsd_inv_cu", &invCu),
 					VpvGpu::Var("gsd_base_scale", &baseScale),
@@ -718,7 +721,7 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 				held->frame.dTex = dstD;
 				held->frame.w = w;
 				held->frame.h = h;
-				held->frame.active = rect;
+				held->frame.active = effectiveRect;
 				held->frame.codeUnit = cu;
 				held->frame.baseScale = baseScale;
 				held->frame.seq = req.seq;
