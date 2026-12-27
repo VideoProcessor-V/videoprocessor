@@ -470,6 +470,8 @@ namespace VideoProcessorTest
 					const DvDolbyStyle::IctcpSignal is = DvDolbyStyle::MakeSignal(signal, r, g, b, w);
 					const auto trimmed = fixture.RenderCoordinateField(hook);
 					int changed = 0, loose = 0;
+					int bracketSamples = 0, bracketInside = 0, extraClauseSamples = 0;
+					int extraNearest05 = 0, extraRtz05 = 0, extraNitsTol = 0;
 					for (size_t i = 0; i < trimmed.size(); ++i)
 					{
 						// Match D3D11 float->binary16 RTZ truncation on libplacebo's rgba16f intermediate input
@@ -510,6 +512,7 @@ namespace VideoProcessorTest
 							bool ok = nitsDiff <= 2e-3 * scale + 1e-3;
 							if (!ok)
 							{
+								++bracketSamples;
 								// AUDIT-3-8-R2-A §5 granted waiver: shader must lie between the CPU results for
 								// the input one half-float step down and up, plus today's tolerance (no wider constant).
 								auto halfStep = [](double x, int dir) -> double {
@@ -538,6 +541,7 @@ namespace VideoProcessorTest
 								const double tol = 2e-3 * scale + 1e-3;
 								if (gotF >= loExp && gotF <= hiExp)
 								{
+									++bracketInside;
 									ok = true;
 								}
 								else
@@ -559,9 +563,17 @@ namespace VideoProcessorTest
 										return x < 0.0 ? -q : q;
 									};
 									const double nearestRtzExp = 255.0 * halfRtz(nearestExp / 255.0);
-									ok = (std::fabs(gotF - nearestExp) <= 0.5) ||
-										(std::fabs(gotF - nearestRtzExp) <= 0.5) ||
-										(nearestNitsDiff <= tol);
+									const bool hitNearest05 = std::fabs(gotF - nearestExp) <= 0.5;
+									const bool hitRtz05 = std::fabs(gotF - nearestRtzExp) <= 0.5;
+									const bool hitNitsTol = nearestNitsDiff <= tol;
+									ok = hitNearest05 || hitRtz05 || hitNitsTol;
+									if (ok)
+									{
+										++extraClauseSamples;
+										if (hitNearest05) ++extraNearest05;
+										else if (hitRtz05) ++extraRtz05;
+										else if (hitNitsTol) ++extraNitsTol;
+									}
 								}
 							}
 							Assert::IsTrue(ok, (std::wstring(ictcp ? L"ICtCp " : L"L8 ") + (pq ? L"PQ" : L"gamma") +
@@ -575,7 +587,12 @@ namespace VideoProcessorTest
 					Assert::IsTrue(changed > static_cast<int>(trimmed.size()) / 2, L"the trim changes the picture");
 					Assert::IsTrue(loose * 100 <= static_cast<int>(trimmed.size()) * 3 * 5, L"at most 5% of samples beyond 1.5 codes");
 					Logger::WriteMessage((std::string(ictcp ? "ICtCp " : "L8 ") + (pq ? "PQ" : "gamma") + ": " + std::to_string(loose) +
-						" samples beyond 1.5 codes\n").c_str());
+						" samples beyond 1.5 codes (bracket=" + std::to_string(bracketSamples) +
+						", inside=" + std::to_string(bracketInside) +
+						", extraClause=" + std::to_string(extraClauseSamples) +
+						" [nearest0.5=" + std::to_string(extraNearest05) +
+						", rtz0.5=" + std::to_string(extraRtz05) +
+						", nitsTol=" + std::to_string(extraNitsTol) + "])\n").c_str());
 				}
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);

@@ -1718,5 +1718,53 @@ namespace LedDriveTests
 			Assert::AreEqual(-15.0 / 219.0, eightBit.compensation.extendedFloor, 1e-9);
 			Assert::AreEqual(238.0 / 219.0, eightBit.compensation.extendedCeiling, 1e-9);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_LastFrameNeutralSkipsIdleRepaintCallbackAndRestoresImmediately)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F131_LastFrameNeutralSkipsIdleRepaintCallbackAndRestoresImmediately)
+		{
+			// Must-Fix #3a (F131): when the last rendered frame was already neutral (gain == 1,
+			// boost == 1, no shadow lift * veil), LedDriveModule skips requesting the idle repaint
+			// callback and restores immediately. Negative control: when non-neutral, it requests repaint.
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 120;
+			projector->contrast = 50;
+			ControllerClock clock;
+			LedDrive::ProjectorConfig proj;
+			proj.protocol = "jvc";
+			proj.readBack = false;
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Script;
+			led.idleRestoreS = 1;
+			led.tickMs = 50;
+
+			auto module = std::make_shared<LedDrive::LedDriveModule>(
+				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, *module, projector);
+			ControllerClockStopGuard stopGuard{ *module, clock, 50.0 };
+			std::atomic<int> repaintRequests{ 0 };
+			module->SetIdleRepaintCallback([&] { repaintRequests.fetch_add(1, std::memory_order_acq_rel); });
+
+			module->Start();
+			module->NoteLastFrameNeutral(true);
+			(void)module->BeginFrameAt(1, clock.Ms(), 24.0);
+			Assert::IsTrue(clock.Run(1200.0, 50.0));
+			Assert::AreEqual(0, repaintRequests.load(),
+				L"F131 #3a: already-neutral last frame must NOT request idle repaint");
+			Assert::IsFalse(module->IdleRestoreAwaitingNeutralRedraw(),
+				L"F131 #3a: already-neutral last frame must NOT await neutral redraw");
+
+			// Negative control: non-neutral frame MUST request idle repaint.
+			module->NoteLastFrameNeutral(false);
+			(void)module->BeginFrameAt(2, clock.Ms(), 24.0);
+			Assert::IsTrue(clock.Run(1200.0, 50.0));
+			Assert::AreEqual(1, repaintRequests.load(),
+				L"F131 #3a negative control: non-neutral last frame must request idle repaint");
+			Assert::IsTrue(module->IdleRestoreAwaitingNeutralRedraw());
+
+			stopGuard.Stop();
+		}
 	};
 }

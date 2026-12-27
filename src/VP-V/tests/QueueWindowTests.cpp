@@ -344,5 +344,99 @@ namespace QueueWindowTestsNs
 					Assert::AreEqual<uint16_t>(kAheadCeiling, AheadComputeLimitOf(f), L"a larger need is held to the ceiling");
 			}
 		}
+
+		// Should-Fix S3 (AUDIT-3-8-CLOSE-A Follow-ups #2 & #4):
+		// Ahead P10 splits are planned as Compact (once each, 8 B/px at 4K) instead of Full * 2,
+		// kept single-split D steps down frame-by-frame (4, 3, 2, 1, 0), and AheadCutByBudget
+		// reports "memory" ONLY when the budget actually cut the plan (not when budget fits all 4).
+		TEST_METHOD(CompactAheadSplitAndFrameByFrameD_Steps4To2AndMemoryOnlyWhenBudgetCut)
+		{
+			constexpr uint64_t kW = 3840u;
+			constexpr uint64_t kH = 2160u;
+			constexpr uint64_t kRenderSplitFull2x = kW * kH * 16u * 2u;   // Full RGBA32F * 2 (Single + Multi)
+			constexpr uint64_t kAheadSplitCompact = kW * kH * 8u;         // Compact RG16F + RG16, once each
+			constexpr uint64_t kDPlaneR32f = kW * kH * 4u;                // R32F 4 B/px
+
+			QueueWindowTerms t = Terms(0, 0, 8, 4, 0);
+			t.aheadNeed = 4;
+			t.aheadNeedBy = "grain separation";
+			const QueueWindow w = DeriveWindow(t, 50, 0);
+
+			AheadNeed need;
+			need.window = w;
+			need.mode = QueueMode::Normal;
+			AheadCost p10;
+			p10.id = uint16_t(kP10GrainSplit);
+			p10.form = 1;
+			p10.bytesPerFrame = kRenderSplitFull2x;
+			p10.aheadBytesPerFrame = kAheadSplitCompact;
+			p10.cls = JobClass::Core;
+			p10.hasOwnBack = true;
+			p10.backFrames = 0;
+			AheadCost p10d;
+			p10d.id = uint16_t(kP10dSingleSplitD);
+			p10d.form = 1;
+			p10d.bytesPerFrame = kDPlaneR32f;
+			p10d.cls = JobClass::Derived;
+			p10d.hasOwnBack = true;
+			p10d.backFrames = 8;
+			p10d.stepDownFrameByFrame = true;
+			need.costs = { p10, p10d };
+
+			const std::vector<AheadPlan> states = AheadLadderStates(need);
+			// Expect exact frame-by-frame ladder depths: 4, 3, 2, 1, 0 (never jumping 4 -> 0).
+			std::vector<uint16_t> seenP10, seenD;
+			for (const AheadPlan& s : states)
+			{
+				if (s.step == AheadStep::AtLatencyFloor)
+					continue;
+				uint16_t d10 = 99, dd = 99;
+				Assert::IsTrue(s.Has(uint16_t(kP10GrainSplit), 0, &d10));
+				Assert::IsTrue(s.Has(uint16_t(kP10dSingleSplitD), 0, &dd));
+				seenP10.push_back(d10);
+				seenD.push_back(dd);
+			}
+			Assert::AreEqual(size_t(5), seenP10.size(), L"S3: ladder must expose depths 4, 3, 2, 1, 0");
+			for (uint16_t i = 0; i < 5; ++i)
+			{
+				Assert::AreEqual<uint16_t>(uint16_t(4u - i), seenP10[i], L"S3: P10 must step down 4,3,2,1,0");
+				Assert::AreEqual<uint16_t>(uint16_t(4u - i), seenD[i], L"S3: D must step down 4,3,2,1,0");
+			}
+
+			// Verify Compact once-each math: 2 ahead costs 2 * (Compact + D) above 0 ahead, NOT 2 * (Full*2 + D).
+			const uint64_t bytesAt0 = states[4].bytes;
+			const uint64_t bytesAt2 = states[2].bytes;
+			const uint64_t bytesAt4 = states[0].bytes;
+			Assert::AreEqual(bytesAt0 + 2u * (kAheadSplitCompact + kDPlaneR32f), bytesAt2,
+				L"S3: 2 ahead frames must be billed at Compact once each + D");
+			Assert::IsTrue(bytesAt4 < bytesAt0 + 4u * (kRenderSplitFull2x + kDPlaneR32f),
+				L"S3 negative control: Compact ahead plan must be strictly cheaper than Full*2");
+
+			// Budget that fits exactly 2 ahead -> plan steps down from 4 to 2.
+			need.grantBytes = bytesAt2;
+			const AheadPlan plan2 = PlanAheadLadder(need);
+			uint16_t p10Depth = 99, dDepth = 99;
+			Assert::IsTrue(plan2.Has(uint16_t(kP10GrainSplit), 0, &p10Depth) && p10Depth == 2u,
+				L"S3: budget for 2 ahead must plan P10 depth = 2");
+			Assert::IsTrue(plan2.Has(uint16_t(kP10dSingleSplitD), 0, &dDepth) && dDepth == 2u,
+				L"S3: budget for 2 ahead must plan D depth = 2");
+			Assert::IsTrue(plan2.step == AheadStep::FewerFramesAhead, L"S3: step must be FewerFramesAhead");
+
+			// AheadCutByBudget: true when budget cut plan from 4 -> 2, false (negative control) when budget fits all 4.
+			SkeletonMemo memo;
+			memo.SetWindow(WithAheadPlan(w, plan2));
+			memo.SetAheadPlan(plan2);
+			memo.OnSeal(50u);
+			Assert::IsTrue(memo.AheadCutByBudget(kP10dSingleSplitD, 53u),
+				L"S3: seq 53 (3 ahead > planned 2) MUST report memory cut by budget");
+
+			need.grantBytes = bytesAt4;
+			const AheadPlan plan4 = PlanAheadLadder(need);
+			Assert::IsTrue(plan4.step == AheadStep::None, L"S3 negative control: sufficient budget fits all 4");
+			memo.SetWindow(WithAheadPlan(w, plan4));
+			memo.SetAheadPlan(plan4);
+			Assert::IsFalse(memo.AheadCutByBudget(kP10dSingleSplitD, 55u),
+				L"S3 negative control: un-cut plan (AheadStep::None) must NOT report memory");
+		}
 	};
 }

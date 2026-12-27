@@ -2383,5 +2383,320 @@ namespace F34MultiFrameGrainTests
 			Assert::AreEqual(int32_t(4), out.settledAhead, L"A7: 8+4 host entrance must settle 4 ahead");
 			Assert::IsTrue(std::fabs(out.lastOfferRateHz - 24.0) < 1e-6, L"A7: offered source rate must be 24 Hz");
 		}
+
+		// Must-Fix #1 (AUDIT-3-8-CLOSE-A block 1): A single transient refusal of an ahead frame's split
+		// (over-budget OR P13 "early upload not attached yet") MUST be retryable (never permanently latched),
+		// MUST NOT cause a ~9-frame hole in back neighbours, MUST pass "memory" for over-budget refusals,
+		// and the refused frame MUST still get its split when it reaches its own render.
+		BEGIN_TEST_METHOD_ATTRIBUTE(M1_AheadSplitTransientRefusal_RetryableNoBackHoleAndMemoryCause)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M1_AheadSplitTransientRefusal_RetryableNoBackHoleAndMemoryCause)
+		{
+			constexpr int kW = 64;
+			constexpr int kH = 64;
+			constexpr int kBack = 8;
+			constexpr int kAhead = 4;
+
+			struct ScopedD3d11
+			{
+				pl_log log = nullptr;
+				pl_d3d11 d3d11 = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+				std::string name;
+				~ScopedD3d11()
+				{
+					if (dispatch) pl_dispatch_destroy(&dispatch);
+					if (d3d11) pl_d3d11_destroy(&d3d11);
+					if (log) pl_log_destroy(&log);
+				}
+				bool Create()
+				{
+					pl_log_params lp{};
+					lp.log_level = PL_LOG_ERR;
+					log = pl_log_create(PL_API_VER, &lp);
+					if (!log) return false;
+					const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+					d3d11 = pl_d3d11_create(log, &dp);
+					if (!d3d11 || !d3d11->gpu) return false;
+					gpu = d3d11->gpu;
+					dispatch = pl_dispatch_create(log, gpu);
+					return dispatch != nullptr;
+				}
+			} dev;
+			Assert::IsTrue(dev.Create(), L"M1: D3D11/WARP device creation failed");
+
+			struct LocalOwnerDevice final : VpSkeleton::IOwnerGpuDevice
+			{
+				pl_gpu gpu;
+				pl_dispatch dispatch;
+				VpLaneProducts::GpuTexBackend backend;
+				std::vector<pl_tex> made;
+				LocalOwnerDevice(pl_gpu g, pl_dispatch d) : gpu(g), dispatch(d), backend(g, false) {}
+				~LocalOwnerDevice() override
+				{
+					for (pl_tex& t : made)
+						if (t) pl_tex_destroy(gpu, &t);
+				}
+				void* OwnerGpu() const override { return const_cast<void*>(static_cast<const void*>(gpu)); }
+				void* OwnerDispatch() const override { return static_cast<void*>(dispatch); }
+				uint64_t OwnerMaxSharedMemory() const override { return gpu ? uint64_t(gpu->glsl.max_shmem_size) : 0u; }
+				bool CreateOwnerTexture(const VpSkeleton::TexShape& shape, VpSkeleton::GpuMemoHandle& out, std::string& why) override
+				{
+					out = VpSkeleton::GpuMemoHandle();
+					const pl_tex tex = backend.Create(shape);
+					if (!tex) { why = backend.lastError; return false; }
+					made.push_back(tex);
+					out.resource = const_cast<void*>(static_cast<const void*>(tex));
+					out.width = shape.w;
+					out.height = shape.h;
+					out.format = static_cast<uint32_t>(shape.fmt);
+					out.bytes = VpSkeleton::ShapeBytes(shape);
+					out.keepAlive = std::shared_ptr<void>(out.resource, [](void*) {});
+					return true;
+				}
+			} ownerDev(dev.gpu, dev.dispatch);
+
+			VpSkeleton::TexShape lumaShape;
+			lumaShape.w = kW;
+			lumaShape.h = kH;
+			lumaShape.fmt = VpSkeleton::TexFormat::R16;
+			pl_tex srcLuma = ownerDev.backend.Create(lumaShape);
+			Assert::IsNotNull(srcLuma);
+			ownerDev.made.push_back(srcLuma);
+			std::vector<uint16_t> lumaData(static_cast<size_t>(kW) * kH, uint16_t(512u << 6));
+			pl_tex_params stp{};
+			stp.w = kW; stp.h = kH; stp.format = srcLuma->params.format; stp.blit_src = true; stp.initial_data = lumaData.data();
+			pl_tex staging = pl_tex_create(dev.gpu, &stp);
+			Assert::IsNotNull(staging);
+			pl_tex_blit_params bp{};
+			bp.src = staging; bp.dst = srcLuma;
+			bp.src_rc = { 0, 0, 0, kW, kH, 1 }; bp.dst_rc = { 0, 0, 0, kW, kH, 1 };
+			bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
+			pl_tex_blit(dev.gpu, &bp);
+			pl_tex_destroy(dev.gpu, &staging);
+
+			auto runCase = [&](bool overBudgetRefusal) {
+				VpSkeleton::SkeletonMemo memo;
+				int hostTag = 0;
+				memo.SetHost(&hostTag);
+				memo.SetRenderThread(std::this_thread::get_id());
+				memo.SetGpuDispatcherPresent(true);
+				memo.SetGpuBudget(true, uint64_t(256) << 20);
+				memo.SetGpuDevice(&ownerDev);
+
+				struct ScopedSp { const void* h; ~ScopedSp() { if (h) Vpv::Capture::SourcePlanes::Forget(h); } } spGuard{ &hostTag };
+
+				VpMotion::VectorEngineState vecState;
+				vecState.SetDeclaredPairsKeptBehind(kBack);
+				struct DummyTrust final : VpMotion::IFlowTrustMemo
+				{
+					std::vector<float> t;
+					const float* TrustPlane(uint64_t, uint64_t, int& w, int& h) const override
+					{
+						w = 8; h = 8; return t.data();
+					}
+					float FallbackScore(uint64_t, uint64_t) const override { return 1.0f; }
+					uint64_t Generation() const override { return 1u; }
+				} trust;
+				trust.t.assign(64u, 1.0f);
+				struct DummyEngine final : VpMotion::IVectorEngine
+				{
+					VpMotion::VectorEngineState* st = nullptr;
+					const VpMotion::IFlowTrustMemo* tr = nullptr;
+					uint64_t latest = 0;
+					const VpMotion::VectorEngineState& State() const override { return *st; }
+					VpMotion::VectorEngineState& State() override { return *st; }
+					const VpMotion::IFlowTrustMemo* TrustMemo() const override { return tr; }
+					bool HasPair(uint64_t, uint64_t) const override { return true; }
+					bool PairUsable(uint64_t, uint64_t) const override { return true; }
+					uint64_t LatestOfferedSequence() const override { return latest; }
+				} eng;
+				eng.st = &vecState;
+				eng.tr = &trust;
+
+				// Real P13 owner fill with one-shot "early upload not attached yet" injection on seq 14.
+				std::atomic<bool> refuseP13Once{ !overBudgetRefusal };
+				const uint64_t targetSeq = 14u;
+				VpSkeleton::OwnerFill realP13 = Vpv::Capture::SourcePlanes::MakeOwnerFill();
+				VpSkeleton::OwnerFill wrappedP13 = realP13;
+				wrappedP13.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
+					if (req.seq == targetSeq && refuseP13Once.exchange(false))
+					{
+						out.retryableDecline = true;
+						out.declineReason = "p13: early upload not attached yet";
+						return false;
+					}
+					return realP13.fill(req, m, out);
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, wrappedP13) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+				// Real VariantOwner P10 fill with one-shot OverBudget injection on seq 14.
+				GrainSplit::Gpu::VariantOwner owner;
+				std::atomic<bool> refuseSplitOnce{ overBudgetRefusal };
+				VpSkeleton::OwnerFill realP10 = owner.MakeOwnerFill(kW, kH);
+				VpSkeleton::OwnerFill wrappedP10 = realP10;
+				wrappedP10.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
+					if (req.seq == targetSeq && refuseSplitOnce.exchange(false))
+					{
+						out.retryableDecline = true;
+						out.declineCause = VpSkeleton::AcquireCause::OverBudget;
+						out.declineReason = "over budget (test injection)";
+						return false;
+					}
+					return realP10.fill(req, m, out);
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+					GrainSplit::Gpu::kOwnerUnit, wrappedP10) == VpSkeleton::SkeletonMemo::Registration::Registered);
+				Assert::IsTrue(owner.RegisterSingleSplitD(memo, kW, kH, static_cast<uint8_t>(kBack)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+				Vpv::GrainSeparationHost::Connection conn;
+				const GrainLevel::ResolvedWindow win = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, kAhead, false);
+				auto pairOk = [](uint64_t, uint64_t) { return true; };
+
+				const VpSkeleton::VariantKey dKey = GrainSplit::Gpu::SingleSplitDVariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeLimited);
+				auto offerSrc = [&](uint64_t s) {
+					Vpv::Capture::SourcePlaneSet sp;
+					sp.seq = s; sp.planes = 1; sp.tex[0] = srcLuma; sp.components[0] = 1;
+					sp.repr.sys = PL_COLOR_SYSTEM_BT_709; sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+					sp.repr.bits.sample_depth = 16; sp.repr.bits.color_depth = 10; sp.repr.bits.bit_shift = 6;
+					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, sp));
+				};
+
+				for (uint64_t s = 1u; s <= 26u; ++s)
+					offerSrc(s);
+				for (uint64_t s = 2u; s <= 26u; ++s)
+				{
+					auto flow = std::make_shared<MotionAhead::Flow>();
+					flow->halfW = kW; flow->halfH = kH; flow->gridW = 8; flow->gridH = 8;
+					flow->forward.assign(128u, int16_t(0));
+					flow->backward.assign(128u, int16_t(0));
+					Assert::IsTrue(vecState.p2Slot->Publish(s - 1u, s, 0, std::move(flow)));
+				}
+				eng.latest = 26u;
+
+				VpSkeleton::QueueWindowTerms terms;
+				terms.renderAhead = 4; terms.presentLag = 4; terms.history = kBack;
+				terms.laneLead = kAhead; terms.lookAheadWalk = 0; terms.aheadNeed = kAhead;
+				terms.wired = VpSkeleton::QueueWindowTerms::kAll;
+				for (uint64_t t = 1u; t <= 22u; ++t)
+				{
+					memo.SetWindow(VpSkeleton::DeriveWindow(terms, t, 0));
+					memo.OnSeal(t);
+					// Populate current frame D.
+					Assert::IsTrue(memo.Acquire(VpSkeleton::kP10dSingleSplitD, t, VpSkeleton::AcquireForm::Gpu, dKey).Ok(),
+						L"M1: every frame (including previously refused ahead frame 14) must get its D split at its own render");
+
+					std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> nbs;
+					GrainLevel::NeighbourMissCounts misses;
+					conn.PopulateNeighboursFromHost(&hostTag, &memo, &eng, pairOk,
+						t, kW, kH, PL_COLOR_LEVELS_LIMITED, 1, false, false, 2.0, win, nbs, 10, &misses);
+
+					int gotBack = 0, gotAhead = 0;
+					for (const auto& nb : nbs)
+					{
+						if (nb.offset < 0) ++gotBack;
+						else if (nb.offset > 0) ++gotAhead;
+					}
+					if (t == 10u)
+					{
+						// Frame 14 (= t+4) was transiently refused ONCE: fewer ahead (3), all 8 back stay!
+						Assert::AreEqual(kBack, gotBack, L"M1: transient ahead refusal must keep all 8 back neighbours on frame 10");
+						Assert::AreEqual(kAhead - 1, gotAhead, L"M1: frame 10 must drop only the transiently refused ahead frame 14");
+						if (overBudgetRefusal)
+							Assert::IsTrue(misses.memory > 0, L"M1: over-budget refusal MUST report misses.memory > 0 ('memory' on screen)");
+						else
+							Assert::AreEqual(0, misses.memory, L"M1: source-not-ready refusal must NOT falsely report misses.memory");
+					}
+					else if (t >= 11u && t <= 22u)
+					{
+						// Next frames keep ALL 8 back neighbours (ZERO ~9-frame hole!) and full 4 ahead.
+						Assert::AreEqual(kBack, gotBack, L"M1: no ~9-frame hole in back neighbours after transient ahead refusal");
+						Assert::AreEqual(kAhead, gotAhead, L"M1: retried ahead frame 14 must recover all 4 ahead slots");
+					}
+				}
+				// Negative control: a permanent invalid key (unstamped range) MUST stay declined (not retryable forever).
+				const VpSkeleton::VariantKey badKey = GrainSplit::Gpu::SingleSplitDVariantFor(
+					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeUnstamped);
+				const uint64_t ownerFillsBefore = memo.CountersOf(VpSkeleton::kP10dSingleSplitD).ownerFillCalls;
+				const auto bad1 = memo.Acquire(VpSkeleton::kP10dSingleSplitD, 22u, VpSkeleton::AcquireForm::Gpu, badKey);
+				const auto bad2 = memo.Acquire(VpSkeleton::kP10dSingleSplitD, 22u, VpSkeleton::AcquireForm::Gpu, badKey);
+				Assert::IsFalse(bad1.Ok());
+				Assert::IsFalse(bad2.Ok());
+				Assert::AreEqual(uint64_t(1u),
+					memo.CountersOf(VpSkeleton::kP10dSingleSplitD).ownerFillCalls - ownerFillsBefore,
+					L"M1 negative control: permanent unstamped-range decline must be latched (called once, not retried)");
+
+				memo.ReleaseGpuSpots();
+			};
+
+			runCase(/*overBudgetRefusal=*/true);
+			runCase(/*overBudgetRefusal=*/false);
+		}
+
+		// Must-Fix #2 (AUDIT-3-8-CLOSE-A block 2): Host test through REAL VpvHostAccess::OnEntrance and
+		// VpvHostAccess::AfterRender with a synthetic 64x64 picture, matcher, and real GrainLevelModule:
+		//   - 30 frames all Multi,
+		//   - second pair uses the kept level from the prior frame's post-reader pin (FAILS if LvrHostRenderEntrance.cpp:1596 is removed),
+		//   - "grain unknown" FallbackCatalog notice shown when no reader made a level (FAILS if LvrHostRenderEntrance.cpp:1602 is removed).
+		BEGIN_TEST_METHOD_ATTRIBUTE(M2_HostGrainPinAndUnknownFallback_OnEntranceAfterRender_30FramesMulti)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M2_HostGrainPinAndUnknownFallback_OnEntranceAfterRender_30FramesMulti)
+		{
+			struct GrainPinHostTestOut
+			{
+				uint32_t framesRun;
+				uint32_t multiFrames;
+				int32_t unknownFallbackEngaged;
+				int32_t unknownAfterKnownReleased;
+				int32_t secondPairGrainKnown;
+				int32_t secondPairUsedRetained;
+				int32_t secondPairEstimateOk;
+				int32_t errStep;
+				char unknownReason[128];
+				char secondPairStatus[128];
+			};
+			using Fn = int(__cdecl*)(void* outVoid, size_t outSize);
+
+			static int s_pinAnchor = 0;
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&s_pinAnchor), &self) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(self, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+				std::wstring(OptionalRendererLayout::DirectoryName(true)) + L"\\" + OptionalRendererLayout::PluginFileName(true));
+			HMODULE dll = LoadLibraryExW(pluginPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+			Assert::IsNotNull(dll, (L"Build the Release renderer DLLs before this test: " + pluginPath).c_str());
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } guard{ dll };
+
+			const Fn fn = reinterpret_cast<Fn>(GetProcAddress(dll, "VideoProcessorLibplaceboGrainPinHostForTest"));
+			Assert::IsNotNull(reinterpret_cast<void*>(fn),
+				L"M2: renderer DLL must export VideoProcessorLibplaceboGrainPinHostForTest");
+
+			GrainPinHostTestOut out{};
+			const int rc = fn(&out, sizeof(out));
+			Assert::AreEqual(1, rc,
+				(L"M2: host grain-pin test failed at errStep=" + std::to_wstring(out.errStep)).c_str());
+			Assert::AreEqual(int32_t(1), out.unknownFallbackEngaged,
+				L"M2: AfterRender must engage FallbackCatalog 'motion.grain_level' (fails if LvrHostRenderEntrance.cpp:1602 is removed)");
+			Assert::IsTrue(std::string(out.unknownReason).find("grain unknown") != std::string::npos,
+				L"M2: 'motion.grain_level' fallback reason must say 'grain unknown'");
+			Assert::AreEqual(int32_t(1), out.unknownAfterKnownReleased,
+				L"M2: 'motion.grain_level' fallback must release once a grain level is known");
+			Assert::AreEqual(uint32_t(30), out.framesRun, L"M2: all 30 frames must run OnEntrance + AfterRender");
+			Assert::AreEqual(uint32_t(30), out.multiFrames, L"M2: all 30 frames must publish Multi splitLaw");
+			Assert::AreEqual(int32_t(1), out.secondPairEstimateOk, L"M2: second pair Estimate must succeed");
+			Assert::AreEqual(int32_t(1), out.secondPairGrainKnown,
+				L"M2: second pair must use the retained post-reader pin (fails if LvrHostRenderEntrance.cpp:1596 is removed)");
+			Assert::AreEqual(int32_t(1), out.secondPairUsedRetained,
+				L"M2: second pair status must identify retained pin (fails if LvrHostRenderEntrance.cpp:1596 is removed)");
+		}
 	};
 }

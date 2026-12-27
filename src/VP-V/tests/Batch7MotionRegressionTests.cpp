@@ -913,5 +913,103 @@ namespace VideoProcessorTest
 			}
 			warpHost.SetSkeletonMemo(nullptr, 0u);
 		}
+
+		// Audit ruling §2.4 (F85): flat still grain (pure flat noise, NO texture, grain level known).
+		// Prints the share of interior blocks at (0,0) and their trust (no pass/fail threshold yet).
+		BEGIN_TEST_METHOD_ATTRIBUTE(F85FlatStillGrain_ReportsZeroVectorShareAndTrust)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F85FlatStillGrain_ReportsZeroVectorShareAndTrust)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+
+			const int W = 128, H = 96;
+			const int grainGridW = (W + 15) / 16;
+			const int grainGridH = (H + 15) / 16;
+			const float kFullResSigma10 = 12.0f * (1023.0f / 255.0f);
+			const float kGrainVar10 = kFullResSigma10 * kFullResSigma10;
+			constexpr float kTenToSixteen = 65535.0f / 1023.0f;
+
+			std::vector<uint16_t> lumaA(size_t(W) * H), lumaB(size_t(W) * H);
+			std::mt19937 rng(0xF85F1A70u);
+			std::normal_distribution<float> grainDist(0.0f, kFullResSigma10);
+			for (int i = 0; i < W * H; ++i)
+			{
+				auto toU16 = [kTenToSixteen](float v) {
+					const float c10 = (std::max)(64.0f, (std::min)(940.0f, std::round(v)));
+					return static_cast<uint16_t>(std::round(c10 * kTenToSixteen));
+				};
+				lumaA[size_t(i)] = toU16(512.0f + grainDist(rng));
+				lumaB[size_t(i)] = toU16(512.0f + grainDist(rng));
+			}
+			auto flatChroma = [](int, int, int) { return uint16_t(32768u); };
+
+			DejudderGpuPlanes pa, pb;
+			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaA[size_t(y) * W + x]; }, flatChroma), pa);
+			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaB[size_t(y) * W + x]; }, flatChroma), pb);
+
+			std::vector<float> grainTexels(size_t(grainGridW) * grainGridH * 4u, 0.0f);
+			for (size_t i = 0; i < size_t(grainGridW) * grainGridH; ++i)
+				grainTexels[i * 4u] = kGrainVar10;
+			pl_fmt f4 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			Assert::IsNotNull(f4);
+			pl_tex_params tp{};
+			tp.w = grainGridW; tp.h = grainGridH; tp.format = f4;
+			tp.sampleable = true; tp.initial_data = grainTexels.data();
+			pl_tex grainTex = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(grainTex);
+			struct GrainTexGuard { pl_gpu g; pl_tex t; ~GrainTexGuard() { if (t) pl_tex_destroy(g, &t); } } grainGuard{ gpu, grainTex };
+
+			Dejudder::Settings s = DejudderTestSettings();
+			s.estCandidates = true;
+			s.estQpel = true;
+			s.estStillZero = false;
+			s.vectorSmooth = false;
+			s.matchTolerance = 20.0f;
+			s.hostReadable = true;
+
+			Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+			warp.SetGrainLevel(grainTex, static_cast<float>(GrainSplit::CodeToEightBitOf(10)), 16, 0, 0);
+			Assert::IsTrue(warp.Estimate(pa.planes, pb.planes), L"F85 flat still grain Estimate must succeed");
+			Assert::IsTrue(warp.LastGrainKnown(), L"F85 flat still grain must run with known grain level");
+
+			const DejudderField f = DownloadField(gpu, warp);
+			int total = 0, exactZero = 0, nearZero = 0, zeroTrusted = 0, totalTrusted = 0;
+			double zeroTrustSum = 0.0, allTrustSum = 0.0;
+			for (int by = 1; by < f.blocksY - 1; ++by)
+			{
+				for (int bx = 1; bx < f.blocksX - 1; ++bx)
+				{
+					const float vx = f.vx(bx, by);
+					const float vy = f.vy(bx, by);
+					const float tr = f.texels[(by * f.blocksX + bx) * 4 + 2];
+					++total;
+					allTrustSum += tr;
+					if (tr > 0.5f) ++totalTrusted;
+					if (std::fabs(vx) < 0.05f && std::fabs(vy) < 0.05f)
+					{
+						++exactZero;
+						zeroTrustSum += tr;
+						if (tr > 0.5f) ++zeroTrusted;
+					}
+					if (std::fabs(vx) < 0.25f && std::fabs(vy) < 0.25f)
+						++nearZero;
+				}
+			}
+			const double shareExactZero = total > 0 ? (100.0 * exactZero / total) : 0.0;
+			const double shareNearZero = total > 0 ? (100.0 * nearZero / total) : 0.0;
+			const double meanTrustZero = exactZero > 0 ? (zeroTrustSum / exactZero) : 0.0;
+			const double meanTrustAll = total > 0 ? (allTrustSum / total) : 0.0;
+			char msg[256];
+			std::snprintf(msg, sizeof(msg),
+				"F85 flat still grain (sigmaFull=12 8-bit, known): blocks=%d exact(0,0)=%d (%.1f%%) near(0,0)=%d (%.1f%%) "
+				"zeroMeanTrust=%.3f zeroTrusted(>0.5)=%d/%d allMeanTrust=%.3f allTrusted(>0.5)=%d/%d\n",
+				total, exactZero, shareExactZero, nearZero, shareNearZero,
+				meanTrustZero, zeroTrusted, exactZero, meanTrustAll, totalTrusted, total);
+			Logger::WriteMessage(msg);
+		}
 	};
 }

@@ -89,6 +89,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -2182,9 +2183,75 @@ namespace
 						}
 						else if (name.startsWith(QStringLiteral("config.shortcuts.")))
 						{
-							rtDriveLineEdit(le, name == QStringLiteral("config.shortcuts.global_actions")
-								? QStringLiteral("Ctrl+Alt+V")
-								: QStringLiteral("Ctrl+Shift+F9"));
+							if (name == QStringLiteral("config.shortcuts.global_actions"))
+							{
+								rtDriveLineEdit(le, QStringLiteral("Ctrl+Alt+V"));
+							}
+							else
+							{
+								// Granted chord scheme: unique valid chord fixed strictly by control NAME
+								// using Ctrl+Alt+Shift+* (disjoint from all ShortcutDefaults.h / VpExtendedShortcuts.h
+								// defaults and shipped Bill chords; R and W excluded because they are defaults).
+								static const std::pair<const char*, const char*> kFixedByName[] = {
+									{ "config.shortcuts.config_editor",           "Ctrl+Alt+Shift+F1" },
+									{ "config.shortcuts.toggle_noui",             "Ctrl+Alt+Shift+F2" },
+									{ "config.shortcuts.fullscreen_toggle",       "Ctrl+Alt+Shift+F3" },
+									{ "config.shortcuts.fullscreen_exit",         "Ctrl+Alt+Shift+F4" },
+									{ "config.shortcuts.toggle_stats_overlay",    "Ctrl+Alt+Shift+F5" },
+									{ "config.shortcuts.toggle_activity_toast",   "Ctrl+Alt+Shift+F6" },
+									{ "config.shortcuts.capture_rendered_output", "Ctrl+Alt+Shift+F7" },
+									{ "config.shortcuts.state_report",            "Ctrl+Alt+Shift+F8" },
+									{ "config.shortcuts.reapply_rules",           "Ctrl+Alt+Shift+F9" },
+									{ "config.shortcuts.room_lights",             "Ctrl+Alt+Shift+F10" },
+									{ "config.shortcuts.show_profiles",           "Ctrl+Alt+Shift+F11" },
+									{ "config.shortcuts.auto_set",                "Ctrl+Alt+Shift+F12" },
+									{ "config.shortcuts.pq_set",                  "Ctrl+Alt+Shift+F13" },
+									{ "config.shortcuts.renderer_restart",        "Ctrl+Alt+Shift+F14" },
+									{ "config.shortcuts.renderer_reset",          "Ctrl+Alt+Shift+F15" },
+									{ "config.shortcuts.capture_1",               "Ctrl+Alt+Shift+F16" },
+									{ "config.shortcuts.capture_2",               "Ctrl+Alt+Shift+F17" },
+									{ "config.shortcuts.capture_3",               "Ctrl+Alt+Shift+F18" },
+									{ "config.shortcuts.capture_4",               "Ctrl+Alt+Shift+F19" },
+									{ "config.shortcuts.video_conversion_off",    "Ctrl+Alt+Shift+F20" },
+									{ "config.shortcuts.video_conversion_p010",   "Ctrl+Alt+Shift+F21" },
+									{ "config.shortcuts.raw_capture",             "Ctrl+Alt+Shift+F22" },
+									{ "config.shortcuts.dv_compare_capture",      "Ctrl+Alt+Shift+F23" },
+									{ "config.shortcuts.display_rules_auto",      "Ctrl+Alt+Shift+F24" },
+									{ "config.shortcuts.render.1",                "Ctrl+Alt+Shift+1" },
+									{ "config.shortcuts.render.2",                "Ctrl+Alt+Shift+2" },
+									{ "config.shortcuts.render.3",                "Ctrl+Alt+Shift+3" },
+									{ "config.shortcuts.render.4",                "Ctrl+Alt+Shift+4" },
+									{ "config.shortcuts.render.5",                "Ctrl+Alt+Shift+5" },
+									{ "config.shortcuts.render.6",                "Ctrl+Alt+Shift+6" },
+									{ "config.shortcuts.render.7",                "Ctrl+Alt+Shift+7" },
+									{ "config.shortcuts.render.8",                "Ctrl+Alt+Shift+8" },
+									{ "config.shortcuts.render.9",                "Ctrl+Alt+Shift+9" },
+									{ "config.shortcuts.render.0",                "Ctrl+Alt+Shift+0" },
+								};
+								QString chosen;
+								const std::string utf8Name = name.toStdString();
+								for (const auto& entry : kFixedByName)
+								{
+									if (utf8Name == entry.first)
+									{
+										chosen = QString::fromLatin1(entry.second);
+										break;
+									}
+								}
+								if (chosen.isEmpty())
+								{
+									static const char kFallbackKeys[] = "ABCDEFGHIJKLMNOPQSTUVXYZ";
+									uint64_t hash = 14695981039346656037ULL;
+									for (unsigned char ch : utf8Name)
+									{
+										hash ^= ch;
+										hash *= 1099511628211ULL;
+									}
+									const char key = kFallbackKeys[hash % (sizeof(kFallbackKeys) - 1)];
+									chosen = QStringLiteral("Ctrl+Alt+Shift+") + QLatin1Char(key);
+								}
+								rtDriveLineEdit(le, chosen);
+							}
 							droveLineEdit = true;
 						}
 						else if (const auto* iv = qobject_cast<const QIntValidator*>(le->validator()))

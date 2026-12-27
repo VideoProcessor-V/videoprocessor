@@ -372,7 +372,7 @@ namespace VpvBatch4DeltaTests
 			TexGuard dg{ gpu, dstTex };
 
 			auto renderCase = [&](enum pl_color_system sys, enum pl_color_levels levels, bool preserve,
-				pl_tex inputTex, const pl_dovi_metadata* dovi) -> std::vector<float>
+				pl_tex inputTex, const pl_dovi_metadata* dovi, bool float32NoDither = true) -> std::vector<float>
 			{
 				pl_frame img{};
 				img.num_planes = 1;
@@ -415,15 +415,18 @@ namespace VpvBatch4DeltaTests
 				Assert::IsTrue(img.color.transfer == PL_COLOR_TRC_PQ, L"F53 ramp: HDR source transfer stays PQ for tone mapping");
 
 				pl_render_params rparams = pl_render_default_params;
-				rparams.dither_params = nullptr;
-				rparams.error_diffusion = nullptr;
-				rparams.peak_detect_params = nullptr;
+				if (float32NoDither)
+				{
+					rparams.dither_params = nullptr;
+					rparams.error_diffusion = nullptr;
+					rparams.peak_detect_params = nullptr;
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
-				rparams.fbo_float32 = true;
+					rparams.fbo_float32 = true;
 #endif
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-				rparams.output_fbo_float32 = true;
+					rparams.output_fbo_float32 = true;
 #endif
+				}
 				rparams.hooks = hooks.empty() ? nullptr : hooks.data();
 				rparams.num_hooks = static_cast<int>(hooks.size());
 				pl_render_image(rr, &img, &target, &rparams);
@@ -450,6 +453,29 @@ namespace VpvBatch4DeltaTests
 				(L"F53 HDR10->SDR ramp must preserve WTW > 1.0 through tone mapping, got " + std::to_wstring(hdrOnWtw)).c_str());
 			Assert::IsTrue(hdrOffBtb >= -1e-3f && hdrOffWtw <= 1.001f,
 				L"F53 negative control: preserve=false must clip HDR10->SDR ramp to [0, 1]");
+
+			// Should-Fix §3: also run the HDR10->SDR half with the OLD setup (default pl_render_default_params:
+			// fp16 FBOs, default peak_detect_params and dither_params enabled).
+			const std::vector<float> hdrOnOld = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, true, srcTex, nullptr, false);
+			const std::vector<float> hdrOffOld = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, false, srcTex, nullptr, false);
+			const float hdrOnOldBtb = hdrOnOld[0u];
+			const float hdrOnOldWtw = hdrOnOld[static_cast<size_t>(kW - 1) * 4u];
+			const float hdrOffOldBtb = hdrOffOld[0u];
+			const float hdrOffOldWtw = hdrOffOld[static_cast<size_t>(kW - 1) * 4u];
+			{
+				char hdrMsg[256];
+				std::snprintf(hdrMsg, sizeof(hdrMsg),
+					"F53 HDR10->SDR: float32(on BTB=%.4f WTW=%.4f, off BTB=%.4f WTW=%.4f) oldDefault(on BTB=%.4f WTW=%.4f, off BTB=%.4f WTW=%.4f)\n",
+					hdrOnBtb, hdrOnWtw, hdrOffBtb, hdrOffWtw,
+					hdrOnOldBtb, hdrOnOldWtw, hdrOffOldBtb, hdrOffOldWtw);
+				Logger::WriteMessage(hdrMsg);
+			}
+			Assert::IsTrue(hdrOnOldBtb < -0.02f,
+				(L"F53 HDR10->SDR (old setup): must preserve negative BTB through tone mapping, got " + std::to_wstring(hdrOnOldBtb)).c_str());
+			Assert::IsTrue(hdrOnOldWtw > 1.02f,
+				(L"F53 HDR10->SDR (old setup): must preserve WTW > 1.0 through tone mapping, got " + std::to_wstring(hdrOnOldWtw)).c_str());
+			Assert::IsTrue(hdrOffOldBtb >= -1e-3f && hdrOffOldWtw <= 1.001f,
+				L"F53 negative control (old setup): preserve=false must clip HDR10->SDR ramp to [0, 1]");
 
 			// Case 2: Dolby Vision -> SDR (AUDIT-3-8-R3-B §2a exact grant; upstream commit 31f498ec clamps PQ to [0, 1]):
 			// switch on and switch off give the same picture within one 10-bit code; the output never exceeds 1.0 and

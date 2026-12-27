@@ -1283,6 +1283,16 @@ namespace VideoProcessorTest
 				int32_t affordableCutTimerArmed = 0;
 				int32_t targetObserved = 0;
 				int32_t qSizeObserved = 0;
+				int32_t gap2NoFlush = 0;
+				int32_t gap3NoFlush = 0;
+				int32_t gap2NegControlFlushed = 0;
+				int32_t gap3NegControlFlushed = 0;
+				int32_t gap2RealStallStillFlushed = 0;
+				int32_t gap3StaleNoFalseSkip = 0;
+				int32_t gap3StaleSkipCountZero = 0;
+				int32_t gap3StaleCutTimerArmed = 0;
+				int32_t dequeueGap3WithDrawMsSkipped = 0;
+				int32_t dequeueGap3ZeroDrawMsAllowed = 0;
 			};
 			using Fn = int(__cdecl*)(VpvUnaffordableRecoveryOut*);
 			constexpr const char* kExport = "VideoProcessorLibplaceboUnaffordableRecoveryForTest";
@@ -1325,7 +1335,55 @@ namespace VideoProcessorTest
 					L"F43 negative control: affordable stale backlog must defer recovery (out == qSize)");
 				Assert::AreEqual(1, out.affordableCutTimerArmed,
 					L"F43 negative control: affordable stale backlog must arm driftDropCutWaitStartQpc");
+				// Must-Fix #5 (F43): gaps of 2 and 3 frames at 24p produce NO render_stall flush once
+				// planned repair time is subtracted; negative controls without vpFillGapFrames DO flush.
+				Assert::AreEqual(1, out.gap2NoFlush,
+					L"F43 #5: gap of 2 frames at 24p must NOT trigger render_stall flush");
+				Assert::AreEqual(1, out.gap2NegControlFlushed,
+					L"F43 #5 negative control: same elapsed render time without planned repair MUST flush");
+				Assert::AreEqual(1, out.gap3NoFlush,
+					L"F43 #5: gap of 3 frames at 24p must NOT trigger render_stall flush");
+				Assert::AreEqual(1, out.gap3NegControlFlushed,
+					L"F43 #5 negative control: same elapsed render time without planned repair MUST flush");
+				Assert::AreEqual(1, out.gap2RealStallStillFlushed,
+					L"F43 #5: real stall (100 ms above planned gap-2 repair) must STILL trigger render_stall flush");
+				// F43 line 1490: stale backlog (> budgetMs + 3*T) during 3-frame gap repair must pass
+				// stallElapsedMs (not raw elapsedRenderMs) to ShouldSkipUnaffordableRecovery so it defers.
+				Assert::AreEqual(1, out.gap3StaleNoFalseSkip,
+					L"F43 #5 line 1490: stale backlog during 3-frame gap repair must defer (not falsely skip)");
+				Assert::AreEqual(1, out.gap3StaleSkipCountZero,
+					L"F43 #5 line 1490: stale backlog during 3-frame gap repair must NOT increment skip count");
+				Assert::AreEqual(1, out.gap3StaleCutTimerArmed,
+					L"F43 #5 line 1490: stale backlog during 3-frame gap repair must arm cut-hide wait timer");
+				// F43 lines 234-252: OnFrameDequeued visible skip when non-zero measured draw time pushes
+				// 3-frame gap repair past target-3 budget; zero draw time negative control still allows it.
+				Assert::AreEqual(1, out.dequeueGap3WithDrawMsSkipped,
+					L"F43 #5 OnFrameDequeued: gap 3 at target 3 with 15 ms draw time must skip visibly");
+				Assert::AreEqual(1, out.dequeueGap3ZeroDrawMsAllowed,
+					L"F43 #5 OnFrameDequeued negative control: gap 3 at target 3 with 0 ms draw time fits budget");
 			}
+		}
+
+		TEST_METHOD(F43_GapRepairTimingHelpersAt24p)
+		{
+			const double hz = 23.976;
+			const double periodMs = 1000.0 / hz;
+			Assert::AreEqual(0.0, VpQueueRules::PlannedGapRepairMs(0u, hz), 1e-9);
+			Assert::AreEqual(2.0 * periodMs, VpQueueRules::PlannedGapRepairMs(2u, hz), 1e-9);
+			Assert::AreEqual(3.0 * periodMs, VpQueueRules::PlannedGapRepairMs(3u, hz), 1e-9);
+			Assert::AreEqual(15.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(2.0 * periodMs + 15.0, 2.0 * periodMs), 1e-9);
+			Assert::AreEqual(15.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(3.0 * periodMs + 15.0, 3.0 * periodMs), 1e-9);
+			Assert::AreEqual(0.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(10.0, 2.0 * periodMs), 1e-9);
+			Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs,
+				VpQueueRules::StallTimeWithoutPlannedRepairMs(2.0 * periodMs + 15.0, 2.0 * periodMs), hz, true));
+			Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs,
+				VpQueueRules::StallTimeWithoutPlannedRepairMs(3.0 * periodMs + 15.0, 3.0 * periodMs), hz, true));
+			Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs, 2.0 * periodMs + 15.0, hz, true),
+				L"F43 negative control: unadjusted gap-2 draw time triggers render_stall");
+			Assert::IsTrue(VpQueueRules::CanAffordGapRepair(2u, 3u, hz));
+			Assert::IsTrue(VpQueueRules::CanAffordGapRepair(3u, 3u, hz));
+			Assert::IsFalse(VpQueueRules::CanAffordGapRepair(3u, 2u, hz),
+				L"F43: gap of 3 frames does not fit in target-2 recovery budget");
 		}
 	};
 }

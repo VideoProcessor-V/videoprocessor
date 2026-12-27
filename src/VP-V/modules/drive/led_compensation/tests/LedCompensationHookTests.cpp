@@ -6,6 +6,8 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/drive/led_compensation/LedController.h>
 #include <VP-V/modules/drive/led_compensation/NeutralIdleRepaint.h>
+#include <VP-V/tests/SettingsTestSupport.h>
+#include <vprenderer/OptionalRendererLayout.h>
 
 namespace VideoProcessorTest
 {
@@ -3227,6 +3229,227 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::abs(px(outPx, 4, 20) - 16) <= 2, L"F131: black inside crop must encode to limited code 16");
 			Assert::IsTrue(std::abs(px(outPx, 32, 20) - 126) <= 2, L"F131: mid-grey inside crop must encode to limited code ~126");
 			Assert::IsTrue(std::abs(px(outPx, 56, 20) - 235) <= 2, L"F131: white inside crop must encode to limited code 235");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_NeutralIdleRepaint_SwapchainFullAndUnknownReprProduceLimitedBars)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F131_NeutralIdleRepaint_SwapchainFullAndUnknownReprProduceLimitedBars)
+		{
+			// Must-Fix #4 (F131): the swapchain gives target.repr with FULL or UNKNOWN (empty) levels,
+			// never limited. PaintNeutralIdleTarget must copy targetRepr into target.repr BEFORE
+			// pl_frame_clear so letterbox bars encode to limited black (16), NOT full black (0).
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu);
+
+			pl_fmt srcFmt = pl_find_named_fmt(gpu, "rgba32f");
+			pl_fmt dstFmt = pl_find_named_fmt(gpu, "rgba8");
+			Assert::IsNotNull(srcFmt);
+			Assert::IsNotNull(dstFmt);
+
+			static constexpr int kSrcW = 64;
+			static constexpr int kSrcH = 36;
+			static constexpr int kDstW = 64;
+			static constexpr int kDstH = 40;
+			std::vector<float> srcPx(size_t(kSrcW) * size_t(kSrcH) * 4u, 1.0f);
+			for (int y = 0; y < kSrcH; ++y)
+			{
+				for (int x = 0; x < kSrcW; ++x)
+				{
+					const float v = (x < kSrcW / 3) ? 0.0f : ((x < (2 * kSrcW) / 3) ? 0.5f : 1.0f);
+					float* p = &srcPx[(size_t(y) * size_t(kSrcW) + size_t(x)) * 4u];
+					p[0] = v; p[1] = v; p[2] = v; p[3] = 1.0f;
+				}
+			}
+
+			pl_tex_params sp{};
+			sp.w = kSrcW; sp.h = kSrcH; sp.format = srcFmt; sp.sampleable = true; sp.initial_data = srcPx.data();
+			pl_tex srcTex = pl_tex_create(gpu, &sp);
+			pl_tex_params dp{};
+			dp.w = kDstW; dp.h = kDstH; dp.format = dstFmt; dp.renderable = true; dp.blit_dst = true; dp.host_readable = true;
+			pl_tex dstTex = pl_tex_create(gpu, &dp);
+			Assert::IsNotNull(srcTex);
+			Assert::IsNotNull(dstTex);
+			struct TexCleanup {
+				pl_gpu g; pl_tex* a; pl_tex* b;
+				~TexCleanup() { if (*a) pl_tex_destroy(g, a); if (*b) pl_tex_destroy(g, b); }
+			} cleanup{ gpu, &srcTex, &dstTex };
+
+			pl_color_repr limitedRepr{};
+			limitedRepr.sys = PL_COLOR_SYSTEM_RGB;
+			limitedRepr.levels = PL_COLOR_LEVELS_LIMITED;
+			limitedRepr.bits.sample_depth = 8;
+			limitedRepr.bits.color_depth = 8;
+			limitedRepr.bits.bit_shift = 0;
+
+			pl_color_repr fullSwapchainRepr{};
+			fullSwapchainRepr.sys = PL_COLOR_SYSTEM_RGB;
+			fullSwapchainRepr.levels = PL_COLOR_LEVELS_FULL;
+			fullSwapchainRepr.bits.sample_depth = 8;
+			fullSwapchainRepr.bits.color_depth = 8;
+
+			pl_color_repr unknownEmptyRepr{}; // VP-owned swapchain path: empty / PL_COLOR_LEVELS_UNKNOWN
+
+			const pl_rect2df targetCrop{ 0.0f, 2.0f, static_cast<float>(kDstW), static_cast<float>(kDstH - 2) };
+			auto runAndVerifyBars = [&](const pl_color_repr& incomingTargetRepr, const wchar_t* label)
+			{
+				pl_frame targetFrame{};
+				targetFrame.num_planes = 1;
+				targetFrame.planes[0].texture = dstTex;
+				targetFrame.planes[0].components = 4;
+				targetFrame.planes[0].component_mapping[0] = 0;
+				targetFrame.planes[0].component_mapping[1] = 1;
+				targetFrame.planes[0].component_mapping[2] = 2;
+				targetFrame.planes[0].component_mapping[3] = 3;
+				targetFrame.crop = { 0.0f, 0.0f, static_cast<float>(kDstW), static_cast<float>(kDstH) };
+				targetFrame.repr = incomingTargetRepr;
+
+				const LedDrive::NeutralIdleRepaintResult res = LedDrive::PaintNeutralIdleTarget(
+					gpu, srcTex, true, gpu, targetCrop, limitedRepr, true, dstTex, targetFrame);
+				Assert::IsTrue(res.clearedBlack && res.paintedPicture, label);
+				Assert::AreEqual(static_cast<int>(PL_COLOR_LEVELS_LIMITED), static_cast<int>(targetFrame.repr.levels), label);
+				pl_gpu_finish(gpu);
+
+				std::vector<uint8_t> outPx(size_t(kDstW) * size_t(kDstH) * 4u, 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = dstTex; dl.ptr = outPx.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl), label);
+				auto px = [&](int x, int y) { return static_cast<int>(outPx[(size_t(y) * size_t(kDstW) + size_t(x)) * 4u]); };
+				for (int x = 0; x < kDstW; ++x)
+				{
+					Assert::IsTrue(std::abs(px(x, 0) - 16) <= 1, label);
+					Assert::IsTrue(std::abs(px(x, kDstH - 1) - 16) <= 1, label);
+				}
+				Assert::IsTrue(std::abs(px(4, 20) - 16) <= 2, label);
+				Assert::IsTrue(std::abs(px(32, 20) - 126) <= 2, label);
+				Assert::IsTrue(std::abs(px(56, 20) - 235) <= 2, label);
+			};
+
+			runAndVerifyBars(fullSwapchainRepr, L"F131 #4: swapchain FULL target.repr must still clear bars to limited code 16");
+			runAndVerifyBars(unknownEmptyRepr, L"F131 #4: swapchain UNKNOWN/empty target.repr must still clear bars to limited code 16");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_NeutralIdleRepaint_InvalidSourceDoesNotClearBlack)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F131_NeutralIdleRepaint_InvalidSourceDoesNotClearBlack)
+		{
+			// Must-Fix #3b (F131): PaintNeutralIdleTarget must NEVER call pl_frame_clear before it is
+			// certain a valid picture can be painted.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu);
+			pl_fmt dstFmt = pl_find_named_fmt(gpu, "rgba8");
+			Assert::IsNotNull(dstFmt);
+
+			static constexpr int kW = 16;
+			static constexpr int kH = 16;
+			std::vector<uint8_t> initGrey(size_t(kW) * size_t(kH) * 4u, 128u);
+			pl_tex_params dp{};
+			dp.w = kW; dp.h = kH; dp.format = dstFmt;
+			dp.renderable = true; dp.blit_dst = true; dp.host_readable = true;
+			dp.initial_data = initGrey.data();
+			pl_tex dstTex = pl_tex_create(gpu, &dp);
+			Assert::IsNotNull(dstTex);
+			struct TexCleanup { pl_gpu g; pl_tex* a; ~TexCleanup() { if (*a) pl_tex_destroy(g, a); } } cleanup{ gpu, &dstTex };
+
+			pl_color_repr repr{};
+			repr.sys = PL_COLOR_SYSTEM_RGB;
+			repr.levels = PL_COLOR_LEVELS_LIMITED;
+			repr.bits.sample_depth = 8;
+			repr.bits.color_depth = 8;
+			pl_frame targetFrame{};
+			targetFrame.num_planes = 1;
+			targetFrame.planes[0].texture = dstTex;
+			targetFrame.planes[0].components = 4;
+			targetFrame.planes[0].component_mapping[0] = 0;
+			targetFrame.planes[0].component_mapping[1] = 1;
+			targetFrame.planes[0].component_mapping[2] = 2;
+			targetFrame.planes[0].component_mapping[3] = 3;
+			targetFrame.crop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
+
+			const LedDrive::NeutralIdleRepaintResult res = LedDrive::PaintNeutralIdleTarget(
+				gpu, nullptr, false, gpu, targetFrame.crop, repr, true, dstTex, targetFrame);
+			Assert::IsFalse(res.clearedBlack, L"F131 #3b: invalid source must NOT call pl_frame_clear");
+			Assert::IsFalse(res.paintedPicture, L"F131 #3b: invalid source must NOT report paintedPicture");
+			pl_gpu_finish(gpu);
+
+			std::vector<uint8_t> outPx(size_t(kW) * size_t(kH) * 4u, 0u);
+			pl_tex_transfer_params dl{};
+			dl.tex = dstTex; dl.ptr = outPx.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl));
+			Assert::AreEqual(128, static_cast<int>(outPx[0]), L"F131 #3b: paused picture must remain unchanged (not black)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_PresentNeutralIdleFrame_ScriptModeGainOneLeavesPictureUnchanged)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F131_PresentNeutralIdleFrame_ScriptModeGainOneLeavesPictureUnchanged)
+		{
+			// Must-Fix #3 (F131): drive the REAL ImplState::PresentNeutralIdleFrame path in script mode
+			// with gain == 1 (already neutral): must draw nothing, present nothing, keep the picture
+			// unchanged, and call NotifyNeutralRedrawShown() at once. Also checks negative control:
+			// non-neutral with invalid pre-comp picture must NOT clear or present.
+			struct NeutralIdleScriptGainOneOut
+			{
+				int32_t neutralReturnedFalse = 0;
+				int32_t neutralClearedAwaiting = 0;
+				int32_t neutralPresentCountUnchanged = 0;
+				int32_t neutralBackbufferUnchanged = 0;
+				int32_t invalidNonNeutralReturnedFalse = 0;
+				int32_t invalidNonNeutralPresentCountUnchanged = 0;
+				int32_t invalidNonNeutralBackbufferUnchanged = 0;
+				int32_t backbufferSampleBefore = -1;
+				int32_t backbufferSampleAfterNeutral = -1;
+				int32_t backbufferSampleAfterInvalid = -1;
+			};
+			using Fn = int(__cdecl*)(void*, size_t);
+			constexpr const char* kExport = "VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest";
+
+			static const int kModuleAnchor = 0;
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&kModuleAnchor), &self) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(self, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			for (const bool beta : { false, true })
+			{
+				const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				HMODULE dll = LoadLibraryExW(pluginPath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(dll, (L"Build Release renderer DLL before this test: " + pluginPath).c_str());
+				struct ScopedLib { HMODULE m; ~ScopedLib() { if (m) FreeLibrary(m); } } libGuard{ dll };
+
+				const auto fn = reinterpret_cast<Fn>(GetProcAddress(dll, kExport));
+				Assert::IsNotNull(reinterpret_cast<void*>(fn),
+					L"renderer DLL must export VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest");
+				NeutralIdleScriptGainOneOut out;
+				Assert::AreEqual(1, fn(&out, sizeof(out)),
+					L"VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest must succeed");
+				Assert::IsTrue(out.backbufferSampleBefore >= 127 && out.backbufferSampleBefore <= 129,
+					L"F131 #3: precondition backbuffer must hold grey 128");
+				Assert::AreEqual(1, out.neutralReturnedFalse,
+					L"F131 #3a: neutral frame must present nothing");
+				Assert::AreEqual(1, out.neutralClearedAwaiting,
+					L"F131 #3a: neutral frame must call NotifyNeutralRedrawShown() immediately");
+				Assert::AreEqual(1, out.neutralPresentCountUnchanged,
+					L"F131 #3a: neutral frame must not increment swapchain present count");
+				Assert::AreEqual(1, out.neutralBackbufferUnchanged,
+					L"F131 #3a: neutral frame picture must remain unchanged (not black)");
+				Assert::AreEqual(1, out.invalidNonNeutralReturnedFalse,
+					L"F131 #3b: invalid non-neutral frame must not present");
+				Assert::AreEqual(1, out.invalidNonNeutralPresentCountUnchanged,
+					L"F131 #3b: invalid non-neutral frame must not increment present count");
+				Assert::AreEqual(1, out.invalidNonNeutralBackbufferUnchanged,
+					L"F131 #3b: invalid non-neutral frame must not clear picture to black");
+			}
 		}
 	};
 }

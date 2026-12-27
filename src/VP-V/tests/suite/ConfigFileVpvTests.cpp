@@ -4265,5 +4265,98 @@ namespace VideoProcessorTest
 			DeleteFileA(hostPath.c_str());
 			RemoveDirectoryA(dir.c_str());
 		}
+
+		// Closing audit §2.1: when splitting an old mixed config, a VP-V-only key with an invalid
+		// value MUST still route to vpv.cfg and be dropped there alone by name, keeping all Bill
+		// profiles loaded intact. Bill-known keys (even with invalid values) and Bill-accepted
+		// dithering / shader param_* keys stay in VideoProcessor.cfg.
+		TEST_METHOD(SplitMixedConfigRoutesInvalidVpvOnlyValuesToSidecarWhileKeepingBillKeys)
+		{
+			const std::string mixedInvalidVpvOnly =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[vprenderer.Default]\n"
+				"quality: high\n"
+				"adaptive_downscale: zzz_invalid\n"
+				"active_picture_startup_hold: zzz_invalid\n"
+				"adaptive_edge_hi: on\n"
+				"[vprenderer.Cinema]\n"
+				"quality: high\n"
+				"saturation: 10\n"
+				"[vprenderer.scaling.Cinema]\n"
+				"dithering: error_diffusion_floyd_steinberg\n"
+				"[shader.standard.sigma_delta]\n"
+				"glsl_file: Temporal sigma-delta.glsl\n"
+				"param_enabled: 1\n";
+
+			std::string billText, vpvText;
+			Vpv::SidecarConfig::SplitMixedConfigText(mixedInvalidVpvOnly, billText, vpvText);
+
+			// Invalid VP-V-only keys must leave Bill's text and land in vpv.cfg.
+			for (const char* key : { "adaptive_downscale", "active_picture_startup_hold", "adaptive_edge_hi" })
+			{
+				Assert::AreEqual(std::string::npos, billText.find(key),
+					L"invalid VP-V-only key must NOT stay in VideoProcessor.cfg");
+				Assert::AreNotEqual(std::string::npos, vpvText.find(key),
+					L"invalid VP-V-only key MUST route to vpv.cfg");
+			}
+			// Valid Bill dithering and shader param_* stay in VideoProcessor.cfg.
+			Assert::AreNotEqual(std::string::npos, billText.find("dithering: error_diffusion_floyd_steinberg"));
+			Assert::AreNotEqual(std::string::npos, billText.find("param_enabled: 1"));
+
+			// Bill's reader must still load ALL profiles cleanly from billText.
+			SettingsTestSupport::ScopedSplitConfigDir dir("vpv_split_badval", billText, vpvText);
+			ConfigFile billCfg;
+			Assert::IsTrue(billCfg.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
+			std::string billErr;
+			RendererProfileConfig::Model billModel;
+			Assert::IsTrue(RendererProfileConfig::Read(billCfg, billModel, billErr),
+				std::wstring(L"Bill must keep all profiles intact after invalid VP-V-only keys route to vpv.cfg: " +
+					std::wstring(billErr.begin(), billErr.end())).c_str());
+			Assert::IsTrue(billCfg.HasSection("vprenderer.Default"));
+			Assert::IsTrue(billCfg.HasSection("vprenderer.Cinema"));
+
+			// vpv.cfg runtime cleaner drops only the 3 bad keys by name while keeping valid saturation=10.
+			ConfigFile vpvCfg, cleaned;
+			Assert::IsFalse(dir.vpvPath.empty());
+			Assert::IsTrue(vpvCfg.Load(dir.vpvPath, ConfigFile::ReadPolicy::Fresh));
+			std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
+			Assert::IsFalse(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(vpvCfg, cleaned, issues));
+			const std::string formatted = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+			for (const char* key : { "adaptive_downscale", "active_picture_startup_hold", "adaptive_edge_hi" })
+			{
+				Assert::AreNotEqual(std::string::npos, formatted.find(key),
+					L"vpv.cfg issue list must name the dropped invalid key");
+				std::string leftover;
+				Assert::IsFalse(cleaned.TryGetString("vprenderer.Default", key, leftover),
+					L"invalid VP-V-only key must be dropped from cleaned vpv.cfg");
+			}
+			std::string sat;
+			Assert::IsTrue(cleaned.TryGetString("vprenderer.Cinema", "saturation", sat) && sat == "10",
+				L"valid VP-V key in sibling profile must survive cleaning");
+
+			// Negative control: keys Bill knows stay in VideoProcessor.cfg even with invalid values.
+			const std::string mixedInvalidBillKnown =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[vprenderer.Default]\n"
+				"quality: high\n"
+				"subtitle_hold_ms: zzz_invalid\n"
+				"subtitle_near_bar_px: zzz_invalid\n"
+				"dithering: zzz_invalid\n"
+				"chroma_upscaler: zzz_invalid\n"
+				"[queue.normal]\n"
+				"active_picture_lookahead_frames: zzz_invalid\n";
+			std::string billKnownText, vpvKnownText;
+			Vpv::SidecarConfig::SplitMixedConfigText(mixedInvalidBillKnown, billKnownText, vpvKnownText);
+			for (const char* key : { "subtitle_hold_ms", "subtitle_near_bar_px", "dithering",
+				"chroma_upscaler", "active_picture_lookahead_frames" })
+			{
+				Assert::AreNotEqual(std::string::npos, billKnownText.find(key),
+					L"Bill-known key must stay in VideoProcessor.cfg even with an invalid value");
+				Assert::AreEqual(std::string::npos, vpvKnownText.find(key),
+					L"Bill-known key must NOT move to vpv.cfg");
+			}
+		}
 	};
 }

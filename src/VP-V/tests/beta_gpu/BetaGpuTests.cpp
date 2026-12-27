@@ -30,6 +30,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <random>
 
 #include <libplacebo/d3d11.h>
 #include <libplacebo/log.h>
@@ -6204,6 +6205,80 @@ void RunBetaRealFootage()
 	}
 	Gpu gpu;
 	pl_gpu g = gpu.GpuHandle();
+	// §3 (AUDIT-3-8-CLOSE-A Follow-up #1): Share one known grain level across ALL rows so F83 and F101
+	// actually run (derived from 1-LSB 8-bit full-res quantization noise = 0.5 half-res 8-bit codes),
+	// print it, and verify F101 on vs off diverge on a synthetic clip built to trigger block_has_local_change.
+	constexpr float kRealFootageGrainSigmaHalf = 0.5f;
+	std::cout << "Beta real footage: grainSigmaHalf = " << kRealFootageGrainSigmaHalf
+		<< " (8-bit half-res codes, shared by all rows)\n" << std::flush;
+	{
+		const int fW = 128, fH = 96;
+		pl_fmt fy = pl_find_fmt(g, PL_FMT_UNORM, 1, 16, 16,
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_WRITABLE));
+		pl_fmt fc = pl_find_fmt(g, PL_FMT_UNORM, 2, 16, 16,
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_WRITABLE));
+		Check(fy != nullptr && fc != nullptr, "F101 check: 16-bit formats unavailable");
+		auto makeTex = [&](int tw, int th, pl_fmt fmt, const std::vector<uint16_t>& data) {
+			pl_tex_params tp{};
+			tp.w = tw; tp.h = th; tp.format = fmt;
+			tp.sampleable = true; tp.host_writable = true; tp.initial_data = data.data();
+			return pl_tex_create(g, &tp);
+		};
+		std::vector<uint16_t> yA(static_cast<size_t>(fW) * fH), yB(static_cast<size_t>(fW) * fH);
+		std::vector<uint16_t> uv(static_cast<size_t>(fW / 2) * (fH / 2) * 2u, 32768u);
+		std::mt19937 rng(0xF1010001u);
+		std::normal_distribution<float> noise(0.0f, 4.0f * (1023.0f / 255.0f));
+		constexpr float k10To16 = 65535.0f / 1023.0f;
+		auto putBox = [&](std::vector<uint16_t>& y, int bx0, int by0) {
+			for (int yy = 0; yy < fH; ++yy)
+				for (int xx = 0; xx < fW; ++xx)
+				{
+					const bool inBox = (xx >= bx0 && xx < bx0 + 24 && yy >= by0 && yy < by0 + 24);
+					const float base = inBox ? 820.0f : 320.0f;
+					const float c10 = (std::max)(64.0f, (std::min)(940.0f, std::round(base + noise(rng))));
+					y[static_cast<size_t>(yy) * fW + xx] = static_cast<uint16_t>(std::round(c10 * k10To16));
+				}
+		};
+		putBox(yA, 48, 36);
+		putBox(yB, 56, 36);
+		pl_tex tYA = makeTex(fW, fH, fy, yA), tYB = makeTex(fW, fH, fy, yB), tUV = makeTex(fW / 2, fH / 2, fc, uv);
+		struct ScopedF101Tex { pl_gpu gpu; pl_tex a, b, c; ~ScopedF101Tex() { if (a) pl_tex_destroy(gpu, &a); if (b) pl_tex_destroy(gpu, &b); if (c) pl_tex_destroy(gpu, &c); } } f101Guard{ g, tYA, tYB, tUV };
+		Dejudder::Planes pA, pB;
+		pA.luma = tYA; pA.chroma = tUV; pA.chromaShiftX = pA.chromaShiftY = 1;
+		pB.luma = tYB; pB.chroma = tUV; pB.chromaShiftX = pB.chromaShiftY = 1;
+		Dejudder::Settings fs;
+		fs.estCandidates = true; fs.estQpel = true; fs.estStillZero = false; fs.matchTolerance = 12.0f; fs.hostReadable = true;
+		auto halfToFloat = [](uint16_t h) -> float {
+			const int sign = (h >> 15) & 1, exponent = (h >> 10) & 31, mantissa = h & 1023;
+			const float value = exponent == 0 ? std::ldexp(static_cast<float>(mantissa), -24) :
+				exponent == 31 ? (mantissa ? NAN : INFINITY) :
+				std::ldexp(static_cast<float>(mantissa | 1024), exponent - 25);
+			return sign ? -value : value;
+		};
+		auto runF101 = [&](bool on) {
+			Dejudder::MotionWarp mw(gpu.Log(), g, fs);
+			mw.SetGrainSigmaHalf(2.0f);
+			mw.SetF101LocalChangeForTest(on);
+			Check(mw.Estimate(pA, pB), "F101 check: estimate failed");
+			const int bx = mw.BlocksX(), by = mw.BlocksY();
+			std::vector<uint16_t> half(static_cast<size_t>(bx) * by * 4u, 0u);
+			pl_tex_transfer_params dl{};
+			dl.tex = mw.Field(); dl.ptr = half.data();
+			Check(pl_tex_download(g, &dl), "F101 check: field download failed");
+			std::vector<float> fld(half.size(), 0.0f);
+			for (size_t i = 0; i < half.size(); ++i)
+				fld[i] = halfToFloat(half[i]);
+			return fld;
+		};
+		const std::vector<float> fOn = runF101(true);
+		const std::vector<float> fOff = runF101(false);
+		Check(fOn.size() == fOff.size() && !fOn.empty(), "F101 check: mismatched field size");
+		int diffBlocks = 0;
+		for (size_t i = 0; i + 1 < fOn.size(); i += 4)
+			if (std::fabs(fOn[i] - fOff[i]) > 0.25f || std::fabs(fOn[i + 1] - fOff[i + 1]) > 0.25f)
+				++diffBlocks;
+		Check(diffBlocks > 0, "F101 check FAILED: F101 on and F101 off produced equal fields on local-change synthetic clip");
+	}
 	auto plane = [&](int pw, int ph, int comps)
 	{
 		pl_tex_params p{};
@@ -6616,6 +6691,7 @@ void RunBetaRealFootage()
 			for (size_t vi = 0; vi < variants.size(); ++vi)
 			{
 				Dejudder::MotionWarp warp(gpu.Log(), g, SettingsFor(variants[vi]));
+				warp.SetGrainSigmaHalf(kRealFootageGrainSigmaHalf);
 				warp.SetF83SmoothGuardForTest(variants[vi].f83SmoothGuard);
 				warp.SetReciprocalSadForTest(variants[vi].reciprocalSad);
 				warp.SetSourceLookupGuardForTest(variants[vi].sourceLookupGuard);

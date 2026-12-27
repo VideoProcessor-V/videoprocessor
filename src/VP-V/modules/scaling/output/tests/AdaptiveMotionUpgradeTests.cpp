@@ -32,7 +32,9 @@
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/KernelTable.h>
 #include <VP-V/modules/scaling/output/tests/HybridWeightOracle.h>
+#include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <vprenderer/OptionalRendererLayout.h>
 
 #include <algorithm>
 #include <cmath>
@@ -3915,6 +3917,263 @@ namespace VideoProcessorTest
 
 			rig.fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F121_ExtraPassGuardPreservesResidualSequenceAndPrev)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F121_ExtraPassGuardPreservesResidualSequenceAndPrev)
+		{
+			// Must-Fix #6 (F121): a de-judder extra pass drawn from source shares the main frame's hooks
+			// (same sourceSequence). With the allowResidualStore=false RAII guard (EntranceHostMembers.inl:368-374
+			// and LvrHostSubsystemBridges.cpp:2094), rs_prev from frame 1 is preserved into frame 2.
+			// Negative control: without the guard (allowResidualStore=true on the flat extra pass),
+			// frame 1's held residual is overwritten by the extra pass and disappears on frame 2.
+			HybridRig rig;
+			std::string log;
+			rig.fixture.CaptureLog(&log);
+
+			constexpr int sw = 128, sh = 96, ow = 256, oh = 192, bw = 8, bh = 6;
+			pl_tex f1Checkers = rig.Tex(sw, sh, [](int x, int y, float* c) {
+				const float v = (((x / 2) + (y / 2)) & 1) ? 0.9f : 0.1f;
+				c[0] = c[1] = c[2] = v;
+			});
+			pl_tex f2Flat = rig.Tex(sw, sh, [](int, int, float* c) {
+				c[0] = c[1] = c[2] = 0.5f;
+			});
+			pl_tex trust = rig.Trust(1.0f);
+			pl_tex zeroField = rig.Field(bw, bh, [](int, int, float* c) {
+				c[0] = 0.0f; c[1] = 0.0f; c[2] = 1.0f;
+			});
+
+			AdaptiveDownscale::Settings st;
+			st.cnnResidualStabilise = true;
+			st.motionStrength = 0.0f;
+			st.motionSmoothMs = 0.0f;
+			AdaptiveDownscale::Upscale up;
+			up.on = true;
+			up.nativeWidth = static_cast<float>(sw);
+			up.nativeHeight = static_cast<float>(sh);
+
+			auto runThreeStep = [&](bool guardExtra) -> std::vector<float>
+			{
+				AdaptiveDownscale::Module mod;
+				AdaptiveDownscale::Motion mp;
+				mp.field = zeroField;
+				mp.frameTrust = trust;
+				mp.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				mp.physicsPhase = false;
+
+				// Step 1: main frame 1 (checkers -> populates rs_prev with non-zero residual).
+				mod.SetAllowResidualStore(true);
+				mod.SetFrame(st, 1u, 1.0f / 24.0f);
+				mod.SetUpscale(up);
+				mod.SetMotion(mp);
+				(void)rig.RenderFloat32(f1Checkers, ow, oh, { mod.Measure(), mod.Blend() }, &pl_filter_lanczos);
+
+				// Step 2: de-judder extra pass drawn from source (same seq=1, flat picture).
+				const bool prevAllow = mod.AllowResidualStore();
+				if (guardExtra)
+					mod.SetAllowResidualStore(false);
+				struct RestoreGuard {
+					AdaptiveDownscale::Module& m; bool prev; bool active;
+					~RestoreGuard() { if (active) m.SetAllowResidualStore(prev); }
+				} restore{ mod, prevAllow, guardExtra };
+				mod.SetFrame(st, 1u, 1.0f / 24.0f);
+				mod.SetUpscale(up);
+				mod.SetMotion(mp);
+				(void)rig.RenderFloat32(f2Flat, ow, oh, { mod.Measure(), mod.Blend() }, &pl_filter_lanczos);
+				if (guardExtra)
+					mod.SetAllowResidualStore(prevAllow);
+
+				// Step 3: main frame 2 (flat mid-grey where fresh residual == 0; isolates held rs_prev).
+				mod.SetAllowResidualStore(true);
+				mod.SetFrame(st, 2u, 1.0f / 24.0f);
+				mod.SetUpscale(up);
+				mod.SetMotion(mp);
+				const std::vector<float> out = rig.RenderFloat32(f2Flat, ow, oh, { mod.Measure(), mod.Blend() }, &pl_filter_lanczos);
+				mod.Release();
+				return out;
+			};
+
+			const std::vector<float> guardedOut = runThreeStep(true);
+			const std::vector<float> unguardedOut = runThreeStep(false);
+
+			// Reference: pure main-frame sequence (1 -> 2, no extra pass).
+			auto runRef = [&]() -> std::vector<float>
+			{
+				AdaptiveDownscale::Module mod;
+				AdaptiveDownscale::Motion mp;
+				mp.field = zeroField;
+				mp.frameTrust = trust;
+				mp.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				mp.physicsPhase = false;
+				mod.SetAllowResidualStore(true);
+				mod.SetFrame(st, 1u, 1.0f / 24.0f);
+				mod.SetUpscale(up);
+				mod.SetMotion(mp);
+				(void)rig.RenderFloat32(f1Checkers, ow, oh, { mod.Measure(), mod.Blend() }, &pl_filter_lanczos);
+				mod.SetFrame(st, 2u, 1.0f / 24.0f);
+				mod.SetUpscale(up);
+				mod.SetMotion(mp);
+				const std::vector<float> out = rig.RenderFloat32(f2Flat, ow, oh, { mod.Measure(), mod.Blend() }, &pl_filter_lanczos);
+				mod.Release();
+				return out;
+			};
+			const std::vector<float> refOut = runRef();
+
+			double guardedErr = 0.0, unguardedErr = 0.0;
+			for (int y = 16; y < oh - 16; ++y)
+			{
+				for (int x = 16; x < ow - 16; ++x)
+				{
+					const size_t i = (static_cast<size_t>(y) * ow + x) * 4u;
+					guardedErr = (std::max)(guardedErr, static_cast<double>(std::fabs(guardedOut[i] - refOut[i])));
+					unguardedErr = (std::max)(unguardedErr, static_cast<double>(std::fabs(unguardedOut[i] - refOut[i])));
+				}
+			}
+			char msg[192];
+			std::snprintf(msg, sizeof(msg), "F121 extra guard: guardedMaxDiff=%.6f unguardedMaxDiff=%.6f\n", guardedErr, unguardedErr);
+			Logger::WriteMessage(msg);
+			Assert::IsTrue(guardedErr <= 1e-4, L"F121: guarded extra pass must preserve frame 1 rs_prev identically");
+			Assert::IsTrue(unguardedErr > 1e-3, L"F121 negative control: unguarded extra pass must overwrite rs_prev");
+
+			rig.fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CollectFrameHooks_WiresF55F74BitDepthAndF121ResidualStore)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CollectFrameHooks_WiresF55F74BitDepthAndF121ResidualStore)
+		{
+			// Should-Fix §3: test CollectFrameHooks directly (never setting struct fields by hand)
+			// for BOTH F55/F74 (resolvedOutputBitDepth -> DynamicDriveFrame code_span & SigmaDeltaDomain)
+			// and F121 (allowResidualStore true on main phase, false on extra phase).
+			struct CollectFrameHooksWiringOut
+			{
+				int32_t resolvedDepthEight = 0;
+				int32_t ledCodeSpanEight = 0;
+				int32_t ditherDomainEight = 0;
+				int32_t resolvedDepthTen = 0;
+				int32_t ledCodeSpanTen = 0;
+				int32_t ditherDomainTen = 0;
+				int32_t mainPhaseAllowResidualStoreTrue = 0;
+				int32_t extraPhaseAllowResidualStoreFalse = 0;
+				double observedLedCodeSpanEight = 0.0;
+				double observedLedCodeSpanTen = 0.0;
+				int32_t observedDitherDomainEight = 0;
+				int32_t observedDitherDomainTen = 0;
+			};
+			using Fn = int(__cdecl*)(void*, size_t);
+			constexpr const char* kExport = "VideoProcessorLibplaceboCollectFrameHooksWiringForTest";
+
+			static const int kModuleAnchor = 0;
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&kModuleAnchor), &self) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(self, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			for (const bool beta : { false, true })
+			{
+				const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				HMODULE dll = LoadLibraryExW(pluginPath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(dll, (L"Build Release renderer DLL before this test: " + pluginPath).c_str());
+				struct ScopedLib { HMODULE m; ~ScopedLib() { if (m) FreeLibrary(m); } } libGuard{ dll };
+
+				const auto fn = reinterpret_cast<Fn>(GetProcAddress(dll, kExport));
+				Assert::IsNotNull(reinterpret_cast<void*>(fn),
+					L"renderer DLL must export VideoProcessorLibplaceboCollectFrameHooksWiringForTest");
+				CollectFrameHooksWiringOut out;
+				Assert::AreEqual(1, fn(&out, sizeof(out)),
+					L"VideoProcessorLibplaceboCollectFrameHooksWiringForTest must succeed");
+				char msg[256];
+				std::snprintf(msg, sizeof(msg),
+					"CollectFrameHooks wiring (beta=%d): span8=%.1f span10=%.1f sd8=%d sd10=%d mainAllow=%d extraAllow=%d\n",
+					beta ? 1 : 0, out.observedLedCodeSpanEight, out.observedLedCodeSpanTen,
+					out.observedDitherDomainEight, out.observedDitherDomainTen,
+					out.mainPhaseAllowResidualStoreTrue, out.extraPhaseAllowResidualStoreFalse);
+				Logger::WriteMessage(msg);
+				Assert::AreEqual(1, out.resolvedDepthEight, L"CollectFrameHooks F55/F74: outputDepth=8 resolves to 8");
+				Assert::AreEqual(1, out.ledCodeSpanEight, L"CollectFrameHooks F55/F74: LED compensation code_span must be 219");
+				Assert::AreEqual(1, out.ditherDomainEight, L"CollectFrameHooks F55/F74: sigma-delta domain color must be 8");
+				Assert::AreEqual(1, out.resolvedDepthTen, L"CollectFrameHooks F55/F74: outputDepth=10 resolves to 10");
+				Assert::AreEqual(1, out.ledCodeSpanTen, L"CollectFrameHooks F55/F74: LED compensation code_span must be 876");
+				Assert::AreEqual(1, out.ditherDomainTen, L"CollectFrameHooks F55/F74: sigma-delta domain color must be 10");
+				Assert::AreEqual(1, out.mainPhaseAllowResidualStoreTrue, L"CollectFrameHooks F121: main phase must allow residual store");
+				Assert::AreEqual(1, out.extraPhaseAllowResidualStoreFalse, L"CollectFrameHooks F121: extra phase must forbid residual store");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F121_HostPresentExtrasGuardPreservesResidualPrev)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F121_HostPresentExtrasGuardPreservesResidualPrev)
+		{
+			// Must-Fix #6 (F121): drive the REAL production VpvLvrHelpers::PresentDejudderExtrasImpl
+			// guard (LvrHostSubsystemBridges.cpp:2125-2135) around Vpv::Dejudder::PresentExtras with a
+			// real source-drawn extra pass so removing the production guard FAILS this test.
+			struct DejudderExtraResidualGuardOut
+			{
+				int32_t extraDrawRan = 0;
+				int32_t allowResidualStoreFalseInsideExtra = 0;
+				int32_t allowResidualStoreRestoredAfter = 0;
+				int32_t guardedMatchesRef = 0;
+				int32_t unguardedCorrupted = 0;
+				double guardedMaxDiff = 0.0;
+				double unguardedMaxDiff = 0.0;
+				int32_t errStep = 0;
+			};
+			using Fn = int(__cdecl*)(void*, size_t);
+			constexpr const char* kExport = "VideoProcessorLibplaceboDejudderExtraResidualGuardForTest";
+
+			static const int kModuleAnchor = 0;
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&kModuleAnchor), &self) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(self, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			for (const bool beta : { false, true })
+			{
+				const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				HMODULE dll = LoadLibraryExW(pluginPath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(dll, (L"Build Release renderer DLL before this test: " + pluginPath).c_str());
+				struct ScopedLib { HMODULE m; ~ScopedLib() { if (m) FreeLibrary(m); } } libGuard{ dll };
+
+				const auto fn = reinterpret_cast<Fn>(GetProcAddress(dll, kExport));
+				Assert::IsNotNull(reinterpret_cast<void*>(fn),
+					L"renderer DLL must export VideoProcessorLibplaceboDejudderExtraResidualGuardForTest");
+				DejudderExtraResidualGuardOut out;
+				const int rc = fn(&out, sizeof(out));
+				char msg[256];
+				std::snprintf(msg, sizeof(msg),
+					"F121 host PresentExtras (beta=%d): rc=%d err=%d ran=%d falseInExtra=%d restored=%d gDiff=%.6f uDiff=%.6f\n",
+					beta ? 1 : 0, rc, out.errStep, out.extraDrawRan,
+					out.allowResidualStoreFalseInsideExtra, out.allowResidualStoreRestoredAfter,
+					out.guardedMaxDiff, out.unguardedMaxDiff);
+				Logger::WriteMessage(msg);
+				Assert::AreEqual(1, rc, L"VideoProcessorLibplaceboDejudderExtraResidualGuardForTest must succeed");
+				Assert::AreEqual(1, out.extraDrawRan,
+					L"F121 host test: real source-drawn extra must execute inside PresentExtras");
+				Assert::AreEqual(1, out.allowResidualStoreFalseInsideExtra,
+					L"F121 host test: AllowResidualStore() must be false inside PresentExtras");
+				Assert::AreEqual(1, out.allowResidualStoreRestoredAfter,
+					L"F121 host test: AllowResidualStore() must be restored to true after PresentExtras");
+				Assert::AreEqual(1, out.guardedMatchesRef,
+					L"F121 host test: guarded PresentExtras must preserve rs_prev identically");
+				Assert::AreEqual(1, out.unguardedCorrupted,
+					L"F121 negative control: unguarded extra pass must overwrite rs_prev");
+			}
 		}
 	};
 }

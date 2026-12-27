@@ -28,7 +28,7 @@ These asserts pin the UNPROTECTED default path's current wrong answer on a hazar
 | Test | Pinned default-path behaviour |
 |---|---|
 | `SourceIdSota2NeuralSrTests` test 4 (A) | neuralSr off: multi-eval AI-upscaled stream latches Confident, NativeCoded, appliedGen 1-2 |
-| `SourceIdSota2NeuralSrTests` test 5 (A) | neuralSr off: phase-2 AI-SR keeps the stale progressive 1920x1080 latch |
+| `SourceIdSota2NeuralSrTests` test 5 (A) | neuralSr off: in the unprotected leg, frames 12 to 15 have width confident at 1920 and height not confident (changed by `85806c130`, Batch 3B `MonotoneLogLikelihoodRatio`) |
 | `SourceIdSota3InterlacedTests` test 1 | interlaced off: confident progressive 540p latch on V for a 1080i motion-bob |
 | `SourceIdSota3InterlacedTests` test 4 | interlaced off: 1920x1080 motion-bob latches progressive 540 -> 1080 |
 | `SourceIdSota3InterlacedTests` test 5 | uncropped 2.39:1 bars dilute flatCombVar and fire WeaveComb; letterboxed 2x weave latches Confident progressive |
