@@ -415,6 +415,15 @@ namespace VpvBatch4DeltaTests
 				Assert::IsTrue(img.color.transfer == PL_COLOR_TRC_PQ, L"F53 ramp: HDR source transfer stays PQ for tone mapping");
 
 				pl_render_params rparams = pl_render_default_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
+				rparams.peak_detect_params = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				rparams.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				rparams.output_fbo_float32 = true;
+#endif
 				rparams.hooks = hooks.empty() ? nullptr : hooks.data();
 				rparams.num_hooks = static_cast<int>(hooks.size());
 				pl_render_image(rr, &img, &target, &rparams);

@@ -2171,7 +2171,7 @@ namespace F34MultiFrameGrainTests
 				sp.crop = { static_cast<float>(kCrop.x0), static_cast<float>(kCrop.y0),
 					static_cast<float>(kCrop.x1), static_cast<float>(kCrop.y1) };
 				sp.hasCropRecord = true;
-				Vpv::Capture::SourcePlanes::Offer(&hostTag, sp);
+				return Vpv::Capture::SourcePlanes::Offer(&hostTag, sp);
 			};
 
 			GrainSplit::Gpu::VariantOwner owner;
@@ -2195,16 +2195,21 @@ namespace F34MultiFrameGrainTests
 					Assert::IsFalse(prevSplit.Ok(),
 						L"M2: ahead Compact P10 split must be released immediately after its own render seal");
 				}
+				// Reset SourcePlanes per render frame (matching SourcePlanesModule::OnFrame(Begin)) so the
+				// offer table never exceeds SourcePlanes::kMaxOffers == 4 across the 1 current + 4 ahead frames.
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
 				// Prepare current frame's own D if not already made ahead (only t == 1).
-				offerFramePlanes(t);
+				Assert::IsTrue(offerFramePlanes(t), L"M2: current frame P13 offer must succeed");
 				Assert::IsTrue(memo.Acquire(VpSkeleton::kP10dSingleSplitD, t, VpSkeleton::AcquireForm::Gpu, dKey).Ok());
+				// Start a fresh offer window for the 4 ahead frames t+1..t+4 (4 == SourcePlanes::kMaxOffers).
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
 				// Prepare 4 ahead frames t+1..t+4 (triggers Compact AheadUntilRender P10 split once per frame).
 				for (int a = 1; a <= kAhead; ++a)
 				{
 					const uint64_t aSeq = t + static_cast<uint64_t>(a);
 					if (aSeq <= kTotalFrames)
 					{
-						offerFramePlanes(aSeq);
+						Assert::IsTrue(offerFramePlanes(aSeq), L"M2: ahead frame P13 offer must succeed within kMaxOffers");
 						Assert::IsTrue(memo.Acquire(VpSkeleton::kP10dSingleSplitD, aSeq, VpSkeleton::AcquireForm::Gpu, dKey).Ok());
 					}
 				}

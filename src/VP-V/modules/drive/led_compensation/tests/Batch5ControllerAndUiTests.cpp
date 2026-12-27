@@ -1678,9 +1678,18 @@ namespace LedDriveTests
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(F55F74_DynamicDriveFrameHonoursResolvedOutputBitDepth)
 		{
+			// Publish a live LedDriveModule so DecideFrame runs the compensation block (without one,
+			// DecideFrame returns early and leaves CompensationParams at its 10-bit struct defaults).
+			LedDrive::ProjectorConfig proj;
+			proj.protocol = "none";
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, led);
 			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
 			FallbackStatus::Registry fallbacks;
 			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			frame.PublishModule(mod);
 
 			SimpleFrameInputs facts;
 			facts.target.repr.sys = PL_COLOR_SYSTEM_RGB;
@@ -1693,14 +1702,17 @@ namespace LedDriveTests
 			facts.in.resolvedOutputBitDepth = 0;
 			OutputSegments::ColourFrame tenBit;
 			frame.DecideFrame(facts.in, tenBit);
+			Assert::IsTrue(tenBit.ledBlock, L"F55/F74 precondition: DecideFrame must execute compensation block");
 			Assert::AreEqual(876.0, tenBit.compensation.codeSpan, 1e-6);
 			Assert::AreEqual(-60.0 / 876.0, tenBit.compensation.extendedFloor, 1e-9);
 			Assert::AreEqual(955.0 / 876.0, tenBit.compensation.extendedCeiling, 1e-9);
 
 			// F55/F74: override 8 forces 8-bit code domain inside the 10-bit container (codeSpan = 219, floor = -15/219).
 			facts.in.resolvedOutputBitDepth = 8;
+			facts.in.sourceSequence = 2;
 			OutputSegments::ColourFrame eightBit;
 			frame.DecideFrame(facts.in, eightBit);
+			Assert::IsTrue(eightBit.ledBlock, L"F55/F74 precondition: DecideFrame must execute compensation block");
 			Assert::AreEqual(219.0, eightBit.compensation.codeSpan, 1e-6,
 				L"F55/F74: resolvedOutputBitDepth=8 must select 8-bit codeSpan=219");
 			Assert::AreEqual(-15.0 / 219.0, eightBit.compensation.extendedFloor, 1e-9);

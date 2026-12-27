@@ -541,8 +541,21 @@ namespace VideoProcessorTest
 										DolbyVisionTrims::ToNits(nearestExp / 255.0, signal) -
 										DolbyVisionTrims::ToNits(gotF / 255.0, signal));
 									// Exact 8-bit integer rounding (<= 0.5 code) on the half-float bracket boundary
-									// (e.g. D3D11 RTZ half-float gives 145.7183 -> nearest uint8_t is 146).
-									ok = (std::fabs(gotF - nearestExp) <= 0.5) || (nearestNitsDiff <= tol);
+									// (including D3D11 RTZ float->binary16 conversion on the rgba16f intermediate output,
+									// e.g. 181.5076/255 truncates to 181.4136/255 -> 181).
+									auto halfRtz = [](double x) -> double {
+										if (x == 0.0) return 0.0;
+										const double ax = std::fabs(x);
+										int e = 0;
+										(void)std::frexp(ax, &e);
+										const double ulp = std::ldexp(1.0, (std::max)(e - 11, -24));
+										const double q = std::floor(ax / ulp) * ulp;
+										return x < 0.0 ? -q : q;
+									};
+									const double nearestRtzExp = 255.0 * halfRtz(nearestExp / 255.0);
+									ok = (std::fabs(gotF - nearestExp) <= 0.5) ||
+										(std::fabs(gotF - nearestRtzExp) <= 0.5) ||
+										(nearestNitsDiff <= tol);
 								}
 							}
 							Assert::IsTrue(ok, (std::wstring(ictcp ? L"ICtCp " : L"L8 ") + (pq ? L"PQ" : L"gamma") +
@@ -2135,7 +2148,7 @@ if (g.x < sz.x && g.y < sz.y) {
 						blueSig
 					};
 					DvDolbyStyle::ApplyPixelIctcp(v, ext, ictcpSig, nullptr, false, extCarry, guardOn);
-					return v[extCarry ? 1 : 2];
+					return v[extCarry ? 0 : 2];
 				};
 				const double ic599 = evalCpuIctcp(599.0, true);
 				const double ic600 = evalCpuIctcp(600.0, true);
@@ -2173,7 +2186,7 @@ if (g.x < sz.x && g.y < sz.y) {
 					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
 				const std::vector<float> outIc = RenderFloatField(
 					fixture, hook, W, H, extCarry ? srcExtCarry : src, /*fboFloat32=*/true);
-				const size_t ch = extCarry ? 1u : 2u;
+				const size_t ch = extCarry ? 0u : 2u;
 				const double gpuIc599 = static_cast<double>(outIc[4u * 4u + ch]);
 				const double gpuIc601 = static_cast<double>(outIc[6u * 4u + ch]);
 				Assert::IsTrue(std::fabs(gpuIc601 - gpuIc599) * 1023.0 < 8.0,

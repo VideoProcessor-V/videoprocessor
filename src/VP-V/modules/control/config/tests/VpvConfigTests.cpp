@@ -8637,8 +8637,9 @@ void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
 			"F171/F108: retired frame_analysis_store must validate cleanly for any stored value");
 	}
 
-	// UI check: combo labels for grain_separation must not advertise "8 back + 4 ahead" or "8+4",
-	// retired checkbox must be absent, and saved vpv.cfg with frame_analysis_store=on loads cleanly.
+	// UI check: combo labels for grain_separation must not advertise legacy "8+4" and must show the
+	// true multi-frame tier descriptions (AUDIT-3-8-R3-B §3 granted), retired checkbox must be absent,
+	// and saved vpv.cfg with frame_analysis_store=on loads cleanly.
 	QTemporaryDir dir;
 	const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\ngrain_separation: 8+4\n");
 	const QString vpv = VpvPath(path);
@@ -8650,11 +8651,23 @@ void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
 	QDialog& dlg = openVpv(window);
 	QCoreApplication::processEvents();
 	auto* grainCombo = control<QComboBox>(dlg, Vpv::ObjectName("repair.grain_separation"));
+	const std::vector<QString> expectedGrainLabels = {
+		QStringLiteral("Off (single-frame)"),
+		QStringLiteral("Auto (multi-frame neighbours when retained)"),
+		QStringLiteral("Full (multi-frame, 8 back + 4 ahead)"),
+		QStringLiteral("Lean (multi-frame, 8 back)"),
+		QStringLiteral("Minimal (multi-frame, 6 back)")
+	};
+	require(static_cast<size_t>(grainCombo->count()) == expectedGrainLabels.size(),
+		("F34: grain_separation combo must have 5 modes, got: " + std::to_string(grainCombo->count())).c_str());
 	for (int i = 0; i < grainCombo->count(); ++i)
 	{
 		const QString itemText = grainCombo->itemText(i);
-		require(!itemText.contains(QStringLiteral("8+4")) && !itemText.contains(QStringLiteral("8 back")),
+		require(!itemText.contains(QStringLiteral("8+4")),
 			("F34: grain_separation item must not advertise 8+4, got: " + S(itemText)).c_str());
+		require(itemText == expectedGrainLabels[static_cast<size_t>(i)],
+			("F34: grain_separation item " + std::to_string(i) + " expected '" + S(expectedGrainLabels[static_cast<size_t>(i)]) +
+				"', got: '" + S(itemText) + "'").c_str());
 	}
 	require(dlg.findChild<QCheckBox*>(Vpv::ObjectName("expert.frame_analysis_store")) == nullptr,
 		"F171: expert.frame_analysis_store checkbox must be removed");

@@ -3174,14 +3174,27 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, res.dstY0);
 			Assert::AreEqual(kDstH - 2, res.dstY1);
 
-			// Negative control: naive full-backbuffer blit (pre-fix behavior).
-			pl_tex_blit_params naiveBlit{};
-			naiveBlit.src = srcTex;
-			naiveBlit.dst = naiveTex;
-			naiveBlit.src_rc = { 0, 0, 0, kSrcW, kSrcH, 1 };
-			naiveBlit.dst_rc = { 0, 0, 0, kDstW, kDstH, 1 };
-			naiveBlit.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			pl_tex_blit(gpu, &naiveBlit);
+			// Negative control: naive full-backbuffer unencoded draw (pre-fix behavior: stretches across bars
+			// and omits limited-range encoding). Note: pl_tex_blit requires matching format internal_size
+			// (libplacebo/gpu.h:825-829), so RGBA32F -> RGBA8 must use pl_dispatch.
+			pl_dispatch naiveDp = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsNotNull(naiveDp, L"Negative control: pl_dispatch_create failed");
+			pl_shader naiveSh = pl_dispatch_begin(naiveDp);
+			Assert::IsNotNull(naiveSh, L"Negative control: pl_dispatch_begin failed");
+			pl_sample_src naiveSrc{};
+			naiveSrc.tex = srcTex;
+			naiveSrc.rect = { 0.0f, 0.0f, static_cast<float>(kSrcW), static_cast<float>(kSrcH) };
+			naiveSrc.components = 4;
+			naiveSrc.new_w = kDstW;
+			naiveSrc.new_h = kDstH;
+			Assert::IsTrue(pl_shader_sample_nearest(naiveSh, &naiveSrc), L"Negative control: pl_shader_sample_nearest failed");
+			pl_dispatch_params naiveDpParams{};
+			naiveDpParams.shader = &naiveSh;
+			naiveDpParams.target = naiveTex;
+			naiveDpParams.rect = { 0, 0, kDstW, kDstH };
+			const bool naiveOk = pl_dispatch_finish(naiveDp, &naiveDpParams);
+			pl_dispatch_destroy(&naiveDp);
+			Assert::IsTrue(naiveOk, L"Negative control: pl_dispatch_finish failed");
 			pl_gpu_finish(gpu);
 
 			std::vector<uint8_t> outPx(size_t(kDstW) * size_t(kDstH) * 4u, 0u);
