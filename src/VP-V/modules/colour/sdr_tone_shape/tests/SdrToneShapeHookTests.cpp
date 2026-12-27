@@ -470,8 +470,7 @@ namespace VideoProcessorTest
 					const DvDolbyStyle::IctcpSignal is = DvDolbyStyle::MakeSignal(signal, r, g, b, w);
 					const auto trimmed = fixture.RenderCoordinateField(hook);
 					int changed = 0, loose = 0;
-					int bracketSamples = 0, bracketInside = 0, extraClauseSamples = 0;
-					int extraNearest05 = 0, extraRtz05 = 0, extraNitsTol = 0;
+					int bracketSamples = 0, bracketInside = 0;
 					for (size_t i = 0; i < trimmed.size(); ++i)
 					{
 						// Match D3D11 float->binary16 RTZ truncation on libplacebo's rgba16f intermediate input
@@ -538,42 +537,10 @@ namespace VideoProcessorTest
 									hiExp = (std::max)(hiExp, (std::max)(eDown, eUp));
 								}
 								const double gotF = static_cast<double>(got[c]);
-								const double tol = 2e-3 * scale + 1e-3;
 								if (gotF >= loExp && gotF <= hiExp)
 								{
 									++bracketInside;
 									ok = true;
-								}
-								else
-								{
-									const double nearestExp = (gotF < loExp) ? loExp : hiExp;
-									const double nearestNitsDiff = std::fabs(
-										DolbyVisionTrims::ToNits(nearestExp / 255.0, signal) -
-										DolbyVisionTrims::ToNits(gotF / 255.0, signal));
-									// Exact 8-bit integer rounding (<= 0.5 code) on the half-float bracket boundary
-									// (including D3D11 RTZ float->binary16 conversion on the rgba16f intermediate output,
-									// e.g. 181.5076/255 truncates to 181.4136/255 -> 181).
-									auto halfRtz = [](double x) -> double {
-										if (x == 0.0) return 0.0;
-										const double ax = std::fabs(x);
-										int e = 0;
-										(void)std::frexp(ax, &e);
-										const double ulp = std::ldexp(1.0, (std::max)(e - 11, -24));
-										const double q = std::floor(ax / ulp) * ulp;
-										return x < 0.0 ? -q : q;
-									};
-									const double nearestRtzExp = 255.0 * halfRtz(nearestExp / 255.0);
-									const bool hitNearest05 = std::fabs(gotF - nearestExp) <= 0.5;
-									const bool hitRtz05 = std::fabs(gotF - nearestRtzExp) <= 0.5;
-									const bool hitNitsTol = nearestNitsDiff <= tol;
-									ok = hitNearest05 || hitRtz05 || hitNitsTol;
-									if (ok)
-									{
-										++extraClauseSamples;
-										if (hitNearest05) ++extraNearest05;
-										else if (hitRtz05) ++extraRtz05;
-										else if (hitNitsTol) ++extraNitsTol;
-									}
 								}
 							}
 							Assert::IsTrue(ok, (std::wstring(ictcp ? L"ICtCp " : L"L8 ") + (pq ? L"PQ" : L"gamma") +
@@ -588,11 +555,7 @@ namespace VideoProcessorTest
 					Assert::IsTrue(loose * 100 <= static_cast<int>(trimmed.size()) * 3 * 5, L"at most 5% of samples beyond 1.5 codes");
 					Logger::WriteMessage((std::string(ictcp ? "ICtCp " : "L8 ") + (pq ? "PQ" : "gamma") + ": " + std::to_string(loose) +
 						" samples beyond 1.5 codes (bracket=" + std::to_string(bracketSamples) +
-						", inside=" + std::to_string(bracketInside) +
-						", extraClause=" + std::to_string(extraClauseSamples) +
-						" [nearest0.5=" + std::to_string(extraNearest05) +
-						", rtz0.5=" + std::to_string(extraRtz05) +
-						", nitsTol=" + std::to_string(extraNitsTol) + "])\n").c_str());
+						", inside=" + std::to_string(bracketInside) + ")\n").c_str());
 				}
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
