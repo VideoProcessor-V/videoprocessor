@@ -2225,8 +2225,10 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 			pl_d3d11 d3d11 = nullptr;
 			pl_gpu gpu = nullptr;
 			pl_dispatch dispatch = nullptr;
+			pl_renderer renderer = nullptr;
 			~ScopedD3d11()
 			{
+				if (renderer) pl_renderer_destroy(&renderer);
 				if (dispatch) pl_dispatch_destroy(&dispatch);
 				if (d3d11) pl_d3d11_destroy(&d3d11);
 				if (log) pl_log_destroy(&log);
@@ -2244,7 +2246,8 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 				if (!d3d11 || !d3d11->gpu) return false;
 				gpu = d3d11->gpu;
 				dispatch = pl_dispatch_create(log, gpu);
-				return dispatch != nullptr;
+				renderer = pl_renderer_create(log, gpu);
+				return dispatch != nullptr && renderer != nullptr;
 			}
 		} dev;
 		if (!dev.Create()) { out->errStep = 1; return -2; }
@@ -2266,6 +2269,9 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		s.grainSeparationHost.OnSettingsApplied(&s, s.vpvSettings, false, 4, false, nullptr);
 		if (!s.grainSeparationHost.Active()) { out->errStep = 4; return -5; }
 
+		s.d3d11 = dev.d3d11;
+		s.log = dev.log;
+		s.renderer = dev.renderer;
 		struct ScopedHostState
 		{
 			VpvHostAccess::ImplState* st;
@@ -2276,6 +2282,9 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 				st->grainSeparationHost.Release(st, nullptr);
 				Vpv::Capture::SourcePlanes::Forget(st);
 				VpvHostAccess::OnGpuReleased(const_cast<void*>(tag));
+				st->renderer = nullptr;
+				st->d3d11 = nullptr;
+				st->log = nullptr;
 			}
 		} stateGuard{ &s, &hostTag };
 
@@ -2402,8 +2411,9 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		target.crop = renderImage.crop;
 		image.crop = renderImage.crop;
 
-		// Phase A: Matcher runs pair (1 -> 2) with NO published kP10gGrainLevel.
+		// Phase A: Matcher runs pair (1 -> 2) with NO reader publishing kP10gGrainLevel.
 		// AfterRender(1) MUST engage FallbackCatalog "motion.grain_level" (fails if LvrHostRenderEntrance.cpp:1602 is removed).
+		s.vpvSettings.temporalDetail = "off";
 		if (auto* ownerMod = static_cast<GrainSplit::Gpu::GrainSplitOwnerModule*>(
 				Vpv::Hub::ExtensionHub::Instance().Query(GrainSplit::Gpu::GrainSplitOwnerModule::kQueryId)))
 		{
@@ -2416,6 +2426,7 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		VpvHostAccess::OnEntrance(&hostTag, renderImage, target, image, 1u, 24.0, state, &emptyPayload, frame,
 			VideoConversionOverride::VIDEOCONVERSION_NONE);
 		VpvHostAccess::AfterRender(&hostTag, 1u, 1u, true, false, 0u);
+		s.vpvSettings.temporalDetail = "on";
 		out->unknownFallbackEngaged = s.fallbacks.Engaged("motion.grain_level") ? 1 : 0;
 		for (const FallbackStatus::Entry& e : s.fallbacks.Entries())
 		{

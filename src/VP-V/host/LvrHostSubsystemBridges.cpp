@@ -2269,12 +2269,18 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 		UINT presentBefore = 0;
 		swapchain->GetLastPresentCount(&presentBefore);
 
+		pl_renderer renderer = pl_renderer_create(log, plD3d->gpu);
+		if (!renderer)
+			return -10;
+		struct ScopedPlRenderer { pl_renderer r; ~ScopedPlRenderer() { if (r) pl_renderer_destroy(&r); } } plRendGuard{ renderer };
+
 		int hostTag = 0;
 		if (!VpvHostAccess::RegisterSceneTestHost(&hostTag, 24.0))
 			return -10;
 		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &hostTag };
 		VpvHostAccess::ImplState& s = VpvHostStore::ImplOf(&hostTag);
 		s.d3d11 = plD3d;
+		s.renderer = renderer;
 		s.vpOwnedSwapchain = swapchain;
 		s.outputResourcesRetired = false;
 		struct ScopedHostRes
@@ -2284,6 +2290,7 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 			{
 				st->dynamicDrive.PublishModule(nullptr);
 				st->vpOwnedSwapchain.Release();
+				st->renderer = nullptr;
 				st->d3d11 = nullptr;
 				st->lastPreCompPictureTex = nullptr;
 				st->lastPreCompPictureGpu = nullptr;
@@ -2405,6 +2412,11 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 			return -3;
 		struct ScopedPlD3d { pl_d3d11 d; ~ScopedPlD3d() { if (d) pl_d3d11_destroy(&d); } } plD3dGuard{ plD3d };
 
+		pl_renderer renderer = pl_renderer_create(log, plD3d->gpu);
+		if (!renderer)
+			return -4;
+		struct ScopedPlRenderer { pl_renderer r; ~ScopedPlRenderer() { if (r) pl_renderer_destroy(&r); } } plRendGuard{ renderer };
+
 		int hostTag = 0;
 		if (!VpvHostAccess::RegisterSceneTestHost(&hostTag, 24.0))
 			return -4;
@@ -2413,6 +2425,7 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 		if (s.pipelineSlots.OriginalPathway())
 			return -5;
 		s.d3d11 = plD3d;
+		s.renderer = renderer;
 
 		LedDrive::ProjectorConfig proj;
 		proj.protocol = "none";
@@ -2459,6 +2472,7 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 				st->vpPhasePlanesValid = false;
 				if (gpu && texA && *texA) pl_tex_destroy(gpu, texA);
 				if (gpu && texB && *texB) pl_tex_destroy(gpu, texB);
+				st->renderer = nullptr;
 				st->d3d11 = nullptr;
 			}
 		} cleanupGuard{ &s, plD3d->gpu, &extraTexA, &extraTexB };
@@ -2788,8 +2802,11 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		s.dejudderPolicy.dejudderEvenCycle = 2;
 		s.dejudderEstimatedSequence = 1u;
 		s.dejudderEstimatedEpoch = s.motionValidity.Epoch();
+		s.dejudderLayout.valid = true;
+		s.dejudderLayout.rgb = false;
 		s.dejudderExtras.dejudderGeometryValid = false;
 		s.dejudderExtras.dejudderSubtitleComposed = false;
+		(void)swapchain->Present(0, 0);
 
 		::Dejudder::Settings ds;
 		s.dejudder.reset(new ::Dejudder::MotionWarp(log, plD3d->gpu, ds));
