@@ -2488,33 +2488,55 @@ namespace F34MultiFrameGrainTests
 
 				struct ScopedSp { const void* h; ~ScopedSp() { if (h) Vpv::Capture::SourcePlanes::Forget(h); } } spGuard{ &hostTag };
 
-				VpMotion::VectorEngineState vecState;
-				vecState.SetDeclaredPairsKeptBehind(kBack);
 				struct DummyTrust final : VpMotion::IFlowTrustMemo
 				{
 					std::vector<float> t;
-					const float* TrustPlane(uint64_t, uint64_t, int& w, int& h) const override
-					{
-						w = 8; h = 8; return t.data();
-					}
-					float FallbackScore(uint64_t, uint64_t) const override { return 1.0f; }
-					uint64_t Generation() const override { return 1u; }
+					DummyTrust() : t(64u, 1.0f) {}
+					const float* CellTrust(float) const override { return t.data(); }
+					const float* CellTrustBackward(float) const override { return t.data(); }
 				} trust;
-				trust.t.assign(64u, 1.0f);
 				struct DummyEngine final : VpMotion::IVectorEngine
 				{
-					VpMotion::VectorEngineState* st = nullptr;
-					const VpMotion::IFlowTrustMemo* tr = nullptr;
-					uint64_t latest = 0;
-					const VpMotion::VectorEngineState& State() const override { return *st; }
-					VpMotion::VectorEngineState& State() override { return *st; }
-					const VpMotion::IFlowTrustMemo* TrustMemo() const override { return tr; }
-					bool HasPair(uint64_t, uint64_t) const override { return true; }
-					bool PairUsable(uint64_t, uint64_t) const override { return true; }
-					uint64_t LatestOfferedSequence() const override { return latest; }
+					const DummyTrust* tr = nullptr;
+					std::vector<int16_t> fwd, bwd;
+					uint64_t latest = 26u;
+					int engW = 64;
+					int engH = 64;
+					DummyEngine() : fwd(128u, 0), bwd(128u, 0) {}
+					uint64_t LatestVerifiedFieldSeq() const override { return latest; }
+					uint64_t FieldEra() const override { return 1u; }
+					bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+					float FieldScale() const override { return 1.0f; }
+					bool GlobalFromEngine() const override { return false; }
+					bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+					bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+					bool FlowIsCpuResident() const override { return true; }
+					void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+					bool FlowOf(uint64_t seq, VpMotion::FlowView& out) const override
+					{
+						if (seq < 2u || seq > latest) return false;
+						out = VpMotion::FlowView{};
+						out.from = seq - 1u;
+						out.to = seq;
+						out.gridW = 8;
+						out.gridH = 8;
+						out.blockSize = 8.0;
+						out.blockSizeY = 8.0;
+						out.rawForward = fwd.data();
+						out.rawBackward = bwd.data();
+						out.rawUnitsPerEnginePx = 32.0;
+						out.enginePxToSource = 1.0;
+						out.enginePxToSourceY = 1.0;
+						out.cellEnginePx = 8;
+						out.engineW = engW;
+						out.engineH = engH;
+						out.trustMemo = tr;
+						return true;
+					}
 				} eng;
-				eng.st = &vecState;
 				eng.tr = &trust;
+				eng.engW = kW;
+				eng.engH = kH;
 
 				// Real P13 owner fill with one-shot "early upload not attached yet" injection on seq 14.
 				std::atomic<bool> refuseP13Once{ !overBudgetRefusal };
@@ -2568,14 +2590,6 @@ namespace F34MultiFrameGrainTests
 
 				for (uint64_t s = 1u; s <= 26u; ++s)
 					offerSrc(s);
-				for (uint64_t s = 2u; s <= 26u; ++s)
-				{
-					auto flow = std::make_shared<MotionAhead::Flow>();
-					flow->halfW = kW; flow->halfH = kH; flow->gridW = 8; flow->gridH = 8;
-					flow->forward.assign(128u, int16_t(0));
-					flow->backward.assign(128u, int16_t(0));
-					Assert::IsTrue(vecState.p2Slot->Publish(s - 1u, s, 0, std::move(flow)));
-				}
 				eng.latest = 26u;
 
 				VpSkeleton::QueueWindowTerms terms;

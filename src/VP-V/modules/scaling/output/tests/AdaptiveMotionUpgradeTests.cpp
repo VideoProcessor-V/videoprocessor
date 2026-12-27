@@ -3929,16 +3929,17 @@ namespace VideoProcessorTest
 			// and LvrHostSubsystemBridges.cpp:2094), rs_prev from frame 1 is preserved into frame 2.
 			// Negative control: without the guard (allowResidualStore=true on the flat extra pass),
 			// frame 1's held residual is overwritten by the extra pass and disappears on frame 2.
-			HybridRig rig;
+			WarpRig rig;
+			Assert::IsTrue(rig.Create(), L"Could not create libplacebo WARP test device");
 			std::string log;
 			rig.fixture.CaptureLog(&log);
 
 			constexpr int sw = 128, sh = 96, ow = 256, oh = 192, bw = 8, bh = 6;
-			pl_tex f1Checkers = rig.Tex(sw, sh, [](int x, int y, float* c) {
+			pl_tex f1Checkers = rig.FloatPicture(sw, sh, [](int x, int y, float* c) {
 				const float v = (((x / 2) + (y / 2)) & 1) ? 0.9f : 0.1f;
 				c[0] = c[1] = c[2] = v;
 			});
-			pl_tex f2Flat = rig.Tex(sw, sh, [](int, int, float* c) {
+			pl_tex f2Flat = rig.FloatPicture(sw, sh, [](int, int, float* c) {
 				c[0] = c[1] = c[2] = 0.5f;
 			});
 			pl_tex trust = rig.Trust(1.0f);

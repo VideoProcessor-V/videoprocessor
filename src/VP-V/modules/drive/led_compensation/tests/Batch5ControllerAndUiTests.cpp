@@ -1730,7 +1730,7 @@ namespace LedDriveTests
 			auto projector = std::make_shared<FakeProjector>();
 			projector->light = 120;
 			projector->contrast = 50;
-			ControllerClock clock;
+			TestClock clock;
 			LedDrive::ProjectorConfig proj;
 			proj.protocol = "jvc";
 			proj.readBack = false;
