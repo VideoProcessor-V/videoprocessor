@@ -2090,12 +2090,18 @@ namespace
 		int32_t settledBack;
 		int32_t settledAhead;
 		double lastOfferRateHz;
+		int32_t memoValid;
+		uint32_t populatedNeighbours;
+		uint32_t populatedBack;
+		uint32_t populatedAhead;
+		char diag[256];
 	};
 }
 
-// Must-Fix #4 (F34 A7): test-only export driving the REAL VpvHostAccess::OnEntrance host path
-// with 12 frames (8+4 window, queueAhead = 4). Fails immediately if LvrHostRenderEntrance.cpp:1488
-// (s.OfferGrainSeparationFrame) is removed because hasOffer / offerSeq / settledBack / settledAhead remain 0.
+// Must-Fix #4 (F34 A7) + Closing R2 follow-up: test-only export driving the REAL VpvHostAccess::OnEntrance host path
+// with 12 frames (8+4 window, queueAhead = 4), real SkeletonMemo kP10dSingleSplitD, and real VectorEngine p2Slot pairs.
+// Fails immediately if LvrHostRenderEntrance.cpp:1497 (s.OfferGrainSeparationFrame) OR
+// LvrHostSubsystemBridges.cpp:807 (grainSeparationHost.PopulateNeighboursFromHost) is removed.
 int VpvHostAccess::RendererState::RunGrainOnEntranceForTest(void* outVoid, size_t outSize) noexcept
 {
 	if (outVoid == nullptr || outSize != sizeof(GrainOnEntranceTestOut))
@@ -2119,16 +2125,111 @@ int VpvHostAccess::RendererState::RunGrainOnEntranceForTest(void* outVoid, size_
 			return -2;
 		s.vpvSettings.grainSeparation = GrainLevel::GrainSeparationMode::Full;
 		s.vpvSettings.temporalDetail = "on";
+		s.UpdatePipelineSlots(s.vpvSettings);
 		s.queueAheadCapacity.store(4, std::memory_order_release);
 		s.grainSeparationHost.OnSettingsApplied(&s, s.vpvSettings, false, 4, false, nullptr);
 		if (!s.grainSeparationHost.Active())
 			return -3;
 
+		constexpr int kW = 128;
+		constexpr int kH = 128;
+		pl_fmt_t r16Fmt{};
+		r16Fmt.type = PL_FMT_UNORM;
+		r16Fmt.num_components = 1;
+		r16Fmt.component_depth[0] = 16;
+		pl_tex_t dummyTex{};
+		dummyTex.params.w = kW;
+		dummyTex.params.h = kH;
+		dummyTex.params.format = &r16Fmt;
+		dummyTex.params.sampleable = true;
+
 		struct ScopedGrainRelease
 		{
 			VpvHostAccess::ImplState* st;
-			~ScopedGrainRelease() { st->grainSeparationHost.Release(st, nullptr); }
-		} grainGuard{ &s };
+			void* tag;
+			~ScopedGrainRelease()
+			{
+				std::atomic_store(&st->vectorEngine.motionProducer, std::shared_ptr<MotionAhead::Producer>());
+				st->grainSeparationHost.Release(st, nullptr);
+				VpvHostAccess::OnGpuReleased(tag);
+			}
+		} grainGuard{ &s, &hostTag };
+
+		VpvHostAccess::OnGpuCreated(&hostTag, nullptr, nullptr);
+		RendererExtension::LifecycleFacts lookAheadFacts;
+		lookAheadFacts.value = 4.0;
+		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, &s, nullptr, nullptr, &lookAheadFacts);
+		if (auto* ownerMod = static_cast<GrainSplit::Gpu::GrainSplitOwnerModule*>(
+				Vpv::Hub::ExtensionHub::Instance().Query(GrainSplit::Gpu::GrainSplitOwnerModule::kQueryId)))
+		{
+			ownerMod->Observe(&s, VpSkeleton::Dims{ static_cast<uint32_t>(kW), static_cast<uint32_t>(kH) }, VpSkeleton::Dims{});
+			ownerMod->SetSingleSplitDKeepFrames(&s, 8u);
+		}
+
+		const Vpv::Skeleton::FrameMemo fmInit = Vpv::Skeleton::MemoForHost(&s, 1u);
+		if (fmInit.Valid() && fmInit.memo)
+		{
+			out->memoValid = 1;
+			fmInit.memo->SetRenderThread(std::this_thread::get_id());
+			VpSkeleton::OwnerFill p10dFill;
+			p10dFill.view = true;
+			p10dFill.frameScoped = true;
+			p10dFill.keepFrames = 10;
+			p10dFill.aheadDepth = 6;
+			p10dFill.requireRangeStamp = true;
+			p10dFill.variantAxes = GrainSplit::Gpu::VariantOwner::SingleSplitDServedAxes();
+			p10dFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& fillOut) -> bool {
+				if (req.seq < 1u || req.seq > 20u ||
+					req.variant.splitLaw != VpSkeleton::kSplitLawSingle ||
+					req.variant.range == VpSkeleton::kRangeUnstamped)
+					return false;
+				auto df = std::make_shared<GrainSplit::Gpu::SingleSplitDFrame>();
+				df->dTex = &dummyTex;
+				df->w = kW;
+				df->h = kH;
+				df->active = GrainSplit::Gpu::ActiveRect{ 0, 0, kW, kH };
+				df->codeUnit = 64.0 / 65535.0;
+				df->baseScale = 1.0f;
+				df->seq = req.seq;
+				df->range = req.variant.range;
+				df->splitLaw = VpSkeleton::kSplitLawSingle;
+				fillOut.gpu.resource = df.get();
+				fillOut.gpu.keepAlive = df;
+				fillOut.gpu.width = static_cast<uint32_t>(kW);
+				fillOut.gpu.height = static_cast<uint32_t>(kH);
+				return true;
+			};
+			(void)fmInit.memo->ReplaceOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu,
+				GrainSplit::Gpu::kOwnerUnit, std::move(p10dFill));
+		}
+
+		// Publish 15 contiguous pairs (1->2 .. 15->16) in the real host VectorEngineState so frame 12 has
+		// 8 back + 4 ahead pairs available for PopulateNeighboursFromHost.
+		const auto testProducer = std::make_shared<MotionAhead::Producer>();
+		const uint64_t epochNow = s.motionValidity.Epoch();
+		if (s.vectorEngine.p2Slot)
+		{
+			s.vectorEngine.SetDeclaredPairsKeptBehind(8);
+			const uint64_t gen = s.motionValidity.StreamGeneration();
+			s.vectorEngine.p2Slot->SetGeneration(gen);
+			for (uint64_t to = 2u; to <= 16u; ++to)
+			{
+				auto f = std::make_shared<MotionAhead::Flow>();
+				f->halfW = kW / 2;
+				f->halfH = kH / 2;
+				f->gridW = f->halfW / NvOpticalFlow::Engine::Grid;
+				f->gridH = f->halfH / NvOpticalFlow::Engine::Grid;
+				const size_t cells = static_cast<size_t>(f->gridW) * static_cast<size_t>(f->gridH);
+				f->forward.assign(cells * 2u, int16_t(32));
+				f->backward.assign(cells * 2u, int16_t(-32));
+				f->forwardCost.assign(cells, uint8_t(0));
+				f->backwardCost.assign(cells, uint8_t(0));
+				(void)s.vectorEngine.p2Slot->Publish(to - 1u, to, gen, std::move(f), false, VpIndicator::Stamp{}, epochNow);
+			}
+			for (uint64_t seqKeep = 1u; seqKeep <= 16u; ++seqKeep)
+				(void)s.motionValidity.NoteKept(seqKeep);
+			s.vectorEngine.NoteAheadField(1u, 2u, epochNow, 0);
+		}
 
 		std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> emptyPayload;
 		VideoState state;
@@ -2137,13 +2238,25 @@ int VpvHostAccess::RendererState::RunGrainOnEntranceForTest(void* outVoid, size_
 		pl_frame renderImage{};
 		pl_frame target{};
 		pl_frame image{};
-		renderImage.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
-		target.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
-		image.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+		renderImage.num_planes = 1;
+		renderImage.planes[0].texture = &dummyTex;
+		renderImage.planes[0].components = 1;
+		renderImage.repr.sys = PL_COLOR_SYSTEM_BT_709;
+		renderImage.repr.levels = PL_COLOR_LEVELS_LIMITED;
+		renderImage.repr.bits.sample_depth = 16;
+		renderImage.repr.bits.color_depth = 10;
+		renderImage.repr.bits.bit_shift = 6;
+		renderImage.crop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
+		target.crop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
+		image.crop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
 
 		constexpr uint32_t kFrames = 12u;
 		for (uint32_t seq = 1u; seq <= kFrames; ++seq)
 		{
+			// CaptureHost::OnEntrance invokes PlanMotionProducer on each NotifyEntrance (which stops an unstarted
+			// test producer when no GPU device is bound); keep the test producer + flow size published before each entrance.
+			std::atomic_store(&s.vectorEngine.motionProducer, testProducer);
+			s.vectorEngine.NoteFlowSourceSize(kW, kH, kW / 2, kH / 2);
 			VpvHostAccess::OnEntrance(
 				&hostTag, renderImage, target, image, static_cast<uint64_t>(seq), 24.0,
 				state, &emptyPayload, frame, VideoConversionOverride::VIDEOCONVERSION_NONE);
@@ -2160,8 +2273,32 @@ int VpvHostAccess::RendererState::RunGrainOnEntranceForTest(void* outVoid, size_
 				out->pendingOfferCount = static_cast<uint32_t>(rt->pendingOffers.size());
 				out->settledBack = rt->offer.settledWindow.back;
 				out->settledAhead = rt->offer.settledWindow.ahead;
+				out->populatedNeighbours = static_cast<uint32_t>(rt->offer.neighbours.size());
+				for (const auto& nb : rt->offer.neighbours)
+				{
+					if (nb.offset < 0) ++out->populatedBack;
+					if (nb.offset > 0) ++out->populatedAhead;
+				}
+				const std::string flowMiss = s.vectorEngine.LastFlowMissReason();
+				const std::string cvCause = (fmInit.Valid() && fmInit.memo)
+					? fmInit.memo->LastCause(VpSkeleton::kComposedVectors) : std::string("-");
+				const std::string dCause = (fmInit.Valid() && fmInit.memo)
+					? fmInit.memo->LastCause(VpSkeleton::kP10dSingleSplitD) : std::string("-");
+				std::snprintf(out->diag, sizeof(out->diag),
+					"eng=%d ll=%d hasD=%d mv=%d mnk=%d mm=%d flow=%s cv=%s d=%s",
+					s.MotionVectorsRun() ? 1 : 0,
+					s.EffectiveLowLatency() ? 1 : 0,
+					(fmInit.Valid() && fmInit.memo && fmInit.memo->HasOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu)) ? 1 : 0,
+					rt->offer.neighbourMisses.missingVectors,
+					rt->offer.neighbourMisses.pictureNotKept,
+					rt->offer.neighbourMisses.memory,
+					flowMiss.empty() ? "-" : flowMiss.c_str(),
+					cvCause.empty() ? "-" : cvCause.c_str(),
+					dCause.empty() ? "-" : dCause.c_str());
 			}
 		}
+		if (fmInit.Valid() && fmInit.memo)
+			fmInit.memo->ReleaseGpuSpots();
 		out->lastOfferRateHz = s.grainSeparationHost.LastOfferRateHz();
 		return 1;
 	}

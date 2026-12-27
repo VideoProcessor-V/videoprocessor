@@ -1036,11 +1036,12 @@ namespace F34MultiFrameGrainTests
 
 		TEST_METHOD(MustFix1_RealHostPath_PopulateNeighboursAndComposedVectors_Steps43210)
 		{
-			// Real host-path test for Must-Fix #1, A1, A2, S7:
+			// Real host-path test for Must-Fix #1, A1, A2, S7, M3/M10:
 			//   - Exercises Vpv::GrainSeparationHost::Connection::PopulateNeighboursFromHost over a real SkeletonMemo,
 			//     real kComposedVectors (id 34) owner fill backed by VpComposed::Product + VectorEnginePairSource,
-			//     P13 SourcePlaneSet, and P10 single-frame splits across settled ahead steps 4, 3, 2, 1, 0 and low-latency 10+0.
-			//   - Fails immediately if host wiring (engine / kComposedVectors / P13 / P10) is removed.
+			//     and M3/M10 kept single-frame D (kP10dSingleSplitD, id 39) with zero P13/P10 neighbour re-splits
+			//     across settled ahead steps 4, 3, 2, 1, 0 and low-latency 10+0.
+			//   - Fails immediately if host wiring (engine / kComposedVectors / kP10dSingleSplitD) is removed.
 			constexpr int kW = 128;
 			constexpr int kH = 128;
 			constexpr int kGridW = 16;
@@ -1133,17 +1134,21 @@ namespace F34MultiFrameGrainTests
 			memo.SetHost(&hostTag);
 			memo.SetRenderThread(std::this_thread::get_id());
 
-			// Register P13 view fill delegating to real SourcePlanes::MakeOwnerFill() for seq 1..30.
+			// Register P13 view fill delegating to real SourcePlanes::MakeOwnerFill() for seq 1..30,
+			// and count calls to prove the M3/M10 fast path never touches P13 or P10 when kP10dSingleSplitD is registered.
 			struct ScopedForgetHost
 			{
 				const void* host = nullptr;
 				~ScopedForgetHost() { if (host) Vpv::Capture::SourcePlanes::Forget(host); }
 			} forgetHostGuard{ &hostTag };
+			int p13FillCalls = 0;
+			int p10FillCalls = 0;
 			VpSkeleton::OwnerFill realP13Fill = Vpv::Capture::SourcePlanes::MakeOwnerFill();
 			VpSkeleton::OwnerFill p13Fill;
 			p13Fill.view = true;
 			p13Fill.frameScoped = true;
 			p13Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
+				++p13FillCalls;
 				if (req.seq < 1u || req.seq > 30u)
 					return false;
 				Vpv::Capture::SourcePlaneSet sp;
@@ -1177,6 +1182,7 @@ namespace F34MultiFrameGrainTests
 			p10Fill.requireRangeStamp = true;
 			p10Fill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
 			p10Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+				++p10FillCalls;
 				if (req.variant.splitLaw != VpSkeleton::kSplitLawSingle || req.variant.range == VpSkeleton::kRangeUnstamped)
 					return false;
 				auto f = std::make_shared<GrainSplit::Gpu::Frame>();
@@ -1205,6 +1211,38 @@ namespace F34MultiFrameGrainTests
 					GrainSplit::Gpu::kOwnerUnit, std::move(p10Fill))
 				== VpSkeleton::SkeletonMemo::Registration::Registered);
 
+			// Register M3/M10 kept single-frame D owner (kP10dSingleSplitD, id 39) required by PopulateNeighboursFromHost.
+			VpSkeleton::OwnerFill p10dFill;
+			p10dFill.view = true;
+			p10dFill.frameScoped = true;
+			p10dFill.requireRangeStamp = true;
+			p10dFill.variantAxes = GrainSplit::Gpu::VariantOwner::SingleSplitDServedAxes();
+			p10dFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+				if (req.seq < 1u || req.seq > 30u ||
+					req.variant.splitLaw != VpSkeleton::kSplitLawSingle ||
+					req.variant.range == VpSkeleton::kRangeUnstamped)
+					return false;
+				auto df = std::make_shared<GrainSplit::Gpu::SingleSplitDFrame>();
+				df->dTex = &dummyTex;
+				df->w = kW;
+				df->h = kH;
+				df->active = GrainSplit::Gpu::ActiveRect{ 0, 0, kW, kH };
+				df->codeUnit = expectedCu;
+				df->baseScale = 1.0f;
+				df->seq = req.seq;
+				df->range = req.variant.range;
+				df->splitLaw = VpSkeleton::kSplitLawSingle;
+				out.gpu.resource = df.get();
+				out.gpu.keepAlive = df;
+				out.gpu.width = static_cast<uint32_t>(kW);
+				out.gpu.height = static_cast<uint32_t>(kH);
+				return true;
+			};
+			Assert::IsTrue(
+				memo.RegisterOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu,
+					GrainSplit::Gpu::kOwnerUnit, std::move(p10dFill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
 			Vpv::GrainSeparationHost::Connection conn;
 			const uint64_t curSeq = 15u;
 			auto pairOk = [](uint64_t, uint64_t) { return true; };
@@ -1230,17 +1268,16 @@ namespace F34MultiFrameGrainTests
 				int aheadCount = 0;
 				for (const auto& nb : nbs)
 				{
-					Assert::IsNotNull(nb.lumaTex, L"Neighbour must carry P13 luma texture");
-					Assert::IsNotNull(nb.split, L"Neighbour must carry P10 single-frame split");
-					Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawSingle), nb.split->splitLaw,
-						L"Point 1: host neighbour splits must strictly be kSplitLawSingle");
+					Assert::IsNotNull(nb.dTex, L"Neighbour must carry kept single-frame D texture (kP10dSingleSplitD)");
 					Assert::IsTrue(nb.flow.ownedPlane != nullptr && nb.flow.Has(),
 						L"Neighbour must carry real composed vector plane from kComposedVectors (id 34)");
-					Assert::IsTrue(nb.lumaPin != nullptr && nb.splitPin != nullptr,
-						L"Neighbour must pin P13 and P10 keepAlive handles safely");
+					Assert::IsTrue(nb.dPin != nullptr,
+						L"Neighbour must pin kP10dSingleSplitD keepAlive handle safely");
 					if (nb.offset < 0) ++backCount;
 					if (nb.offset > 0) ++aheadCount;
 				}
+				Assert::AreEqual(0, p13FillCalls, L"M3/M10 fast path must never invoke P13 neighbour lookup on hit");
+				Assert::AreEqual(0, p10FillCalls, L"M3/M10 fast path must never invoke P10 neighbour re-split on hit");
 				Assert::AreEqual(8, backCount, L"Exact 8 backward neighbours populated");
 				Assert::AreEqual(ahead, aheadCount, L"Exact settled ahead neighbour count populated");
 			}
@@ -2350,6 +2387,11 @@ namespace F34MultiFrameGrainTests
 				int32_t settledBack;
 				int32_t settledAhead;
 				double lastOfferRateHz;
+				int32_t memoValid;
+				uint32_t populatedNeighbours;
+				uint32_t populatedBack;
+				uint32_t populatedAhead;
+				char diag[256];
 			};
 			using Fn = int(__cdecl*)(void* outVoid, size_t outSize);
 
@@ -2376,12 +2418,18 @@ namespace F34MultiFrameGrainTests
 			Assert::AreEqual(1, rc, L"A7: OnEntrance 12-frame host drive must succeed");
 			Assert::AreEqual(uint32_t(12), out.onEntranceCalls, L"A7: all 12 frames must drive OnEntrance");
 			Assert::AreEqual(int32_t(1), out.hasOffer,
-				L"A7: OnEntrance must call OfferGrainSeparationFrame (fails if LvrHostRenderEntrance.cpp:1488 is removed)");
+				L"A7: OnEntrance must call OfferGrainSeparationFrame (fails if LvrHostRenderEntrance.cpp:1497 is removed)");
 			Assert::AreEqual(uint64_t(12), out.offerSeq, L"A7: last offered seq must be 12");
 			Assert::AreEqual(uint32_t(4), out.pendingOfferCount, L"A7: pending offers ring must hold latest 4 frames");
 			Assert::AreEqual(int32_t(8), out.settledBack, L"A7: 8+4 host entrance must settle 8 back");
 			Assert::AreEqual(int32_t(4), out.settledAhead, L"A7: 8+4 host entrance must settle 4 ahead");
 			Assert::IsTrue(std::fabs(out.lastOfferRateHz - 24.0) < 1e-6, L"A7: offered source rate must be 24 Hz");
+			Assert::AreEqual(int32_t(1), out.memoValid, L"Closing R2 follow-up: host SkeletonMemo must be valid");
+			const std::wstring diagW(out.diag, out.diag + std::strlen(out.diag));
+			Assert::AreEqual(uint32_t(12), out.populatedNeighbours,
+				(L"Closing R2 follow-up: host OfferGrainSeparationFrame must call PopulateNeighboursFromHost (8 back + 4 ahead); fails if LvrHostSubsystemBridges.cpp:807 is removed; diag=" + diagW).c_str());
+			Assert::AreEqual(uint32_t(8), out.populatedBack, L"Closing R2 follow-up: host PopulateNeighboursFromHost must populate 8 back neighbours");
+			Assert::AreEqual(uint32_t(4), out.populatedAhead, L"Closing R2 follow-up: host PopulateNeighboursFromHost must populate 4 ahead neighbours");
 		}
 
 		// Must-Fix #1 (AUDIT-3-8-CLOSE-A block 1): A single transient refusal of an ahead frame's split
