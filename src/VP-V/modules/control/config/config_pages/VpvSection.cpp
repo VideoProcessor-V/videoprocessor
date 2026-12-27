@@ -1484,10 +1484,18 @@ namespace Vpv
 					if (combo->itemText(i).endsWith(QStringLiteral(" (custom)")))
 						customIdx = i;
 				}
+				std::string matchToken = own.toStdString();
+				if (k == "grain_separation")
+				{
+					const QString norm = own.trimmed().toLower();
+					if (norm == QStringLiteral("8+4")) matchToken = "full";
+					else if (norm == QStringLiteral("8")) matchToken = "lean";
+					else if (norm == QStringLiteral("6")) matchToken = "minimal";
+				}
 				int index = 0;
 				for (int i = 1; i < combo->count(); ++i)
 				{
-					if (i != customIdx && SameValue(combo->itemData(i).toString().toStdString(), own.toStdString()))
+					if (i != customIdx && SameValue(combo->itemData(i).toString().toStdString(), matchToken))
 						index = i;
 				}
 				if (!own.isEmpty() && index == 0)

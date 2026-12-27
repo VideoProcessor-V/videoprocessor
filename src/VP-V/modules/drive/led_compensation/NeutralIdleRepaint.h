@@ -10,8 +10,6 @@
 #include <libplacebo/shaders/dithering.h>
 #include <libplacebo/shaders/sampling.h>
 
-#include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
-
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -51,26 +49,16 @@ namespace LedDrive
 			return out;
 		}
 
-		const bool isLimited = pl_color_levels_guess(&targetRepr) == PL_COLOR_LEVELS_LIMITED;
 		const int fmtBits = (dstTex->params.format && dstTex->params.format->component_depth[0] > 0)
 			? dstTex->params.format->component_depth[0]
 			: 8;
 		const int sampleBits = targetRepr.bits.sample_depth > 0 ? targetRepr.bits.sample_depth : fmtBits;
 		const int colorBits = targetRepr.bits.color_depth > 0 ? targetRepr.bits.color_depth : sampleBits;
-		const int bitShift = targetRepr.bits.bit_shift;
 
-		float black[3] = { 0.0f, 0.0f, 0.0f };
-		if (isLimited)
-		{
-			const int clampedColor = (colorBits >= 8 && colorBits <= 16) ? colorBits : 8;
-			const int clampedSample = (sampleBits >= 8 && sampleBits <= 16) ? sampleBits : clampedColor;
-			const double blackCode = SigmaDeltaDomain::Limits(clampedColor, false).black;
-			const double maxSampleCode = std::ldexp(1.0, clampedSample) - 1.0;
-			const float blackNorm = static_cast<float>(
-				(blackCode * std::ldexp(1.0, bitShift)) / (std::max)(maxSampleCode, 1.0));
-			black[0] = black[1] = black[2] = blackNorm;
-		}
-
+		// pl_frame_clear adjusts the clear color for target.repr (including PL_COLOR_LEVELS_LIMITED,
+		// color_depth, sample_depth, and bit_shift); pass nominal full-range black to avoid double-encoding
+		// limited-range black (16/255 -> ~30/255).
+		const float black[3] = { 0.0f, 0.0f, 0.0f };
 		pl_frame_clear(gpu, &target, black);
 		out.clearedBlack = true;
 
