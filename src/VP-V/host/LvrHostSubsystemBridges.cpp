@@ -2328,7 +2328,6 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 			renderImage.crop = { 0.0f, 0.0f, 64.0f, 64.0f };
 			renderImage.color = baseTarget.color;
 
-			std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> emptyPayload;
 			HdrPeakAnalysisCrop::TrustedPicture trustedPic;
 			SubtitleCutPasteGeometry relocSub;
 			const pl_hook* submittedNls = nullptr;
@@ -2339,7 +2338,7 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 
 			VpvS3FrameGuard guard = VpvHostAccess::CollectFrameHooks(
 				&hostTag, baseTarget, renderImage, target, 64, 64, false, 1u, 1u, 24.0,
-				state, videoFrame, &emptyPayload, &trustedPic, &relocSub, false, submittedNls, frameParams);
+				state, videoFrame, nullptr, &trustedPic, &relocSub, false, submittedNls, frameParams);
 			(void)guard;
 		}
 		const bool presented1 = s.PresentNeutralIdleFrame();
@@ -2488,7 +2487,6 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 				s.vpPhasePlanesValid = false;
 			}
 
-			std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> emptyPayload;
 			HdrPeakAnalysisCrop::TrustedPicture trustedPic;
 			SubtitleCutPasteGeometry relocSub;
 			const pl_hook* submittedNls = nullptr;
@@ -2499,7 +2497,7 @@ VideoProcessorLibplaceboCollectFrameHooksWiringForTest(void* outVoid, size_t out
 
 			VpvS3FrameGuard guard = VpvHostAccess::CollectFrameHooks(
 				&hostTag, baseTarget, renderImage, target, 64, 64, false, 1u, 1u, 24.0,
-				state, videoFrame, &emptyPayload, &trustedPic, &relocSub, false, submittedNls, frameParams);
+				state, videoFrame, nullptr, &trustedPic, &relocSub, false, submittedNls, frameParams);
 			outResolvedDepth = s.lastOutputDepthDecision.effectiveColorDepth;
 			outAllowStore = s.adaptiveDownscale.AllowResidualStore();
 			outDitherColor = (s.sigmaDeltaDomainLogged >= 0) ? ((s.sigmaDeltaDomainLogged >> 8) & 0xff) : 0;

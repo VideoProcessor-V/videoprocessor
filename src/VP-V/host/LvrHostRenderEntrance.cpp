@@ -2291,9 +2291,9 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		constexpr uint32_t kMultiFramesWanted = 30u;
 
 		const pl_fmt fmtY = pl_find_fmt(dev.gpu, PL_FMT_UNORM, 1, 16, 16,
-			static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_WRITABLE));
+			static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
 		const pl_fmt fmtC = pl_find_fmt(dev.gpu, PL_FMT_UNORM, 2, 16, 16,
-			static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_WRITABLE));
+			static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
 		if (!fmtY || !fmtC) { out->errStep = 6; return -7; }
 
 		pl_tex lumaTex[3] = {};

@@ -365,7 +365,9 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	sb.sequence = bSequence;
 	// Audit D S10 (F166): frames dropped BEFORE the queue have consecutive sequence numbers (bSequence == aSequence + 1)
 	// with known gap length recorded in vpFillGapFrames (from meta.gapFrames) for the render-time fill pair.
-	const uint32_t knownGapFrames = (!ahead && vpFillNextSequence == bSequence) ? vpFillGapFrames : 0u;
+	const uint32_t knownGapFrames = (!ahead && vpFillNextSequence == bSequence)
+		? vpFillGapFrames.load(std::memory_order_acquire)
+		: 0u;
 	const bool isGapPair = (bSequence > aSequence + 1) || (bSequence > aSequence && knownGapFrames > 0u);
 	if (vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && !vectorEstimate.motionEngineWarming)
 	{
