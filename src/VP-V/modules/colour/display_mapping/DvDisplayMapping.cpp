@@ -1205,9 +1205,8 @@ namespace DvDolbyStyle
 			if (peakChannelGuard && !above)
 			{
 				const double maxPos = (std::max)((std::max)(posRgb[0], posRgb[1]), posRgb[2]);
-				const double tMax = DolbyVisionTrims::PqFromNits(maxPos > 0.0 ? maxPos : 0.0) / peakPq;
-				const double fadeW = (DolbyVisionTrims::kOffsetFadePq / peakPq) > 1e-6 ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
-				peakFadeExt = (tMax - 1.0) / fadeW;
+				const double maxPosPq = DolbyVisionTrims::PqFromNits(maxPos > 0.0 ? maxPos : 0.0);
+				peakFadeExt = (maxPosPq - peakPq) / DolbyVisionTrims::kOffsetFadePq;
 				if (peakFadeExt < 0.0) peakFadeExt = 0.0;
 				if (peakFadeExt > 1.0) peakFadeExt = 1.0;
 			}
@@ -1350,9 +1349,10 @@ namespace DvDolbyStyle
 		if (peakChannelGuard && !above)
 		{
 			const double maxPos = (std::max)((std::max)(pos[0], pos[1]), pos[2]);
-			const double tMax = DolbyVisionTrims::PqFromNits(maxPos > 0.0 ? maxPos : 0.0) / peakPq;
-			const double fadeW = (DolbyVisionTrims::kOffsetFadePq / peakPq) > 1e-6 ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
-			peakFade = (tMax - 1.0) / fadeW;
+			const double maxPosPq = s.pq
+				? (std::max)((std::max)(rgb[0], rgb[1]), rgb[2])
+				: DolbyVisionTrims::PqFromNits(maxPos > 0.0 ? maxPos : 0.0);
+			peakFade = ((maxPosPq > 0.0 ? maxPosPq : 0.0) - peakPq) / DolbyVisionTrims::kOffsetFadePq;
 			if (peakFade < 0.0) peakFade = 0.0;
 			if (peakFade > 1.0) peakFade = 1.0;
 		}

@@ -1829,6 +1829,15 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 		ScopedBindImpl bindGuard(rs, &implHost);
 
 		std::lock_guard<std::mutex> qg(vpv->m_queueMutex);
+		// QueuedFrame::frame is default-constructed with an uninitialized VideoFrame::m_sourceBuffer
+		// (VideoFrame.h:28,85). Clear m_frameQueue before ~LibplaceboVideoRenderer() calls
+		// ClearQueue("renderer destruction") -> SourceBufferRelease() -> m_sourceBuffer->Release().
+		auto& testQueue = vpv->m_frameQueue;
+		struct ScopedClearQueue
+		{
+			decltype(testQueue)& q;
+			~ScopedClearQueue() { q.clear(); }
+		} clearQueueGuard{ testQueue };
 		vpv->m_useFrameQueue = true;
 		vpv->m_frameQueueDesiredDepth = 3u;
 		vpv->m_frameQueueMaxSize = 8u;

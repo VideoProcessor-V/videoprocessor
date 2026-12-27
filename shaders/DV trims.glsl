@@ -961,9 +961,8 @@ vec4 dv_hook_ictcp(vec4 color)
         float peak_fade_ext = 1.0;
         if (!(t > 1.0)) {
             float max_pos_ext = max(max(pos_rgb.r, pos_rgb.g), pos_rgb.b);
-            float t_max_ext = pq_from_nits(max_pos_ext > 0.0 ? max_pos_ext : 0.0) / peak_pq;
-            float fade_w_ext = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
-            peak_fade_ext = clamp((t_max_ext - 1.0) / fade_w_ext, 0.0, 1.0);
+            float max_pos_pq_ext = pq_from_nits(max_pos_ext > 0.0 ? max_pos_ext : 0.0);
+            peak_fade_ext = clamp((max_pos_pq_ext - peak_pq) / DV_OFFSET_FADE_PQ, 0.0, 1.0);
         }
         vec3 base_out;
         if (peak_fade_ext <= 0.0) {
@@ -1075,9 +1074,10 @@ vec4 dv_hook_ictcp(vec4 color)
     float peak_fade_ic = 1.0;
     if (!(t > 1.0)) {
         float max_pos_ic = max(max(pos.r, pos.g), pos.b);
-        float t_max_ic = pq_from_nits(max_pos_ic > 0.0 ? max_pos_ic : 0.0) / peak_pq;
-        float fade_w_ic = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
-        peak_fade_ic = clamp((t_max_ic - 1.0) / fade_w_ic, 0.0, 1.0);
+        float max_pos_pq_ic = dv_signal_pq > 0.5
+            ? max(max(color.r, color.g), color.b)
+            : pq_from_nits(max_pos_ic > 0.0 ? max_pos_ic : 0.0);
+        peak_fade_ic = clamp((max(max_pos_pq_ic, 0.0) - peak_pq) / DV_OFFSET_FADE_PQ, 0.0, 1.0);
     }
     vec3 outn;
     if (peak_fade_ic <= 0.0) {
