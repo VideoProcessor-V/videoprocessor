@@ -1604,6 +1604,9 @@ namespace
 		int32_t gap3StaleCutTimerArmed = 0;
 		int32_t dequeueGap3WithDrawMsSkipped = 0;
 		int32_t dequeueGap3ZeroDrawMsAllowed = 0;
+		int32_t dequeueGap3At23976Allowed = 0;
+		int32_t dequeueGap3HoldDepth4Allowed = 0;
+		int32_t dequeueGap3HoldDepth2Skipped = 0;
 	};
 
 	struct QueueFlightNoopCallback final : IRendererCallback
@@ -2021,13 +2024,22 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 				sGap->vpvSettings.timingContinuityFixes = false;
 				sGap->lowLatencyQueueActive.store(false, std::memory_order_release);
 				const uint64_t gen = 1u;
-				auto runDequeueGap = [&](double lastRenderMs, uint64_t& skipDeltaOut, uint32_t& gapFramesOut)
+				auto runDequeueGap = [&](double rateHz, double lastRenderMs, bool holdActive, size_t holdTarget,
+					uint64_t& skipDeltaOut, uint32_t& gapFramesOut)
 				{
+					const double ratePeriodMs = 1000.0 / rateHz;
+					{
+						std::lock_guard<std::mutex> hg(rs.m_queueHoldMutex);
+						rs.m_queueHold.active = holdActive;
+						rs.m_queueHold.targetFrames = holdTarget;
+						rs.m_queueHold.fraction = 0.0;
+					}
 					const int64_t baseQpc = PerformanceCounterNow();
 					sGap->currentSourceSequence = 0u;
 					sGap->currentFrameGeneration = gen;
 					sGap->lastRenderMs = lastRenderMs;
 					sGap->vpFillGapFrames.store(0u, std::memory_order_release);
+					vpv->m_measuredFrameRate.store(rateHz, std::memory_order_relaxed);
 					vpv->m_frameQueue.clear();
 					LibplaceboVideoRenderer::QueuedFrame qf;
 					qf.sourceSequence = 2u;
@@ -2038,13 +2050,13 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 					vpv->m_frameQueue.push_back(std::move(qf));
 					rs.m_queueFlight.frameMeta.clear();
 					VpvQueuedFrameMeta m1;
-					m1.filmHz = hz;
+					m1.filmHz = rateHz;
 					m1.fileFrame = true;
 					m1.arrivalQpc = baseQpc;
 					VpvQueuedFrameMeta m2;
-					m2.filmHz = hz;
+					m2.filmHz = rateHz;
 					m2.fileFrame = true;
-					m2.arrivalQpc = baseQpc + static_cast<int64_t>(4.0 * periodMs * freqPerMs + 0.5);
+					m2.arrivalQpc = baseQpc + static_cast<int64_t>(4.0 * ratePeriodMs * freqPerMs + 0.5);
 					m2.gapBefore = true;
 					m2.gapFrames = 3u;
 					rs.m_queueFlight.frameMeta[1u] = m1;
@@ -2057,12 +2069,25 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 					skipDeltaOut = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed) - skipsBefore;
 					gapFramesOut = sGap->vpFillGapFrames.load(std::memory_order_acquire);
 				};
-				uint64_t skipWithDraw = 0, skipZeroDraw = 0;
-				uint32_t gapWithDraw = 99u, gapZeroDraw = 0u;
-				runDequeueGap(15.0, skipWithDraw, gapWithDraw);
-				runDequeueGap(0.0, skipZeroDraw, gapZeroDraw);
+				uint64_t skipWithDraw = 0, skipZeroDraw = 0, skipAt23976 = 0, skipHold4 = 0, skipHold2 = 0;
+				uint32_t gapWithDraw = 99u, gapZeroDraw = 0u, gapAt23976 = 0u, gapHold4 = 0u, gapHold2 = 99u;
+				runDequeueGap(hz, 15.0, false, 0u, skipWithDraw, gapWithDraw);
+				runDequeueGap(hz, 0.0, false, 0u, skipZeroDraw, gapZeroDraw);
+				// Closing R2 follow-up: 23.976 Hz (measured rate) must also allow a 3-frame gap (MaxSpanFrames == 4).
+				runDequeueGap(23.976, 0.0, false, 0u, skipAt23976, gapAt23976);
+				// Closing R2 follow-up: active time-delay hold overrides configured m_frameQueueDesiredDepth=3:
+				// hold target 4 allows gap=3 + 15 ms draw (budget 4*T), while hold target 2 skips gap=3 even at 0 ms draw.
+				runDequeueGap(23.976, 15.0, true, 4u, skipHold4, gapHold4);
+				runDequeueGap(23.976, 0.0, true, 2u, skipHold2, gapHold2);
+				{
+					std::lock_guard<std::mutex> hg(rs.m_queueHoldMutex);
+					rs.m_queueHold = QueueHold{};
+				}
 				out->dequeueGap3WithDrawMsSkipped = (skipWithDraw == 1u && gapWithDraw == 0u) ? 1 : 0;
 				out->dequeueGap3ZeroDrawMsAllowed = (skipZeroDraw == 0u && gapZeroDraw == 3u) ? 1 : 0;
+				out->dequeueGap3At23976Allowed = (skipAt23976 == 0u && gapAt23976 == 3u) ? 1 : 0;
+				out->dequeueGap3HoldDepth4Allowed = (skipHold4 == 0u && gapHold4 == 3u) ? 1 : 0;
+				out->dequeueGap3HoldDepth2Skipped = (skipHold2 == 1u && gapHold2 == 0u) ? 1 : 0;
 				vpv->m_frameQueue.clear();
 				rs.m_queueFlight.frameMeta.clear();
 			}

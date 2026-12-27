@@ -18,6 +18,7 @@
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
+#include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
@@ -1293,6 +1294,9 @@ namespace VideoProcessorTest
 				int32_t gap3StaleCutTimerArmed = 0;
 				int32_t dequeueGap3WithDrawMsSkipped = 0;
 				int32_t dequeueGap3ZeroDrawMsAllowed = 0;
+				int32_t dequeueGap3At23976Allowed = 0;
+				int32_t dequeueGap3HoldDepth4Allowed = 0;
+				int32_t dequeueGap3HoldDepth2Skipped = 0;
 			};
 			using Fn = int(__cdecl*)(VpvUnaffordableRecoveryOut*);
 			constexpr const char* kExport = "VideoProcessorLibplaceboUnaffordableRecoveryForTest";
@@ -1361,29 +1365,52 @@ namespace VideoProcessorTest
 					L"F43 #5 OnFrameDequeued: gap 3 at target 3 with 15 ms draw time must skip visibly");
 				Assert::AreEqual(1, out.dequeueGap3ZeroDrawMsAllowed,
 					L"F43 #5 OnFrameDequeued negative control: gap 3 at target 3 with 0 ms draw time fits budget");
+				Assert::AreEqual(1, out.dequeueGap3At23976Allowed,
+					L"Closing R2 follow-up: measured 23.976 Hz must allow gap 3 (MaxSpanFrames == 4, not 3)");
+				Assert::AreEqual(1, out.dequeueGap3HoldDepth4Allowed,
+					L"Closing R2 follow-up: active time-delay hold target=4 allows gap 3 + 15 ms draw even when configured desiredDepth=3");
+				Assert::AreEqual(1, out.dequeueGap3HoldDepth2Skipped,
+					L"Closing R2 follow-up: active time-delay hold target=2 skips gap 3 even at 0 ms draw when configured desiredDepth=3");
 			}
 		}
 
 		TEST_METHOD(F43_GapRepairTimingHelpersAt24p)
 		{
-			const double hz = 23.976;
-			const double periodMs = 1000.0 / hz;
-			Assert::AreEqual(0.0, VpQueueRules::PlannedGapRepairMs(0u, hz), 1e-9);
-			Assert::AreEqual(2.0 * periodMs, VpQueueRules::PlannedGapRepairMs(2u, hz), 1e-9);
-			Assert::AreEqual(3.0 * periodMs, VpQueueRules::PlannedGapRepairMs(3u, hz), 1e-9);
-			Assert::AreEqual(15.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(2.0 * periodMs + 15.0, 2.0 * periodMs), 1e-9);
-			Assert::AreEqual(15.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(3.0 * periodMs + 15.0, 3.0 * periodMs), 1e-9);
-			Assert::AreEqual(0.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(10.0, 2.0 * periodMs), 1e-9);
-			Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs,
-				VpQueueRules::StallTimeWithoutPlannedRepairMs(2.0 * periodMs + 15.0, 2.0 * periodMs), hz, true));
-			Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs,
-				VpQueueRules::StallTimeWithoutPlannedRepairMs(3.0 * periodMs + 15.0, 3.0 * periodMs), hz, true));
-			Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs, 2.0 * periodMs + 15.0, hz, true),
-				L"F43 negative control: unadjusted gap-2 draw time triggers render_stall");
-			Assert::IsTrue(VpQueueRules::CanAffordGapRepair(2u, 3u, hz));
-			Assert::IsTrue(VpQueueRules::CanAffordGapRepair(3u, 3u, hz));
-			Assert::IsFalse(VpQueueRules::CanAffordGapRepair(3u, 2u, hz),
-				L"F43: gap of 3 frames does not fit in target-2 recovery budget");
+			// Closing R2 follow-up: BOTH 24000/1001 and measured 23.976 Hz (plus minor crystal drift 23.970 Hz)
+			// must yield MaxSpanFrames == 4, while a genuinely slower rate (23.0 Hz) remains 3.
+			Assert::AreEqual(4, InterpolationTimeline::MaxSpanFrames(24000.0 / 1001.0),
+				L"Exact 24000/1001 Hz must yield 4-period max gap span");
+			Assert::AreEqual(4, InterpolationTimeline::MaxSpanFrames(23.976),
+				L"Measured 23.976 Hz must yield 4-period max gap span");
+			Assert::AreEqual(4, InterpolationTimeline::MaxSpanFrames(23.970),
+				L"Measured 23.970 Hz (-250 ppm drift) must still yield 4-period max gap span");
+			Assert::AreEqual(3, InterpolationTimeline::MaxSpanFrames(23.0),
+				L"Negative control: truly slower 23.0 Hz must stay at 3-period max gap span");
+			Assert::AreEqual(4, InterpolationTimeline::MaxPairSpanFrames(24000.0 / 1001.0, 60000.0 / 1001.0));
+			Assert::AreEqual(4, InterpolationTimeline::MaxPairSpanFrames(23.976, 59.94));
+			Assert::AreEqual(5, InterpolationTimeline::MaxSpanFrames(29.97));
+			Assert::AreEqual(10, InterpolationTimeline::MaxSpanFrames(59.94));
+
+			for (const double hz : { 24000.0 / 1001.0, 23.976 })
+			{
+				const double periodMs = 1000.0 / hz;
+				Assert::AreEqual(0.0, VpQueueRules::PlannedGapRepairMs(0u, hz), 1e-9);
+				Assert::AreEqual(2.0 * periodMs, VpQueueRules::PlannedGapRepairMs(2u, hz), 1e-9);
+				Assert::AreEqual(3.0 * periodMs, VpQueueRules::PlannedGapRepairMs(3u, hz), 1e-9);
+				Assert::AreEqual(15.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(2.0 * periodMs + 15.0, 2.0 * periodMs), 1e-9);
+				Assert::AreEqual(15.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(3.0 * periodMs + 15.0, 3.0 * periodMs), 1e-9);
+				Assert::AreEqual(0.0, VpQueueRules::StallTimeWithoutPlannedRepairMs(10.0, 2.0 * periodMs), 1e-9);
+				Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs,
+					VpQueueRules::StallTimeWithoutPlannedRepairMs(2.0 * periodMs + 15.0, 2.0 * periodMs), hz, true));
+				Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs,
+					VpQueueRules::StallTimeWithoutPlannedRepairMs(3.0 * periodMs + 15.0, 3.0 * periodMs), hz, true));
+				Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(4u, 3u, 4.0 * periodMs, 2.0 * periodMs + 15.0, hz, true),
+					L"F43 negative control: unadjusted gap-2 draw time triggers render_stall");
+				Assert::IsTrue(VpQueueRules::CanAffordGapRepair(2u, 3u, hz));
+				Assert::IsTrue(VpQueueRules::CanAffordGapRepair(3u, 3u, hz));
+				Assert::IsFalse(VpQueueRules::CanAffordGapRepair(3u, 2u, hz),
+					L"F43: gap of 3 frames does not fit in target-2 recovery budget");
+			}
 		}
 	};
 }
