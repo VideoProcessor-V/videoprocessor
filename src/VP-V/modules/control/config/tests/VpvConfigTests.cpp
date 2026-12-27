@@ -8652,6 +8652,7 @@ void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
 	QCoreApplication::processEvents();
 	auto* grainCombo = control<QComboBox>(dlg, Vpv::ObjectName("repair.grain_separation"));
 	const std::vector<QString> expectedGrainLabels = {
+		QStringLiteral("Default: Off"),
 		QStringLiteral("Off (single-frame)"),
 		QStringLiteral("Auto (multi-frame neighbours when retained)"),
 		QStringLiteral("Full (multi-frame, 8 back + 4 ahead)"),
@@ -8659,7 +8660,7 @@ void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
 		QStringLiteral("Minimal (multi-frame, 6 back)")
 	};
 	require(static_cast<size_t>(grainCombo->count()) == expectedGrainLabels.size(),
-		("F34: grain_separation combo must have 5 modes, got: " + std::to_string(grainCombo->count())).c_str());
+		("F34: grain_separation combo must have Default + 5 modes, got: " + std::to_string(grainCombo->count())).c_str());
 	for (int i = 0; i < grainCombo->count(); ++i)
 	{
 		const QString itemText = grainCombo->itemText(i);

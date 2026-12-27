@@ -472,12 +472,18 @@ namespace VideoProcessorTest
 					int changed = 0, loose = 0;
 					for (size_t i = 0; i < trimmed.size(); ++i)
 					{
+						// Match D3D11 float->binary16 RTZ truncation on libplacebo's rgba16f intermediate input
+						// (consistent with the output RTZ handling below; RNE vs RTZ pushed L8 PQ to 200 and
+						// ICtCp PQ past 5% of samples beyond 1.5 codes on the 64x64 coordinate field).
 						auto half = [](double x)
 						{
 							if (x == 0.0) return 0.0;
+							const double ax = std::fabs(x);
 							int e = 0;
-							const double m = std::frexp(x, &e);
-							return std::ldexp(std::round(m * 2048.0) / 2048.0, e);
+							(void)std::frexp(ax, &e);
+							const double ulp = std::ldexp(1.0, (std::max)(e - 11, -24));
+							const double q = std::floor(ax / ulp) * ulp;
+							return x < 0.0 ? -q : q;
 						};
 						double inBase[3] = { half(baseline[i].r / 255.0), half(baseline[i].g / 255.0), half(baseline[i].b / 255.0) };
 						double v[3] = { inBase[0], inBase[1], inBase[2] };

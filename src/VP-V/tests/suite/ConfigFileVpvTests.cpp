@@ -4183,7 +4183,7 @@ namespace VideoProcessorTest
 					"[general]\n"
 					"renderer: VP Renderer\n"
 					"[vprenderer.Main]\n"
-					"quality: medium\n"
+					"quality: balanced\n"
 					"dejudder_strength: 0.35\n"
 					"[vpv]\n"
 					"pipeline_original_pathway: off\n";
@@ -4193,10 +4193,12 @@ namespace VideoProcessorTest
 				ConfigFile cfg;
 				Assert::IsTrue(cfg.Load(validatePath, ConfigFile::ReadPolicy::Fresh), L"validate tmp copy loads");
 				std::string err;
-				Assert::IsTrue(MainConfigSchema::Validate(cfg, err),
+				const bool mainOk = MainConfigSchema::Validate(cfg, err);
+				Assert::IsTrue(mainOk,
 					(L"B2: MainConfigSchema must accept <host>.vpconfig-validate.tmp: " + std::wstring(err.begin(), err.end())).c_str());
 				RendererProfileConfig::Model billModel;
-				Assert::IsTrue(RendererProfileConfig::Read(cfg, billModel, err),
+				const bool readOk = RendererProfileConfig::Read(cfg, billModel, err);
+				Assert::IsTrue(readOk,
 					(L"B2: RendererProfileConfig must accept <host>.vpconfig-validate.tmp: " + std::wstring(err.begin(), err.end())).c_str());
 
 				// Effective load keeps both edited Bill key and VP-V key.
@@ -4205,7 +4207,7 @@ namespace VideoProcessorTest
 				std::string effErr;
 				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(cfg, eff, &usedLegacy, &effErr));
 				std::string quality, djVal;
-				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "quality", quality) && quality == "medium");
+				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "quality", quality) && quality == "balanced");
 				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35");
 
 				// Verify Save preserves VP-V keys in the unsplit file on disk.
@@ -4214,7 +4216,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(reloaded.Load(hostPath, ConfigFile::ReadPolicy::Fresh));
 				ConfigFile reloadedEff;
 				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(reloaded, reloadedEff, &usedLegacy, &effErr));
-				Assert::IsTrue(reloadedEff.TryGetString("vprenderer.Main", "quality", quality) && quality == "medium");
+				Assert::IsTrue(reloadedEff.TryGetString("vprenderer.Main", "quality", quality) && quality == "balanced");
 				Assert::IsTrue(reloadedEff.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35");
 			}
 
