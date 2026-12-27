@@ -1756,13 +1756,16 @@ namespace LedDriveTests
 			Assert::IsFalse(module->IdleRestoreAwaitingNeutralRedraw(),
 				L"F131 #3a: already-neutral last frame must NOT await neutral redraw");
 
-			// Negative control: non-neutral frame MUST request idle repaint.
+			// Negative control: non-neutral frame MUST request idle repaint once at 1000 ms (and retry once 2 ticks later).
 			module->NoteLastFrameNeutral(false);
 			(void)module->BeginFrameAt(2, clock.Ms(), 24.0);
-			Assert::IsTrue(clock.Run(1200.0, 50.0));
+			Assert::IsTrue(clock.Run(1050.0, 50.0));
 			Assert::AreEqual(1, repaintRequests.load(),
 				L"F131 #3a negative control: non-neutral last frame must request idle repaint");
 			Assert::IsTrue(module->IdleRestoreAwaitingNeutralRedraw());
+			Assert::IsTrue(clock.Run(150.0, 50.0));
+			Assert::AreEqual(2, repaintRequests.load(),
+				L"F131 #3a negative control: unshown repaint retries once after 2 ticks");
 
 			stopGuard.Stop();
 		}
