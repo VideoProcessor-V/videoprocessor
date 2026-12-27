@@ -2539,8 +2539,18 @@ namespace F34MultiFrameGrainTests
 				eng.engH = kH;
 
 				// Real P13 owner fill with one-shot "early upload not attached yet" injection on seq 14.
+				// Offer the requested frame on demand inside the fill because SourcePlanes::kMaxOffers == 4
+				// per render frame (matching MustFix1_RealHostPath_PopulateNeighboursAndComposedVectors_Steps43210).
 				std::atomic<bool> refuseP13Once{ !overBudgetRefusal };
 				const uint64_t targetSeq = 14u;
+				auto offerSrc = [&](uint64_t s) {
+					Vpv::Capture::SourcePlaneSet sp;
+					sp.seq = s; sp.planes = 1; sp.tex[0] = srcLuma; sp.components[0] = 1;
+					sp.repr.sys = PL_COLOR_SYSTEM_BT_709; sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
+					sp.repr.bits.sample_depth = 16; sp.repr.bits.color_depth = 10; sp.repr.bits.bit_shift = 6;
+					Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, sp));
+				};
 				VpSkeleton::OwnerFill realP13 = Vpv::Capture::SourcePlanes::MakeOwnerFill();
 				VpSkeleton::OwnerFill wrappedP13 = realP13;
 				wrappedP13.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) -> bool {
@@ -2550,6 +2560,8 @@ namespace F34MultiFrameGrainTests
 						out.declineReason = "p13: early upload not attached yet";
 						return false;
 					}
+					if (req.seq >= 1u && req.seq <= 26u)
+						offerSrc(req.seq);
 					return realP13.fill(req, m, out);
 				};
 				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
@@ -2580,16 +2592,6 @@ namespace F34MultiFrameGrainTests
 
 				const VpSkeleton::VariantKey dKey = GrainSplit::Gpu::SingleSplitDVariantFor(
 					kW, kH, 1.0, 10, GrainSplit::Gpu::ActiveRect{}, uint8_t(0), VpSkeleton::kRangeLimited);
-				auto offerSrc = [&](uint64_t s) {
-					Vpv::Capture::SourcePlaneSet sp;
-					sp.seq = s; sp.planes = 1; sp.tex[0] = srcLuma; sp.components[0] = 1;
-					sp.repr.sys = PL_COLOR_SYSTEM_BT_709; sp.repr.levels = PL_COLOR_LEVELS_LIMITED;
-					sp.repr.bits.sample_depth = 16; sp.repr.bits.color_depth = 10; sp.repr.bits.bit_shift = 6;
-					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, sp));
-				};
-
-				for (uint64_t s = 1u; s <= 26u; ++s)
-					offerSrc(s);
 				eng.latest = 26u;
 
 				VpSkeleton::QueueWindowTerms terms;
