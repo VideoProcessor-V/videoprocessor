@@ -36,3 +36,13 @@ c. Remove the whole-picture switches or make them smooth in time; say what state
 d. Drop everything that brings nothing (PB?), with the score before and after.
 An honest "fails here" is welcome. We test on real film with clips that are not named here, and time it on the card.
 END
+
+# Addendum 11:20: measured speed of this card (counts for A)
+We timed rough compute passes at 4K on the RTX 3050 Ti laptop, card idle, clock about 915 MHz: **about 70 million reads a millisecond** in passes of this kind (one 3x3 comparison of A and B = 18 reads). By that figure, with your own read counts:
+| Version | Reads per 4K pixel, about | First picture of a pair | Later pictures (pass 3 only) |
+|---|---|---|---|
+| Half-size pyramids, as in design.md | 50 | about 6 ms | about 1.4 ms |
+| Full-size pyramids, as in the code | 137 | about 16 ms | about 1.4 ms |
+This is a calculation from a measured rate, not a timing of your passes. The clock and rate you assumed are far too high for this laptop. A warp of yours would REPLACE today's (3.3 ms), so the whole budget is about 5.3 ms, colour included, also for the first picture of a pair.
+Please rework the cost table with this rate and look for the savings in pass 2 first: how many levels, one pyramid less, quarter size away from edges, blocks without two motions skipped. Each saving with the kit score beside it.
+Our own construction (joint labels per pixel) has been stopped: 10 to 59 ms, legs and masts worse. Yours is the line that goes on.
