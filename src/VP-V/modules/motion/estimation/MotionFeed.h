@@ -68,6 +68,7 @@ namespace MotionAhead
 	class MotionFeed : public std::enable_shared_from_this<MotionFeed>
 	{
 	public:
+		enum class OfferState : uint8_t { None = 0, Offering = 1, Offered = 2 };
 		struct Entry
 		{
 			uint64_t seq = 0;
@@ -85,7 +86,7 @@ namespace MotionAhead
 			bool sourceDiscontinuity = false;
 			bool dolbyVisionTunnel = false;
 			bool nativePlanarUnconverted = false;
-			bool p1Offered = false;
+			OfferState offerState = OfferState::None;
 			int64_t arrivedQpc = 0;
 			int64_t p1PublishedQpc = 0;
 		};
@@ -208,6 +209,7 @@ namespace MotionAhead
 		uint64_t engagedGen_ = 0;
 		bool prevKnown_ = false;
 		uint64_t prevGen_ = 0;
+		bool pendingForceBreak_ = false;   // latched on Gap(seq<=0) / BacklogFlush(seq<=0) when entries_ is empty
 		DejudderPolicy::MotionAheadFrame prevFrame_;
 
 		uint64_t lastTakenSeq_ = 0;

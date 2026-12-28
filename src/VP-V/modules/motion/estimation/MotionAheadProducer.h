@@ -868,8 +868,9 @@ namespace MotionAhead
 		std::thread worker;
 		std::atomic<bool> running{ false }, engineReady{ false }, stoppingAtomic;
 		std::atomic<uint64_t> lastSubmitted{ 0 };
-		uint64_t lastSubmitSeqLocked_ = 0;
-		uint64_t lastSubmitGenLocked_ = 0;
+		static constexpr size_t kRecentSubmitRing = 32;
+		std::array<std::pair<uint64_t, uint64_t>, kRecentSubmitRing> recentSubmitsLocked_{};
+		size_t recentSubmitHead_ = 0;
 		std::atomic<size_t> maxPendingJobs{ 6 };
 		std::atomic<int> pendingDepth{ 0 }, pendingLead{ 0 };   // B1: the inputs of maxPendingJobs
 		std::atomic<double> sourcePeriodMs{ 0.0 };              // D1: measured source frame period in ms (0 = unknown)

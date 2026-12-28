@@ -1251,8 +1251,8 @@ namespace MotionAhead
 			stopping = true;
 			stoppingAtomic.store(true, std::memory_order_release);
 			jobs.clear();
-			lastSubmitSeqLocked_ = 0;
-			lastSubmitGenLocked_ = 0;
+			recentSubmitsLocked_.fill({ 0u, 0u });
+			recentSubmitHead_ = 0;
 			requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: every waiting request answered
 			FailLongPairsLocked("the producer is stopping");
 		}
@@ -1292,21 +1292,33 @@ namespace MotionAhead
 			std::lock_guard<std::mutex> lock(mutex);
 			if (stopping) return;
 			++stats.submits;
-			if (sequence != 0 && generation == lastSubmitGenLocked_ && sequence == lastSubmitSeqLocked_)
-				++stats.duplicateSubmits;
-			else
+			if (sequence != 0)
 			{
-				for (const Job& existing : jobs)
+				bool dup = false;
+				for (const auto& r : recentSubmitsLocked_)
 				{
-					if (existing.sequence == sequence && existing.generation == generation)
+					if (r.first == sequence && r.second == generation)
 					{
-						++stats.duplicateSubmits;
+						dup = true;
 						break;
 					}
 				}
+				if (!dup)
+				{
+					for (const Job& existing : jobs)
+					{
+						if (existing.sequence == sequence && existing.generation == generation)
+						{
+							dup = true;
+							break;
+						}
+					}
+				}
+				if (dup)
+					++stats.duplicateSubmits;
+				recentSubmitsLocked_[recentSubmitHead_] = { sequence, generation };
+				recentSubmitHead_ = (recentSubmitHead_ + 1u) % kRecentSubmitRing;
 			}
-			lastSubmitSeqLocked_ = sequence;
-			lastSubmitGenLocked_ = generation;
 			// Never let the work pile up: at most a few frames waiting (the oldest dropped).
 			while (jobs.size() >= maxPendingJobs.load(std::memory_order_acquire))
 			{
@@ -1351,6 +1363,8 @@ namespace MotionAhead
 		hasDeferredUnread = false;
 		deferredUnreadJob = Job{};
 		jobs.clear();
+		recentSubmitsLocked_.fill({ 0u, 0u });
+		recentSubmitHead_ = 0;
 		requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b
 		FailLongPairsLocked("the producer stopped (three failed jobs in a row)");
 		stopError = error.empty() ? std::string("three failed jobs in a row") : error;

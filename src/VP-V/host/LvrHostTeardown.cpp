@@ -225,6 +225,17 @@ namespace VpvHostTeardown
 				ImplState* const s = ctx.impl;
 				if (!s)
 					return;
+				// Emit final FrameAnalysis::Host summary once at teardown while counters are still intact
+				// (Original mode never runs frameAnalysis, so both counters stay 0 and nothing is logged).
+				const uint64_t faProcessed = s->frameAnalysis.Worker().Processed();
+				const uint64_t faDropped = s->frameAnalysis.Worker().Dropped();
+				if (faProcessed > 0 || faDropped > 0)
+				{
+					DebugLog::Log("%s [producer processed %llu, dropped %llu]",
+						s->frameAnalysis.Summary().c_str(),
+						static_cast<unsigned long long>(faProcessed),
+						static_cast<unsigned long long>(faDropped));
+				}
 				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 				if (s->ownerRenderer)

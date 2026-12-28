@@ -599,7 +599,10 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 			r.m_droppedFrames.load(std::memory_order_relaxed),
 			0u);
 	}
-	RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, s);
+	RendererExtension::NotifyQueue(
+		RendererExtension::QueueEvent::BacklogFlush,
+		s,
+		prune.queueEmptyAfterDrop ? -1 : static_cast<int64_t>(prune.nextSeq));
 	if (s->RenderAheadActive())
 		s->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
 }

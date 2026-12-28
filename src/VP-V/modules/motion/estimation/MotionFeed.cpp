@@ -64,6 +64,7 @@ namespace MotionAhead
 	{
 		prevKnown_ = false;
 		prevGen_ = 0;
+		pendingForceBreak_ = false;
 		engaged_ = false;
 		engagedGen_ = 0;
 		lastTakenSeq_ = 0;
@@ -380,15 +381,17 @@ namespace MotionAhead
 				prevKnown_ = false;
 				break;
 			case RendererExtension::QueueEvent::BacklogFlush:
-				// Empty-queue backlog drop notifies BacklogFlush without Drop (f.seq <= 0).
-				// When a survivor exists, Drop already trimmed entries before survivor.
+				// Empty-queue backlog drop notifies BacklogFlush with f.seq <= 0 (no survivor).
+				// When a survivor exists (f.seq > 0), Drop already trimmed entries before survivor and marked it.
+				// Never clear lastSubmittedSeq_ / submittedRing_ on BacklogFlush so already-submitted frames never duplicate.
 				if (f.seq <= 0)
 				{
 					released.assign(std::make_move_iterator(entries_.begin()),
 						std::make_move_iterator(entries_.end()));
 					entries_.clear();
 					stats_.queueDropped += released.size();
-					ResetStreamStateLocked();
+					prevKnown_ = false;
+					pendingForceBreak_ = true;
 				}
 				break;
 			case RendererExtension::QueueEvent::Flush:
@@ -407,7 +410,8 @@ namespace MotionAhead
 			case RendererExtension::QueueEvent::Gap:
 				// Entries from the gap frame on wait until that frame is taken (WALK:571-577).
 				// queueGapBarrier cannot be cleared by subsequent OnArrival dedup.
-				// When f.seq <= 0 (unknown gap seq from production NotifyQueue), still break the run at the front entry.
+				// When f.seq <= 0 (unknown gap seq from production NotifyQueue), break the front entry if queued,
+				// OR latch pendingForceBreak_ so the next arriving frame still passes breakBefore=true to Producer.
 				if (f.seq > 0)
 				{
 					const uint64_t gapSeq = static_cast<uint64_t>(f.seq);
@@ -427,6 +431,8 @@ namespace MotionAhead
 					prevKnown_ = false;
 					if (!entries_.empty())
 						entries_.front().forceBreakBefore = true;
+					else
+						pendingForceBreak_ = true;
 				}
 				break;
 			default:
@@ -468,6 +474,27 @@ namespace MotionAhead
 			EmitLogs(logs);
 			if (offers.empty())
 				break;
+			// Mark offered entries ready ONLY after OfferP1CpuSource returns (RAII ensures Offering never wedges on throw).
+			struct OfferFinishGuard
+			{
+				MotionFeed* self;
+				const std::vector<PendingOffer>* offers;
+				~OfferFinishGuard()
+				{
+					std::lock_guard<std::mutex> lock(self->mutex_);
+					for (const PendingOffer& o : *offers)
+					{
+						for (Entry& e : self->entries_)
+						{
+							if (e.seq == o.seq && e.offerState == OfferState::Offering)
+							{
+								e.offerState = OfferState::Offered;
+								break;
+							}
+						}
+					}
+				}
+			} finishGuard{ this, &offers };
 			RunOffersOutsideLock(offers, hostSnap, testOfferSnap);
 		}
 	}
@@ -602,12 +629,17 @@ namespace MotionAhead
 			const int p1State = CheckP1StateLocked(front.seq, leasesOut, testReady, hasLane);
 			if (p1State == 0)
 				break;   // Stop at first unready frame so sequence order is never broken.
-			if (!hasLane && !front.p1Offered)
+			if (!hasLane)
 			{
-				front.p1Offered = true;
-				++stats_.noLaneOffers;
-				offersOut.push_back(PendingOffer{ front.seq, front.source });
-				break;   // Unlock, run OfferP1CpuSource outside mutex_, then re-pump immediately so order stays exact.
+				if (front.offerState == OfferState::Offering)
+					break;   // Another thread is currently running OfferP1CpuSource outside mutex_; it will re-pump.
+				if (front.offerState == OfferState::None)
+				{
+					front.offerState = OfferState::Offering;
+					++stats_.noLaneOffers;
+					offersOut.push_back(PendingOffer{ front.seq, front.source });
+					break;   // Unlock, run OfferP1CpuSource outside mutex_, mark Offered, then re-pump cleanly.
+				}
 			}
 
 			// Duplicate-submit guard & monotonicity accounting (T3 / T2 invariants).
@@ -623,7 +655,9 @@ namespace MotionAhead
 				++stats_.nonMonotonicSubmits;
 
 			const bool havePrev = prevKnown_ && prevGen_ == front.generation;
-			const bool breakBefore = front.forceBreakBefore || ComputeMotionAheadBreakBefore(
+			const bool pendingBreak = pendingForceBreak_;
+			pendingForceBreak_ = false;
+			const bool breakBefore = pendingBreak || front.forceBreakBefore || ComputeMotionAheadBreakBefore(
 				front.gapBefore,
 				front.filmUpdate,
 				cfg_.timingContinuityFixes,

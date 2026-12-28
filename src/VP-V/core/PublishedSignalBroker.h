@@ -86,6 +86,7 @@ public:
         const std::thread::id self = std::this_thread::get_id();
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            targets.reserve(entries_.size());
             for (const std::shared_ptr<Entry>& e : entries_) {
                 if (!e->active)
                     continue;
