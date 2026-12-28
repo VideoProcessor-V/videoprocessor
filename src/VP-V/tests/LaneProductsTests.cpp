@@ -1721,8 +1721,8 @@ namespace HalfLumaUnitTestsNs
 				lane.RegisterProducer(&p1Prod);
 				lane.RegisterProducer(&p4Prod);
 
-				std::vector<ProductId> pubOrder;
-				lane.SetPublishedSink([&](ProductId id, uint64_t) { pubOrder.push_back(id); });
+				std::vector<std::pair<ProductId, uint64_t>> pubOrder;
+				lane.SetPublishedSink([&](ProductId id, uint64_t seq) { pubOrder.emplace_back(id, seq); });
 				int waitTooEarlyHits = 0;
 				lane.SetWaitSlotSink([&](ProductId id, uint64_t, WaitSlotReason r, uint8_t, uint64_t) {
 					if (id == kP1HalfLuma && r == WaitSlotReason::TooEarly)
@@ -1747,12 +1747,15 @@ namespace HalfLumaUnitTestsNs
 				lane.OnRenderStart(1);
 				lane.OnRenderEnd(1);
 				lane.OnFrameRetired(1, 0);
-				// Deliver frames 2 and 3 ahead: A10 requires P1(2) and P1(3) to publish BEFORE P4(2) completes on StepWorker.
+				// Deliver frames 2 and 3 ahead: A10 requires BOTH P1(2) AND P1(3) to publish BEFORE P4(2) on StepWorker
+				// (non-tautological: without A10 preemption, P4(2) would run right after P1(2) before P1(3)).
 				lane.OnSourceFrame(makeView(2));
 				lane.OnSourceFrame(makeView(3));
 				for (int step = 0; step < 32 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
-				Assert::IsTrue(pubOrder.size() >= 2u, L"A10: lane published P1 and P4");
-				Assert::IsTrue(pubOrder[0] == kP1HalfLuma, L"A10: P1 must run first on the CPU lane thread");
+				Assert::IsTrue(pubOrder.size() >= 3u, L"A10: lane published P1(2), P1(3), and P4");
+				Assert::IsTrue(pubOrder[0].first == kP1HalfLuma && pubOrder[0].second == 2u, L"A10: P1(2) runs first");
+				Assert::IsTrue(pubOrder[1].first == kP1HalfLuma && pubOrder[1].second == 3u,
+					L"A10: P1(3) must preempt P4(2) on the CPU lane thread");
 				// Deliver far ahead (seq 4..10) without retiring -> P1 ring fills and WaitSlotSink reports TooEarly (A11).
 				for (uint64_t seq = 4; seq <= 10; ++seq)
 					lane.OnSourceFrame(makeView(seq));

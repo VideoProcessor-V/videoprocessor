@@ -383,7 +383,7 @@ namespace VideoProcessorTest
 			// must wait for the other thread's callback to finish and never self-deadlock.
 			std::atomic<uint64_t> selfTok{ 0 };
 			std::atomic<int> selfCalls{ 0 };
-			std::atomic<bool> t1In{ false }, t2In{ false }, t2Done{ false };
+			std::atomic<bool> t1In{ false }, t2In{ false }, t2Done{ false }, t2DoneWhenUnsubReturned{ false };
 			selfTok.store(broker.Subscribe(&hostB, VpSkeleton::kP1HalfLuma,
 				[&](VpSkeleton::ProductId, uint64_t seq) {
 					++selfCalls;
@@ -393,6 +393,7 @@ namespace VideoProcessorTest
 						while (!t2In.load(std::memory_order_acquire))
 							std::this_thread::sleep_for(std::chrono::milliseconds(1));
 						broker.UnsubscribeAndWait(selfTok.load(std::memory_order_acquire));
+						t2DoneWhenUnsubReturned.store(t2Done.load(std::memory_order_acquire), std::memory_order_release);
 					}
 					else if (seq == 21u)
 					{
@@ -406,8 +407,10 @@ namespace VideoProcessorTest
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			std::thread nt2([&]() { broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 21u); });
 			nt1.join();
+			// Check BEFORE nt2.join() so premature UnsubscribeAndWait return cannot be masked by nt2.join() (Pass 2 MF-5).
+			Assert::IsTrue(t2DoneWhenUnsubReturned.load(std::memory_order_acquire),
+				L"MF-4: concurrent re-entrant self-unsubscribe must wait for other thread BEFORE returning");
 			nt2.join();
-			Assert::IsTrue(t2Done.load(std::memory_order_acquire), L"MF-4: concurrent re-entrant self-unsubscribe waits for other thread without deadlock");
 			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 22u);
 			Assert::AreEqual(2, selfCalls.load(), L"self-unsubscribe stops further callbacks without deadlock");
 
@@ -508,9 +511,11 @@ namespace VideoProcessorTest
 
 			const auto sEnd = feed->SnapshotStats();
 			Assert::AreEqual(kTotal, sEnd.submits, L"T3: exactly 1 Submit per frame");
-			Assert::AreEqual(0ull, sEnd.duplicateSubmits, L"T3: zero duplicate submits");
+			Assert::AreEqual(0ull, sEnd.duplicateSubmits, L"T3: zero MotionFeed duplicate submits");
 			Assert::AreEqual(0ull, sEnd.nonMonotonicSubmits, L"T2: strictly rising submit order");
 			Assert::AreEqual(kTotal, sEnd.lastSubmittedSeq);
+			Assert::AreEqual(kTotal, producer->GetStats().submits, L"T3: real Producer::Submit count == 1 per frame");
+			Assert::AreEqual(0ull, producer->GetStats().duplicateSubmits, L"T3: real Producer::Submit duplicate count == 0");
 
 			feed->DetachSignal();
 			feed->Close();
@@ -604,20 +609,47 @@ namespace VideoProcessorTest
 				feed->OnP1Published(20u);
 				Assert::AreEqual(3ull, feed->SnapshotStats().submits,
 					L"T4 Gap: frame at gap boundary waits until taken");
+				// SF-1 regression: duplicate OnArrival with steadySubRateGap=true must NOT clear OnQueueEvent(Gap) barrier!
+				MotionAhead::MotionFeed::Entry dup20 = MakeFeedEntry(20u, 1u, buf);
+				dup20.steadySubRateGap = true;
+				dup20.pendingEpochBoundary = false;
+				feed->OnArrival(std::move(dup20));
+				Assert::AreEqual(3ull, feed->SnapshotStats().submits,
+					L"Pass 2 SF-1: OnArrival dedup must not erase OnQueueEvent(Gap) barrier");
 				feed->OnTaken(20u, 1u);
 				Assert::IsTrue(w20.expired(), L"T4 Gap: taken frame releases frameKeepAlive");
-				// Also test production Gap with f.seq == -1 (MF-5): breaks run cleanly without stalling.
+				// Test production Gap with f.seq == -1 (Pass 2 MF-6): capture submits BEFORE frame 22, assert exact +1,
+				// and verify no pair (21, 22) crosses the gap!
+				const uint64_t subsBefore22 = feed->SnapshotStats().submits;
 				RendererExtension::QueueFacts gapUnknownF;
 				gapUnknownF.kind = RendererExtension::QueueEvent::Gap;
 				gapUnknownF.seq = -1;
 				feed->OnQueueEvent(gapUnknownF);
 				feed->OnArrival(MakeFeedEntry(22u, 1u, buf));
-				Assert::IsTrue(feed->SnapshotStats().submits >= 4ull, L"T4 Gap(seq=-1): stream resumes cleanly");
+				Assert::AreEqual(subsBefore22 + 1u, feed->SnapshotStats().submits,
+					L"T4 Gap(seq=-1): frame 22 must submit (+1 exact, non-vacuous)");
+				feed->OnArrival(MakeFeedEntry(23u, 1u, buf));
+				const auto waitGap22 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (producer->GetStats().pairs < 2 && std::chrono::steady_clock::now() < waitGap22)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				{
+					std::lock_guard<std::mutex> lk(pairMtx);
+					bool sawCross21_22 = false, sawGood22_23 = false;
+					for (const auto& pr : pairsRun)
+					{
+						if (pr.first == 21u && pr.second == 22u) sawCross21_22 = true;
+						if (pr.first == 22u && pr.second == 23u) sawGood22_23 = true;
+					}
+					Assert::IsFalse(sawCross21_22, L"T4 Gap(seq=-1): no pair may cross the gap (21->22)");
+					Assert::IsTrue(sawGood22_23, L"T4 Gap(seq=-1): fresh pair (22->23) resumes cleanly");
+				}
 
-				// Flush, Reset, Discontinuity, FormatChange each wipe buffers AND reset stream state so a new stream
-				// starting back at seq=1 (after lastTakenSeq_=20) is NOT wedged as alreadyTaken (MF-1 & MF-5 regression!).
+				// Flush, BacklogFlush(seq=-1), Reset, Discontinuity, FormatChange each wipe buffers AND reset stream state:
+				// - Pass 2 MF-1: Bill's mismatched f.generation (e.g. 999) in QueueFacts must NOT poison cfg_.generation!
+				// - Pass 1 MF-1: new stream restarting at seq=1 after Flush/Reset/FormatChange must submit cleanly (not wedged).
 				const RendererExtension::QueueEvent wipeEvents[] = {
 					RendererExtension::QueueEvent::Flush,
+					RendererExtension::QueueEvent::BacklogFlush,
 					RendererExtension::QueueEvent::Reset,
 					RendererExtension::QueueEvent::LiveQueueReset,
 					RendererExtension::QueueEvent::Discontinuity,
@@ -635,22 +667,27 @@ namespace VideoProcessorTest
 					Assert::IsFalse(wk.expired());
 					RendererExtension::QueueFacts f;
 					f.kind = ev;
-					f.generation = static_cast<int64_t>(gen + 1u);
+					f.seq = -1;
+					f.generation = 999;   // Bill's queue generation (distinct namespace from StreamGeneration!)
 					feed->OnQueueEvent(f);
 					Assert::IsTrue(wk.expired(), L"T4 wipe event must release all held frame buffers");
-					// Old-generation frame arriving after Flush/Reset must be rejected as stale (MF-5).
+					// Pass 2 MF-1: mismatched Bill queue generation=999 must NOT poison cfg_.generation; same-gen arrival still works.
+					readyState.store(1, std::memory_order_release);
+					const uint64_t subsSameGen = feed->SnapshotStats().submits;
+					feed->OnArrival(MakeFeedEntry(1u, gen, buf));
+					Assert::AreEqual(subsSameGen + 1u, feed->SnapshotStats().submits,
+						L"Pass 2 MF-1: QueueEvent with Bill generation must not poison StreamGeneration or wedge seq=1");
+					// SyncConfig advances StreamGeneration to gen+1 -> old-gen frame rejected as stale, new-gen seq=1 submits.
+					feed->SyncConfig(DefaultFeedConfig(gen + 1u));
 					const uint64_t staleBefore = feed->SnapshotStats().staleDropped;
 					feed->OnArrival(MakeFeedEntry(31u, gen, buf));
 					Assert::AreEqual(staleBefore + 1u, feed->SnapshotStats().staleDropped,
-						L"T4: old-generation frame after wipe event must be rejected as stale");
-					// New stream restarting at seq=1 on gen+1 must submit cleanly (MF-1: lastTakenSeq_ reset!).
+						L"T4: old-generation frame after SyncConfig gen bump must be rejected as stale");
 					++gen;
-					readyState.store(1, std::memory_order_release);
 					const uint64_t subsBefore = feed->SnapshotStats().submits;
-					feed->SyncConfig(DefaultFeedConfig(gen));
 					feed->OnArrival(MakeFeedEntry(1u, gen, buf));
 					Assert::AreEqual(subsBefore + 1u, feed->SnapshotStats().submits,
-						L"MF-1: new stream starting at seq=1 after Flush/Reset/FormatChange must not be wedged");
+						L"MF-1: new stream starting at seq=1 after gen bump must submit cleanly");
 				}
 				feed->DetachSignal();
 				feed->Close();
