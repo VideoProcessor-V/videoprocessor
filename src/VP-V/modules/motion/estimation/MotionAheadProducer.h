@@ -868,7 +868,9 @@ namespace MotionAhead
 		std::thread worker;
 		std::atomic<bool> running{ false }, engineReady{ false }, stoppingAtomic;
 		std::atomic<uint64_t> lastSubmitted{ 0 };
-		static constexpr size_t kRecentSubmitRing = 32;
+		// Derived from kRingMaxLead (13): 2x maximum look-ahead ring depth catches non-adjacent duplicates
+		// across the entire live look-ahead window even after the worker dequeues earlier jobs.
+		static constexpr size_t kRecentSubmitRing = static_cast<size_t>(kRingMaxLead) * 2u;
 		std::array<std::pair<uint64_t, uint64_t>, kRecentSubmitRing> recentSubmitsLocked_{};
 		size_t recentSubmitHead_ = 0;
 		std::atomic<size_t> maxPendingJobs{ 6 };

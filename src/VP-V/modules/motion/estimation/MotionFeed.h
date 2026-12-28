@@ -87,6 +87,7 @@ namespace MotionAhead
 			bool dolbyVisionTunnel = false;
 			bool nativePlanarUnconverted = false;
 			OfferState offerState = OfferState::None;
+			uint64_t offerId = 0;
 			int64_t arrivedQpc = 0;
 			int64_t p1PublishedQpc = 0;
 		};
@@ -181,6 +182,8 @@ namespace MotionAhead
 		struct PendingOffer
 		{
 			uint64_t seq = 0;
+			uint64_t generation = 0;
+			uint64_t offerId = 0;
 			VpvAnalysisLumaSource source;
 		};
 		static int64_t QueryQpcNow() noexcept;
@@ -215,6 +218,7 @@ namespace MotionAhead
 		uint64_t lastTakenSeq_ = 0;
 		uint64_t lastSubmittedSeq_ = 0;
 		uint64_t lastSubmittedGen_ = 0;
+		uint64_t nextOfferId_ = 0;
 
 		std::deque<Entry> entries_;
 

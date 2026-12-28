@@ -469,24 +469,23 @@ namespace MotionAhead
 					PumpLocked(released, logs, leases, offers, testReadySnap);
 				stats_.waiting = entries_.size();
 			}
-			released.clear();
-			leases.clear();
-			EmitLogs(logs);
-			if (offers.empty())
-				break;
-			// Mark offered entries ready ONLY after OfferP1CpuSource returns (RAII ensures Offering never wedges on throw).
+			// Construct RAII guard immediately upon exiting mutex_ (before EmitLogs / RunOffersOutsideLock)
+			// so Offering can never remain wedged on exception, and match exact (offerId, seq, generation).
 			struct OfferFinishGuard
 			{
 				MotionFeed* self;
 				const std::vector<PendingOffer>* offers;
 				~OfferFinishGuard()
 				{
+					if (!offers || offers->empty())
+						return;
 					std::lock_guard<std::mutex> lock(self->mutex_);
 					for (const PendingOffer& o : *offers)
 					{
 						for (Entry& e : self->entries_)
 						{
-							if (e.seq == o.seq && e.offerState == OfferState::Offering)
+							if (e.offerId == o.offerId && e.seq == o.seq &&
+								e.generation == o.generation && e.offerState == OfferState::Offering)
 							{
 								e.offerState = OfferState::Offered;
 								break;
@@ -495,6 +494,11 @@ namespace MotionAhead
 					}
 				}
 			} finishGuard{ this, &offers };
+			released.clear();
+			leases.clear();
+			EmitLogs(logs);
+			if (offers.empty())
+				break;
 			RunOffersOutsideLock(offers, hostSnap, testOfferSnap);
 		}
 	}
@@ -636,8 +640,9 @@ namespace MotionAhead
 				if (front.offerState == OfferState::None)
 				{
 					front.offerState = OfferState::Offering;
+					front.offerId = ++nextOfferId_;
 					++stats_.noLaneOffers;
-					offersOut.push_back(PendingOffer{ front.seq, front.source });
+					offersOut.push_back(PendingOffer{ front.seq, front.generation, front.offerId, front.source });
 					break;   // Unlock, run OfferP1CpuSource outside mutex_, mark Offered, then re-pump cleanly.
 				}
 			}

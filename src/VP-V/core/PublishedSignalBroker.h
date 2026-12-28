@@ -13,8 +13,8 @@
 //   - UnsubscribeAndWait(token): removes the entry under the broker mutex, marks it inactive, and
 //     blocks on the CV until every in-flight invocation for that token has returned (guaranteed zero
 //     calls after UnsubscribeAndWait returns; safe against concurrent Notify on lane or P1CpuFill
-//     threads). If invoked re-entrantly from its own callback thread, it marks inactive and returns
-//     immediately without self-deadlock.
+//     threads). If invoked re-entrantly from its own callback thread, it marks inactive and waits
+//     for all other threads' in-flight invocations to finish without self-deadlock.
 //
 // Pure C++14, zero Windows/GPU headers.
 
@@ -87,16 +87,32 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             targets.reserve(entries_.size());
-            for (const std::shared_ptr<Entry>& e : entries_) {
-                if (!e->active)
-                    continue;
-                if (e->host != host)
-                    continue;
-                if (e->product != 0u && e->product != product)
-                    continue;
-                e->inFlightThreads.push_back(self);   // push BEFORE ++inFlight so bad_alloc cannot leak inFlight
-                ++e->inFlight;
-                targets.push_back(e);
+            try {
+                for (const std::shared_ptr<Entry>& e : entries_) {
+                    if (!e->active)
+                        continue;
+                    if (e->host != host)
+                        continue;
+                    if (e->product != 0u && e->product != product)
+                        continue;
+                    e->inFlightThreads.push_back(self);   // push BEFORE ++inFlight so bad_alloc cannot leak inFlight
+                    ++e->inFlight;
+                    targets.push_back(e);
+                }
+            } catch (...) {
+                bool anyWake = false;
+                for (const std::shared_ptr<Entry>& e : targets) {
+                    if (e->inFlight > 0u)
+                        --e->inFlight;
+                    auto it = std::find(e->inFlightThreads.begin(), e->inFlightThreads.end(), self);
+                    if (it != e->inFlightThreads.end())
+                        e->inFlightThreads.erase(it);
+                    if (!e->active)
+                        anyWake = true;
+                }
+                if (anyWake)
+                    cv_.notify_all();
+                throw;
             }
         }
         if (targets.empty())
