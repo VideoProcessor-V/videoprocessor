@@ -423,14 +423,8 @@ namespace VideoProcessorTest
 		TEST_METHOD(PartD1_MotionFeed_T1_T2_T3_SignalHandoverSlotTruthAndSingleSubmit)
 		{
 			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 128u);
-			std::mutex seqMutex;
-			std::vector<uint64_t> submittedSeqs;
 			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
-			seam->job = [&](uint64_t, uint64_t toSeq) {
-				std::lock_guard<std::mutex> lk(seqMutex);
-				submittedSeqs.push_back(toSeq);
-				return true;
-			};
+			seam->job = [](uint64_t, uint64_t) { return true; };
 
 			auto producer = std::make_shared<MotionAhead::Producer>();
 			Assert::IsTrue(producer->StartForTest(seam));
@@ -530,16 +524,19 @@ namespace VideoProcessorTest
 
 			// ---- T4: Drop, Flush, Gap (with seq and seq=-1), Reset, Discontinuity, FormatChange, seek/gen reset ----
 			{
-				std::mutex pairMtx;
-				std::vector<std::pair<uint64_t, uint64_t>> pairsRun;
 				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
-				seam->job = [&](uint64_t fromSeq, uint64_t toSeq) {
-					std::lock_guard<std::mutex> lk(pairMtx);
-					pairsRun.emplace_back(fromSeq, toSeq);
-					return true;
-				};
+				seam->job = [](uint64_t, uint64_t) { return true; };
 				auto producer = std::make_shared<MotionAhead::Producer>();
+				struct T4StopGuard
+				{
+					std::shared_ptr<MotionAhead::Producer> p;
+					~T4StopGuard() { if (p) p->Stop(); }
+				} t4StopGuard{ producer };
 				Assert::IsTrue(producer->StartForTest(seam));
+				// Real published-pair check via Producer::Take(from, to) (reads P2Slot populated by slot->Publish).
+				auto hasPair = [&](uint64_t a, uint64_t b) -> bool {
+					return producer->Take(a, b) != nullptr;
+				};
 				auto feed = std::make_shared<MotionAhead::MotionFeed>();
 				std::atomic<int> readyState{ 1 };
 				feed->SetTestP1Hooks([&](uint64_t) { return readyState.load(std::memory_order_acquire); }, nullptr);
@@ -580,19 +577,10 @@ namespace VideoProcessorTest
 					L"T4 Drop: survivor 12 and successor 13 submit immediately");
 				Assert::IsTrue(w12.expired(), L"T4 Drop: submitted survivor releases frameKeepAlive");
 				const auto waitDrop = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-				while (producer->GetStats().pairs < 1 && std::chrono::steady_clock::now() < waitDrop)
+				while (!hasPair(12u, 13u) && std::chrono::steady_clock::now() < waitDrop)
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-				{
-					std::lock_guard<std::mutex> lk(pairMtx);
-					bool sawCrossHole = false, sawGood12_13 = false;
-					for (const auto& pr : pairsRun)
-					{
-						if (pr.first == 9u && pr.second == 12u) sawCrossHole = true;
-						if (pr.first == 12u && pr.second == 13u) sawGood12_13 = true;
-					}
-					Assert::IsFalse(sawCrossHole, L"T4 Drop: no pair may cross the dropped hole (9->12)");
-					Assert::IsTrue(sawGood12_13, L"T4 Drop: first good pair (12->13) resumes immediately after survivor");
-				}
+				Assert::IsFalse(hasPair(9u, 12u), L"T4 Drop: no pair may cross the dropped hole (9->12)");
+				Assert::IsTrue(hasPair(12u, 13u), L"T4 Drop: first good pair (12->13) resumes immediately after survivor");
 
 				// Gap with explicit seq (20): holds 20 until taken, then 21 resumes cleanly.
 				readyState.store(0, std::memory_order_release);
@@ -623,15 +611,8 @@ namespace VideoProcessorTest
 					L"T4: entries_ must be completely empty before empty-queue Gap(seq=-1) check");
 
 				// Pass 3 MF-1 / MF-3: real non-vacuous Gap(seq=-1) when entries_ is EMPTY!
-				// First submit 24 & 25 and wait until producer actually computes (24->25) so entries_ is empty
-				// AND producer's previousSequence == 25. Without pendingForceBreak_, frame 26 would form (25->26) (RED)!
-				auto hasPair = [&](uint64_t a, uint64_t b) -> bool {
-					std::lock_guard<std::mutex> lk(pairMtx);
-					for (const auto& pr : pairsRun)
-						if (pr.first == a && pr.second == b)
-							return true;
-					return false;
-				};
+				// First submit 24 & 25 and wait until producer actually publishes (24->25) into P2Slot so entries_
+				// is empty AND producer's previousSequence == 25. Without pendingForceBreak_, frame 26 forms (25->26) (RED)!
 				feed->OnArrival(MakeFeedEntry(24u, 1u, buf));
 				feed->OnArrival(MakeFeedEntry(25u, 1u, buf));
 				const auto wait24_25 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -929,12 +910,15 @@ namespace VideoProcessorTest
 					Assert::AreEqual(lastSeq, lastJobRan.load(std::memory_order_acquire),
 						L"Pass 4 wrap precondition: worker must complete full ring of jobs");
 					const uint64_t dupsBeforeWrap = producer->GetStats().duplicateSubmits;
-					producer->Submit(200u + ringCap, 10u, empty);   // wraps and evicts 200
+					producer->Submit(200u + ringCap, 10u, empty);   // wraps and evicts 200 (slot H)
 					Assert::AreEqual(dupsBeforeWrap, producer->GetStats().duplicateSubmits,
-						L"Pass 4 wrap: fresh seq 200+ringCap is not a duplicate");
-					producer->Submit(201u, 10u, empty);             // still inside ring -> caught
+						L"Pass 5 wrap: fresh seq 200+ringCap is not a duplicate");
+					producer->Submit(200u, 10u, empty);             // 200 was just evicted -> NOT a dup (proves exact capacity 2*kRingMaxLead); overwrites slot H+1 (201)
+					Assert::AreEqual(dupsBeforeWrap, producer->GetStats().duplicateSubmits,
+						L"Pass 5 wrap: evicted oldest seq 200 must NOT be flagged as duplicate (exact ring capacity)");
+					producer->Submit(202u, 10u, empty);             // 202 still inside ring (slot H+2) -> caught as dup!
 					Assert::AreEqual(dupsBeforeWrap + 1u, producer->GetStats().duplicateSubmits,
-						L"Pass 4 wrap: seq 201 still inside ring must be caught as duplicate");
+						L"Pass 5 wrap: seq 202 still inside ring must be caught as duplicate");
 				}
 
 				feed->DetachSignal();
