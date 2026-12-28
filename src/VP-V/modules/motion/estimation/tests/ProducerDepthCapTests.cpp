@@ -709,15 +709,15 @@ namespace VideoProcessorTest
 						L"Pass 3 MF-2: empty-queue BacklogFlush(seq=-1) must preserve dedup for already-submitted 43");
 					Assert::AreEqual(0ull, producer->GetStats().duplicateSubmits,
 						L"Pass 3 MF-2: zero Producer::Submit duplicates across BacklogFlush");
+					feed->OnArrival(MakeFeedEntry(44u, 1u, buf));
 					feed->OnArrival(MakeFeedEntry(45u, 1u, buf));
-					feed->OnArrival(MakeFeedEntry(46u, 1u, buf));
-					const auto wait45_46 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-					while (!hasPair(45u, 46u) && std::chrono::steady_clock::now() < wait45_46)
+					const auto wait44_45 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasPair(44u, 45u) && std::chrono::steady_clock::now() < wait44_45)
 						std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					Assert::IsFalse(hasPair(43u, 45u),
-						L"Pass 3 MF-2: empty-queue BacklogFlush(seq=-1) must break pair (43->45)");
-					Assert::IsTrue(hasPair(45u, 46u),
-						L"Pass 3 MF-2: pair (45->46) resumes cleanly after empty-queue BacklogFlush");
+					Assert::IsFalse(hasPair(43u, 44u),
+						L"Pass 4 MF-2: empty-queue BacklogFlush(seq=-1) must latch pendingForceBreak_ so adjacent (43->44) is ABSENT");
+					Assert::IsTrue(hasPair(44u, 45u),
+						L"Pass 4 MF-2: pair (44->45) resumes cleanly after empty-queue BacklogFlush");
 				}
 
 				// Flush, Reset, LiveQueueReset, Discontinuity, FormatChange each wipe buffers AND reset stream state:
@@ -828,9 +828,18 @@ namespace VideoProcessorTest
 
 			// ---- T6: P1 without a lane (-1) offers to worker once per frame and submits cleanly ----
 			{
+				std::atomic<uint64_t> lastJobRan{ 0u };
 				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
-				seam->job = [](uint64_t, uint64_t) { return true; };
+				seam->job = [&](uint64_t seq, uint64_t) {
+					lastJobRan.store(seq, std::memory_order_release);
+					return true;
+				};
 				auto producer = std::make_shared<MotionAhead::Producer>();
+				struct T6StopGuard
+				{
+					std::shared_ptr<MotionAhead::Producer> p;
+					~T6StopGuard() { if (p) p->Stop(); }
+				} t6StopGuard{ producer };
 				Assert::IsTrue(producer->StartForTest(seam));
 				auto feed = std::make_shared<MotionAhead::MotionFeed>();
 				std::vector<uint64_t> offeredSeqs;
@@ -891,19 +900,41 @@ namespace VideoProcessorTest
 						L"Pass 3 SF-2: seq=7 submits immediately once OfferP1CpuSource finishes");
 				}
 
-				// Pass 3 SF-4: Producer::Submit 32-entry ring catches non-adjacent duplicates even after dequeue.
+				// Pass 4 MF-1: Producer::Submit recent-submit ring (2 * kRingMaxLead) catches non-adjacent duplicates
+				// strictly AFTER the worker has actually dequeued & processed all prior jobs (non-vacuous).
 				{
 					AnalysisLumaSource empty;
 					producer->Submit(100u, 9u, empty);
 					producer->Submit(101u, 9u, empty);
 					producer->Submit(102u, 9u, empty);
 					const auto wait102 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-					while (producer->GetStats().submits < 10u && std::chrono::steady_clock::now() < wait102)
+					while (lastJobRan.load(std::memory_order_acquire) < 102u && std::chrono::steady_clock::now() < wait102)
 						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::AreEqual(102ull, lastJobRan.load(std::memory_order_acquire),
+						L"Pass 4 MF-1 precondition: worker must have dequeued and completed 100..102 before dup check");
 					const uint64_t dupsBefore = producer->GetStats().duplicateSubmits;
-					producer->Submit(100u, 9u, empty);   // non-adjacent duplicate of already-submitted 100
+					producer->Submit(100u, 9u, empty);   // non-adjacent duplicate after dequeue
 					Assert::AreEqual(dupsBefore + 1u, producer->GetStats().duplicateSubmits,
-						L"Pass 3 SF-4: Producer::Submit must detect non-adjacent duplicate in 32-entry ring");
+						L"Pass 4 MF-1: Producer::Submit must detect non-adjacent duplicate after dequeue");
+
+					// Ring wrap check across exact capacity (2 * kRingMaxLead): 200..225 fill the ring, 226 evicts 200
+					// while keeping 201 in the ring.
+					const uint64_t ringCap = static_cast<uint64_t>(MotionAhead::kRingMaxLead) * 2u;
+					for (uint64_t s = 200u; s < 200u + ringCap; ++s)
+						producer->Submit(s, 10u, empty);
+					const uint64_t lastSeq = 200u + ringCap - 1u;
+					const auto waitWrap = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (lastJobRan.load(std::memory_order_acquire) < lastSeq && std::chrono::steady_clock::now() < waitWrap)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::AreEqual(lastSeq, lastJobRan.load(std::memory_order_acquire),
+						L"Pass 4 wrap precondition: worker must complete full ring of jobs");
+					const uint64_t dupsBeforeWrap = producer->GetStats().duplicateSubmits;
+					producer->Submit(200u + ringCap, 10u, empty);   // wraps and evicts 200
+					Assert::AreEqual(dupsBeforeWrap, producer->GetStats().duplicateSubmits,
+						L"Pass 4 wrap: fresh seq 200+ringCap is not a duplicate");
+					producer->Submit(201u, 10u, empty);             // still inside ring -> caught
+					Assert::AreEqual(dupsBeforeWrap + 1u, producer->GetStats().duplicateSubmits,
+						L"Pass 4 wrap: seq 201 still inside ring must be caught as duplicate");
 				}
 
 				feed->DetachSignal();
