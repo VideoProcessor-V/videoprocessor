@@ -16,9 +16,18 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\GlobalModelObjects.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\GlobalModelFit.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\PhotometricRefine.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\PhotometricRefineGpu.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\GlobalModelSearchHints.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\GlobalModelMeasurement.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\GuidanceScheduler.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraLinkCore.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraFitWorker.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraFitProducer.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraSmoother.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\FieldReadbackRing.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraDump.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\drive\led_measure\NativeCopyReadback.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\drive\led_measure\NativeReadback.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\MotionAheadProducer.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\lane\P1EngineHalf.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

@@ -1,5 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -83,6 +85,9 @@ int RunPreParameterChecks()
 
 int RunPostParameterChecks()
 {
+    // Part B6: keep the limited-range BTB/WTW footroom/headroom switch ON across the whole Beta GPU suite
+    // (as the player does on the VP-V pathway), while RunBetaGpuTests() also tests an explicit OFF scope.
+    ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwOn{ true };
     RunBetaGpuTests();
     std::cout << "PASS Beta GPU: output clamp keeps footroom/headroom; encoding correct after PREOUTPUT hooks without the repair\n";
     RunBetaOutputFloat32Tests();

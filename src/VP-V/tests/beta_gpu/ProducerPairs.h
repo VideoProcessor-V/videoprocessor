@@ -94,24 +94,27 @@ namespace CameraAccuracyAhead
 			source.format = AnalysisLumaFormat::P010;
 			m_producer.Submit(f, 1, source);
 			// Frame 0 opens the engine (first use of the device); a pair is ready within seconds of it.
+			// Part B5: wait for Take(f-1, f) until the deadline; st.frames only says Process handed the pair in
+			// (pipelined BACK worker publishes asynchronously after Process increments st.frames).
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(f == 0 ? 120 : 60);
 			while (std::chrono::steady_clock::now() < deadline)
 			{
 				const MotionAhead::Producer::Stats st = m_producer.GetStats();
-				if (st.frames >= f + 1)
+				if (f == 0)
 				{
-					if (f == 0)
+					if (st.frames >= 1)
 						return true;
+				}
+				else
+				{
 					flow = m_producer.Take(f - 1, f);
-					if (!flow)
+					if (flow)
 					{
-						why = "the producer published no pair for frame " + std::to_string(f) + ": " + m_producer.Error();
-						return false;
+						t.lumaMs = st.lumaMs;
+						t.extrasMs = st.extrasMs;
+						t.engineMs = (std::max)(0.0, st.lastPairMs - st.lumaMs - st.extrasMs);
+						return true;
 					}
-					t.lumaMs = st.lumaMs;
-					t.extrasMs = st.extrasMs;
-					t.engineMs = (std::max)(0.0, st.lastPairMs - st.lumaMs - st.extrasMs);
-					return true;
 				}
 				if (!m_producer.Running())
 				{

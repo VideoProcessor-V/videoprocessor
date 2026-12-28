@@ -181,8 +181,8 @@ namespace ProductGraphTestsNs
 			gs.dims.height = 2160;
 			const Graph g = BuildGraph(FirstProducts(), { Consumer(1, kP6EntranceAhead) }, gs);
 			Assert::AreEqual(uint64_t(3840) * 2160 * 8, g.Find(kP6EntranceAhead)->bufferBytes);
-			// Half + quarter luma, 16-bit.
-			Assert::AreEqual(uint64_t(1920) * 1080 * 2 + uint64_t(960) * 540 * 2, g.Find(kP1HalfLuma)->bufferBytes);
+			// Half + quarter luma (16-bit R16 + 8-bit engine view per A5).
+			Assert::AreEqual(uint64_t(1920) * 1080 * 3 + uint64_t(960) * 540 * 3, g.Find(kP1HalfLuma)->bufferBytes);
 			// Odd sizes round up per cell.
 			Dims odd{ 1921, 1081 };
 			Assert::AreEqual(uint64_t(961) * 541, CellsAt(odd, 1));

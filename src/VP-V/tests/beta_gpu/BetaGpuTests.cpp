@@ -301,6 +301,9 @@ namespace
 
 void RunBetaGpuTests()
 {
+	// Part B6: set the footroom/headroom switch as the player does (ScopedLimitedRangeBtbWtw{ true }),
+	// plus keep one explicit check with the switch off to verify default limited clamping.
+	ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwOn{ true };
 	Gpu gpu;
 	// 1. The output clamp keeps footroom and headroom, the same on R, G, B.
 	auto expect = [](double signal) { return 64.0 + 876.0 * signal; };
@@ -323,6 +326,17 @@ void RunBetaGpuTests()
 	// VP's swapchain set-up (8-bit precision in 10 bits): footroom kept, on the 8-bit grid.
 	const Pixel below8 = gpu.Render(static_cast<float>((40.0 - 64.0) / 876.0), 8);
 	Check(below8.r < 64 && below8.r % 4 == 0, "8-in-10: below black not kept on the 8-bit grid: " + Describe(below8));
+	// Part B6: verify the off state explicitly clamps BTB/WTW to studio 64..940.
+	{
+		ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwOff{ false };
+		Gpu gpuOff;
+		const Pixel belowOff = gpuOff.Render(static_cast<float>((40.0 - 64.0) / 876.0), 10);
+		const Pixel aboveOff = gpuOff.Render(static_cast<float>((980.0 - 64.0) / 876.0), 10);
+		std::cout << "Beta GPU (BTB/WTW off): code 40 -> " << Describe(belowOff)
+			<< ", code 980 -> " << Describe(aboveOff) << "\n";
+		Check(std::abs(belowOff.r - 64) <= 1.5, "BTB/WTW off did not clamp below black to 64: " + Describe(belowOff));
+		Check(std::abs(aboveOff.r - 940) <= 1.5, "BTB/WTW off did not clamp above white to 940: " + Describe(aboveOff));
+	}
 
 	// 2. The PRE_OUTPUT bug. The probe scales the picture by 0.25, so the
 	// result tells all three cases apart for white on a 10-bit limited target:
@@ -404,13 +418,22 @@ namespace
 		~Shader() { if (hook) pl_mpv_user_shader_destroy(&hook); }
 	};
 
-	// A test fixture beside the native tests (src/VideoProcessor-Test/fixtures).
+	// A test fixture beside the dither tests (src/VP-V/modules/output/dither/tests/fixtures) or legacy src/VideoProcessor-Test/fixtures.
 	std::string LoadFixtureShader(const char* fileName)
 	{
 		std::string path = __FILE__;
 		for (int level = 0; level < 4; ++level) path.resize(path.find_last_of("\\/"));
-		std::ifstream input(path + "\\VideoProcessor-Test\\fixtures\\" + fileName, std::ios::binary);
-		return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+		const std::string candidates[2] = {
+			path + "\\VP-V\\modules\\output\\dither\\tests\\fixtures\\" + fileName,
+			path + "\\VideoProcessor-Test\\fixtures\\" + fileName,
+		};
+		for (const std::string& candidate : candidates)
+		{
+			std::ifstream input(candidate, std::ios::binary);
+			if (input.is_open())
+				return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+		}
+		return std::string();
 	}
 
 	std::unique_ptr<Shader> Load(pl_gpu gpu, const char* file, const std::map<std::string, double>& parameters,
@@ -6214,9 +6237,9 @@ void RunBetaRealFootage()
 	{
 		const int fW = 128, fH = 96;
 		pl_fmt fy = pl_find_fmt(g, PL_FMT_UNORM, 1, 16, 16,
-			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_WRITABLE));
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
 		pl_fmt fc = pl_find_fmt(g, PL_FMT_UNORM, 2, 16, 16,
-			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_WRITABLE));
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
 		Check(fy != nullptr && fc != nullptr, "F101 check: 16-bit formats unavailable");
 		auto makeTex = [&](int tw, int th, pl_fmt fmt, const std::vector<uint16_t>& data) {
 			pl_tex_params tp{};

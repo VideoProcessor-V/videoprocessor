@@ -166,22 +166,26 @@ namespace P1AcquireSourceTestsNs
 			owner.source = f.source;
 			Assert::IsTrue(owner.Register(memo));
 			int acquires = 0;
+			// A13: msbShift 6 (10-bit) and msbShift 4 (12-bit DV tunnel) are exact and accepted;
+			// unsupported shifts (e.g. msbShift 2) are refused before any Acquire.
 			VpFrameAnalysis::P1AcquireSource reader([&](uint64_t seq) {
 				++acquires;
 				return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
-			}, 4);
+			}, 2);
 			std::vector<uint8_t> out;
 			int w = 0, h = 0;
 			P1ReadKind how = P1ReadKind::LiveFill;
-			Assert::IsFalse(reader.ReadEngine8(3, f.source, out, w, h, how), L"msbShift 4: Engine8Half is not exact");
+			Assert::IsFalse(reader.ReadEngine8(3, f.source, out, w, h, how), L"msbShift 2: Engine8Half is not exact");
 			Assert::IsTrue(how == P1ReadKind::None);
 			Assert::AreEqual<uint64_t>(1u, reader.OwnDecode());
 			Assert::AreEqual<uint64_t>(0u, reader.Acquired());
 			Assert::AreEqual(0, acquires, L"no Acquire for a refused depth");
 			Assert::AreEqual(0, owner.fills.load(), L"no P1 build for a refused depth");
-			// The same frame through a shift-6 reader reads (the guard is the shift, not the frame).
-			VpFrameAnalysis::P1AcquireSource ten([&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+			// Both shift-6 (10-bit) and shift-4 (12-bit DV tunnel, A13) readers acquire cleanly.
+			VpFrameAnalysis::P1AcquireSource ten([&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); }, 6);
 			Assert::IsTrue(ten.ReadEngine8(3, f.source, out, w, h, how));
+			VpFrameAnalysis::P1AcquireSource twelve([&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); }, 4);
+			Assert::IsTrue(twelve.ReadEngine8(3, f.source, out, w, h, how));
 		}
 
 		TEST_METHOD(AP1ResultOfAnotherSizeIsRefused)
@@ -1343,6 +1347,109 @@ namespace P1AcquireSourceTestsNs
 			adopter.join();
 			Assert::IsTrue(acqOk && nw->copyOk && nw->copied == std::vector<uint8_t>({ 0x11, 0x22, 0x33, 0x44 }),
 				L"negative control: CopyPublished must adopt exact bytes once active filler publishes Entry::Ready");
+		}
+
+		// Part A13: Unified 12-bit law for packed Dolby Vision tunnel P1 — lane path (ShareViewOf12, msbShift == 4)
+		// and no-lane P1CpuFill path MUST produce bit-identical bytes for both limited and full range.
+		TEST_METHOD(PartA13_UnifiedDv12BitP1_LaneMatchesNoLaneFill)
+		{
+			struct MemoBackedDemand : Vpv::Skeleton::IExternalDemand {
+				SkeletonMemo* memo = nullptr;
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&,
+					const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				SkeletonMemo::Registration RegisterOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->RegisterOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::Registered;
+				}
+				bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit) override
+				{
+					return memo ? memo->UnregisterOwnerFill(id, form, unit) : true;
+				}
+			};
+			struct FakeSkeleton : Vpv::Hub::ISkeletonModule {
+				MemoBackedDemand demand;
+				const char* Name() const override { return "test.p1_cpu_fill.a13_skeleton"; }
+				void* Query(const char* id) override
+				{
+					return id != nullptr && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
+				}
+			};
+			struct ScopedHub {
+				int host = 0;
+				SkeletonMemo memo;
+				ScopedHub()
+				{
+					memo.SetHost(&host);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					std::unique_ptr<FakeSkeleton> sk(new FakeSkeleton());
+					sk->demand.memo = &memo;
+					Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(sk));
+					Vpv::FrameAnalysis::RegisterP1CpuModule();
+					Vpv::FrameAnalysis::NoteP1CpuDemand(&host, true);
+				}
+				~ScopedHub()
+				{
+					Vpv::FrameAnalysis::NoteP1CpuDemand(&host, false);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			};
+
+			const int w = 64, h = 48;
+			const size_t rowBytes = static_cast<size_t>(w) * 4u;
+			std::vector<uint8_t> dvBuf(rowBytes * static_cast<size_t>(h));
+			uint32_t seed = 0xA132026u;
+			for (uint8_t& b : dvBuf)
+			{
+				seed = seed * 1664525u + 1013904223u;
+				b = static_cast<uint8_t>(seed >> 24);
+			}
+			for (bool full : { false, true })
+			{
+				ScopedHub hub;
+				VpvAnalysisLumaSource src{};
+				src.data = dvBuf.data();
+				src.dataBytes = dvBuf.size();
+				src.rowBytes = rowBytes;
+				src.width = w;
+				src.height = h;
+				src.encoding = VideoFrameEncoding::R210;
+				src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+				src.rgbBitAlignment = 1;
+				src.limitedDomain = true;
+				src.fullRangeYuv = full;
+				VpFrameAnalysis::ReleasePlanePool(&hub.host);
+
+				// Path 1: Lane P1 from 12-bit ShareViewOf12 (msbShift == 4)
+				SourceFrameView view12;
+				Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(10u, src, view12, &hub.host), L"A13: ShareViewOf12");
+				Assert::AreEqual(uint8_t(4), view12.msbShift, L"A13: 12-bit DV tap shift 4");
+				const Dims dvDims{ uint32_t(w), uint32_t(h) };
+				std::vector<uint8_t> laneBytes(VpLaneProducts::HalfLumaBytes(dvDims));
+				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view12, laneBytes.data(), laneBytes.size()), L"A13: lane ComputeHalfLuma");
+
+				// Path 2: No-lane P1CpuFill via memo.Acquire
+				Vpv::FrameAnalysis::OfferP1CpuSource(&hub.host, 10u, src);
+				const AcquireResult acq = hub.memo.Acquire(kP1HalfLuma, 10u, AcquireForm::Cpu);
+				Assert::IsTrue(acq.Ok() && acq.cpu != nullptr && acq.cpuBytes == laneBytes.size(), L"A13: P1CpuFill acquire");
+				Assert::AreEqual(0, std::memcmp(laneBytes.data(), acq.cpu, laneBytes.size()),
+					L"A13: lane P1 and no-lane P1CpuFill must be bit-identical on DV tunnel (limited and full)");
+
+				// Negative control: old 10-bit SourceViewOf path (msbShift == 6) loses bottom 2 bits of 12-bit luma and differs!
+				VpvAnalysisLumaSource src10 = src;
+				VpFrameAnalysis::DecodeSharedLuma(src10);
+				SourceFrameView view10;
+				Assert::IsTrue(VpFrameAnalysis::SourceViewOf(src10, view10), L"A13 negative control: 10-bit SourceViewOf");
+				Assert::AreEqual(uint8_t(6), view10.msbShift);
+				std::vector<uint8_t> old10Bytes(VpLaneProducts::HalfLumaBytes(dvDims));
+				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view10, old10Bytes.data(), old10Bytes.size()));
+				Assert::AreNotEqual(0, std::memcmp(laneBytes.data(), old10Bytes.data(), laneBytes.size()),
+					L"A13 negative control: old 10-bit P1 path differs from unified 12-bit DV tunnel law");
+				VpFrameAnalysis::ReleasePlanePool(&hub.host);
+			}
 		}
 	};
 }

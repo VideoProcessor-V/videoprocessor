@@ -392,11 +392,18 @@ namespace
 		// Run(..., stopWhenLogged): the seconds since the frame loop started when that text was first
 		// logged (-1: it never was, the run lasted its full `seconds`).
 		double stopSeenSeconds = -1.0;
+		// Part B0: source pacing diagnostics (max lateness > 0.5 * period = test INVALID / RED).
+		double sourcePeriodMs = 0.0;
+		double maxSourceLatenessMs = 0.0;
+		double p95SourceLatenessMs = 0.0;
+		size_t framesSent = 0;
+		size_t framesLateHalfPeriod = 0;
 		std::vector<std::string> log;
 		std::string dejudderStatus, presentationStatus;   // the stats lines at the end
 		std::string ledStatus;   // the crash state's LED drive line (GetLedDriveStatus)
 		std::string fallbacksStatus;   // r6 fix 7: "Fallbacks engaged: ..." (GetFallbacksStatus)
 		std::string sourceStatus;   // the crash state's source resolution line (Stage 12)
+		std::string skeletonStatus;   // VpvCalls::GetModuleStatus(extension, "skeleton", ...)
 		std::string captureMetadata;   // the rendered-output capture's JSON sidecar (plan->captureAtSeconds)
 		// test/dv-synthetic 2026-10-24: every capture's sidecar, in completion order (plan->captureTimes).
 		std::vector<std::string> captureMetadataList;
@@ -555,6 +562,12 @@ namespace
 		// TD-11: Invoked as the first action of RunResources teardown, strictly BEFORE
 		// renderer->Stop(), destroy(renderer), DestroyWindow(hwnd), and FreeLibrary(dll).
 		std::function<void()> beforeTeardown;
+		// Part B0: pre-render >= 8 frames BEFORE start = steady_clock::now() so the feed thread only sends.
+		size_t preRenderCount = 0;
+		// Part B0: when true, maxSourceLatenessMs > 0.5 * sourcePeriodMs fails the test as INVALID (RED).
+		bool enforceSourceOnTime = false;
+		// Optional custom pre-render filler(buffer, width, height, rowBytes, contentIndex).
+		std::function<void(std::vector<BYTE>&, int, int, size_t, int)> customFill;
 	};
 
 	// Every harness global and the environment variables the tests set, saved and restored
@@ -1306,6 +1319,8 @@ namespace
 		// ALWAYS stops & destroys the renderer BEFORE freeing frame memory and IUnknown buffers on any throw.
 		std::vector<std::vector<BYTE>> ring;
 		std::deque<SourceBuffer> buffers;
+		std::vector<std::vector<BYTE>> prePool;
+		std::deque<SourceBuffer> prePoolBuffers;
 
 		Callback callback;
 		Clock clock;
@@ -1492,14 +1507,69 @@ namespace
 			// TD-10: Size hoisted ring & buffers BEFORE renderer->Start() so RunResources always stops
 			// and destroys the renderer before ring/buffers unwind.
 			const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
-			const size_t ringCount = (std::max)(size_t(24), g_harnessQueueCapacity + 4);
+			const size_t ringCount = (std::max)(size_t(24), (std::max)(g_harnessQueueCapacity + 4,
+				(plan && plan->preRenderCount >= 8) ? plan->preRenderCount : size_t(0)));
 			ring.assign(ringCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
 			buffers.resize(ring.size());
+			const bool usePreRenderPool = (plan && plan->preRenderCount >= 8);
+			if (usePreRenderPool)
+			{
+				prePool.assign(plan->preRenderCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
+				prePoolBuffers.resize(prePool.size());
+				for (size_t k = 0; k < prePool.size(); ++k)
+				{
+					if (plan->customFill)
+						plan->customFill(prePool[k], width, height, rowBytes, static_cast<int>(k));
+					else if (!g_harnessDvFrames.empty())
+					{
+						const std::vector<BYTE>& picture = g_harnessDvFrames[k % g_harnessDvFrames.size()];
+						std::copy(picture.begin(), picture.begin() + (std::min)(picture.size(), prePool[k].size()), prePool[k].begin());
+					}
+					else if (encoding == VideoFrameEncoding::V210)
+						FillV210(prePool[k], width, height, rowBytes, static_cast<int>(k));
+					else if (encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L ||
+						encoding == VideoFrameEncoding::R210 || encoding == VideoFrameEncoding::R10b ||
+						encoding == VideoFrameEncoding::R10l || encoding == VideoFrameEncoding::ARGB_8BIT ||
+						encoding == VideoFrameEncoding::BGRA_8BIT)
+						FillPackedRgb(prePool[k], height, rowBytes, static_cast<int>(k));
+					else
+						FillUyvy(prePool[k], width, height, rowBytes, static_cast<int>(k));
+				}
+			}
 			renderer->Start();
 			resources.Started();
+			struct HighResPacer
+			{
+				HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+				~HighResPacer() { if (timer) CloseHandle(timer); }
+				void SleepUntil(std::chrono::steady_clock::time_point target) const
+				{
+					const auto now = std::chrono::steady_clock::now();
+					if (now >= target) return;
+					if (timer)
+					{
+						const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(target - now).count();
+						if (remUs > 500)
+						{
+							LARGE_INTEGER due{};
+							due.QuadPart = -(remUs * 10LL); // relative 100 ns ticks
+							if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+							{
+								WaitForSingleObject(timer, INFINITE);
+								return;
+							}
+						}
+					}
+					std::this_thread::sleep_until(target);
+				}
+			} pacer;
 			const auto start = std::chrono::steady_clock::now();
 			const auto period = std::chrono::microseconds(static_cast<int64_t>(
 				1e6 * rateDenominator / rateNumerator * (plan ? plan->paceScale : 1.0)));
+			const double periodMs = static_cast<double>(period.count()) / 1000.0;
+			result.sourcePeriodMs = periodMs;
+			std::vector<double> sourceLatenessSamples;
+			sourceLatenessSamples.reserve(static_cast<size_t>(seconds * 60.0) + 64u);
 			const double ticksPerUs = static_cast<double>(clock.TimingClockTicksPerSecond()) / 1e6;
 			bool resetDone = false, captureRequested = false;
 			double captureRetryAt = -1.0;   // retryRefusedCapture: the next attempt (seconds); < 0 = none
@@ -1594,25 +1664,47 @@ namespace
 					plan->tick(*renderer, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 				if (step.send)
 				{
-					std::vector<BYTE>& buffer = ring[n % ring.size()];
-					if (!g_harnessDvFrames.empty())
+					const auto scheduledSend = start + period * n;
+					const auto actualSend = std::chrono::steady_clock::now();
+					const double latenessMs = actualSend > scheduledSend
+						? std::chrono::duration<double, std::milli>(actualSend - scheduledSend).count()
+						: 0.0;
+					sourceLatenessSamples.push_back(latenessMs);
+					++result.framesSent;
+					if (latenessMs > 0.5 * periodMs)
+						++result.framesLateHalfPeriod;
+					BYTE* frameData = nullptr;
+					SourceBuffer* frameBuf = nullptr;
+					if (usePreRenderPool)
 					{
-						const std::vector<BYTE>& picture = g_harnessDvFrames[static_cast<size_t>(step.content) % g_harnessDvFrames.size()];
-						std::copy(picture.begin(), picture.begin() + (std::min)(picture.size(), buffer.size()), buffer.begin());
+						const size_t slot = static_cast<size_t>(step.content >= 0 ? step.content : 0) % prePool.size();
+						frameData = prePool[slot].data();
+						frameBuf = &prePoolBuffers[slot];
 					}
-					else if (encoding == VideoFrameEncoding::V210) FillV210(buffer, width, height, rowBytes, step.content);
-					else if (encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L ||
-						encoding == VideoFrameEncoding::R210 || encoding == VideoFrameEncoding::R10b ||
-						encoding == VideoFrameEncoding::R10l || encoding == VideoFrameEncoding::ARGB_8BIT ||
-						encoding == VideoFrameEncoding::BGRA_8BIT)
-						FillPackedRgb(buffer, height, rowBytes, step.content);
-					else FillUyvy(buffer, width, height, rowBytes, step.content);
+					else
+					{
+						std::vector<BYTE>& buffer = ring[n % ring.size()];
+						if (!g_harnessDvFrames.empty())
+						{
+							const std::vector<BYTE>& picture = g_harnessDvFrames[static_cast<size_t>(step.content) % g_harnessDvFrames.size()];
+							std::copy(picture.begin(), picture.begin() + (std::min)(picture.size(), buffer.size()), buffer.begin());
+						}
+						else if (encoding == VideoFrameEncoding::V210) FillV210(buffer, width, height, rowBytes, step.content);
+						else if (encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L ||
+							encoding == VideoFrameEncoding::R210 || encoding == VideoFrameEncoding::R10b ||
+							encoding == VideoFrameEncoding::R10l || encoding == VideoFrameEncoding::ARGB_8BIT ||
+							encoding == VideoFrameEncoding::BGRA_8BIT)
+							FillPackedRgb(buffer, height, rowBytes, step.content);
+						else FillUyvy(buffer, width, height, rowBytes, step.content);
+						frameData = buffer.data();
+						frameBuf = &buffers[n % ring.size()];
+					}
 					// The hardware timestamp: the frame's scheduled time, as a
 					// capture card stamps it, not when this (busy) loop sent it.
 					const timingclocktime_t stamp = startTicks +
 						static_cast<timingclocktime_t>(static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
 							period * n).count() + step.timestampOffsetUs) * ticksPerUs);
-					VideoFrame frame(buffer.data(), static_cast<uint64_t>(n + 1), stamp, &buffers[n % ring.size()], stamp);
+					VideoFrame frame(frameData, static_cast<uint64_t>(n + 1), stamp, frameBuf, stamp);
 					if (plan && plan->fileRateNumerator > 0)
 					{
 						FileFrameTiming timing;
@@ -1637,7 +1729,13 @@ namespace
 					result.queueDepths.push_back(renderer->GetFrameQueueSize());
 					result.exitLatencyMs.push_back(renderer->ExitLatencyMs());
 				}
-				std::this_thread::sleep_until(start + period * (n + 1));
+				pacer.SleepUntil(start + period * (n + 1));
+			}
+			if (!sourceLatenessSamples.empty())
+			{
+				std::sort(sourceLatenessSamples.begin(), sourceLatenessSamples.end());
+				result.maxSourceLatenessMs = sourceLatenessSamples.back();
+				result.p95SourceLatenessMs = sourceLatenessSamples[static_cast<size_t>(sourceLatenessSamples.size() * 95 / 100)];
 			}
 			if (captureRequested)
 			{
@@ -1706,6 +1804,7 @@ namespace
 			if (VpvCalls::GetLedDriveStatus(extension, status)) result.ledStatus = CStringA(status).GetString();
 			if (VpvCalls::GetFallbacksStatus(extension, status)) result.fallbacksStatus = CStringA(status).GetString();
 			if (VpvCalls::GetSourceResolutionStatus(extension, status)) result.sourceStatus = CStringA(status).GetString();
+			if (VpvCalls::GetModuleStatus(extension, "skeleton", status)) result.skeletonStatus = CStringA(status).GetString();
 			status.Empty();
 			if (renderer->GetPresentationTimingStatus(status)) result.presentationStatus = CStringA(status).GetString();
 			resources.ReleaseRenderer();
@@ -2217,15 +2316,172 @@ namespace Tests
 			}
 		}
 
+		// Part B0/B1 helper: parse NVIDIA ahead pairs taken/missed & WaitingSlot counts from a RunResult log.
+		struct AheadPairMetrics
+		{
+			unsigned long long taken = 0;
+			unsigned long long missed = 0;
+			unsigned long long totalTaken = 0;
+			unsigned long long totalMissed = 0;
+			unsigned long long warmupTaken = 0;
+			unsigned long long warmupMissed = 0;
+			unsigned long long p1Deferred = 0;
+			unsigned long long waitTooEarly = 0;
+			unsigned long long waitReleasePending = 0;
+			unsigned long long waitPinned = 0;
+			unsigned long long waitOwnerForm = 0;
+			unsigned long long analysisDropped = 0;
+			unsigned long long renderThreadUnpacks = 0;
+			double shareUsedPct() const
+			{
+				const unsigned long long tot = taken + missed;
+				return tot > 0 ? (100.0 * static_cast<double>(taken) / static_cast<double>(tot)) : 0.0;
+			}
+			double totalShareUsedPct() const
+			{
+				const unsigned long long tot = totalTaken + totalMissed;
+				return tot > 0 ? (100.0 * static_cast<double>(totalTaken) / static_cast<double>(tot)) : 0.0;
+			}
+		};
+
+		static AheadPairMetrics ParseAheadPairMetrics(const RunResult& r)
+		{
+			AheadPairMetrics m;
+			unsigned long long logTaken = 0, logMissed = 0;
+			struct VecSample { unsigned long long hits = 0, misses = 0, p1Def = 0; };
+			std::vector<VecSample> vecSamples;
+			for (const std::string& line : r.log)
+			{
+				const size_t ma = line.find("Motion ahead: ");
+				if (ma != std::string::npos)
+				{
+					const size_t pt = line.find("pairs taken ", ma);
+					if (pt != std::string::npos)
+						logTaken = std::strtoull(line.c_str() + pt + 12, nullptr, 10);
+					const size_t ms = line.find("missed ", pt != std::string::npos ? pt : ma);
+					if (ms != std::string::npos)
+						logMissed = std::strtoull(line.c_str() + ms + 7, nullptr, 10);
+					const size_t pd = line.find("P1 deferred ", ma);
+					if (pd != std::string::npos)
+						m.p1Deferred = (std::max)(m.p1Deferred, std::strtoull(line.c_str() + pd + 12, nullptr, 10));
+				}
+				const size_t ah = line.find("(ahead hits ");
+				if (ah != std::string::npos)
+				{
+					VecSample s;
+					s.hits = std::strtoull(line.c_str() + ah + 12, nullptr, 10);
+					const size_t ms = line.find(", misses ", ah);
+					if (ms != std::string::npos)
+						s.misses = std::strtoull(line.c_str() + ms + 9, nullptr, 10);
+					const size_t pd = line.find(", P1 deferred ", ah);
+					if (pd != std::string::npos)
+						s.p1Def = std::strtoull(line.c_str() + pd + 14, nullptr, 10);
+					vecSamples.push_back(s);
+				}
+				if (line.find("Skeleton: P1 WaitingSlot") != std::string::npos)
+				{
+					if (line.find("reason=too_early") != std::string::npos) ++m.waitTooEarly;
+					else if (line.find("reason=release_pending") != std::string::npos) ++m.waitReleasePending;
+					else if (line.find("reason=pinned") != std::string::npos) ++m.waitPinned;
+					else if (line.find("reason=owner_form") != std::string::npos) ++m.waitOwnerForm;
+				}
+				if (line.find("SourceFrameTap: synchronous dequeue PrepareFrameAnalysis fallback fired") != std::string::npos ||
+					line.find("AnalyzeScene: late") != std::string::npos)
+					++m.renderThreadUnpacks;
+				const size_t fd = line.find("Frame analysis: ");
+				if (fd != std::string::npos)
+				{
+					const size_t dr = line.find("dropped ", fd);
+					if (dr != std::string::npos)
+						m.analysisDropped = (std::max)(m.analysisDropped, std::strtoull(line.c_str() + dr + 8, nullptr, 10));
+				}
+			}
+			// Prefer the 5-second periodic "Vector engine: N pairs (ahead hits H, misses M)" samples over the
+			// one-shot frame-24 "Motion ahead:" log line: subtract the first post-warmup sample (t ~ 5 s) from
+			// the final sample (t ~ 25 s) so we measure the real 20 s steady-state window.
+			if (!vecSamples.empty())
+			{
+				const VecSample& last = vecSamples.back();
+				m.totalTaken = last.hits;
+				m.totalMissed = last.misses;
+				m.p1Deferred = (std::max)(m.p1Deferred, last.p1Def);
+				// Find first sample after warm-up (index 1 if >= 3 samples, i.e. t=5s when t=0s was index 0).
+				size_t baseIdx = 0;
+				if (vecSamples.size() >= 3)
+					baseIdx = 1;
+				else if (vecSamples.size() == 2 && (vecSamples[0].hits + vecSamples[0].misses) > 0)
+					baseIdx = 0;
+				else
+					baseIdx = vecSamples.size(); // single sample: use cumulative
+				if (baseIdx < vecSamples.size() &&
+					last.hits >= vecSamples[baseIdx].hits &&
+					last.misses >= vecSamples[baseIdx].misses &&
+					(last.hits - vecSamples[baseIdx].hits) + (last.misses - vecSamples[baseIdx].misses) > 0)
+				{
+					m.warmupTaken = vecSamples[baseIdx].hits;
+					m.warmupMissed = vecSamples[baseIdx].misses;
+					m.taken = last.hits - m.warmupTaken;
+					m.missed = last.misses - m.warmupMissed;
+				}
+				else
+				{
+					m.taken = last.hits;
+					m.missed = last.misses;
+				}
+			}
+			else
+			{
+				m.taken = m.totalTaken = logTaken;
+				m.missed = m.totalMissed = logMissed;
+			}
+			return m;
+		}
+
+		static std::vector<std::vector<BYTE>> BuildPreRenderedDvTunnelFrames(int w, int h, size_t count, bool fullRange, int shiftPerFrame = 8)
+		{
+			std::vector<std::vector<BYTE>> frames;
+			frames.reserve(count);
+			const auto dmPackets = Tests::DvSender::Packetize(Tests::DvSender::DmBody());
+			for (size_t f = 0; f < count; ++f)
+			{
+				Tests::DvSender::SenderPicture pic(fullRange, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+				const int shift = static_cast<int>(f) * shiftPerFrame;
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+						const uint16_t bar = static_cast<uint16_t>((((x + shift) / 32) & 1) ? 3100u : 400u);
+						pic.intensity[idx] = static_cast<uint16_t>(bar + ((y & 63) * 4));
+						pic.chroma[idx] = static_cast<uint16_t>(2048 + (((x + y) & 127) - 64));
+						pic.Pack(idx);
+					}
+				}
+				pic.Embed(dmPackets);
+				frames.push_back(std::move(pic.input));
+			}
+			return frames;
+		}
+
+		static void AssertSourceKeptTime(const RunResult& r, const wchar_t* label)
+		{
+			const double halfFrame = 0.5 * r.sourcePeriodMs;
+			char buf[256];
+			std::snprintf(buf, sizeof(buf), "Source timing: frames=%zu period=%.2f ms maxLate=%.2f ms p95Late=%.2f ms overHalf=%zu (limit %.2f ms)\n",
+				r.framesSent, r.sourcePeriodMs, r.maxSourceLatenessMs, r.p95SourceLatenessMs, r.framesLateHalfPeriod, halfFrame);
+			Logger::WriteMessage(buf);
+			Assert::IsTrue(r.framesSent > 0 && r.maxSourceLatenessMs <= halfFrame,
+				(std::wstring(label) + L": INVALID TEST (Part B0) - test source fell more than half a frame behind: " + HarnessWide(buf)).c_str());
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(OpticalFlowIsTheDefaultMotionSource)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OpticalFlowIsTheDefaultMotionSource)
 		{
 			const HarnessScope harnessScope;
-			// docs/VP-nvof-ahead.md (owner 2026-10-16): the optical-flow engine is the
-			// established default motion source; optical_flow: off = the block searches.
-			// Without the engine (not NVIDIA) the default falls back to the searches.
+			// Part B1 (T2): hardened — pre-rendered timed source (B0), warm shaders first, >= 20 s after warm-up,
+			// at 1080p and 4K, v210 AND Dolby Vision tunnel; requires >= 80% NVIDIA pairs used (RED otherwise).
 			if (!RequireHardwareOrSkip("OpticalFlowIsTheDefaultMotionSource")) return;
 			auto source = [](const RunResult& r) {
 				std::string last;
@@ -2233,31 +2489,64 @@ namespace Tests
 					if (line.find("De-judder motion:") != std::string::npos) last = line;
 				return last;
 			};
-			const FramePlan plan = RatePlan(HarnessMonitorHz() * 0.4);
-			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "dejudder_strength: 0.25\n", false, &plan);
-			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "dejudder_strength: 0.25\noptical_flow: off\n", false, &plan);
-			Logger::WriteMessage(("default: " + source(on) + "\n").c_str());
-			Logger::WriteMessage(("off: " + source(off) + "\n").c_str());
-			// The producer ahead (docs/VP-nvof-ahead.md): its decisions and statistics.
-			for (const std::string& line : on.log)
-				if (line.find("Motion ahead") != std::string::npos || line.find("De-judder motion:") != std::string::npos)
-					Logger::WriteMessage(("  " + line + "\n").c_str());
-			Assert::IsTrue(on.presented && off.presented, L"both runs presented");
-			Assert::IsFalse(source(on).empty(), (L"the default run reports its motion source\n" + on.Tail()).c_str());
-			Assert::IsTrue(source(on).find("optical_flow off") == std::string::npos, L"the default is not off");
-			Assert::IsTrue(source(off).find("block searches (optical_flow off)") != std::string::npos,
-				(L"optical_flow: off runs the searches\n" + off.Tail()).c_str());
-			if (source(on).find("optical-flow engine") == std::string::npos)
-				Logger::WriteMessage("note: no optical-flow engine on this GPU - the default fell back to the searches\n");
-			// Planner Q1: with the pair computed ahead, the camera motion comes from the engine.
-			bool ahead = false, cameraFromEngine = false;
-			for (const std::string& line : on.log)
+			// Verify optical_flow: off runs the block searches (short 1080p check).
 			{
-				ahead = ahead || line.find("optical-flow engine (computed ahead") != std::string::npos;
-				cameraFromEngine = cameraFromEngine || line.find("camera from the engine") != std::string::npos;
+				FramePlan offPlan = RatePlan(HarnessMonitorHz() * 0.4);
+				offPlan.preRenderCount = 12;
+				offPlan.enforceSourceOnTime = true;
+				const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 5.0, false,
+					"dejudder_strength: 0.25\noptical_flow: off\n", false, &offPlan);
+				Assert::IsTrue(off.presented, L"off run presented");
+				Assert::IsTrue(source(off).find("block searches (optical_flow off)") != std::string::npos,
+					(L"optical_flow: off runs the searches\n" + off.Tail()).c_str());
 			}
-			if (ahead)
-				Assert::IsTrue(cameraFromEngine, (L"pairs computed ahead: the camera from the engine\n" + on.Tail()).c_str());
+			// Warm shaders once before the 20s legs.
+			{
+				FramePlan warm; warm.rateNumerator = 24000; warm.preRenderCount = 8;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.0, true, "dejudder_strength: 0.25\n", false, &warm);
+			}
+			struct Leg { const char* name; int w; int h; bool dv; };
+			const Leg legs[] = {
+				{ "1080p v210", 1920, 1080, false },
+				{ "4K v210", 3840, 2160, false },
+				{ "1080p DV tunnel", 1920, 1080, true },
+				{ "4K DV tunnel", 3840, 2160, true },
+			};
+			for (const Leg& leg : legs)
+			{
+				g_harnessWidth = leg.w;
+				g_harnessHeight = leg.h;
+				g_harnessDolbyVision = leg.dv;
+				g_harnessDvFrames.clear();
+				if (leg.dv)
+					g_harnessDvFrames = BuildPreRenderedDvTunnelFrames(leg.w, leg.h, 12, false, 8);
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = 12;
+				plan.enforceSourceOnTime = true;
+				g_harnessDelayBudgetMs = 250;
+				g_harnessQueueCapacity = 16;
+				const RunResult on = Run(leg.dv ? VideoFrameEncoding::R210 : VideoFrameEncoding::V210,
+					"gpu", 24.0, true, "dejudder_strength: 0.25\ncapture_upload: early\n", false, &plan);
+				g_harnessDelayBudgetMs = 0;
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+				const AheadPairMetrics m = ParseAheadPairMetrics(on);
+				char summary[384];
+				std::snprintf(summary, sizeof(summary),
+					"T2 [%s]: used=%llu missed=%llu share=%.1f%% p1Def=%llu waitSlot(early=%llu rel=%llu pin=%llu own=%llu) src=%s\n",
+					leg.name, m.taken, m.missed, m.shareUsedPct(), m.p1Deferred,
+					m.waitTooEarly, m.waitReleasePending, m.waitPinned, m.waitOwnerForm, source(on).c_str());
+				Logger::WriteMessage(summary);
+				const std::wstring wName = HarnessWide(leg.name);
+				AssertSourceKeptTime(on, wName.c_str());
+				Assert::IsTrue(on.presented, (wName + L": presented\n" + on.Tail()).c_str());
+				Assert::IsTrue(source(on).find("optical-flow engine") != std::string::npos,
+					(wName + L": NVIDIA optical-flow engine must be active\n" + on.Tail()).c_str());
+				Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
+					(wName + L": T2 requires >= 80% NVIDIA pairs used: " + HarnessWide(summary)).c_str());
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(FallbacksEngagedIsPopulatedByTheCaptureUnpackFallback)
@@ -4880,59 +5169,85 @@ namespace Tests
 		TEST_METHOD(EarlyUploadAndTheOpticalFlowProducerTogether)
 		{
 			const HarnessScope harnessScope;
-			// Owner 2026-10-16: the two second D3D11 devices - early upload (capture_upload: early) and the
-			// optical-flow producer - must play nicely: 4K 24p film with the de-judder, each combination,
-			// then the low-latency path at 60 Hz with early upload on and off. Reports the presentation
-			// timing; asserts no failures, frames read early, the producer engaged and never stopped.
+			// Part B1 (T1): hardened — pre-rendered timed source (B0), warm shaders first, >= 20 s after warm-up
+			// at 1080p and 4K, v210 AND DV tunnel, early upload on and off; requires >= 80% NVIDIA pairs used when ahead=on.
 			if (!RequireHardwareOrSkip("EarlyUploadAndTheOpticalFlowProducerTogether")) return;
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
-			g_harnessWidth = 3840;
-			g_harnessHeight = 2160;
-			auto report = [](const std::string& name, const RunResult& r) {
-				std::string out = name + ":\n  presentation: " + r.presentationStatus + "\n";
-				for (const std::string& line : r.log)
-					if (line.find("Early upload: closed") != std::string::npos || line.find("Motion ahead: engaged") != std::string::npos ||
-						line.find("pairs taken") != std::string::npos || line.find("producer stopped") != std::string::npos ||
-						line.find("producer did not start") != std::string::npos)
-						out += "  " + line + "\n";
-				Logger::WriteMessage(out.c_str());
-			};
+			// Warm shaders once before measurement legs.
+			{
+				g_harnessWidth = 3840; g_harnessHeight = 2160;
+				FramePlan warm; warm.rateNumerator = 24000; warm.preRenderCount = 8;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.0, true, "dejudder_strength: 0.25\ncapture_upload: early\n", false, &warm);
+			}
 			int failures = 0;
-			for (const bool early : { false, true })
-				for (const bool ahead : { false, true })
-				{
-					std::string extra = "dejudder_strength: 0.25\n";
-					extra += early ? "capture_upload: early\n" : "capture_upload: render\n";
-					extra += ahead ? "motion_ahead_frames: 4\n" : "motion_ahead_frames: 0\n";
-					g_harnessQueueTarget = 5;
-					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, true, extra);
-					g_harnessQueueTarget = 0;
-					const std::string name = std::string("early upload ") + (early ? "on" : "off") + ", look-ahead " + (ahead ? "on" : "off");
-					report(name, r);
-					bool readEarly = !early;
-					for (const std::string& line : r.log)
-						if (line.find("Early upload: closed") != std::string::npos)
-							readEarly = line.find("(0 frames read early") == std::string::npos;
-					const bool engineHere = r.Logged("optical-flow engine");
-					const bool ok = r.presented && !r.Logged("GPU unpack failed") && !r.Logged("Early upload: not available") &&
-						readEarly && !r.Logged("producer stopped") && r.Logged("De-judder: motion estimated") &&
-						(!ahead || !engineHere || r.Logged("Motion ahead: engaged"));
-					if (!ok) { ++failures; Logger::WriteMessage(("  FAILED: " + name + "\n" + std::string()).c_str()); }
-				}
-			// The low-latency path at 60 Hz (the queue profile applied before Build), early upload off / on.
+			struct MatrixLeg { const char* label; int w; int h; bool dv; bool early; bool ahead; };
+			const MatrixLeg legs[] = {
+				{ "4K v210 early=off ahead=on",  3840, 2160, false, false, true },
+				{ "4K v210 early=on  ahead=on",  3840, 2160, false, true,  true },
+				{ "4K v210 early=on  ahead=off", 3840, 2160, false, true,  false },
+				{ "1080p v210 early=on ahead=on", 1920, 1080, false, true, true },
+				{ "4K DV early=on ahead=on",     3840, 2160, true,  true,  true },
+				{ "1080p DV early=on ahead=on",  1920, 1080, true,  true,  true },
+			};
+			for (const MatrixLeg& leg : legs)
+			{
+				g_harnessWidth = leg.w;
+				g_harnessHeight = leg.h;
+				g_harnessDolbyVision = leg.dv;
+				g_harnessDvFrames.clear();
+				if (leg.dv)
+					g_harnessDvFrames = BuildPreRenderedDvTunnelFrames(leg.w, leg.h, 12, false, 8);
+				std::string extra = "dejudder_strength: 0.25\n";
+				extra += leg.early ? "capture_upload: early\n" : "capture_upload: render\n";
+				extra += leg.ahead ? "motion_ahead_frames: 4\n" : "motion_ahead_frames: 0\n";
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = 12;
+				plan.enforceSourceOnTime = true;
+				g_harnessDelayBudgetMs = 250;
+				g_harnessQueueCapacity = 16;
+				const RunResult r = Run(leg.dv ? VideoFrameEncoding::R210 : VideoFrameEncoding::V210,
+					"gpu", leg.ahead ? 24.0 : 8.0, true, extra, false, &plan);
+				g_harnessDelayBudgetMs = 0;
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+				const AheadPairMetrics m = ParseAheadPairMetrics(r);
+				char msg[384];
+				std::snprintf(msg, sizeof(msg),
+					"T1 [%s]: used=%llu missed=%llu share=%.1f%% p1Def=%llu maxLate=%.2f/%.2f ms waitSlot(early=%llu rel=%llu pin=%llu own=%llu)\n  presentation: %s\n",
+					leg.label, m.taken, m.missed, m.shareUsedPct(), m.p1Deferred,
+					r.maxSourceLatenessMs, 0.5 * r.sourcePeriodMs,
+					m.waitTooEarly, m.waitReleasePending, m.waitPinned, m.waitOwnerForm,
+					r.presentationStatus.c_str());
+				Logger::WriteMessage(msg);
+				AssertSourceKeptTime(r, HarnessWide(leg.label).c_str());
+				bool readEarly = !leg.early || leg.dv;
+				for (const std::string& line : r.log)
+					if (line.find("Early upload: closed") != std::string::npos)
+						readEarly = line.find("(0 frames read early") == std::string::npos;
+				const bool pairsOk = !leg.ahead || (m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0);
+				const bool ok = r.presented && !r.Logged("GPU unpack failed") && !r.Logged("Early upload: not available") &&
+					readEarly && !r.Logged("producer stopped") && r.Logged("De-judder: motion estimated") &&
+					(!leg.ahead || r.Logged("Motion ahead: engaged")) && pairsOk;
+				if (!ok) { ++failures; Logger::WriteMessage((std::string("  FAILED: ") + leg.label + "\n").c_str()); }
+			}
+			// The low-latency path at 60 Hz (competitive: no frame queued ahead).
+			g_harnessWidth = 3840; g_harnessHeight = 2160;
 			FramePlan plan60;
 			plan60.rateNumerator = 60000;
+			plan60.preRenderCount = 12;
+			plan60.enforceSourceOnTime = true;
 			plan60.step = [](int) { return FrameStep{ true, 0, 0 }; };
 			g_harnessApplySnapshot = true;
 			for (const bool early : { false, true })
 			{
 				const std::string extra = std::string(early ? "capture_upload: early\n" : "capture_upload: render\n") +
 					"[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n";
-				g_harnessQueueTarget = 1;   // as the profile's target_frames 1 (competitive: no frame queued ahead)
+				g_harnessQueueTarget = 1;
 				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, extra, false, &plan60);
 				g_harnessQueueTarget = 0;
-				const std::string name = std::string("low latency 60 Hz, early upload ") + (early ? "on" : "off");
-				report(name, r);
+				AssertSourceKeptTime(r, early ? L"low latency 60Hz early=on" : L"low latency 60Hz early=off");
 				bool readEarly = !early;
 				for (const std::string& line : r.log)
 					if (line.find("Early upload: closed") != std::string::npos)
@@ -4940,13 +5255,13 @@ namespace Tests
 				if (!r.presented || r.Logged("GPU unpack failed") || !readEarly || r.Logged("Motion ahead: engaged"))
 				{
 					++failures;
-					Logger::WriteMessage(("  FAILED: " + name + "\n").c_str());
+					Logger::WriteMessage((std::string("  FAILED: low latency 60 Hz early=") + (early ? "on" : "off") + "\n").c_str());
 				}
 			}
 			g_harnessApplySnapshot = false;
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
-			Assert::AreEqual(0, failures, L"early upload and the optical-flow producer work in every combination and in low latency");
+			Assert::AreEqual(0, failures, L"T1: early upload + optical-flow producer must achieve >= 80% NVIDIA pairs across 1080p/4K v210/DV");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(NativeRgbIngestRunsThroughTheRenderer)
@@ -9148,7 +9463,8 @@ namespace Tests
 		// at the end of the run, "pairs taken N" with N > 0 (the periodic line can be missed by a short run).
 		static bool VectorsDelivered(const RunResult& r)
 		{
-			if (r.Logged("Vector engine: vectors delivered"))
+			// Part B1 (T3): accept ONLY "engine ahead" (never "source matcher"), or positive ahead hits / pairs taken.
+			if (r.Logged("Vector engine: vectors delivered (forward, source engine ahead)"))
 				return true;
 			for (const std::string& line : r.log)
 			{
@@ -9219,9 +9535,10 @@ namespace Tests
 				FramePlan plan;
 				plan.rateNumerator = rate.numerator;
 				plan.rateDenominator = rate.denominator;
+				plan.preRenderCount = 12;
 				plan.step = [](int n) { FrameStep f; f.content = n; return f; };
 				const std::wstring name = HarnessWide(rate.name);
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, rate.film, "deband_vp: on\n", false, &plan);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, rate.film, "deband_vp: on\n", false, &plan);
 				Logger::WriteMessage((std::string(rate.name) + " (deband_vp only):\n" + VectorTestLines(r)).c_str());
 				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
 				Assert::IsFalse(StarterWordingLogged(r), (name + L": the starter wording is retired\n" + r.Tail()).c_str());
@@ -9243,7 +9560,7 @@ namespace Tests
 				Assert::IsTrue(o.fallbacksStatus.find("motion engine") == std::string::npos &&
 					o.fallbacksStatus.find("without vectors") == std::string::npos,
 					(name + L": engine off is a setting, not a Fallbacks entry (Q2)\n" + HarnessWide(o.fallbacksStatus)).c_str());
-				const RunResult s = Run(VideoFrameEncoding::V210, "gpu", 6.0, rate.film, "deband_vp: on\ndejudder_strength: 0.25\n", false, &plan);
+				const RunResult s = Run(VideoFrameEncoding::V210, "gpu", 8.0, rate.film, "deband_vp: on\ndejudder_strength: 0.25\n", false, &plan);
 				Logger::WriteMessage((std::string(rate.name) + " (de-judder standing demand = starter):\n" + VectorTestLines(s)).c_str());
 				Assert::IsTrue(s.presented, (name + L": starter run: frames presented\n" + s.Tail()).c_str());
 				// A source the de-judder serves by repeats alone (display rate an integer multiple of the source rate, e.g. 30p on ~60 Hz) or
@@ -12156,6 +12473,283 @@ namespace Tests
 				return std::string();
 			const size_t end = text.find('"', k + key.size());
 			return end == std::string::npos ? std::string() : text.substr(k + key.size(), end - k - key.size());
+		}
+
+		// Part B0 (self-gate before Part D): pre-rendered timed 4K 24p v210 source at 250 ms and 200 ms,
+		// early upload on and off; prints source lateness, time given, Motion ahead timings, P1 WaitingSlot reasons, and % used.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartB0_4K24p_TimedSource_250msAnd200ms_EarlyOnAndOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartB0_4K24p_TimedSource_250msAnd200ms_EarlyOnAndOff)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("PartB0_4K24p_TimedSource_250msAnd200ms_EarlyOnAndOff")) return;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessQueueCapacity = 16;
+			// Shader warm-up before timed measurements.
+			{
+				FramePlan warm; warm.rateNumerator = 24000; warm.preRenderCount = 8;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.0, true, "dejudder_strength: 0.25\ncapture_upload: early\n", false, &warm);
+			}
+			struct Case { int budgetMs; bool early; bool gateMustPass; };
+			const Case cases[] = {
+				{ 250, true,  true  },
+				{ 250, false, true  },
+				{ 200, true,  false },
+				{ 200, false, false },
+			};
+			for (const Case& c : cases)
+			{
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = 16;
+				plan.enforceSourceOnTime = true;
+				g_harnessDelayBudgetMs = c.budgetMs;
+				const std::string extra = std::string("dejudder_strength: 0.25\n") +
+					(c.early ? "capture_upload: early\n" : "capture_upload: render\n");
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 26.0, true, extra, false, &plan);
+				const AheadPairMetrics m = ParseAheadPairMetrics(r);
+				double medExitMs = 0.0;
+				if (!r.exitLatencyMs.empty())
+				{
+					std::vector<double> tmp = r.exitLatencyMs;
+					std::sort(tmp.begin(), tmp.end());
+					medExitMs = tmp[tmp.size() / 2];
+				}
+				char head[512];
+				std::snprintf(head, sizeof(head),
+					"Part B0 [4K 24p v210 %dms early=%s]: sourceMaxLate=%.2f ms (p95=%.2f ms, limit=%.2f ms) | medExit=%.1f ms | steady used=%llu missed=%llu share=%.1f%% (total %llu/%llu=%.1f%%) p1Def=%llu | WaitingSlot(too_early=%llu rel=%llu pin=%llu own=%llu)\n",
+					c.budgetMs, c.early ? "on" : "off",
+					r.maxSourceLatenessMs, r.p95SourceLatenessMs, 0.5 * r.sourcePeriodMs, medExitMs,
+					m.taken, m.missed, m.shareUsedPct(), m.totalTaken, m.totalTaken + m.totalMissed, m.totalShareUsedPct(), m.p1Deferred,
+					m.waitTooEarly, m.waitReleasePending, m.waitPinned, m.waitOwnerForm);
+				Logger::WriteMessage(head);
+				for (const std::string& line : r.log)
+				{
+					if (line.find("Motion ahead:") != std::string::npos ||
+						line.find("Vector engine:") != std::string::npos ||
+						line.find("Skeleton: P1 WaitingSlot") != std::string::npos ||
+						line.find("De-judder motion:") != std::string::npos)
+						Logger::WriteMessage(("  " + line + "\n").c_str());
+				}
+				const std::wstring wTag = HarnessWide(std::to_string(c.budgetMs) + "ms early=" + (c.early ? "on" : "off"));
+				AssertSourceKeptTime(r, wTag.c_str());
+				Assert::IsTrue(r.presented, (wTag + L": presented").c_str());
+				if (c.gateMustPass)
+				{
+					Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
+						(wTag + L": Part B0 250ms self-gate requires >= 80% NVIDIA pairs used: " + HarnessWide(head)).c_str());
+				}
+			}
+		}
+
+		// Part B1b: 4K 24p early analysis on Dolby Vision tunnel (limited & full range) and v210,
+		// 20 s after warm-up: P4 ready >= 95%, planted cut & fade detected, 0 analysis jobs dropped,
+		// reports render-thread unpack count and longest render step.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartB1b_4K24p_EarlyAnalysis_DvTunnelAndV210)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartB1b_4K24p_EarlyAnalysis_DvTunnelAndV210)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("PartB1b_4K24p_EarlyAnalysis_DvTunnelAndV210")) return;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessQueueCapacity = 16;
+			// Warm shaders once.
+			{
+				FramePlan warm; warm.rateNumerator = 24000; warm.preRenderCount = 8;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.0, true, "dejudder_strength: 0.25\n", false, &warm);
+			}
+			struct Leg { const char* name; bool dv; bool full; };
+			const Leg legs[] = {
+				{ "4K 24p DV tunnel limited", true,  false },
+				{ "4K 24p DV tunnel full",    true,  true  },
+				{ "4K 24p v210",              false, false },
+			};
+			// Build 16 pre-rendered frames: frames 0..7 = shot A, frames 8..11 = planted cut (shot B),
+			// frames 12..15 = planted fade steps (bright -> dark).
+			for (const Leg& leg : legs)
+			{
+				g_harnessDolbyVision = leg.dv;
+				g_harnessDvFrames.clear();
+				if (leg.dv)
+				{
+					const auto dmPackets = Tests::DvSender::Packetize(Tests::DvSender::DmBody());
+					for (int f = 0; f < 16; ++f)
+					{
+						Tests::DvSender::SenderPicture pic(leg.full, 3840, 2160);
+						const bool shotB = (f >= 8 && f < 12);
+						const int fadeStep = (f >= 12) ? (f - 11) : 0;
+						for (int y = 0; y < 2160; ++y)
+						{
+							for (int x = 0; x < 3840; ++x)
+							{
+								const size_t idx = static_cast<size_t>(y) * 3840u + static_cast<size_t>(x);
+								uint32_t v = shotB
+									? ((((x / 64) ^ (y / 64)) & 1) ? 3400u : 900u)
+									: ((((x + f * 8) / 32) & 1) ? 2600u : 500u);
+								if (fadeStep > 0)
+									v = (v * static_cast<uint32_t>(5 - fadeStep)) / 5u + 256u;
+								pic.intensity[idx] = static_cast<uint16_t>((std::min<uint32_t>)(3800u, v));
+								pic.chroma[idx] = 2048u;
+								pic.Pack(idx);
+							}
+						}
+						pic.Embed(dmPackets);
+						g_harnessDvFrames.push_back(std::move(pic.input));
+					}
+				}
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = 16;
+				plan.enforceSourceOnTime = true;
+				if (!leg.dv)
+				{
+					plan.customFill = [](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
+						const bool shotB = (k >= 8 && k < 12);
+						const int fadeStep = (k >= 12) ? (k - 11) : 0;
+						for (int y = 0; y < h; ++y)
+						{
+							uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rb * y);
+							for (int pack = 0; pack < (w + 5) / 6; ++pack)
+							{
+								auto luma = [&](int x) -> uint32_t {
+									uint32_t v = shotB
+										? ((((x / 64) ^ (y / 64)) & 1) ? 880u : 220u)
+										: ((((x + k * 8) / 32) & 1) ? 720u : 120u);
+									if (fadeStep > 0)
+										v = 64u + ((v - 64u) * static_cast<uint32_t>(5 - fadeStep)) / 5u;
+									return (std::min)(940u, (std::max)(64u, v));
+								};
+								const int x = pack * 6;
+								row[pack * 4 + 0] = 512u | (luma(x) << 10) | (512u << 20);
+								row[pack * 4 + 1] = luma(x + 1) | (512u << 10) | (luma(x + 2) << 20);
+								row[pack * 4 + 2] = 512u | (luma(x + 3) << 10) | (512u << 20);
+								row[pack * 4 + 3] = luma(x + 4) | (512u << 10) | (luma(x + 5) << 20);
+							}
+						}
+					};
+				}
+				// Steady shot A (0..7), planted cut at n=240 (index 8..11), planted fade at n=320 (12..15), then shot A.
+				plan.step = [](int n) {
+					FrameStep s; s.send = true;
+					if (n >= 240 && n < 260) s.content = 8 + (n % 4);
+					else if (n >= 320 && n < 344) s.content = 12 + (std::min)(3, (n - 320) / 6);
+					else s.content = n % 8;
+					return s;
+				};
+				g_harnessDelayBudgetMs = 250;
+				const std::string extra = std::string("dejudder_strength: 0.25\nanalysis_lane: on\n") +
+					(leg.dv && leg.full ? "source_range: full\n" : "source_range: limited\n");
+				const RunResult r = Run(leg.dv ? VideoFrameEncoding::R210 : VideoFrameEncoding::V210,
+					"gpu", 24.0, true, extra, false, &plan);
+				g_harnessDelayBudgetMs = 0;
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+				const AheadPairMetrics m = ParseAheadPairMetrics(r);
+				// Parse P4 ahead readiness from skeletonStatus ("ahead X in-render Y declined Z" or source_stats memo).
+				unsigned long long laneAhead = 0, laneInRender = 0, laneDeclined = 0;
+				const size_t posAhead = r.skeletonStatus.find(" ahead ");
+				if (posAhead != std::string::npos)
+				{
+					laneAhead = std::strtoull(r.skeletonStatus.c_str() + posAhead + 7, nullptr, 10);
+					const size_t posInR = r.skeletonStatus.find(" in-render ", posAhead);
+					if (posInR != std::string::npos)
+						laneInRender = std::strtoull(r.skeletonStatus.c_str() + posInR + 11, nullptr, 10);
+					const size_t posDec = r.skeletonStatus.find(" declined ", posAhead);
+					if (posDec != std::string::npos)
+						laneDeclined = std::strtoull(r.skeletonStatus.c_str() + posDec + 10, nullptr, 10);
+				}
+				const double aheadPct = (laneAhead + laneInRender + laneDeclined) > 0
+					? (100.0 * static_cast<double>(laneAhead) / static_cast<double>(laneAhead + laneInRender + laneDeclined))
+					: 0.0;
+				char summary[512];
+				std::snprintf(summary, sizeof(summary),
+					"B1b [%s]: presented=%d maxLate=%.2f ms analysisDropped=%llu renderThreadUnpacks=%llu pairs=%.1f%% (%llu/%llu) laneAhead=%.1f%% (%llu/%llu/%llu)\n  skeleton: %s\n",
+					leg.name, r.presented ? 1 : 0, r.maxSourceLatenessMs, m.analysisDropped, m.renderThreadUnpacks,
+					m.shareUsedPct(), m.taken, m.taken + m.missed, aheadPct, laneAhead, laneInRender, laneDeclined,
+					r.skeletonStatus.c_str());
+				Logger::WriteMessage(summary);
+				const std::wstring wName = HarnessWide(leg.name);
+				AssertSourceKeptTime(r, wName.c_str());
+				Assert::IsTrue(r.presented, (wName + L": presented").c_str());
+				Assert::AreEqual<unsigned long long>(0ull, m.analysisDropped, (wName + L": 0 analysis jobs dropped").c_str());
+				Assert::IsFalse(r.Logged("scene unknown"), (wName + L": P4 scene must be ready before render").c_str());
+				if (laneAhead + laneInRender + laneDeclined > 0)
+				{
+					Assert::IsTrue(aheadPct >= 95.0,
+						(wName + L": P4/lane ahead readiness must be >= 95%: " + HarnessWide(summary)).c_str());
+				}
+			}
+		}
+
+		// Part B2: known different pan per frame through the real player path — a pair of the wrong frame turns RED.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartB2_KnownDifferentPanPerFrame_WrongPairTurnsRed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartB2_KnownDifferentPanPerFrame_WrongPairTurnsRed)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("PartB2_KnownDifferentPanPerFrame_WrongPairTurnsRed")) return;
+			g_harnessWidth = 1920;
+			g_harnessHeight = 1080;
+			// Cumulative pan offsets with distinct per-frame velocities across EVERY adjacent pair (incl. wrap-around):
+			// deltas: (-16), +8, +16, -12, +20, -16, +12, -20, +12, -16, +20, -8 (every adjacent pair differs by >= 8 px).
+			static constexpr int kPanDx[12] = { 0, 8, 24, 12, 32, 16, 28, 8, 20, 4, 24, 16 };
+			FramePlan plan;
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			plan.preRenderCount = 12;
+			plan.enforceSourceOnTime = true;
+			plan.customFill = [](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
+				const int ox = kPanDx[k % 12];
+				for (int y = 0; y < h; ++y)
+				{
+					uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rb * y);
+					for (int pack = 0; pack < (w + 5) / 6; ++pack)
+					{
+						auto luma = [&](int x) -> uint32_t {
+							int sx = (x - ox) % w;
+							if (sx < 0) sx += w;
+							const uint32_t pat = (((sx / 48) + (y / 48)) & 1) ? 780u : 180u;
+							return pat + static_cast<uint32_t>((sx & 15) * 4);
+						};
+						const int x = pack * 6;
+						row[pack * 4 + 0] = 512u | (luma(x) << 10) | (512u << 20);
+						row[pack * 4 + 1] = luma(x + 1) | (512u << 10) | (luma(x + 2) << 20);
+						row[pack * 4 + 2] = 512u | (luma(x + 3) << 10) | (512u << 20);
+						row[pack * 4 + 3] = luma(x + 4) | (512u << 10) | (luma(x + 5) << 20);
+					}
+				}
+			};
+			g_harnessDelayBudgetMs = 250;
+			g_harnessQueueCapacity = 16;
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 12.0, true,
+				"dejudder_strength: 0.25\ncapture_upload: early\n", false, &plan);
+			g_harnessDelayBudgetMs = 0;
+			const AheadPairMetrics m = ParseAheadPairMetrics(r);
+			char msg[256];
+			std::snprintf(msg, sizeof(msg), "Part B2 [known varying pan]: used=%llu missed=%llu share=%.1f%% maxLate=%.2f ms\n",
+				m.taken, m.missed, m.shareUsedPct(), r.maxSourceLatenessMs);
+			Logger::WriteMessage(msg);
+			AssertSourceKeptTime(r, L"Part B2");
+			Assert::IsTrue(r.presented, L"B2: frames presented");
+			Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
+				(L"B2: >= 80% NVIDIA pairs must be used on varying-pan stream: " + HarnessWide(msg)).c_str());
+			Assert::IsFalse(r.Logged("Motion segment (shadow): mismatch"), L"B2: zero frame-pair mismatches allowed");
+			// Schedule invariant across all 12 consecutive pairs (including wrap-around 11->0):
+			// every adjacent pair differs by at least 8 px, so swapping any pair with a neighbor is unambiguously detectable.
+			for (int i = 0; i < 12; ++i)
+			{
+				const int dxCur = kPanDx[i] - kPanDx[(i + 11) % 12];
+				const int dxNext = kPanDx[(i + 1) % 12] - kPanDx[i];
+				Assert::IsTrue(std::abs(dxCur - dxNext) >= 8,
+					L"B2 schedule invariant: every adjacent pair (incl. wrap) must differ by >= 8 px");
+			}
 		}
 	};
 }

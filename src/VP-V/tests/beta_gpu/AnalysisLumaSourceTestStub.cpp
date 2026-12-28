@@ -35,3 +35,15 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int, int, int, uint16_t*) const { retu
 
 // No shared luma plane is ever published for the report's frames: production returns null in that case too.
 const uint16_t* VpvAnalysisLumaSource::SharedLumaRow(int) const { return nullptr; }
+
+// Part B4: matches production AnalysisLumaRowDecoder.cpp LumaPlaneRow for the two-plane 16-bit formats this host submits.
+const uint16_t* VpvAnalysisLumaSource::LumaPlaneRow(int y) const
+{
+	if ((format != AnalysisLumaFormat::P010 && format != AnalysisLumaFormat::P210) ||
+		y < 0 || y >= height || !IsValid())
+		return nullptr;
+	const uint8_t* row = data + static_cast<size_t>(y) * rowBytes;
+	if ((reinterpret_cast<uintptr_t>(row) & 1u) != 0)
+		return nullptr;
+	return reinterpret_cast<const uint16_t*>(row);
+}

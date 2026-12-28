@@ -14,20 +14,31 @@
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/ProductSlots.h>
 #include <VP-V/core/VramGovernor.h>
+#include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
+#include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>
 #include <VP-V/modules/input/source_analysis/VpFrameAnalysis.h>
+#include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
+#include <VP-V/modules/input/source_analysis/lane/P1CpuFill.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneReadback.h>
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
+#include <VP-V/core/ProductGraph.h>
 #include <VP-V/tests/SyntheticAnalysisFrames.h>
 #ifdef small
 #undef small
 #endif
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -283,7 +294,7 @@ namespace LaneProductsTestsNs
 				{ 3840, 2160 }, { 7680, 4320 }, { 1, 4320 }, { 7680, 1 } };
 			for (const Dims& d : dims)
 				Assert::IsTrue(HalfLumaBytes(d) == BytesOf(decl.size, d), L"layout == BytesOf");
-			Assert::IsTrue(HalfLumaBytes(Dims{ 1, 1 }) == 4u, L"1x1: one half + one quarter sample");
+			Assert::IsTrue(HalfLumaBytes(Dims{ 1, 1 }) == 6u, L"1x1: half R16 + quarter R16 + engine8 half + engine8 quarter");
 
 			const Dims small[] = { { 1, 1 }, { 2, 2 }, { 3, 5 }, { 7, 9 }, { 16, 16 }, { 33, 17 }, { 64, 3 } };
 			for (const Dims& d : small)
@@ -1294,6 +1305,411 @@ namespace HalfLumaUnitTestsNs
 						++unshiftedDiffs;
 				Assert::IsTrue(unshiftedDiffs > p1Out.size() / 2u,
 					L"negative control: unshifted 10-bit words fail to recover P010 luma");
+			}
+		}
+
+		// Part B3 + T14 + A12 F80: bit-exact old scalar vs new SIMD across all widths mod 6 and 16,
+		// odd heights, both ranges, and a random 4K (3840x2160) frame; logs old vs new ms/frame + F80 ms/frame.
+		TEST_METHOD(PartB3_SimdBitExactnessAnd4KTimingAndF80)
+		{
+			std::mt19937 rng(20261227u);
+			// 1. A1: v210 SIMD SampleLumaRow vs scalar Sample across all 4:2:2 widths mod 6 & 16,
+			//    plus odd x0 and odd count slices (covering all residues 0..5 mod 6 and 0..15 mod 16), odd heights, both ranges.
+			const int widths[] = { 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 30, 32, 34, 36, 48, 50, 64 };
+			const int heights[] = { 1, 3, 5, 17 };
+			for (int w : widths)
+			{
+				const size_t rowBytes = ((static_cast<size_t>(w) + 47u) / 48u) * 128u;
+				for (int h : heights)
+				{
+					std::vector<uint8_t> buf(rowBytes * static_cast<size_t>(h));
+					for (uint8_t& b : buf) b = static_cast<uint8_t>(rng() & 0xFFu);
+					for (bool full : { false, true })
+					{
+						VpvAnalysisLumaSource src{};
+						src.data = buf.data();
+						src.dataBytes = buf.size();
+						src.rowBytes = rowBytes;
+						src.width = w;
+						src.height = h;
+						src.encoding = VideoFrameEncoding::V210;
+						src.format = AnalysisLumaFormat::NativeYuv422;
+						src.limitedDomain = true;
+						src.fullRangeYuv = full;
+						std::vector<uint16_t> simdRow(static_cast<size_t>(w));
+						for (int y = 0; y < h; ++y)
+						{
+							Assert::IsTrue(src.SampleLumaRow(0, y, w, simdRow.data()), L"v210 SampleLumaRow");
+							for (int x = 0; x < w; ++x)
+							{
+								AnalysisLumaSample s{};
+								Assert::IsTrue(src.Sample(x, y, s), L"v210 scalar Sample");
+								Assert::AreEqual(s.luma, simdRow[static_cast<size_t>(x)], L"v210 SIMD == scalar bit-exact");
+							}
+						}
+						if (w == 64 && h == 5)
+						{
+							for (int x0 = 0; x0 < 6; ++x0)
+								for (int cnt : { 1, 2, 3, 5, 6, 7, 11, 15, 16, 17, 31, 33, 37 })
+								{
+									std::vector<uint16_t> slice(static_cast<size_t>(cnt));
+									Assert::IsTrue(src.SampleLumaRow(x0, 2, cnt, slice.data()), L"v210 odd-slice SampleLumaRow");
+									for (int i = 0; i < cnt; ++i)
+									{
+										AnalysisLumaSample s{};
+										Assert::IsTrue(src.Sample(x0 + i, 2, s));
+										Assert::AreEqual(s.luma, slice[static_cast<size_t>(i)], L"v210 odd-slice SIMD == scalar");
+									}
+								}
+						}
+					}
+				}
+			}
+
+			// 2. A2 + A12: DV tunnel 12-bit TapRow12 vs TapRow12Scalar (all odd & even widths mod 6/16)
+			//    + 10-bit SampleLumaRow vs Sample across all containers (R210, R10b, R10l), alignments (1, 2), limited & full range.
+			const VideoFrameEncoding dvEncs[] = { VideoFrameEncoding::R210, VideoFrameEncoding::R10b, VideoFrameEncoding::R10l };
+			for (VideoFrameEncoding enc : dvEncs)
+			{
+				for (uint8_t align : { uint8_t(1), uint8_t(2) })
+				{
+					for (bool full : { false, true })
+					{
+						for (int w : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 18, 31, 32, 33, 36, 37, 38 })
+						{
+							const int h = 5;
+							const size_t rowBytes = static_cast<size_t>(w) * 4u;
+							std::vector<uint8_t> buf(rowBytes * static_cast<size_t>(h));
+							for (uint8_t& b : buf) b = static_cast<uint8_t>(rng() & 0xFFu);
+							std::vector<uint16_t> simd12(static_cast<size_t>(w)), ref12(static_cast<size_t>(w));
+							for (int y = 0; y < h; ++y)
+							{
+								const uint8_t* rowPtr = buf.data() + static_cast<size_t>(y) * rowBytes;
+								DvTunnelTapLaw::TapRow12(rowPtr, w, enc, align, full, simd12.data());
+								DvTunnelTapLaw::TapRow12Scalar(rowPtr, w, enc, align, full, ref12.data());
+								Assert::AreEqual(0, std::memcmp(simd12.data(), ref12.data(), simd12.size() * 2u),
+									L"DV TapRow12 SIMD == TapRow12Scalar bit-exact");
+							}
+							if ((w & 1) == 0)
+							{
+								VpvAnalysisLumaSource src{};
+								src.data = buf.data();
+								src.dataBytes = buf.size();
+								src.rowBytes = rowBytes;
+								src.width = w;
+								src.height = h;
+								src.encoding = enc;
+								src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+								src.rgbBitAlignment = align;
+								src.limitedDomain = true;
+								src.fullRangeYuv = full;
+								std::vector<uint16_t> simd10(static_cast<size_t>(w));
+								for (int y = 0; y < h; ++y)
+								{
+									const uint8_t* rowPtr = buf.data() + static_cast<size_t>(y) * rowBytes;
+									DvTunnelTapLaw::TapRow12(rowPtr, w, enc, align, full, simd12.data());
+									Assert::IsTrue(src.SampleLumaRow(0, y, w, simd10.data()), L"DV 10-bit SampleLumaRow");
+									for (int x = 0; x < w; ++x)
+									{
+										AnalysisLumaSample s{};
+										Assert::IsTrue(src.Sample(x, y, s));
+										Assert::AreEqual(s.luma, simd10[static_cast<size_t>(x)], L"DV 10-bit SIMD == scalar Sample");
+										if (!full)
+											Assert::AreEqual(static_cast<uint16_t>(simd12[static_cast<size_t>(x)] >> 2),
+												simd10[static_cast<size_t>(x)], L"limited DV code12 >> 2 == code10");
+									}
+								}
+								if (w == 38)
+								{
+									for (int x0 : { 1, 3 })
+										for (int cnt : { 1, 3, 5, 7, 15, 16, 17, 33 })
+										{
+											std::vector<uint16_t> slice(static_cast<size_t>(cnt));
+											Assert::IsTrue(src.SampleLumaRow(x0, 2, cnt, slice.data()), L"DV 10-bit odd-slice");
+											for (int i = 0; i < cnt; ++i)
+											{
+												AnalysisLumaSample s{};
+												Assert::IsTrue(src.Sample(x0 + i, 2, s));
+												Assert::AreEqual(s.luma, slice[static_cast<size_t>(i)], L"DV 10-bit odd-slice == scalar");
+											}
+										}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// 3. A3 + A5 + A9 (T14): P1 HalfRow/QuarterRow/Engine8QuarterRow + P4 SourceStats SIMD vs scalar.
+			for (uint32_t w : { 1u, 2u, 3u, 5u, 7u, 8u, 15u, 16u, 17u, 31u, 33u, 64u, 65u, 129u })
+			{
+				for (uint32_t h : { 1u, 3u, 5u, 17u, 37u })
+				{
+					std::vector<uint16_t> plane(size_t(w) * h);
+					for (uint32_t shift : { 0u, 4u, 6u })
+					{
+						const uint32_t mask = shift == 0u ? 0xFFFFu : (shift == 4u ? 0x0FFFu : 0x03FFu);
+						for (uint16_t& v : plane) v = static_cast<uint16_t>(rng() & mask);
+						const uint32_t hw = VpUnit::HalfLuma::HalfDim(w), hh = VpUnit::HalfLuma::HalfDim(h);
+						const uint32_t qw = VpUnit::HalfLuma::QuarterDim(w), qh = VpUnit::HalfLuma::QuarterDim(h);
+						std::vector<uint16_t> halfSimd(size_t(hw) * hh), halfRef(size_t(hw) * hh);
+						std::vector<uint8_t> e8hSimd(size_t(hw) * hh), e8hRef(size_t(hw) * hh);
+						for (uint32_t hy = 0; hy < hh; ++hy)
+						{
+							const uint16_t* r0 = plane.data() + size_t(VpUnit::HalfLuma::Tap0(hy, h)) * w;
+							const uint16_t* r1 = plane.data() + size_t(VpUnit::HalfLuma::Tap1(hy, h)) * w;
+							VpUnit::HalfLuma::HalfRow(r0, r1, w, shift, halfSimd.data() + size_t(hy) * hw, e8hSimd.data() + size_t(hy) * hw);
+							VpUnit::HalfLuma::HalfRowScalar(r0, r1, w, shift, halfRef.data() + size_t(hy) * hw, e8hRef.data() + size_t(hy) * hw);
+						}
+						Assert::AreEqual(0, std::memcmp(halfSimd.data(), halfRef.data(), halfSimd.size() * 2u), L"HalfRow SIMD == scalar");
+						Assert::AreEqual(0, std::memcmp(e8hSimd.data(), e8hRef.data(), e8hSimd.size()), L"HalfRow engine8 SIMD == scalar");
+
+						std::vector<uint16_t> qSimd(size_t(qw) * qh), qRef(size_t(qw) * qh);
+						std::vector<uint8_t> e8qSimd(size_t(qw) * qh), e8qRef(size_t(qw) * qh);
+						for (uint32_t qy = 0; qy < qh; ++qy)
+						{
+							const uint16_t* h0 = halfSimd.data() + size_t(VpUnit::HalfLuma::Tap0(qy, hh)) * hw;
+							const uint16_t* h1 = halfSimd.data() + size_t(VpUnit::HalfLuma::Tap1(qy, hh)) * hw;
+							VpUnit::HalfLuma::QuarterRow(h0, h1, hw, qSimd.data() + size_t(qy) * qw);
+							VpUnit::HalfLuma::QuarterRowScalar(h0, h1, hw, qRef.data() + size_t(qy) * qw);
+							const uint8_t* e0 = e8hSimd.data() + size_t(VpUnit::HalfLuma::Tap0(qy, hh)) * hw;
+							const uint8_t* e1 = e8hSimd.data() + size_t(VpUnit::HalfLuma::Tap1(qy, hh)) * hw;
+							VpUnit::HalfLuma::Engine8QuarterRow(e0, e1, hw, e8qSimd.data() + size_t(qy) * qw);
+							VpUnit::HalfLuma::Engine8QuarterRowScalar(e0, e1, hw, e8qRef.data() + size_t(qy) * qw);
+						}
+						Assert::AreEqual(0, std::memcmp(qSimd.data(), qRef.data(), qSimd.size() * 2u), L"QuarterRow SIMD == scalar");
+						Assert::AreEqual(0, std::memcmp(e8qSimd.data(), e8qRef.data(), e8qSimd.size()), L"Engine8QuarterRow SIMD == scalar");
+
+						// T14: P4 SourceStats SIMD vs scalar bit-for-bit on every byte of Record.
+						VpUnit::SourceStats::Accumulator accSimd, accRef;
+						accSimd.Reset(hw, hh);
+						accRef.Reset(hw, hh);
+						accSimd.AddRows(halfSimd.data(), 0, hh);
+						accRef.AddRowsScalar(halfSimd.data(), 0, hh);
+						VpUnit::SourceStats::Record recSimd{}, recRef{};
+						accSimd.Finish(&recSimd);
+						accRef.Finish(&recRef);
+						Assert::AreEqual(0, std::memcmp(&recSimd, &recRef, sizeof(recSimd)), L"T14: SourceStats SIMD == scalar bit-exact");
+					}
+				}
+			}
+
+			// 4. Random 4K (3840x2160) bit-exactness + old vs new ms/frame benchmark + F80 ms/frame.
+			constexpr int k4kW = 3840, k4kH = 2160;
+			constexpr uint32_t kHw = k4kW / 2, kHh = k4kH / 2, kQw = k4kW / 4, kQh = k4kH / 4;
+			using Clock = std::chrono::steady_clock;
+			auto elapsedMs = [](Clock::time_point t0) {
+				return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+			};
+
+			// 4a. v210 4K
+			const size_t v210RowBytes = ((static_cast<size_t>(k4kW) + 47u) / 48u) * 128u;
+			std::vector<uint8_t> v210Buf(v210RowBytes * k4kH);
+			for (size_t i = 0; i < v210Buf.size(); i += 4)
+			{
+				const uint32_t v = rng();
+				std::memcpy(v210Buf.data() + i, &v, (std::min)(size_t(4), v210Buf.size() - i));
+			}
+			VpvAnalysisLumaSource v210Src{};
+			v210Src.data = v210Buf.data(); v210Src.dataBytes = v210Buf.size(); v210Src.rowBytes = v210RowBytes;
+			v210Src.width = k4kW; v210Src.height = k4kH; v210Src.encoding = VideoFrameEncoding::V210;
+			v210Src.format = AnalysisLumaFormat::NativeYuv422; v210Src.limitedDomain = true;
+			std::vector<uint16_t> v210Simd(size_t(k4kW) * k4kH), v210Scalar(size_t(k4kW) * k4kH);
+			const auto tV210Old = Clock::now();
+			for (int y = 0; y < k4kH; ++y)
+				for (int x = 0; x < k4kW; ++x)
+				{
+					AnalysisLumaSample s{};
+					v210Src.Sample(x, y, s);
+					v210Scalar[size_t(y) * k4kW + size_t(x)] = s.luma;
+				}
+			const double v210OldMs = elapsedMs(tV210Old);
+			const auto tV210New = Clock::now();
+			for (int y = 0; y < k4kH; ++y)
+				v210Src.SampleLumaRow(0, y, k4kW, v210Simd.data() + size_t(y) * k4kW);
+			const double v210NewMs = elapsedMs(tV210New);
+			Assert::AreEqual(0, std::memcmp(v210Simd.data(), v210Scalar.data(), v210Simd.size() * 2u), L"4K v210 SIMD == scalar");
+
+			// 4b. DV tunnel 4K (12-bit TapRow12 + 10-bit SampleLumaRow + F80 UnpackPicture)
+			const size_t dvRowBytes = size_t(k4kW) * 4u;
+			std::vector<uint8_t> dvBuf(dvRowBytes * k4kH);
+			for (size_t i = 0; i < dvBuf.size(); i += 4)
+			{
+				const uint32_t v = rng();
+				std::memcpy(dvBuf.data() + i, &v, 4);
+			}
+			std::vector<uint16_t> dv12Simd(size_t(k4kW) * k4kH), dv12Old(size_t(k4kW) * k4kH);
+			const auto tDv12Old = Clock::now();
+			for (int y = 0; y < k4kH; ++y)
+				DvTunnelTapLaw::TapRow12Scalar(dvBuf.data() + size_t(y) * dvRowBytes, k4kW, VideoFrameEncoding::R210, 1, false, dv12Old.data() + size_t(y) * k4kW);
+			const double dv12OldMs = elapsedMs(tDv12Old);
+			const auto tDv12New = Clock::now();
+			for (int y = 0; y < k4kH; ++y)
+				DvTunnelTapLaw::TapRow12(dvBuf.data() + size_t(y) * dvRowBytes, k4kW, VideoFrameEncoding::R210, 1, false, dv12Simd.data() + size_t(y) * k4kW);
+			const double dv12NewMs = elapsedMs(tDv12New);
+			Assert::AreEqual(0, std::memcmp(dv12Simd.data(), dv12Old.data(), dv12Simd.size() * 2u), L"4K DV12 SIMD == scalar");
+
+			// F80 measurement (CaptureImpl.inl:372-397): VpvDolbyVisionTunnelFormatter::UnpackPicture at 4K
+			VpvDolbyVisionTunnelFormatter dvFmt;
+			std::vector<BYTE> f80Out(size_t(k4kW) * k4kH * 4u);
+			const auto tF80 = Clock::now();
+			const bool f80Ok = dvFmt.UnpackPicture(dvBuf.data(), f80Out.data(), VideoFrameEncoding::R210, dvRowBytes, k4kW, k4kH, true, true);
+			const double f80Ms = elapsedMs(tF80);
+			Assert::IsTrue(f80Ok, L"F80 UnpackPicture 4K");
+
+			// 4c. P1 Half + Quarter + Engine8 4K
+			std::vector<uint16_t> p1HalfSimd(size_t(kHw) * kHh), p1HalfOld(size_t(kHw) * kHh);
+			std::vector<uint16_t> p1QSimd(size_t(kQw) * kQh), p1QOld(size_t(kQw) * kQh);
+			std::vector<uint8_t> p1E8hSimd(size_t(kHw) * kHh), p1E8hOld(size_t(kHw) * kHh);
+			std::vector<uint8_t> p1E8qSimd(size_t(kQw) * kQh), p1E8qOld(size_t(kQw) * kQh);
+			const auto tP1Old = Clock::now();
+			for (uint32_t hy = 0; hy < kHh; ++hy)
+				VpUnit::HalfLuma::HalfRowScalar(v210Simd.data() + size_t(2u * hy) * k4kW, v210Simd.data() + size_t(2u * hy + 1u) * k4kW,
+					k4kW, 6u, p1HalfOld.data() + size_t(hy) * kHw, p1E8hOld.data() + size_t(hy) * kHw);
+			for (uint32_t qy = 0; qy < kQh; ++qy)
+			{
+				VpUnit::HalfLuma::QuarterRowScalar(p1HalfOld.data() + size_t(2u * qy) * kHw, p1HalfOld.data() + size_t(2u * qy + 1u) * kHw,
+					kHw, p1QOld.data() + size_t(qy) * kQw);
+				VpUnit::HalfLuma::Engine8QuarterRowScalar(p1E8hOld.data() + size_t(2u * qy) * kHw, p1E8hOld.data() + size_t(2u * qy + 1u) * kHw,
+					kHw, p1E8qOld.data() + size_t(qy) * kQw);
+			}
+			const double p1OldMs = elapsedMs(tP1Old);
+			const auto tP1New = Clock::now();
+			for (uint32_t hy = 0; hy < kHh; ++hy)
+				VpUnit::HalfLuma::HalfRow(v210Simd.data() + size_t(2u * hy) * k4kW, v210Simd.data() + size_t(2u * hy + 1u) * k4kW,
+					k4kW, 6u, p1HalfSimd.data() + size_t(hy) * kHw, p1E8hSimd.data() + size_t(hy) * kHw);
+			for (uint32_t qy = 0; qy < kQh; ++qy)
+			{
+				VpUnit::HalfLuma::QuarterRow(p1HalfSimd.data() + size_t(2u * qy) * kHw, p1HalfSimd.data() + size_t(2u * qy + 1u) * kHw,
+					kHw, p1QSimd.data() + size_t(qy) * kQw);
+				VpUnit::HalfLuma::Engine8QuarterRow(p1E8hSimd.data() + size_t(2u * qy) * kHw, p1E8hSimd.data() + size_t(2u * qy + 1u) * kHw,
+					kHw, p1E8qSimd.data() + size_t(qy) * kQw);
+			}
+			const double p1NewMs = elapsedMs(tP1New);
+			Assert::AreEqual(0, std::memcmp(p1HalfSimd.data(), p1HalfOld.data(), p1HalfSimd.size() * 2u), L"4K P1 half SIMD == scalar");
+			Assert::AreEqual(0, std::memcmp(p1QSimd.data(), p1QOld.data(), p1QSimd.size() * 2u), L"4K P1 quarter SIMD == scalar");
+			Assert::AreEqual(0, std::memcmp(p1E8hSimd.data(), p1E8hOld.data(), p1E8hSimd.size()), L"4K P1 engine8Half SIMD == scalar");
+			Assert::AreEqual(0, std::memcmp(p1E8qSimd.data(), p1E8qOld.data(), p1E8qSimd.size()), L"4K P1 engine8Quarter SIMD == scalar");
+
+			// 4d. P4 SourceStats 4K (T14)
+			VpUnit::SourceStats::Accumulator p4Old, p4New;
+			VpUnit::SourceStats::Record p4RecOld{}, p4RecNew{};
+			p4Old.Reset(kHw, kHh);
+			const auto tP4Old = Clock::now();
+			p4Old.AddRowsScalar(p1HalfSimd.data(), 0, kHh);
+			p4Old.Finish(&p4RecOld);
+			const double p4OldMs = elapsedMs(tP4Old);
+			p4New.Reset(kHw, kHh);
+			const auto tP4New = Clock::now();
+			p4New.AddRows(p1HalfSimd.data(), 0, kHh);
+			p4New.Finish(&p4RecNew);
+			const double p4NewMs = elapsedMs(tP4New);
+			Assert::AreEqual(0, std::memcmp(&p4RecNew, &p4RecOld, sizeof(p4RecNew)), L"4K P4 SourceStats SIMD == scalar");
+
+			char msg[512];
+			std::snprintf(msg, sizeof(msg),
+				"B3 4K timings (ms/frame): v210 old=%.2f new=%.2f | DV12 old=%.2f new=%.2f | P1 old=%.2f new=%.2f | P4 old=%.2f new=%.2f | F80=%.2f\n",
+				v210OldMs, v210NewMs, dv12OldMs, dv12NewMs, p1OldMs, p1NewMs, p4OldMs, p4NewMs, f80Ms);
+			Logger::WriteMessage(msg);
+		}
+
+		// Part A13 + A4 + A7 + A10 + A11: unified 12-bit DV tunnel P1 (lane == no-lane fill, limited & full),
+		// SystemRam residency audit, DriftDrop preserves ahead pairs, P1 preempts P4, plannedAhead ring sizing + WaitingSlot reason.
+		TEST_METHOD(PartA_UnifiedDvP1_DriftDrop_Priority_And_PlannedRing)
+		{
+			// A4: verify every Backend::Cpu product in FirstProducts has Residency::SystemRam.
+			const Registry reg = FirstProducts();
+			for (const ProductDecl& d : reg.All())
+			{
+				if (d.id != kNoProduct && d.backend == Backend::Cpu)
+					Assert::IsTrue(d.residency == Residency::SystemRam, L"A4: every Backend::Cpu product must be Residency::SystemRam");
+			}
+
+			// A7: DriftDrop preserves ahead pairs in PairEpochCurrent while OnlyGapMovedSince stays Gap-only.
+			{
+				MotionValidity::State mv;
+				const uint64_t e0 = mv.Epoch();
+				mv.Invalidate(MotionValidity::Cause::DriftDrop);
+				Assert::IsTrue(mv.PairEpochCurrent(e0), L"A7: DriftDrop keeps ahead pairs valid");
+				Assert::IsFalse(mv.OnlyGapMovedSince(e0), L"A7: OnlyGapMovedSince remains strict Gap-only");
+				Assert::IsFalse(MotionValidity::Adjacent(10, 12), L"A7: pair across hole stays refused by frame numbers");
+				mv.Invalidate(MotionValidity::Cause::SettingsChange);
+				Assert::IsFalse(mv.PairEpochCurrent(e0), L"A7 negative control: SettingsChange refuses prior pairs");
+			}
+
+			// A11: plannedAhead sizes SystemRam rings from delay setting without inflating Vram rings.
+			{
+				GraphSettings gs;
+				gs.dims = Dims{ 3840, 2160 };
+				gs.renderAhead = 0;
+				gs.laneLead = 1;
+				gs.plannedAhead = 4;
+				gs.queueDepth = 8;
+				ConsumerDecl c;
+				c.id = 1;
+				c.name = "test";
+				AddConsume(c, kP4SourceStats);
+				AddConsume(c, kP6EntranceAhead);
+				const Graph g = BuildGraph(reg, { c }, gs);
+				Assert::IsTrue(g.valid, L"graph valid");
+				// P1 (SystemRam, history=1): ring = 1 + 1 + 0 + max(1, 4+1) + 1 = 8
+				Assert::AreEqual(uint8_t(8), g.Find(kP1HalfLuma)->ring, L"A11: P1 SystemRam ring uses plannedAhead + 1");
+				// P4 (SystemRam, history=1): ring = 1 + 1 + 0 + max(1, 4+1) + 1 = 8
+				Assert::AreEqual(uint8_t(8), g.Find(kP4SourceStats)->ring, L"A11: P4 SystemRam ring uses plannedAhead + 1");
+				// P6 (Vram, history=1): ring = 1 + 1 + 0 + 1 + 1 = 4 (unchanged by plannedAhead)
+				Assert::AreEqual(uint8_t(4), g.Find(kP6EntranceAhead)->ring, L"A11: GPU Vram ring ignores plannedAhead");
+			}
+
+			// A13: lane P1 (from 12-bit ShareViewOf12) and no-lane P1CpuFill produce bit-identical bytes & engine8 views
+			// for packed DV tunnel in BOTH limited and full range.
+			std::mt19937 rng(1337u);
+			const int w = 64, h = 48;
+			const size_t rowBytes = size_t(w) * 4u;
+			std::vector<uint8_t> dvBuf(rowBytes * h);
+			for (uint8_t& b : dvBuf) b = static_cast<uint8_t>(rng() & 0xFFu);
+			for (bool full : { false, true })
+			{
+				VpvAnalysisLumaSource src{};
+				src.data = dvBuf.data();
+				src.dataBytes = dvBuf.size();
+				src.rowBytes = rowBytes;
+				src.width = w;
+				src.height = h;
+				src.encoding = VideoFrameEncoding::R210;
+				src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+				src.rgbBitAlignment = 1;
+				src.limitedDomain = true;
+				src.fullRangeYuv = full;
+				VpFrameAnalysis::ReleasePlanePool(nullptr);
+
+				// Path 1: Lane P1 via 12-bit tap (msbShift == 4)
+				SourceFrameView view12;
+				Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(10u, src, view12, nullptr), L"ShareViewOf12");
+				Assert::AreEqual(uint8_t(4), view12.msbShift, L"12-bit DV tap shift 4");
+				const Dims dvDims{ uint32_t(w), uint32_t(h) };
+				std::vector<uint8_t> laneBytes(VpLaneProducts::HalfLumaBytes(dvDims));
+				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view12, laneBytes.data(), laneBytes.size()), L"lane ComputeHalfLuma");
+
+				// Verify P1AcquireSource reads identical engine8 half AND quarter via shift 4 (A5 + A13).
+				VpFrameAnalysis::P1AcquireSource reader([&laneBytes](uint64_t) {
+					AcquireResult r;
+					r.status = AcquireStatus::Reused;
+					r.source = AcquireSource::LaneSlot;
+					r.cpu = laneBytes.data();
+					r.cpuBytes = laneBytes.size();
+					return r;
+				}, 4);
+				std::vector<uint8_t> e8h, e8q;
+				int hw = 0, hh = 0, qw = 0, qh = 0;
+				P1ReadKind howH = P1ReadKind::None, howQ = P1ReadKind::None;
+				Assert::IsTrue(reader.ReadEngine8AtTarget(10u, src, w / 2, h / 2, e8h, hw, hh, howH), L"ReadEngine8AtTarget half");
+				Assert::IsTrue(reader.ReadEngine8AtTarget(10u, src, w / 4, h / 4, e8q, qw, qh, howQ), L"ReadEngine8AtTarget quarter");
+				Assert::AreEqual(w / 2, hw); Assert::AreEqual(h / 2, hh);
+				Assert::AreEqual(w / 4, qw); Assert::AreEqual(h / 4, qh);
+				Assert::AreEqual(0, std::memcmp(e8h.data(), laneBytes.data() + VpLaneProducts::HalfLumaEngine8HalfOffset(dvDims), e8h.size()),
+					L"A5+A13: ReadEngine8AtTarget half matches P1 plane");
+				Assert::AreEqual(0, std::memcmp(e8q.data(), laneBytes.data() + VpLaneProducts::HalfLumaEngine8QuarterOffset(dvDims), e8q.size()),
+					L"A5+A13: ReadEngine8AtTarget quarter matches P1 plane");
 			}
 		}
 	};
