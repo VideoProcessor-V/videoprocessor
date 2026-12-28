@@ -944,6 +944,19 @@ namespace VpMotion
 		NoteVectorsDelivered("engine ahead");
 		// W1-C4: the pair's ONE sample, read by the record and by the one feed (MotionRecordPublish.h).
 		const MotionRecord::PairSample sample = MotionRecord::SampleOf(from, to, flow->global[0], halvings, facts.pictureHeight);
+		{
+			char pairLogBuf[8] = {};
+			if (GetEnvironmentVariableA("VP_TEST_LOG_PAIR_MOTION", pairLogBuf, sizeof(pairLogBuf)) > 0 && pairLogBuf[0] == '1')
+			{
+				const FrameAnalysis::MotionSummary ms = MotionRecord::SummaryOf(true, sample);
+				if (ms.vectorsValid)
+					DebugLog::Log("VP_TEST_PAIR seq=%llu->%llu gx=%.2f gy=%.2f",
+						static_cast<unsigned long long>(from),
+						static_cast<unsigned long long>(to),
+						ms.globalX,
+						ms.globalY);
+			}
+		}
 		if (recordStore)
 			MotionRecord::Publish(recordStore, to, MotionRecord::SummaryOf(
 				motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()), sample));   // W1-C2a A1 / S2
@@ -1327,7 +1340,10 @@ namespace VpMotion
 		auto created = std::make_shared<MotionAhead::MotionFeed>();
 		std::shared_ptr<MotionAhead::MotionFeed> expected;
 		if (std::atomic_compare_exchange_strong(&motionFeed_, &expected, created))
+		{
+			DebugLog::Log("Motion feed: created");
 			return created;
+		}
 		return expected ? expected : std::atomic_load(&motionFeed_);
 	}
 

@@ -362,8 +362,8 @@ namespace
 			entry.gapBefore = meta.gapBefore;
 			entry.steadySubRateGap = false;
 			entry.filmUpdate = meta.filmUpdate;
-			entry.pendingEpochBoundary =
-				(s->currentFrameGeneration != 0 && queued.generation != s->currentFrameGeneration);
+			const uint64_t publishedGen = s->publishedFrameGeneration.load(std::memory_order_acquire);
+			entry.pendingEpochBoundary = (publishedGen != 0 && queued.generation != publishedGen);
 			entry.sourceDiscontinuity = queued.frame.IsSourceDiscontinuity();
 			entry.dolbyVisionTunnel = analysedState.dolbyVisionTunnel;
 			entry.nativePlanarUnconverted = nativePlanarUnconverted;

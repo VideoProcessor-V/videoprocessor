@@ -171,21 +171,26 @@ namespace MotionAhead
 		bool Engaged() const;
 		uint64_t EngagedGeneration() const;
 		bool Closed() const;
+		bool HasOrPassed(uint64_t seq, uint64_t generation) const;
 		Stats SnapshotStats() const;
 		std::string StatusSegment() const;
 
 	private:
 		static int64_t QueryQpcNow() noexcept;
 		static double QpcTicksPerMs() noexcept;
+		static void EmitLogs(const std::vector<std::string>& logs);
+		void ResetStreamStateLocked();
 		int CheckP1StateLocked(uint64_t seq, const VpvAnalysisLumaSource& src, bool& alreadyOffered);
-		void PumpLocked(std::vector<Entry>& releasedOut);
+		void PumpLocked(std::vector<Entry>& releasedOut, std::vector<std::string>& logsOut);
 		void RecordP1ToSubmitMsLocked(double ms);
 
+		mutable std::mutex lifecycleMutex_;   // serializes Attach vs DetachSignal (never acquired inside OnP1Published or mutex_)
 		mutable std::mutex mutex_;
 		const void* host_ = nullptr;
 		std::shared_ptr<Producer> producer_;
 		std::atomic<uint64_t> publishedToken_{ 0 };
 		bool closed_ = true;
+		bool configSynced_ = false;
 
 		Config cfg_;
 		bool engaged_ = false;

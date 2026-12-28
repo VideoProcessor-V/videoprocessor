@@ -361,6 +361,10 @@ namespace MotionAhead
 			{
 				if (!ahead.state || !ahead.state->displayMode)
 					continue;
+				// SF-5: skip redundant PrepareFrameAnalysis + frameKeepAlive allocation when already queued or passed
+				// (unless steadySubRateGap needs to clear an arrival's blockingGap or shallow 1-ahead needs EnsureShallowAheadP1Ready).
+				if (feed->HasOrPassed(ahead.sourceSequence, generation) && !SteadySubRateGapOf(ahead) && cfg.queueAheadCapacity != 1)
+					continue;
 				const auto& aheadState = *ahead.state;
 				const auto prepared = ImplT::PrepareFrameAnalysis(ahead.frame, aheadState, ahead.converted, ahead.analysis,
 					AnalysisSourceProfile::QueuedCapture, ahead.activePictureIdentity.sourceFormatGeneration, false,

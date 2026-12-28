@@ -43,24 +43,45 @@ namespace MotionAhead
 		Close();
 	}
 
+	void MotionFeed::EmitLogs(const std::vector<std::string>& logs)
+	{
+		for (const std::string& line : logs)
+			DebugLog::Log("%s", line.c_str());
+	}
+
+	void MotionFeed::ResetStreamStateLocked()
+	{
+		prevKnown_ = false;
+		prevGen_ = 0;
+		engaged_ = false;
+		engagedGen_ = 0;
+		lastTakenSeq_ = 0;
+		lastSubmittedSeq_ = 0;
+		lastSubmittedGen_ = 0;
+		earlyP1_.fill(EarlyP1Stamp{});
+		submittedRing_.fill(SubmittedStamp{});
+		submittedRingHead_ = 0;
+	}
+
 	void MotionFeed::Attach(const void* host, std::shared_ptr<Producer> producer)
 	{
-		// Detach any prior subscription cleanly outside mutex_ before re-attaching.
-		DetachSignal();
+		// Serialize Attach vs DetachSignal so a concurrent Close/DetachSignal can never miss a newly subscribed token.
+		std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+		const uint64_t oldToken = publishedToken_.exchange(0u, std::memory_order_acq_rel);
+		if (oldToken != 0u)
+		{
+			if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+				demand->UnsubscribePublished(oldToken);
+		}
 		std::vector<Entry> released;
+		bool nowClosed = true;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			host_ = host;
 			producer_ = std::move(producer);
 			closed_ = (producer_ == nullptr);
-			prevKnown_ = false;
-			prevGen_ = 0;
-			engaged_ = false;
-			engagedGen_ = 0;
-			lastSubmittedSeq_ = 0;
-			lastSubmittedGen_ = 0;
-			submittedRing_.fill(SubmittedStamp{});
-			submittedRingHead_ = 0;
+			nowClosed = closed_;
+			ResetStreamStateLocked();
 			if (closed_)
 			{
 				released.assign(std::make_move_iterator(entries_.begin()),
@@ -71,7 +92,7 @@ namespace MotionAhead
 		}
 		released.clear();
 
-		if (host != nullptr && !closed_)
+		if (host != nullptr && !nowClosed)
 		{
 			if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
 			{
@@ -92,6 +113,7 @@ namespace MotionAhead
 
 	void MotionFeed::DetachSignal()
 	{
+		std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
 		const uint64_t token = publishedToken_.exchange(0u, std::memory_order_acq_rel);
 		if (token != 0u)
 		{
@@ -128,20 +150,20 @@ namespace MotionAhead
 	void MotionFeed::SyncConfig(const Config& cfg)
 	{
 		std::vector<Entry> released;
+		std::vector<std::string> logs;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			const uint64_t prevGen = cfg_.generation;
 			cfg_ = cfg;
+			configSynced_ = true;
 			if (cfg_.queueCapacity < 4)
 				cfg_.queueCapacity = 4;
 			if (prevGen != 0 && cfg_.generation != 0 && cfg_.generation != prevGen)
-			{
-				prevKnown_ = false;
-				prevGen_ = 0;
-			}
-			PumpLocked(released);
+				ResetStreamStateLocked();
+			PumpLocked(released, logs);
 		}
 		released.clear();
+		EmitLogs(logs);
 	}
 
 	void MotionFeed::OnArrival(Entry entry)
@@ -149,6 +171,7 @@ namespace MotionAhead
 		if (entry.seq == 0 || !entry.source.IsValid())
 			return;
 		std::vector<Entry> released;
+		std::vector<std::string> logs;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (closed_ || !producer_)
@@ -182,7 +205,9 @@ namespace MotionAhead
 					{
 						if (existing.seq == entry.seq && existing.generation == entry.generation)
 						{
-							if (entry.pendingEpochBoundary)
+							if (!entry.pendingEpochBoundary && entry.generation == cfg_.generation)
+								existing.pendingEpochBoundary = false;
+							else if (entry.pendingEpochBoundary)
 								existing.pendingEpochBoundary = true;
 							if (entry.gapBefore)
 								existing.gapBefore = true;
@@ -228,12 +253,13 @@ namespace MotionAhead
 							++stats_.overflowDropped;
 						}
 					}
-					PumpLocked(released);
+					PumpLocked(released, logs);
 				}
 			}
 			stats_.waiting = entries_.size();
 		}
 		released.clear();
+		EmitLogs(logs);
 	}
 
 	void MotionFeed::OnP1Published(uint64_t seq)
@@ -242,6 +268,7 @@ namespace MotionAhead
 			return;
 		const int64_t nowQpc = QueryQpcNow();
 		std::vector<Entry> released;
+		std::vector<std::string> logs;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			++stats_.p1Signals;
@@ -256,25 +283,29 @@ namespace MotionAhead
 					break;
 				}
 			}
-			PumpLocked(released);
+			PumpLocked(released, logs);
 			stats_.waiting = entries_.size();
 		}
 		released.clear();
+		EmitLogs(logs);
 	}
 
 	void MotionFeed::OnTaken(uint64_t seq, uint64_t generation)
 	{
 		std::vector<Entry> released;
+		std::vector<std::string> logs;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (generation != 0 && cfg_.generation != generation)
 			{
 				cfg_.generation = generation;
-				prevKnown_ = false;
-				prevGen_ = 0;
-			}
-			if (seq > lastTakenSeq_)
+				ResetStreamStateLocked();
 				lastTakenSeq_ = seq;
+			}
+			else if (seq > lastTakenSeq_)
+			{
+				lastTakenSeq_ = seq;
+			}
 			while (!entries_.empty())
 			{
 				const Entry& front = entries_.front();
@@ -297,10 +328,11 @@ namespace MotionAhead
 				break;
 			}
 			if (!closed_ && producer_)
-				PumpLocked(released);
+				PumpLocked(released, logs);
 			stats_.waiting = entries_.size();
 		}
 		released.clear();
+		EmitLogs(logs);
 	}
 
 	void MotionFeed::OnQueueEvent(const RendererExtension::QueueFacts& f)
@@ -334,13 +366,6 @@ namespace MotionAhead
 				prevKnown_ = false;
 				break;
 			case RendererExtension::QueueEvent::Flush:
-				// Backlog flush: empty pending list; pairs already made stay subject to existing validity.
-				released.assign(std::make_move_iterator(entries_.begin()),
-					std::make_move_iterator(entries_.end()));
-				entries_.clear();
-				stats_.queueDropped += released.size();
-				prevKnown_ = false;
-				break;
 			case RendererExtension::QueueEvent::Reset:
 			case RendererExtension::QueueEvent::LiveQueueReset:
 			case RendererExtension::QueueEvent::Discontinuity:
@@ -349,14 +374,13 @@ namespace MotionAhead
 					std::make_move_iterator(entries_.end()));
 				entries_.clear();
 				stats_.queueDropped += released.size();
-				prevKnown_ = false;
-				prevGen_ = 0;
-				engaged_ = false;
+				ResetStreamStateLocked();
 				if (f.generation > 0)
 					cfg_.generation = static_cast<uint64_t>(f.generation);
 				break;
 			case RendererExtension::QueueEvent::Gap:
 				// Entries from the gap frame on wait until that frame is taken (WALK:571-577).
+				// When f.seq <= 0 (unknown gap seq from production NotifyQueue), still break the run at the front entry.
 				if (f.seq > 0)
 				{
 					const uint64_t gapSeq = static_cast<uint64_t>(f.seq);
@@ -367,6 +391,12 @@ namespace MotionAhead
 						if (e.seq == gapSeq)
 							e.gapBefore = true;
 					}
+				}
+				else
+				{
+					prevKnown_ = false;
+					if (!entries_.empty())
+						entries_.front().forceBreakBefore = true;
 				}
 				break;
 			default:
@@ -380,13 +410,15 @@ namespace MotionAhead
 	void MotionFeed::Pump()
 	{
 		std::vector<Entry> released;
+		std::vector<std::string> logs;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (!closed_ && producer_)
-				PumpLocked(released);
+				PumpLocked(released, logs);
 			stats_.waiting = entries_.size();
 		}
 		released.clear();
+		EmitLogs(logs);
 	}
 
 	int MotionFeed::CheckP1StateLocked(uint64_t seq, const VpvAnalysisLumaSource& src, bool& alreadyOffered)
@@ -448,9 +480,9 @@ namespace MotionAhead
 			++p1ToSubmitRingCount_;
 	}
 
-	void MotionFeed::PumpLocked(std::vector<Entry>& releasedOut)
+	void MotionFeed::PumpLocked(std::vector<Entry>& releasedOut, std::vector<std::string>& logsOut)
 	{
-		if (closed_ || !producer_ || !producer_->Running())
+		if (closed_ || !configSynced_ || !producer_ || !producer_->Running())
 			return;
 
 		const uint64_t generation = cfg_.generation;
@@ -462,17 +494,21 @@ namespace MotionAhead
 		if (engaged_ && (engageAhead == 0 || effectiveQueuedAhead == 0 || generation != engagedGen_))
 		{
 			engaged_ = false;
-			DebugLog::Log("Motion ahead: waiting for %zu frames queued ahead (%s)", engageAhead,
+			char buf[256];
+			std::snprintf(buf, sizeof(buf), "Motion ahead: waiting for %zu frames queued ahead (%s)", engageAhead,
 				engageAhead == 0 ? "competitive low latency (motion-free)"
 				: effectiveQueuedAhead == 0 ? "the queue holds none" : "the sequence broke: skip, seek or reset");
+			logsOut.emplace_back(buf);
 		}
 		else if (!engaged_ && engageAhead > 0 && effectiveQueuedAhead >= engageAhead)
 		{
 			engaged_ = true;
 			engagedGen_ = generation;
-			DebugLog::Log("Motion ahead: engaged (%zu frames queued ahead, lead %d%s)", effectiveQueuedAhead,
+			char buf[256];
+			std::snprintf(buf, sizeof(buf), "Motion ahead: engaged (%zu frames queued ahead, lead %d%s)", effectiveQueuedAhead,
 				MotionAhead::LeadFor(cfg_.activeDepth, effectiveQueuedAhead),
 				cfg_.lowLatencyAllowed ? "; vector engine: shallow queue" : "");
+			logsOut.emplace_back(buf);
 		}
 		if (!engaged_)
 			return;
@@ -592,6 +628,28 @@ namespace MotionAhead
 		return closed_;
 	}
 
+	bool MotionFeed::HasOrPassed(uint64_t seq, uint64_t generation) const
+	{
+		if (seq == 0)
+			return true;
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (closed_)
+			return true;
+		const uint64_t g = (generation != 0) ? generation : cfg_.generation;
+		if (cfg_.generation != 0 && g != cfg_.generation)
+			return true;
+		if (lastTakenSeq_ > 0 && seq <= lastTakenSeq_)
+			return true;
+		if (lastSubmittedGen_ == g && seq <= lastSubmittedSeq_)
+			return true;
+		for (const Entry& e : entries_)
+		{
+			if (e.seq == seq && e.generation == g)
+				return true;
+		}
+		return false;
+	}
+
 	MotionFeed::Stats MotionFeed::SnapshotStats() const
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -619,10 +677,11 @@ namespace MotionAhead
 			return std::string();
 		char buf[256];
 		std::snprintf(buf, sizeof(buf),
-			"motion feed: handed over %llu, late %llu, waiting %llu, P1 to Submit %.2f ms (p95 %.2f ms, max %.2f ms)",
+			"motion feed: handed over %llu, late %llu, waiting %llu, dups %llu, P1 to Submit %.2f ms (p95 %.2f ms, max %.2f ms)",
 			static_cast<unsigned long long>(s.handedOver),
 			static_cast<unsigned long long>(s.late),
 			static_cast<unsigned long long>(s.waiting),
+			static_cast<unsigned long long>(s.duplicateSubmits),
 			s.p1ToSubmitMeanMs,
 			s.p1ToSubmitP95Ms,
 			s.p1ToSubmitMaxMs);

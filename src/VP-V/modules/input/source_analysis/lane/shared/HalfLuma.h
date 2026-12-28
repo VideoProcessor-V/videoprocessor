@@ -70,10 +70,10 @@ namespace HalfLuma
 	// Engine view finishing: 10-bit codes to the 8-bit mean code / 4.
 	inline uint8_t FinishEngine8(uint32_t sum) { return static_cast<uint8_t>((std::min)(255u, sum >> 4)); }
 
-	// Engine views of P1 (C9 commit A, doc 93 C9P s2a). Additive: the grid, the taps and the rounding above are unchanged,
-	// so kUnitVersion stays. For a 10-bit source (codes << 6, msbShift 6: every lane tap view) the P1 half sample is
-	// FinishP1(64 * S) = 16 * S exactly (S = a + b + c + d of the codes, 0..4092), so its top byte is S >> 4 =
-	// FinishEngine8(S): the engine half comes from P1 with no second rounding.
+	// Engine views of P1 (C9 commit A, doc 93 C9P s2a; A5/A13). Additive: the grid, the taps and the rounding above are unchanged,
+	// so kUnitVersion stays. For a 10-bit source (codes << 6, msbShift 6) P1 half is FinishP1(64 * S) = 16 * S so top byte is S >> 4 =
+	// FinishEngine8(S); for a 12-bit DV tunnel source (codes << 4, msbShift 4) P1 half is FinishP1(16 * S) = 4 * S so top byte is S >> 6:
+	// in both cases the engine half comes from P1's top byte with no second rounding.
 	inline uint8_t Engine8FromP1(uint16_t p1) { return static_cast<uint8_t>(p1 >> 8); }
 	// The engine quarter: the rounded mean of four 8-bit engine HALF samples, fixed order (moved from the optical-flow
 	// producer's de-judder size). It is NOT the top byte of the P1 quarter: half sums S = (16, 16, 0, 0) give engine half
@@ -249,6 +249,9 @@ namespace HalfLuma
 			return true;
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 			int regs[4] = {};
+			__cpuid(regs, 0);
+			if (regs[0] < 1)
+				return false;
 			__cpuid(regs, 1);
 			constexpr int kReq = (1 << 9) | (1 << 19);   // SSSE3 (phaddw/phaddd) + SSE4.1 (packusdw)
 			return (regs[2] & kReq) == kReq;

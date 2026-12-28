@@ -2084,6 +2084,14 @@ namespace Vpv
 					// get-or-compute write, found by the seal later (alreadyPresent), so it is not counted there (MUST-7).
 					if (store->PublishScene(seq, scene) && !ahead)
 						st.scenePublished.fetch_add(1, std::memory_order_relaxed);
+					if (scene.cut || scene.cutHere || scene.fade)
+					{
+						char scBuf[8] = {};
+						if (GetEnvironmentVariableA("VP_TEST_LOG_SCENE_EVENTS", scBuf, sizeof(scBuf)) > 0 && scBuf[0] == '1')
+							DebugLog::Log("VP_TEST_SCENE seq=%llu cut=%d cutHere=%d fade=%d confirmed=%d",
+								static_cast<unsigned long long>(seq),
+								scene.cut ? 1 : 0, scene.cutHere ? 1 : 0, scene.fade ? 1 : 0, scene.confirmed ? 1 : 0);
+					}
 					if (scene.confirmed && scene.cutHere)
 						NoteConfirmedCut(seq);   // pairs into it the veto passed before this group was confirmed
 					// The confirmation of earlier frames (normally seq - 1; `done` has any others): only a PROVISIONAL group this module wrote is rewritten
@@ -2114,6 +2122,14 @@ namespace Vpv
 						old.confirmed = true;
 						if (store->PublishScene(d, old))
 							st.sceneRepublished.fetch_add(1, std::memory_order_relaxed);
+						if (old.cut || old.cutHere || old.fade)
+						{
+							char scBuf[8] = {};
+							if (GetEnvironmentVariableA("VP_TEST_LOG_SCENE_EVENTS", scBuf, sizeof(scBuf)) > 0 && scBuf[0] == '1')
+								DebugLog::Log("VP_TEST_SCENE seq=%llu cut=%d cutHere=%d fade=%d confirmed=%d",
+									static_cast<unsigned long long>(d),
+									old.cut ? 1 : 0, old.cutHere ? 1 : 0, old.fade ? 1 : 0, old.confirmed ? 1 : 0);
+						}
 						if (v.cut)
 							NoteConfirmedCut(d);
 					}

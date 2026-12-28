@@ -807,10 +807,12 @@ namespace VpFrameAnalysis
 		bool PublishSharedLumaFrom12(const VpvAnalysisLumaSource& source, const VpSkeleton::SourceFrameView& view12)
 		{
 			AnalysisLumaPlane* plane = source.sharedLuma.get();
-			if (!plane || !source.IsValid() || plane->Ready() || !plane->TryClaim())
+			if (!plane || !source.IsValid() || plane->Ready())
 				return false;
 			if (!view12.luma || view12.width != static_cast<uint32_t>(source.width) ||
 				view12.height != static_cast<uint32_t>(source.height) || view12.msbShift != DvTunnelTapLaw::kLaneShift)
+				return false;
+			if (!plane->TryClaim())
 				return false;
 			const int width = source.width, height = source.height;
 			plane->Bind(source);

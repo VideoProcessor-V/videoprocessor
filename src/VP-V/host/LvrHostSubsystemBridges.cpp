@@ -190,55 +190,54 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 				Vpv::Capture::DvTunnelHighAlignedOf(*converted) ? 1u : 2u;
 		}
 	}
-	bool isOriginalPath = !input.vpLimitedDomain && Vpv::RunningPathway::Original();
+	uint8_t queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
+	std::shared_ptr<ImplState> cacheOwner;
+	if (!AnalysisCacheRegistry().Lookup(cache, cacheOwner, queuedNominalRange))
+		queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
+	using ActiveImplCandidate = VpvPreparedAnalysisOwnerCandidate;
+	std::vector<ActiveImplCandidate> candidates;
+	size_t matchedIdx = ~size_t(0);
+	std::vector<std::shared_ptr<ImplState>> implSnapshot;
+	{
+		std::lock_guard<std::mutex> storeLock(VpvHostStore::StoreMutex());
+		implSnapshot.reserve(VpvHostStore::ImplMap().size());
+		for (const auto& kv : VpvHostStore::ImplMap())
+		{
+			if (kv.second)
+				implSnapshot.push_back(kv.second);
+		}
+	}
+	candidates.reserve(implSnapshot.size());
+	for (const auto& impl : implSnapshot)
+	{
+		ActiveImplCandidate c;
+		{
+			std::lock_guard<std::mutex> pubLock(impl->publishedVpvMutex);
+			c.havePublished = impl->publishedVpvAvailable;
+			if (c.havePublished)
+			{
+				c.originalPathway = impl->publishedOriginalPathway;
+				c.sourceRange = impl->publishedVpvSettings.sourceRange;
+			}
+		}
+		c.drawNominalRange = impl->publishedDrawFileNominalRange.load(std::memory_order_acquire);
+		c.currentGen = impl->publishedFrameGeneration.load(std::memory_order_acquire);
+		c.currentFormatKey = impl->publishedFormatKey.load(std::memory_order_acquire);
+		if (cacheOwner && impl == cacheOwner)
+			matchedIdx = candidates.size();
+		candidates.push_back(std::move(c));
+	}
+	if (matchedIdx == ~size_t(0))
+		queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
+	const uint64_t stateFormatKey =
+		(matchedIdx < candidates.size() || candidates.size() == 1) ? 0u : AlphaSourceFormatKey(state);
+	const ActiveImplCandidate* matched = VpvResolvePreparedAnalysisOwner(
+		candidates, matchedIdx, generation, stateFormatKey);
+	const bool isOriginalPath = (matched && matched->havePublished)
+		? matched->originalPathway
+		: (!input.vpLimitedDomain && Vpv::RunningPathway::Original());
 	if (!state.dolbyVisionTunnel)
 	{
-		uint8_t queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
-		std::shared_ptr<ImplState> cacheOwner;
-		if (!AnalysisCacheRegistry().Lookup(cache, cacheOwner, queuedNominalRange))
-			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
-		using ActiveImplCandidate = VpvPreparedAnalysisOwnerCandidate;
-		std::vector<ActiveImplCandidate> candidates;
-		size_t matchedIdx = ~size_t(0);
-		std::vector<std::shared_ptr<ImplState>> implSnapshot;
-		{
-			std::lock_guard<std::mutex> storeLock(VpvHostStore::StoreMutex());
-			implSnapshot.reserve(VpvHostStore::ImplMap().size());
-			for (const auto& kv : VpvHostStore::ImplMap())
-			{
-				if (kv.second)
-					implSnapshot.push_back(kv.second);
-			}
-		}
-		candidates.reserve(implSnapshot.size());
-		for (const auto& impl : implSnapshot)
-		{
-			ActiveImplCandidate c;
-			{
-				std::lock_guard<std::mutex> pubLock(impl->publishedVpvMutex);
-				c.havePublished = impl->publishedVpvAvailable;
-				if (c.havePublished)
-				{
-					c.originalPathway = impl->publishedOriginalPathway;
-					c.sourceRange = impl->publishedVpvSettings.sourceRange;
-				}
-			}
-			c.drawNominalRange = impl->publishedDrawFileNominalRange.load(std::memory_order_acquire);
-			c.currentGen = impl->publishedFrameGeneration.load(std::memory_order_acquire);
-			c.currentFormatKey = impl->publishedFormatKey.load(std::memory_order_acquire);
-			if (cacheOwner && impl == cacheOwner)
-				matchedIdx = candidates.size();
-			candidates.push_back(std::move(c));
-		}
-		if (matchedIdx == ~size_t(0))
-			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
-		const uint64_t stateFormatKey =
-			(matchedIdx < candidates.size() || candidates.size() == 1) ? 0u : AlphaSourceFormatKey(state);
-		const ActiveImplCandidate* matched = VpvResolvePreparedAnalysisOwner(
-			candidates, matchedIdx, generation, stateFormatKey);
-		isOriginalPath = (matched && matched->havePublished)
-			? matched->originalPathway
-			: (!input.vpLimitedDomain && Vpv::RunningPathway::Original());
 		const auto* rawExt = hasNonPlanarEarlyConverted ? Vpv::Capture::RawOf(*converted) : nullptr;
 		input.sourceSampleRangeOverride = VpvResolveNonDvSampleRangeOverride(
 			isOriginalPath,

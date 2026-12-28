@@ -20,6 +20,7 @@
 
 #include "Products.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -72,10 +73,10 @@ public:
         cv_.wait(lock, [&]() {
             if (removed->inFlight == 0u)
                 return true;
-            // Re-entrant self-unsubscribe guard: never self-deadlock if a callback unsubscribes itself.
-            if (removed->inFlight == 1u && removed->inFlightThread == self)
-                return true;
-            return false;
+            // Re-entrant self-unsubscribe guard: wait until all OTHER threads finish; never self-deadlock even with concurrent Notify calls.
+            const uint32_t selfCalls = static_cast<uint32_t>(
+                std::count(removed->inFlightThreads.begin(), removed->inFlightThreads.end(), self));
+            return removed->inFlight <= selfCalls;
         });
     }
 
@@ -93,7 +94,7 @@ public:
                 if (e->product != 0u && e->product != product)
                     continue;
                 ++e->inFlight;
-                e->inFlightThread = self;
+                e->inFlightThreads.push_back(self);
                 targets.push_back(e);
             }
         }
@@ -102,6 +103,7 @@ public:
         struct ReleaseGuard {
             PublishedSignalBroker* broker;
             std::vector<std::shared_ptr<Entry>>* targets;
+            std::thread::id self;
             ~ReleaseGuard() noexcept
             {
                 bool anyWake = false;
@@ -110,14 +112,17 @@ public:
                     for (const std::shared_ptr<Entry>& e : *targets) {
                         if (e->inFlight > 0u)
                             --e->inFlight;
-                        if (e->inFlight == 0u && !e->active)
+                        auto it = std::find(e->inFlightThreads.begin(), e->inFlightThreads.end(), self);
+                        if (it != e->inFlightThreads.end())
+                            e->inFlightThreads.erase(it);
+                        if (!e->active)
                             anyWake = true;
                     }
                 }
                 if (anyWake)
                     broker->cv_.notify_all();
             }
-        } guard{ this, &targets };
+        } guard{ this, &targets, self };
         for (const std::shared_ptr<Entry>& e : targets) {
             if (e->cb)
                 e->cb(product, seq);
@@ -138,7 +143,7 @@ private:
         Callback cb;
         bool active = true;
         uint32_t inFlight = 0;
-        std::thread::id inFlightThread{};
+        std::vector<std::thread::id> inFlightThreads;
     };
 
     mutable std::mutex mutex_;

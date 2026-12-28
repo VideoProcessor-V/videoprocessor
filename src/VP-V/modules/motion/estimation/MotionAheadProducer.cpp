@@ -1257,6 +1257,8 @@ namespace MotionAhead
 		backQueue.Close();   // wake BACK and unblock any Push on ENGINE before joining
 		wake.notify_all();
 		if (worker.joinable()) worker.join();
+		hasDeferredUnread = false;
+		deferredUnreadJob = Job{};
 		StopPipelineThreads();
 		r6ExtrasWorker.Stop();   // R6: drain and join any in-flight overlapped extras before releasing slot/engine
 		r6WorkerStarted.store(false, std::memory_order_release);
@@ -1328,6 +1330,8 @@ namespace MotionAhead
 			return false;
 		running = false;
 		engineReady = false;
+		hasDeferredUnread = false;
+		deferredUnreadJob = Job{};
 		jobs.clear();
 		requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b
 		FailLongPairsLocked("the producer stopped (three failed jobs in a row)");
@@ -1646,8 +1650,10 @@ namespace MotionAhead
 			if (!job.breakBefore && retry.generation == job.generation && retry.sequence + 1 == job.sequence)
 			{
 				bool retryRan = false;
-				(void)ProcessInternal(retry, retryRan, /*allowDeferredRetry=*/false);
+				const bool retryOk = ProcessInternal(retry, retryRan, /*allowDeferredRetry=*/false);
 				engineRan = engineRan || retryRan;
+				if (!retryOk)
+					return false;
 			}
 		}
 		bool curRan = false;

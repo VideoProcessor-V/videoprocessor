@@ -63,7 +63,9 @@ uint32_t RebuildReasons(const GraphKey& before, const GraphKey& after, bool hasR
         r |= kRebuildAxis;
     const GraphSettings& a = before.gs;
     const GraphSettings& b = after.gs;
-    if (a.renderAhead != b.renderAhead || a.laneLead != b.laneLead || a.plannedAhead != b.plannedAhead
+    const unsigned aRingLead = (std::max<unsigned>)(a.laneLead, a.plannedAhead > 0 ? unsigned(a.plannedAhead) + 1u : 0u);
+    const unsigned bRingLead = (std::max<unsigned>)(b.laneLead, b.plannedAhead > 0 ? unsigned(b.plannedAhead) + 1u : 0u);
+    if (a.renderAhead != b.renderAhead || a.laneLead != b.laneLead || aRingLead != bRingLead
         || a.queueDepth != b.queueDepth || a.lookAheadWalk != b.lookAheadWalk || a.queueMode != b.queueMode
         || a.laneJobsInFlight != b.laneJobsInFlight)
         r |= kRebuildQueue;

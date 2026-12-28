@@ -149,6 +149,9 @@ namespace DvTunnelTapLaw
 			return true;
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 			int regs[4] = {};
+			__cpuid(regs, 0);
+			if (regs[0] < 1)
+				return false;
 			__cpuid(regs, 1);
 			constexpr int kReq = (1 << 9) | (1 << 19);   // SSSE3 (pshufb) + SSE4.1 (packusdw)
 			return (regs[2] & kReq) == kReq;

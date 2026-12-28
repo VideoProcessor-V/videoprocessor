@@ -622,6 +622,16 @@ void VpvHostAccess::OnFrameDequeued(
 		// Part D1 (DESIGN-4K-FEED.md section A): Signal 3 (Taken) — frame `sourceSequence` is now being shown
 		// and Begin just sealed it. Drops entries <= sourceSequence (counting late) and pumps; never waits.
 		s->vectorEngine.OnMotionFeedTaken(sourceSequence, s->motionValidity.StreamGeneration());
+		{
+			// Test seam (Part D1 T1): hold render thread per frame to prove P1-to-Submit runs independently off-thread.
+			char holdBuf[16] = {};
+			if (GetEnvironmentVariableA("VP_TEST_RENDER_HOLD_MS", holdBuf, sizeof(holdBuf)) > 0)
+			{
+				const int holdMs = std::atoi(holdBuf);
+				if (holdMs > 0 && holdMs <= 100)
+					Sleep(static_cast<DWORD>(holdMs));
+			}
+		}
 		// On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. queueSteadyPolicy = 2),
 		// if the pre-Begin preview-ahead walk deferred frame N+1 because the skeleton lane's
 		// ahead window was still anchored at the previous seal (lastSeal_ == sourceSequence - 1),
@@ -2040,6 +2050,7 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 					const int64_t baseQpc = PerformanceCounterNow();
 					sGap->currentSourceSequence = 0u;
 					sGap->currentFrameGeneration = gen;
+					sGap->publishedFrameGeneration.store(gen, std::memory_order_release);
 					sGap->lastRenderMs = lastRenderMs;
 					sGap->vpFillGapFrames.store(0u, std::memory_order_release);
 					vpv->m_measuredFrameRate.store(rateHz, std::memory_order_relaxed);
