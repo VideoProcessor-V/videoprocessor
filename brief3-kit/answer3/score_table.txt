@@ -1,0 +1,505 @@
+================================================================================================================
+1. KIT 1 (17 Cases, 51 Rows) -- Unmodified score.py Metrics + % Moving Picture Held Unmoved & Why
+================================================================================================================
+
+--- python score.py round3.versions.v2_ours ---
+case                   shift |   edge    95%  worst | broken | in piec |  back |     s
+bar_22dec_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.3
+bar_22dec_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.3
+bar_22dec_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.3
+bar_22dec_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   1.2
+bar_22dec_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   1.2
+bar_22dec_p5             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   1.2
+bar_22dec_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   1.2
+bar_22dec_p9             0.4 |   0.20   0.50   0.50 |     0% |    0.50 |   0.3 |   1.2
+bar_22dec_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   1.2
+bar_today_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.3
+bar_today_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.3
+bar_today_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.3
+bar_today_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.3
+bar_today_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.3
+bar_today_p5             0.8 |   0.54   1.00   1.00 |     0% |    1.00 |   0.4 |   0.3
+bar_today_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.2
+bar_today_p9             0.4 |   0.36   0.50   1.00 |     0% |    1.00 |   0.3 |   0.2
+bar_today_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.2
+flat_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   2.3
+flat_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.9
+flat_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.6
+mast12_pan               0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.3 |   2.4
+mast12_pan               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.4 |   1.8
+mast12_pan               0.8 |   0.00   0.00   0.50 |     0% |    0.50 |   0.3 |   1.8
+mast6_partly             0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   1.7
+mast6_partly             0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.6
+mast6_partly             0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.6
+mast6_seen               0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   1.8
+mast6_seen               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.7
+mast6_seen               0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.7
+mast6_unseen             0.2 |   4.40   5.00   5.00 |     0% |    0.00 |   0.0 |   0.2
+mast6_unseen             0.4 |   6.34   7.00   7.00 |     0% |    0.00 |   0.0 |   0.2
+mast6_unseen             0.8 |   6.33   6.50   7.00 |     0% |    0.00 |   0.0 |   0.2
+opposite_bar             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   1.7
+opposite_bar             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   1.6
+opposite_bar             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   1.6
+slant_bar                0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.8
+slant_bar                0.4 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   1.7
+slant_bar                0.8 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   1.7
+slow_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.6
+slow_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.5
+slow_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.5
+still_bar                0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.7
+still_bar                0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.6
+still_bar                0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.7
+still_bar_badvectors     0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.7
+still_bar_badvectors     0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.6
+still_bar_badvectors     0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.7
+up_bar                   0.2 |   0.04   0.50   0.50 |     0% |    0.50 |   0.0 |   1.8
+up_bar                   0.4 |   0.02   0.00   0.50 |     0% |    0.50 |   0.0 |   1.7
+up_bar                   0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.8
+
+--- python score.py round3.versions.v3_round2 ---
+case                   shift |   edge    95%  worst | broken | in piec |  back |     s
+bar_22dec_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.7
+bar_22dec_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+bar_22dec_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.1
+bar_22dec_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   1.4
+bar_22dec_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.6
+bar_22dec_p5             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.7
+bar_22dec_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.7
+bar_22dec_p9             0.4 |   0.20   0.50   0.50 |     0% |    0.50 |   0.3 |   0.1
+bar_22dec_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+bar_today_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.5
+bar_today_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+bar_today_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.1
+bar_today_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.6
+bar_today_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.1
+bar_today_p5             0.8 |   0.53   1.00   1.00 |     0% |    1.00 |   0.4 |   0.1
+bar_today_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.2
+bar_today_p9             0.4 |   0.36   0.50   1.00 |     0% |    1.00 |   0.3 |   0.1
+bar_today_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+flat_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   4.0
+flat_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   3.2
+flat_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   3.2
+mast12_pan               0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.3 |   2.0
+mast12_pan               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.3 |   1.2
+mast12_pan               0.8 |   0.00   0.00   0.50 |     0% |    0.50 |   0.3 |   1.3
+mast6_partly             0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.9
+mast6_partly             0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.2
+mast6_partly             0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   1.1
+mast6_seen               0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   2.0
+mast6_seen               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   2.0
+mast6_seen               0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   1.2
+mast6_unseen             0.2 |   4.40   5.00   5.00 |     0% |    0.00 |   0.0 |   0.3
+mast6_unseen             0.4 |   6.34   7.00   7.00 |     0% |    0.00 |   0.0 |   0.1
+mast6_unseen             0.8 |   6.33   6.50   7.00 |     0% |    0.00 |   0.0 |   0.2
+opposite_bar             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   4.3
+opposite_bar             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   3.2
+opposite_bar             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   3.1
+slant_bar                0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   3.8
+slant_bar                0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   3.1
+slant_bar                0.8 |   0.02   0.00   0.50 |     0% |    0.50 |   0.1 |   3.2
+slow_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   3.9
+slow_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   3.2
+slow_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   3.2
+still_bar                0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   4.0
+still_bar                0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   3.2
+still_bar                0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   3.2
+still_bar_badvectors     0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   4.0
+still_bar_badvectors     0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   3.3
+still_bar_badvectors     0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   3.2
+up_bar                   0.2 |   0.05   0.50   1.00 |     0% |    1.00 |   0.0 |   4.0
+up_bar                   0.4 |   0.06   0.50   1.00 |     0% |    1.00 |   0.0 |   3.4
+up_bar                   0.8 |   0.14   0.50   1.00 |     0% |    1.00 |   0.1 |   3.2
+
+--- python score.py round3.versions.v4_start ---
+case                   shift |   edge    95%  worst | broken | in piec |  back |     s
+bar_22dec_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.7
+bar_22dec_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+bar_22dec_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.1
+bar_22dec_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   1.4
+bar_22dec_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.7
+bar_22dec_p5             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.7
+bar_22dec_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.6
+bar_22dec_p9             0.4 |   0.20   0.50   0.50 |     0% |    0.50 |   0.3 |   0.1
+bar_22dec_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+bar_today_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.6
+bar_today_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+bar_today_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.1
+bar_today_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.6
+bar_today_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.1
+bar_today_p5             0.8 |   0.53   1.00   1.00 |     0% |    1.00 |   0.4 |   0.1
+bar_today_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.2
+bar_today_p9             0.4 |   0.36   0.50   1.00 |     0% |    1.00 |   0.3 |   0.1
+bar_today_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.1
+flat_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   2.4
+flat_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.8
+flat_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.8
+mast12_pan               0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.3 |   1.9
+mast12_pan               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.3 |   1.2
+mast12_pan               0.8 |   0.00   0.00   0.50 |     0% |    0.50 |   0.3 |   1.2
+mast6_partly             0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.8
+mast6_partly             0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.2
+mast6_partly             0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   1.1
+mast6_seen               0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.9
+mast6_seen               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.2
+mast6_seen               0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   1.2
+mast6_unseen             0.2 |   4.40   5.00   5.00 |     0% |    0.00 |   0.0 |   0.2
+mast6_unseen             0.4 |   6.34   7.00   7.00 |     0% |    0.00 |   0.0 |   0.1
+mast6_unseen             0.8 |   6.33   6.50   7.00 |     0% |    0.00 |   0.0 |   0.1
+opposite_bar             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   2.0
+opposite_bar             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   1.5
+opposite_bar             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   1.5
+slant_bar                0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   2.0
+slant_bar                0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   1.4
+slant_bar                0.8 |   0.02   0.00   0.50 |     0% |    0.50 |   0.1 |   1.4
+slow_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.8
+slow_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.3
+slow_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.4
+still_bar                0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   2.2
+still_bar                0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   1.7
+still_bar                0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   1.6
+still_bar_badvectors     0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   2.1
+still_bar_badvectors     0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   1.6
+still_bar_badvectors     0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.1 |   1.5
+up_bar                   0.2 |   0.05   0.50   1.00 |     0% |    1.00 |   0.0 |   2.9
+up_bar                   0.4 |   0.06   0.50   1.00 |     0% |    1.00 |   0.0 |   2.2
+up_bar                   0.8 |   0.14   0.50   1.00 |     0% |    1.00 |   0.1 |   2.1
+
+--- python score.py answer3.picture_build ---
+case                   shift |   edge    95%  worst | broken | in piec |  back |     s
+bar_22dec_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.9
+bar_22dec_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.2
+bar_22dec_p12            0.8 |   0.00   0.00   0.50 |     0% |    0.50 |   0.2 |   0.2
+bar_22dec_p5             0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.1 |   0.9
+bar_22dec_p5             0.4 |   0.00   0.00   0.50 |     0% |    0.50 |   0.1 |   0.3
+bar_22dec_p5             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.2
+bar_22dec_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.6
+bar_22dec_p9             0.4 |   0.20   0.50   0.50 |     0% |    0.50 |   0.2 |   0.2
+bar_22dec_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.2
+bar_today_p12            0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.4
+bar_today_p12            0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.2
+bar_today_p12            0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.2
+bar_today_p5             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.6
+bar_today_p5             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.2
+bar_today_p5             0.8 |   0.53   1.00   1.00 |     0% |    1.00 |   0.2 |   0.2
+bar_today_p9             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.1 |   0.3
+bar_today_p9             0.4 |   0.36   0.50   1.00 |     0% |    1.00 |   0.2 |   0.2
+bar_today_p9             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.2 |   0.2
+flat_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.6
+flat_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.3
+flat_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.3
+mast12_pan               0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.3 |   0.6
+mast12_pan               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.3 |   0.3
+mast12_pan               0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.3 |   0.3
+mast6_partly             0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.5
+mast6_partly             0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.2
+mast6_partly             0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.2
+mast6_seen               0.2 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.5
+mast6_seen               0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.2
+mast6_seen               0.8 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.2
+mast6_unseen             0.2 |   4.40   5.00   5.00 |     0% |    0.00 |   0.0 |   0.1
+mast6_unseen             0.4 |   6.34   7.00   7.00 |     0% |    0.00 |   0.0 |   0.1
+mast6_unseen             0.8 |   6.33   6.50   7.00 |     0% |    0.00 |   0.0 |   0.1
+opposite_bar             0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.7
+opposite_bar             0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.4 |   0.3
+opposite_bar             0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.3 |   0.3
+slant_bar                0.2 |   0.00   0.00   0.50 |     0% |    0.50 |   0.0 |   0.6
+slant_bar                0.4 |   0.01   0.00   0.50 |     0% |    0.50 |   0.0 |   0.3
+slant_bar                0.8 |   0.02   0.00   0.50 |     0% |    0.50 |   0.0 |   0.3
+slow_bar                 0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.6
+slow_bar                 0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.2
+slow_bar                 0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.2
+still_bar                0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.7
+still_bar                0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.3
+still_bar                0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.3
+still_bar_badvectors     0.2 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.7
+still_bar_badvectors     0.4 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.3
+still_bar_badvectors     0.8 |   0.00   0.00   0.00 |     0% |    0.00 |   0.0 |   0.3
+up_bar                   0.2 |   0.04   0.50   1.00 |     0% |    1.00 |   0.0 |   0.8
+up_bar                   0.4 |   0.09   0.50   1.00 |     0% |    1.00 |   0.0 |   0.4
+up_bar                   0.8 |   0.17   0.50   1.00 |     0% |    1.00 |   0.1 |   0.4
+
+--- Kit 1: % Moving Picture Held Unmoved & Why (v2_ours / v3_round2 / v4_start / answer3) ---
+case                   shift |  v2 hld  v3 hld  v4 hld    ans3 | answer3 why (v2 why)
+----------------------------------------------------------------------------------------------------------------
+bar_22dec_p12            0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p12            0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p12            0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p5             0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p5             0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p5             0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p9             0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p9             0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_22dec_p9             0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p12            0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p12            0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p12            0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p5             0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p5             0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p5             0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p9             0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p9             0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+bar_today_p9             0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+flat_bar                 0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+flat_bar                 0.4 |    2.9%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+flat_bar                 0.8 |    1.8%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast12_pan               0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast12_pan               0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast12_pan               0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast6_partly             0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast6_partly             0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast6_partly             0.8 |    0.0%    0.0%    0.0%    0.1% | all layers moved (all layers moved)
+mast6_seen               0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast6_seen               0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+mast6_seen               0.8 |    0.0%    0.0%    0.0%    0.1% | all layers moved (all layers moved)
+mast6_unseen             0.2 |  100.0%  100.0%  100.0%  100.0% | no motion vectors present in fwd/bwd (0 blocks carry motion in fwd/bwd)
+mast6_unseen             0.4 |  100.0%  100.0%  100.0%  100.0% | no motion vectors present in fwd/bwd (0 blocks carry motion in fwd/bwd)
+mast6_unseen             0.8 |  100.0%  100.0%  100.0%  100.0% | no motion vectors present in fwd/bwd (0 blocks carry motion in fwd/bwd)
+opposite_bar             0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+opposite_bar             0.4 |    0.1%    0.1%    0.1%    0.1% | all layers moved (all layers moved)
+opposite_bar             0.8 |    0.1%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+slant_bar                0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+slant_bar                0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+slant_bar                0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+slow_bar                 0.2 |    7.1%    0.0%    0.0%    0.0% | all layers moved (partial hold / missed fg blocks)
+slow_bar                 0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+slow_bar                 0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+still_bar                0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+still_bar                0.4 |    2.1%    0.8%    0.8%    2.0% | all layers moved (all layers moved)
+still_bar                0.8 |    1.8%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+still_bar_badvectors     0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+still_bar_badvectors     0.4 |    2.1%    0.5%    0.5%    1.5% | all layers moved (all layers moved)
+still_bar_badvectors     0.8 |    1.8%    0.1%    0.1%    0.0% | all layers moved (all layers moved)
+up_bar                   0.2 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+up_bar                   0.4 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+up_bar                   0.8 |    0.0%    0.0%    0.0%    0.0% | all layers moved (all layers moved)
+
+================================================================================================================
+2. KIT 2 (6 Multi-Tone Rider Cases, 12 Rows) -- Unmodified score2.py Metrics + % Held Unmoved & Why
+================================================================================================================
+
+--- python score2.py round3.versions.v2_ours ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_grain       0.4 |    95.2 |   0.55% |   1.60% |   14 |   1.7
+rider_grain       0.8 |    95.3 |   0.51% |   1.35% |   12 |   1.6
+rider_limbs       0.4 |    94.4 |   0.36% |   0.83% |    6 |   2.0
+rider_limbs       0.8 |    95.5 |   0.75% |   0.72% |    8 |   2.0
+rider_pan         0.4 |    96.6 |   0.62% |   1.69% |   11 |   1.6
+rider_pan         0.8 |    97.8 |   0.42% |   1.04% |    9 |   1.7
+rider_same_dark   0.4 |    96.6 |   0.03% |   1.46% |    6 |   1.8
+rider_same_dark   0.8 |    97.4 |   0.18% |   1.35% |    9 |   1.7
+rider_same_light  0.4 |    93.6 |   0.07% |   1.55% |   11 |   1.7
+rider_same_light  0.8 |    94.2 |   0.12% |   1.90% |   14 |   1.6
+rider_zoom        0.4 |    93.6 |   0.21% |   0.19% |    1 |   2.1
+rider_zoom        0.8 |    93.8 |   0.35% |   0.02% |    2 |   2.0
+
+--- python score2.py round3.versions.v3_round2 ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_grain       0.4 |    95.1 |   0.61% |   1.55% |   15 |   4.5
+rider_grain       0.8 |    95.1 |   0.77% |   1.26% |   13 |   3.8
+rider_limbs       0.4 |    94.5 |   0.47% |   0.61% |    4 |   5.4
+rider_limbs       0.8 |    95.9 |   0.56% |   0.62% |    5 |   4.6
+rider_pan         0.4 |    96.8 |   0.61% |   1.10% |   15 |   4.5
+rider_pan         0.8 |    97.9 |   0.48% |   0.60% |    9 |   3.8
+rider_same_dark   0.4 |    96.7 |   0.06% |   1.23% |    5 |   4.8
+rider_same_dark   0.8 |    97.9 |   0.24% |   0.42% |    6 |   4.1
+rider_same_light  0.4 |    93.8 |   0.08% |   1.29% |    8 |   4.5
+rider_same_light  0.8 |    94.6 |   0.16% |   1.09% |    8 |   3.8
+rider_zoom        0.4 |    95.8 |   0.47% |   0.01% |    3 |   4.8
+rider_zoom        0.8 |    96.2 |   0.76% |   0.03% |    4 |   4.8
+
+--- python score2.py round3.versions.v4_start ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_grain       0.4 |    95.1 |   0.61% |   1.55% |   15 |   1.9
+rider_grain       0.8 |    95.1 |   0.77% |   1.26% |   13 |   1.3
+rider_limbs       0.4 |    94.5 |   0.47% |   0.61% |    4 |   2.5
+rider_limbs       0.8 |    95.9 |   0.56% |   0.62% |    5 |   2.4
+rider_pan         0.4 |    96.8 |   0.61% |   1.10% |   15 |   2.1
+rider_pan         0.8 |    97.9 |   0.48% |   0.60% |    9 |   1.9
+rider_same_dark   0.4 |    96.7 |   0.06% |   1.23% |    5 |   2.4
+rider_same_dark   0.8 |    97.9 |   0.24% |   0.42% |    6 |   1.5
+rider_same_light  0.4 |    93.8 |   0.08% |   1.29% |    8 |   2.3
+rider_same_light  0.8 |    94.6 |   0.16% |   1.09% |    8 |   1.4
+rider_zoom        0.4 |    95.8 |   0.47% |   0.01% |    3 |   2.2
+rider_zoom        0.8 |    96.2 |   0.76% |   0.03% |    4 |   1.4
+
+--- python score2.py answer3.picture_build ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_grain       0.4 |    95.1 |   0.45% |   1.63% |   14 |   0.8
+rider_grain       0.8 |    95.2 |   0.21% |   1.47% |   10 |   0.4
+rider_limbs       0.4 |    94.9 |   0.41% |   0.58% |    7 |   0.9
+rider_limbs       0.8 |    96.2 |   0.66% |   0.59% |    7 |   0.4
+rider_pan         0.4 |    97.1 |   0.59% |   0.97% |    9 |   0.8
+rider_pan         0.8 |    98.0 |   0.38% |   0.69% |    6 |   0.3
+rider_same_dark   0.4 |    97.0 |   0.07% |   0.70% |    5 |   0.7
+rider_same_dark   0.8 |    97.9 |   0.50% |   0.27% |    7 |   0.3
+rider_same_light  0.4 |    93.5 |   0.08% |   1.59% |    9 |   0.7
+rider_same_light  0.8 |    94.3 |   0.14% |   1.47% |   10 |   0.3
+rider_zoom        0.4 |    96.2 |   0.42% |   0.01% |    3 |   0.8
+rider_zoom        0.8 |    96.6 |   0.57% |   0.01% |    3 |   0.3
+
+--- Kit 2 Side-by-Side + % Moving Picture Held Unmoved & Why ---
+case                s | v2: rem/hol/ghs/pc/hld    | v3: rem/hol/ghs/pc/hld    | v4: rem/hol/ghs/pc/hld    | ans3: rem/hol/ghs/pc/hld  | answer3 why
+--------------------------------------------------------------------------------------------------------------------------------------------------
+rider_grain       0.4 |  95.2 0.55 1.60 14  0.0%  |  95.1 0.61 1.55 15  0.0%  |  95.1 0.61 1.55 15  0.0%  |  95.1 0.45 1.63 14  0.0%  | all layers moved
+rider_grain       0.8 |  95.3 0.51 1.35 12  0.0%  |  95.1 0.77 1.26 13  0.0%  |  95.1 0.77 1.26 13  0.0%  |  95.2 0.21 1.47 10  0.0%  | all layers moved
+rider_limbs       0.4 |  94.4 0.36 0.83  6  0.0%  |  94.5 0.47 0.61  4  0.0%  |  94.5 0.47 0.61  4  0.0%  |  94.9 0.41 0.58  7  0.0%  | all layers moved
+rider_limbs       0.8 |  95.5 0.75 0.72  8  0.0%  |  95.9 0.56 0.62  5  0.0%  |  95.9 0.56 0.62  5  0.0%  |  96.2 0.66 0.59  7  0.0%  | all layers moved
+rider_pan         0.4 |  96.6 0.62 1.69 11  0.1%  |  96.8 0.61 1.10 15  0.0%  |  96.8 0.61 1.10 15  0.0%  |  97.1 0.59 0.97  9  0.1%  | all layers moved
+rider_pan         0.8 |  97.8 0.42 1.04  9  0.0%  |  97.9 0.48 0.60  9  0.0%  |  97.9 0.48 0.60  9  0.0%  |  98.0 0.38 0.69  6  0.0%  | all layers moved
+rider_same_dark   0.4 |  96.6 0.03 1.46  6  0.2%  |  96.7 0.06 1.23  5  0.1%  |  96.7 0.06 1.23  5  0.1%  |  97.0 0.07 0.70  5  0.1%  | all layers moved
+rider_same_dark   0.8 |  97.4 0.18 1.35  9  0.0%  |  97.9 0.24 0.42  6  0.0%  |  97.9 0.24 0.42  6  0.0%  |  97.9 0.50 0.27  7  0.0%  | all layers moved
+rider_same_light  0.4 |  93.6 0.07 1.55 11  0.0%  |  93.8 0.08 1.29  8  0.0%  |  93.8 0.08 1.29  8  0.0%  |  93.5 0.08 1.59  9  0.0%  | all layers moved
+rider_same_light  0.8 |  94.2 0.12 1.90 14  0.0%  |  94.6 0.16 1.09  8  0.0%  |  94.6 0.16 1.09  8  0.0%  |  94.3 0.14 1.47 10  0.0%  | all layers moved
+rider_zoom        0.4 |  93.6 0.21 0.19  1  0.0%  |  95.8 0.47 0.01  3  0.0%  |  95.8 0.47 0.01  3  0.0%  |  96.2 0.42 0.01  3  0.0%  | all layers moved
+rider_zoom        0.8 |  93.8 0.35 0.02  2  0.0%  |  96.2 0.76 0.03  4  0.0%  |  96.2 0.76 0.03  4  0.0%  |  96.6 0.57 0.01  3  0.0%  | all layers moved
+
+================================================================================================================
+3. KIT 3 (5 Round-3 Cases, 10 Rows) -- Unmodified score3.py Metrics + % Held Unmoved & Why
+================================================================================================================
+
+--- python score3.py round3.versions.v2_ours ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+dark_on_dark      0.4 |    96.0 |   1.52% |   1.13% |    8 |   1.8
+dark_on_dark      0.8 |    96.9 |   1.22% |   0.90% |    6 |   1.8
+rider_at_edge     0.4 |    95.1 |   0.10% |   6.31% |   29 |   1.9
+rider_at_edge     0.8 |    96.2 |   0.09% |   4.73% |   24 |   1.9
+shirt_light_busy  0.4 |    97.1 |   0.09% |   4.08% |   14 |   1.8
+shirt_light_busy  0.8 |    97.5 |   0.27% |   2.77% |   12 |   1.7
+shirt_light_wrongvec  0.4 |    97.3 |   0.10% |   4.09% |   15 |   2.0
+shirt_light_wrongvec  0.8 |    97.6 |   0.25% |   2.75% |    9 |   1.8
+two_riders_same   0.4 |    94.2 |   0.40% |   4.86% |   30 |   1.9
+two_riders_same   0.8 |    94.8 |   0.36% |   4.58% |   28 |   1.9
+
+--- python score3.py round3.versions.v3_round2 ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+dark_on_dark      0.4 |    96.9 |   0.11% |   0.91% |    7 |   6.0
+dark_on_dark      0.8 |    96.6 |   0.08% |   1.32% |    8 |   4.3
+rider_at_edge     0.4 |    95.6 |   0.03% |   5.98% |   24 |   5.7
+rider_at_edge     0.8 |    96.3 |   0.10% |   5.15% |   31 |   4.9
+shirt_light_busy  0.4 |    97.3 |   0.00% |   4.70% |   13 |   5.1
+shirt_light_busy  0.8 |    97.6 |   0.05% |   2.81% |   15 |   4.4
+shirt_light_wrongvec  0.4 |    97.2 |   0.00% |   4.67% |   16 |   5.4
+shirt_light_wrongvec  0.8 |    97.3 |   0.00% |   3.22% |   19 |   4.6
+two_riders_same   0.4 |    95.0 |   0.03% |   5.16% |   30 |   5.6
+two_riders_same   0.8 |    95.9 |   0.01% |   4.20% |   26 |   4.9
+
+--- python score3.py round3.versions.v4_start ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+dark_on_dark      0.4 |    96.9 |   0.11% |   0.91% |    7 |   2.7
+dark_on_dark      0.8 |    96.6 |   0.08% |   1.32% |    8 |   1.8
+rider_at_edge     0.4 |    95.6 |   0.03% |   5.98% |   24 |   2.9
+rider_at_edge     0.8 |    96.3 |   0.10% |   5.15% |   31 |   2.1
+shirt_light_busy  0.4 |    97.3 |   0.00% |   4.70% |   13 |   2.6
+shirt_light_busy  0.8 |    97.6 |   0.05% |   2.81% |   15 |   1.9
+shirt_light_wrongvec  0.4 |    97.2 |   0.00% |   4.67% |   16 |   2.9
+shirt_light_wrongvec  0.8 |    97.3 |   0.00% |   3.22% |   19 |   2.1
+two_riders_same   0.4 |    95.0 |   0.03% |   5.16% |   30 |   2.9
+two_riders_same   0.8 |    95.9 |   0.01% |   4.20% |   26 |   2.1
+
+--- python score3.py answer3.picture_build ---
+case                s | removed |   holes |   ghost |  pcs |   sec
+dark_on_dark      0.4 |    97.1 |   0.11% |   0.83% |    7 |   1.0
+dark_on_dark      0.8 |    97.3 |   0.10% |   0.78% |    6 |   0.3
+rider_at_edge     0.4 |    95.5 |   0.02% |   6.62% |   21 |   1.0
+rider_at_edge     0.8 |    96.2 |   0.04% |   5.10% |   23 |   0.4
+shirt_light_busy  0.4 |    97.4 |   0.00% |   4.40% |   12 |   0.9
+shirt_light_busy  0.8 |    97.9 |   0.00% |   2.25% |   10 |   0.4
+shirt_light_wrongvec  0.4 |    97.3 |   0.00% |   4.80% |   14 |   0.9
+shirt_light_wrongvec  0.8 |    97.9 |   0.01% |   2.10% |   12 |   0.4
+two_riders_same   0.4 |    94.9 |   0.01% |   5.61% |   30 |   1.2
+two_riders_same   0.8 |    95.7 |   0.03% |   3.97% |   27 |   0.4
+
+--- Kit 3 Side-by-Side + % Moving Picture Held Unmoved & Why ---
+case                    s | v2: rem/hol/ghs/pc/hld    | v3: rem/hol/ghs/pc/hld    | v4: rem/hol/ghs/pc/hld    | ans3: rem/hol/ghs/pc/hld  | answer3 why
+------------------------------------------------------------------------------------------------------------------------------------------------------
+dark_on_dark          0.4 |  96.0 1.52 1.13  8  0.3%  |  96.9 0.11 0.91  7  0.1%  |  96.9 0.11 0.91  7  0.1%  |  97.1 0.11 0.83  7  0.1%  | all layers moved
+dark_on_dark          0.8 |  96.9 1.22 0.90  6  0.1%  |  96.6 0.08 1.32  8  0.1%  |  96.6 0.08 1.32  8  0.1%  |  97.3 0.10 0.78  6  0.0%  | all layers moved
+rider_at_edge         0.4 |  95.1 0.10 6.31 29  0.3%  |  95.6 0.03 5.98 24  0.1%  |  95.6 0.03 5.98 24  0.1%  |  95.5 0.02 6.62 21  0.1%  | all layers moved
+rider_at_edge         0.8 |  96.2 0.09 4.73 24  0.0%  |  96.3 0.10 5.15 31  0.1%  |  96.3 0.10 5.15 31  0.1%  |  96.2 0.04 5.10 23  0.0%  | all layers moved
+shirt_light_busy      0.4 |  97.1 0.09 4.08 14  0.3%  |  97.3 0.00 4.70 13  0.1%  |  97.3 0.00 4.70 13  0.1%  |  97.4 0.00 4.40 12  0.1%  | all layers moved
+shirt_light_busy      0.8 |  97.5 0.27 2.77 12  0.0%  |  97.6 0.05 2.81 15  0.0%  |  97.6 0.05 2.81 15  0.0%  |  97.9 0.00 2.25 10  0.0%  | all layers moved
+shirt_light_wrongvec  0.4 |  97.3 0.10 4.09 15  0.3%  |  97.2 0.00 4.67 16  0.1%  |  97.2 0.00 4.67 16  0.1%  |  97.3 0.00 4.80 14  0.1%  | all layers moved
+shirt_light_wrongvec  0.8 |  97.6 0.25 2.75  9  0.0%  |  97.3 0.00 3.22 19  0.1%  |  97.3 0.00 3.22 19  0.1%  |  97.9 0.01 2.10 12  0.0%  | all layers moved
+two_riders_same       0.4 |  94.2 0.40 4.86 30  0.3%  |  95.0 0.03 5.16 30  0.1%  |  95.0 0.03 5.16 30  0.1%  |  94.9 0.01 5.61 30  0.1%  | all layers moved
+two_riders_same       0.8 |  94.8 0.36 4.58 28  0.1%  |  95.9 0.01 4.20 26  0.0%  |  95.9 0.01 4.20 26  0.0%  |  95.7 0.03 3.97 27  0.0%  | all layers moved
+
+================================================================================================================
+4. EXTRA CASES, YUV 4:2:0 COLOUR BENCHMARK, DAMPING, MULTI-STREAM & TEMPORAL SUITE (answer3/extra_cases.py)
+================================================================================================================
+
+=== 1. ROUND 3 FILM-FAULT & GENERALITY BENCHMARKS (Luma: rem% / hole% / ghst% / pcs / held%) ===
+case                         s | v2_ours                   | v3_round2                 | v4_start                  | answer3                   | ans3 why
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+film_r3_plain_shirt_shade  0.4 |  95.3  0.48  4.21  22  0.4 |  95.3  1.25  4.16  13  0.1 |  95.3  1.25  4.16  13  0.1 |  95.9  0.27  4.24  12  0.2 | all layers moved
+film_r3_plain_shirt_shade  0.8 |  94.9  0.97  3.72  21  0.9 |  95.6  1.23  2.74  20  0.8 |  95.6  1.23  2.74  20  0.8 |  96.2  0.34  2.61  18  1.0 | all layers moved
+film_r3_dark_rigging_water 0.4 |  28.5  7.62 28.61 621  0.0 |  20.1 34.88 30.40 611  0.9 |  20.1 34.88 30.40 611  0.9 |  24.1  0.83 35.10 313  0.0 | all layers moved
+film_r3_dark_rigging_water 0.8 |  16.2  8.74 37.17 215  0.0 |   3.8 38.61 43.25  91  1.9 |   3.8 38.61 43.25  91  1.9 |  25.1  1.74 33.51 470  0.0 | all layers moved
+film_r3_soft_ear_muzzle    0.4 |  98.6  0.41  1.42   8  0.0 |  98.4  0.63  1.28   6  0.0 |  98.4  0.63  1.28   6  0.0 |  98.5  0.33  1.24   4  0.0 | all layers moved
+film_r3_soft_ear_muzzle    0.8 |  98.8  0.85  0.93   7  0.0 |  98.8  0.88  0.56   7  0.0 |  98.8  0.88  0.56   7  0.0 |  98.8  0.41  0.89   4  0.0 | all layers moved
+film_r3_opening_rails_water 0.4 |  84.7  3.28  9.09  63  0.2 |  84.1  3.13  9.54  61  0.2 |  84.1  3.13  9.54  61  0.2 |  83.3  1.97 10.35  58  0.2 | all layers moved
+film_r3_opening_rails_water 0.8 |  84.3  5.42  7.30  68  0.0 |  84.9  4.13  8.00  65  0.0 |  84.9  4.13  8.00  65  0.0 |  85.8  2.61  7.50  79  0.0 | all layers moved
+film_r3_edge_enter_leave   0.4 |  95.4 13.70  1.01   6  0.1 |  96.2 13.83  2.25  17  0.1 |  96.2 13.83  2.25  17  0.1 |  99.0  0.24  1.23   7  0.0 | all layers moved
+film_r3_edge_enter_leave   0.8 |  93.4 29.15  0.92   6  0.3 |  95.5 15.79  3.02  24  0.1 |  95.5 15.79  3.02  24  0.1 |  98.9  1.77  0.84   8  0.0 | all layers moved
+film_r3_pure_pan_zoom_bg   0.5 |  93.5  0.00  0.10   3  0.0 |  94.7  0.00  0.00   0  0.0 |  94.7  0.00  0.00   0  0.0 |  94.7  0.00  0.00   0  0.0 | all layers moved
+film_r3_artic_limb_zoom    0.4 |  92.3 14.59  2.23  29  0.0 |  94.0  5.61  2.75  14  0.0 |  94.0  5.61  2.75  14  0.0 |  96.3  5.37  0.28  11  0.0 | all layers moved
+film_r3_artic_limb_zoom    0.8 |  91.9 23.46  3.50  28  0.0 |  93.6  9.77  6.36  15  0.0 |  93.6  9.77  6.36  15  0.0 |  96.5  6.82  0.53  15  0.0 | all layers moved
+film_r3_same_dark_coat     0.4 |  98.7  0.00  0.01   0  0.0 |  98.5  0.05  0.02   0  0.0 |  98.5  0.05  0.02   0  0.0 |  98.5  0.01  0.09   0  0.0 | all layers moved
+film_r3_same_dark_coat     0.8 |  98.4  0.01  0.04   0  0.0 |  98.2  0.05  0.00   0  0.0 |  98.2  0.05  0.00   0  0.0 |  98.1  0.04  0.01   0  0.0 | all layers moved
+film_r3_diag_thin_wires    0.4 |  90.9  3.02  3.28   6  0.1 |  95.9  0.03  1.87  11  0.0 |  95.9  0.03  1.87  11  0.0 |  96.3  0.03  1.50   7  0.0 | all layers moved
+film_r3_diag_thin_wires    0.8 |  91.7  3.98  3.53   8  0.1 |  95.9  0.06  1.30   6  0.0 |  95.9  0.06  1.30   6  0.0 |  96.2  0.05  1.08   5  0.0 | all layers moved
+film_r3_crossing_3limbs    0.4 |  93.7  7.24  0.83  12  0.0 |  95.6  1.25  0.50   4  0.0 |  95.6  1.25  0.50   4  0.0 |  96.1  1.03  0.10   2  0.0 | all layers moved
+film_r3_crossing_3limbs    0.8 |  94.2  8.03  1.81  19  0.0 |  95.0  1.80  1.69   3  0.0 |  95.0  1.80  1.69   3  0.0 |  96.6  1.21  0.05   1  0.0 | all layers moved
+film_odd_crop_371x613      0.4 | CRASH (ValueError)        |  99.1  0.17  0.01   1  0.0 |  99.1  0.17  0.01   1  0.0 |  99.2  0.02  0.03   0  0.0 | all layers moved
+film_odd_crop_371x613      0.8 | CRASH (ValueError)        |  99.1  0.15  0.04   1  0.0 |  99.1  0.15  0.04   1  0.0 |  99.2  0.01  0.02   0  0.0 | all layers moved
+film_1080p_1920x1080       0.5 | CRASH (ValueError)        |  99.5  0.47  0.62   7  0.0 |  99.5  0.47  0.62   7  0.0 |  99.5  0.39  0.41   5  0.0 | all layers moved
+
+=== 2. YUV 4:2:0 COLOUR BENCHMARK (uvMAE codes / uvRem% / uvWorse% clearly worse than unmoved) ===
+case                         s | v3_round2                | v4_start                 | answer3                 
+---------------------------------------------------------------------------------------------------------------
+film_r3_plain_shirt_shade  0.4 |  1.60 /  85.6% /  1.60%  |  1.20 /  89.1% /  1.15%  |  1.05 /  90.6% /  1.00% 
+film_r3_plain_shirt_shade  0.8 |  1.60 /  88.3% /  1.26%  |  1.31 /  90.5% /  1.02%  |  1.17 /  91.5% /  0.89% 
+film_r3_dark_rigging_water 0.4 | 11.23 /  12.9% /  9.04%  | 11.23 /  12.9% /  9.04%  |  8.83 /  31.6% /  6.96% 
+film_r3_dark_rigging_water 0.8 | 13.58 /   4.5% / 12.46%  | 13.58 /   4.5% / 12.46%  |  9.37 /  34.1% /  8.35% 
+film_r3_soft_ear_muzzle    0.4 |  0.86 /  83.9% /  0.51%  |  0.64 /  88.0% /  0.20%  |  0.59 /  88.9% /  0.20% 
+film_r3_soft_ear_muzzle    0.8 |  0.92 /  88.7% /  0.49%  |  0.77 /  90.6% /  0.28%  |  0.72 /  91.1% /  0.28% 
+film_r3_opening_rails_water 0.4 |  5.72 /  83.7% /  2.69%  |  5.27 /  85.0% /  2.51%  |  5.31 /  84.8% /  3.09% 
+film_r3_opening_rails_water 0.8 |  4.18 /  89.0% /  3.01%  |  4.06 /  89.3% /  3.13%  |  3.69 /  90.3% /  2.94% 
+film_r3_edge_enter_leave   0.4 |  2.73 /  74.7% /  0.92%  |  1.96 /  81.7% /  0.73%  |  0.34 /  96.9% /  0.08% 
+film_r3_edge_enter_leave   0.8 |  3.39 /  79.6% /  0.82%  |  2.34 /  85.9% /  0.58%  |  0.48 /  97.1% /  0.13% 
+film_r3_pure_pan_zoom_bg   0.5 |  0.21 /  92.1% /  0.00%  |  0.21 /  92.1% /  0.00%  |  0.21 /  92.1% /  0.00% 
+film_r3_artic_limb_zoom    0.4 |  1.81 /  80.0% /  1.43%  |  1.73 /  80.8% /  1.58%  |  0.91 /  89.9% /  0.62% 
+film_r3_artic_limb_zoom    0.8 |  3.23 /  76.4% /  2.37%  |  3.04 /  77.8% /  2.50%  |  1.17 /  91.5% /  0.83% 
+film_r3_same_dark_coat     0.4 |  0.14 /  91.8% /  0.00%  |  0.13 /  92.7% /  0.00%  |  0.13 /  92.7% /  0.00% 
+film_r3_same_dark_coat     0.8 |  0.13 /  94.7% /  0.00%  |  0.11 /  95.4% /  0.00%  |  0.11 /  95.4% /  0.00% 
+film_r3_diag_thin_wires    0.4 |  0.45 /  86.3% /  0.29%  |  0.33 /  90.1% /  0.02%  |  0.32 /  90.5% /  0.01% 
+film_r3_diag_thin_wires    0.8 |  0.43 /  90.9% /  0.24%  |  0.28 /  94.2% /  0.01%  |  0.28 /  94.2% /  0.00% 
+film_r3_crossing_3limbs    0.4 |  1.24 /  81.5% /  0.64%  |  1.13 /  83.1% /  0.61%  |  1.04 /  84.5% /  0.47% 
+film_r3_crossing_3limbs    0.8 |  2.08 /  81.2% /  0.99%  |  1.98 /  82.1% /  0.97%  |  1.47 /  86.7% /  0.47% 
+film_odd_crop_371x613      0.4 |  0.34 /  93.9% /  0.13%  |  0.26 /  95.2% /  0.12%  |  0.25 /  95.5% /  0.12% 
+film_odd_crop_371x613      0.8 |  0.35 /  95.5% /  0.07%  |  0.24 /  96.9% /  0.06%  |  0.25 /  96.8% /  0.06% 
+film_1080p_1920x1080       0.5 |  0.13 /  97.5% /  0.07%  |  0.11 /  97.9% /  0.07%  |  0.09 /  98.4% /  0.05% 
+
+=== 3. FORCED DAMPING (g_amb = 0.6), 2-STREAM + SEEK ISOLATION, & 12-PAIR TEMPORAL RUN ===
+  v3       | forced g=0.6 s=0.5: wrong>40= 1.96% (MAE= 2.71) | s=1.0: wrong>40=55.68% (MAE=60.37) | 2-stream maxDiff=144.69 | [0,1] MAE=26.58 | flash(8b/12b/f01)=33.15/26.13/92.95 | f01_cut_reset=True
+  v4       | forced g=0.6 s=0.5: wrong>40= 0.40% (MAE= 1.05) | s=1.0: wrong>40=55.68% (MAE=60.37) | 2-stream maxDiff=144.69 | [0,1] MAE=26.58 | flash(8b/12b/f01)=33.15/26.13/92.95 | f01_cut_reset=True
+  ans3     | forced g=0.6 s=0.5: wrong>40= 0.43% (MAE= 1.04) | s=1.0: wrong>40= 0.36% (MAE= 0.83) | 2-stream maxDiff=  0.00 | [0,1] MAE= 0.04 | flash(8b/12b/f01)=2.20/0.04/0.27 | f01_cut_reset=True
+  12-pair temporal v2_ours : removed min..max =   0.0%.. 99.1% | max pair-to-pair jump =  91.6% | max held = 100.0%
+  12-pair temporal v4_start: removed min..max =  92.0%.. 99.0% | max pair-to-pair jump =   7.0% | max held =  0.6%
+  12-pair temporal answer3 : removed min..max =  92.3%.. 99.0% | max pair-to-pair jump =   6.7% | max held =  0.9%
+
+=== 4. ADVERSARIAL ZERO-FALSE-POSITIVE & UNSEEN TEARING STRESS VERIFICATION (answer3) ===
+  u_night10b=1.000 (1.0) | u_spec1250=1.000 (1.0) | u_spec1pct1400=1.000 (1.0) | nan_2ch_ok=True | dc_truck52%=0.0000 (0.0) | dc_spot52%=0.0000 (0.0) | off16_cache_diff=250.0 | pure_enter_MAE=0.00 | wire5px_holes=0.00% | wire5px_glint180_holes=0.00%
+
+================================================================================================================
+5. 4K HARDWARE SPARSE-TILE MEMORY READ AUDIT (100% EXACT PER-ACCESS INSTRUMENTATION, ZERO HARDCODED MULTIPLIERS)
+================================================================================================================
+=== 50%-HALO 4K BUDGET AUDIT (EXACT PER-ACCESS) (1024x512, Active halo8 share = 53.4%) ===
+  Quiet tile (0% fg): First=19.88 tex (20.88 scl) | Later=17.00 tex (18.00 scl)
+  Active halo+open  : First=48.74 tex (52.89 scl) | Later=23.11 tex (24.11 scl)
+  FIRST PIC (1+2+3+UV): full=16.28 half/qtr=8.38 aprons=5.68 direct=3.94 uv=1.00(2.00 sc) [L1_blk=39.24] => 35.28 tex reads/px (4.18 ms) | 37.96 scalar reads/px (4.50 ms)
+  LATER PIC (Pass 3+UV): full=16.33 half/qtr=1.30 aprons=0.00 direct=1.63 uv=1.00(2.00 sc) [L1_blk=19.24] => 20.26 tex reads/px (2.40 ms) | 21.26 scalar reads/px (2.52 ms)
+=== 2-CORNER SPARSE TEST (global bbox ~90%) (1024x512, Active halo8 share = 19.2%) ===
+  Quiet tile (0% fg): First=19.88 tex (20.88 scl) | Later=17.00 tex (18.00 scl)
+  Active halo+open  : First=49.93 tex (54.50 scl) | Later=23.22 tex (24.22 scl)
+  FIRST PIC (1+2+3+UV): full=16.09 half/qtr=3.27 aprons=3.73 direct=1.56 uv=1.00(2.00 sc) [L1_blk=34.55] => 25.66 tex reads/px (3.04 ms) | 27.34 scalar reads/px (3.24 ms)
+  LATER PIC (Pass 3+UV): full=16.10 half/qtr=0.48 aprons=0.00 direct=0.62 uv=1.00(2.00 sc) [L1_blk=17.17] => 18.20 tex reads/px (2.16 ms) | 19.20 scalar reads/px (2.27 ms)

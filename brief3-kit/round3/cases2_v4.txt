@@ -1,0 +1,9 @@
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_limbs       0.4 |    94.5 |   0.47% |   0.61% |    4 |  11.4
+rider_limbs       0.8 |    95.9 |   0.56% |   0.62% |    5 |   9.7
+rider_pan         0.4 |    96.8 |   0.61% |   1.10% |   15 |   7.1
+rider_pan         0.8 |    97.9 |   0.48% |   0.60% |    9 |   6.2
+rider_same_dark   0.4 |    96.7 |   0.06% |   1.23% |    5 |  11.6
+rider_same_dark   0.8 |    97.9 |   0.24% |   0.42% |    6 |   9.2
+rider_same_light  0.4 |    93.8 |   0.08% |   1.29% |    8 |  11.8
+rider_same_light  0.8 |    94.6 |   0.16% |   1.09% |    8 |   9.3

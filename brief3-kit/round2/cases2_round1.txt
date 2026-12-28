@@ -1,0 +1,14 @@
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_grain       0.4 |    92.9 |   0.59% |   2.18% |   12 |   6.6
+rider_grain       0.8 |    94.3 |   0.55% |   1.35% |    8 |   6.0
+rider_limbs       0.4 |    91.2 |   0.67% |   1.09% |    6 |   7.4
+rider_limbs       0.8 |    94.8 |   0.81% |   0.70% |    6 |   6.2
+rider_zoom        0.4 |    93.5 |   0.21% |   0.22% |    1 |   6.9
+rider_zoom        0.8 |    93.9 |   0.35% |   0.02% |    2 |   8.3
+case                s | removed |   holes |   ghost |  pcs |   sec
+rider_pan         0.4 |    93.1 |   0.63% |   2.99% |    9 |   6.7
+rider_pan         0.8 |    96.1 |   0.52% |   1.46% |   11 |   6.1
+rider_same_dark   0.4 |    96.1 |   0.10% |   1.72% |    2 |   6.9
+rider_same_dark   0.8 |    97.2 |   0.24% |   1.11% |    7 |   5.7
+rider_same_light  0.4 |    88.3 |   0.09% |   3.25% |    7 |   5.7
+rider_same_light  0.8 |    92.5 |   0.13% |   1.86% |    7 |   7.8
