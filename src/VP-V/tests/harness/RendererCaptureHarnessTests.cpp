@@ -12530,6 +12530,7 @@ namespace Tests
 				{
 					if (line.find("Motion ahead:") != std::string::npos ||
 						line.find("Vector engine:") != std::string::npos ||
+						line.find("motion feed:") != std::string::npos ||
 						line.find("Skeleton: P1 WaitingSlot") != std::string::npos ||
 						line.find("De-judder motion:") != std::string::npos)
 						Logger::WriteMessage(("  " + line + "\n").c_str());
@@ -12750,6 +12751,117 @@ namespace Tests
 				Assert::IsTrue(std::abs(dxCur - dxNext) >= 8,
 					L"B2 schedule invariant: every adjacent pair (incl. wrap) must differ by >= 8 px");
 			}
+		}
+
+		// Part D1 T12 + T1/T3 telemetry: 4K 24p at 200 ms delay budget for both v210 and Dolby Vision tunnel
+		// over 20 s after warm-up; requires >= 80% NVIDIA pairs used, source on time, 0 P1 deferrals,
+		// and "motion feed:" P1-to-Submit p95 < 3.0 ms.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartD1_T12_4K24p_200ms_V210AndDvTunnel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartD1_T12_4K24p_200ms_V210AndDvTunnel)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("PartD1_T12_4K24p_200ms_V210AndDvTunnel")) return;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessQueueCapacity = 16;
+			// Warm shaders once.
+			{
+				FramePlan warm; warm.rateNumerator = 24000; warm.preRenderCount = 8;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.0, true, "dejudder_strength: 0.25\ncapture_upload: early\n", false, &warm);
+			}
+			struct Leg { const char* name; bool dv; };
+			const Leg legs[] = {
+				{ "4K 24p v210 200ms",      false },
+				{ "4K 24p DV tunnel 200ms", true  },
+			};
+			for (const Leg& leg : legs)
+			{
+				g_harnessDolbyVision = leg.dv;
+				g_harnessDvFrames.clear();
+				if (leg.dv)
+				{
+					const auto dmPackets = Tests::DvSender::Packetize(Tests::DvSender::DmBody());
+					for (int f = 0; f < 12; ++f)
+					{
+						Tests::DvSender::SenderPicture pic(false, 3840, 2160);
+						for (int y = 0; y < 2160; ++y)
+						{
+							for (int x = 0; x < 3840; ++x)
+							{
+								const size_t idx = static_cast<size_t>(y) * 3840u + static_cast<size_t>(x);
+								const uint32_t v = ((((x + f * 12) / 48) ^ (y / 48)) & 1) ? 2800u : 600u;
+								pic.intensity[idx] = static_cast<uint16_t>(v);
+								pic.chroma[idx] = 2048u;
+								pic.Pack(idx);
+							}
+						}
+						pic.Embed(dmPackets);
+						g_harnessDvFrames.push_back(std::move(pic.input));
+					}
+				}
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = 12;
+				plan.enforceSourceOnTime = true;
+				g_harnessDelayBudgetMs = 200;
+				const RunResult r = Run(leg.dv ? VideoFrameEncoding::R210 : VideoFrameEncoding::V210,
+					"gpu", 25.0, true, "dejudder_strength: 0.25\ncapture_upload: early\n", false, &plan);
+				g_harnessDelayBudgetMs = 0;
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+				const AheadPairMetrics m = ParseAheadPairMetrics(r);
+				double lastFeedP95Ms = -1.0;
+				std::string lastFeedLine;
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find("motion feed:");
+					if (at != std::string::npos)
+					{
+						lastFeedLine = line.substr(at);
+						const size_t p95At = line.find("(p95 ", at);
+						if (p95At != std::string::npos)
+							lastFeedP95Ms = std::strtod(line.c_str() + p95At + 5, nullptr);
+					}
+				}
+				char msg[512];
+				std::snprintf(msg, sizeof(msg),
+					"Part D1 T12 [%s]: maxLate=%.2f ms | steady used=%llu missed=%llu share=%.1f%% | p1Def=%llu | %s\n",
+					leg.name, r.maxSourceLatenessMs, m.taken, m.missed, m.shareUsedPct(), m.p1Deferred,
+					lastFeedLine.empty() ? "(no motion feed line)" : lastFeedLine.c_str());
+				Logger::WriteMessage(msg);
+				const std::wstring wName = HarnessWide(leg.name);
+				AssertSourceKeptTime(r, wName.c_str());
+				Assert::IsTrue(r.presented, (wName + L": presented").c_str());
+				Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
+					(wName + L": Part D1 T12 requires >= 80% NVIDIA pairs at 200 ms: " + HarnessWide(msg)).c_str());
+				Assert::IsFalse(lastFeedLine.empty(), (wName + L": motion feed status line must appear").c_str());
+				Assert::IsTrue(lastFeedP95Ms >= 0.0 && lastFeedP95Ms < 3.0,
+					(wName + L": P1 to Submit p95 must be < 3.0 ms: " + HarnessWide(msg)).c_str());
+			}
+		}
+
+		// Part D1 T13: Original mode never creates MotionFeed and emits no motion-feed status lines.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartD1_T13_OriginalMode_MotionFeedNeverCreated)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartD1_T13_OriginalMode_MotionFeedNeverCreated)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("PartD1_T13_OriginalMode_MotionFeedNeverCreated")) return;
+			g_harnessWidth = 1920;
+			g_harnessHeight = 1080;
+			FramePlan plan;
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			plan.preRenderCount = 8;
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, true,
+				"vpv_enabled: false\ndejudder_strength: 0.25\n", false, &plan);
+			Assert::IsTrue(r.presented, L"T13: Original mode presents frames cleanly");
+			Assert::IsFalse(r.Logged("motion feed:"), L"T13: Original mode must never create MotionFeed or log motion feed");
+			Assert::IsFalse(r.Logged("Motion ahead: engaged"), L"T13: Original mode must not engage VP-V motion ahead");
 		}
 	};
 }

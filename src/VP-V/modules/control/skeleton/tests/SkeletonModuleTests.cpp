@@ -1717,6 +1717,7 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(ASceneIsPublishedOnceAtTheSealAndServedFromTheStore)
 		{
 			Rig rig(Lane("on"));
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: P1+P4 are SystemRam (granted even at 0 VRAM); disable async worker so frame 5 is strictly unsealed at Begin(4)
 			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
 			Tap::SetStore(rig.Host(), &store);
 			SceneStoreGuard guard(rig.Host());
@@ -1859,6 +1860,7 @@ namespace SkeletonModuleTestsNs
 		// provisional here. `opened` (may be null) gets the records of kCutFrame and kCutFrame + 1 opened before their seals.
 		static void RunToTheSealOfTheCut(Rig& rig, FrameAnalysis::Store* opened)
 		{
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: P1+P4 are SystemRam (granted even at 0 VRAM); keep successor P4 uncomputed before Begin(kCutFrame)
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s < int64_t(kCutFrame); ++s)
@@ -1999,6 +2001,7 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(ACutWhoseNextFrameHasNoSceneGroupIsDeliveredOnceWithTheNextGroup)
 		{
 			Rig rig(Lane("on"));
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: keep successor P4 uncomputed before Begin(kCutFrame)
 			ShapeTwoStillShots(rig);
 			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
 			Tap::SetStore(rig.Host(), &store);
@@ -2594,6 +2597,7 @@ namespace SkeletonModuleTestsNs
 		{
 			constexpr int kIter = 200;
 			Rig rig(Lane("on"), 220);
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: avoid LanePending races from background worker while testing concurrent SceneOf(s) vs SceneOf(s+1)
 			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
 			Tap::SetStore(rig.Host(), &store);
 			SceneStoreGuard guard(rig.Host());
@@ -2739,6 +2743,7 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(ASceneIsDerivedFromTwoP4Records)
 		{
 			Rig rig(Lane("on"));
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: P1+P4 are SystemRam (granted even at 0 VRAM); keep frame 5 P4 uncomputed before Begin(4)
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 3; ++s)
@@ -4566,6 +4571,7 @@ namespace SkeletonModuleTestsNs
 			// ---- 3. MUST-8: concurrent SceneOf preserves monotonic confirmation + pre-successor provisional negative control ----
 			{
 				Rig rig(Lane("on"), 128);
+				rig.sk.SetWorkerThreadsForTesting(false);   // A4: avoid LanePending races from background worker while testing concurrent SceneOf(s) vs SceneOf(s+1)
 				FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
 				Tap::SetStore(rig.Host(), &store);
 				SceneStoreGuard storeGuard(rig.Host());

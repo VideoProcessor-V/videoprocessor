@@ -5,8 +5,10 @@
 // lead clamped to kMaxLead (never kRingMaxLead), unknown period = no skip, history-behind-render
 // guard, and sustained-behind visibility.
 #include "pch.h"
+#include <VP-V/core/PublishedSignalBroker.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/MotionFeed.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 
 #include <atomic>
@@ -267,6 +269,406 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0ull, producer.GetStats().late);
 			Assert::IsTrue(producer.Take(2, 3) != nullptr);
 			producer.Stop();
+		}
+	};
+
+	// Part D1 (DESIGN-4K-FEED.md section A, order step 2): CPU unit tests for PublishedSignalBroker
+	// (Step 2.1) and MotionFeed (T1-T6 contracts, slot-is-truth, single submit, queue events + buffer
+	// release, 200-round unsubscribe/close stress under concurrent P1 signals, and no-lane P1 offer).
+	TEST_CLASS(PartD1MotionFeedAndSignalTests)
+	{
+	private:
+		static VpvAnalysisLumaSource MakeValidP010Source(const std::shared_ptr<const std::vector<uint8_t>>& buf)
+		{
+			VpvAnalysisLumaSource src;
+			src.width = 64;
+			src.height = 48;
+			src.rowBytes = 64u * 2u;
+			src.chromaRowBytes = 64u * 2u;
+			src.data = buf->data();
+			src.dataBytes = buf->size();
+			src.format = AnalysisLumaFormat::P010;
+			src.encoding = VideoFrameEncoding::P010;
+			src.range = AnalysisLumaRange::Limited;
+			src.backingOwner = buf;
+			return src;
+		}
+
+		static MotionAhead::MotionFeed::Entry MakeFeedEntry(
+			uint64_t seq,
+			uint64_t gen,
+			const std::shared_ptr<const std::vector<uint8_t>>& buf,
+			std::shared_ptr<const void> keepAlive = {})
+		{
+			MotionAhead::MotionFeed::Entry e;
+			e.seq = seq;
+			e.generation = gen;
+			e.source = MakeValidP010Source(buf);
+			e.frameKeepAlive = keepAlive ? std::move(keepAlive) : std::static_pointer_cast<const void>(buf);
+			e.rateHz = 24.0;
+			e.aheadFrame.time = static_cast<double>(seq) / 24.0;
+			e.aheadFrame.filmClock = false;
+			return e;
+		}
+
+		static MotionAhead::MotionFeed::Config DefaultFeedConfig(uint64_t gen = 1)
+		{
+			MotionAhead::MotionFeed::Config cfg;
+			cfg.generation = gen;
+			cfg.queuedAhead = 4;
+			cfg.queueCapacity = 16;
+			cfg.configuredDepth = 2;
+			cfg.activeDepth = 2;
+			cfg.queueAheadCapacity = 6;
+			cfg.vectorDemandEnabled = true;
+			return cfg;
+		}
+
+	public:
+		// Step 2.1: PublishedSignalBroker subscribe, host/product filtering, UnsubscribeAndWait barrier,
+		// and re-entrant self-unsubscribe without deadlock.
+		TEST_METHOD(PartD1_PublishedSignalBroker_SubscribeFilterUnsubscribeWaitAndSelfUnsubscribe)
+		{
+			VpSkeleton::PublishedSignalBroker broker;
+			int hostA = 0, hostB = 0;
+
+			std::vector<uint64_t> gotA;
+			std::mutex gotMutex;
+			const uint64_t tokA = broker.Subscribe(&hostA, VpSkeleton::kP1HalfLuma,
+				[&](VpSkeleton::ProductId id, uint64_t seq) {
+					Assert::IsTrue(id == VpSkeleton::kP1HalfLuma);
+					std::lock_guard<std::mutex> lk(gotMutex);
+					gotA.push_back(seq);
+				});
+			Assert::IsTrue(tokA != 0u);
+
+			// Wrong host and wrong product must be filtered out; matching (hostA, kP1HalfLuma) delivers.
+			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 10u);
+			broker.Notify(&hostA, VpSkeleton::kP4SourceStats, 11u);
+			broker.Notify(&hostA, VpSkeleton::kP1HalfLuma, 12u);
+			Assert::AreEqual<size_t>(1u, gotA.size(), L"exact host+product filter");
+			Assert::AreEqual(12ull, gotA[0]);
+
+			// UnsubscribeAndWait must block until an in-flight callback finishes, then deliver 0 more calls.
+			std::atomic<bool> inCb{ false };
+			std::atomic<bool> releaseCb{ false };
+			std::atomic<int> cbCalls{ 0 };
+			const uint64_t tokSlow = broker.Subscribe(&hostA, VpSkeleton::kP1HalfLuma,
+				[&](VpSkeleton::ProductId, uint64_t) {
+					++cbCalls;
+					inCb.store(true, std::memory_order_release);
+					while (!releaseCb.load(std::memory_order_acquire))
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				});
+			std::thread notifier([&]() { broker.Notify(&hostA, VpSkeleton::kP1HalfLuma, 13u); });
+			while (!inCb.load(std::memory_order_acquire))
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+			std::atomic<bool> unsubDone{ false };
+			std::thread unsubber([&]() {
+				broker.UnsubscribeAndWait(tokSlow);
+				unsubDone.store(true, std::memory_order_release);
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			Assert::IsFalse(unsubDone.load(std::memory_order_acquire),
+				L"UnsubscribeAndWait must wait for the in-flight callback to finish");
+			releaseCb.store(true, std::memory_order_release);
+			notifier.join();
+			unsubber.join();
+			Assert::IsTrue(unsubDone.load(std::memory_order_acquire));
+			broker.Notify(&hostA, VpSkeleton::kP1HalfLuma, 14u);
+			Assert::AreEqual(1, cbCalls.load(), L"0 callbacks after UnsubscribeAndWait returns");
+
+			// Self-unsubscribe inside callback must not deadlock and must suppress subsequent calls.
+			std::atomic<uint64_t> selfTok{ 0 };
+			std::atomic<int> selfCalls{ 0 };
+			selfTok.store(broker.Subscribe(&hostB, VpSkeleton::kP1HalfLuma,
+				[&](VpSkeleton::ProductId, uint64_t) {
+					++selfCalls;
+					broker.UnsubscribeAndWait(selfTok.load(std::memory_order_acquire));
+				}), std::memory_order_release);
+			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 20u);
+			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 21u);
+			Assert::AreEqual(1, selfCalls.load(), L"self-unsubscribe stops further callbacks without deadlock");
+
+			broker.UnsubscribeAndWait(tokA);
+		}
+
+		// Part D1 T1, T2, T3: P1-done signal triggers immediate Submit (< 3 ms, no render Pump),
+		// slot-is-truth rejects false wake-ups and enforces strictly rising sequence order,
+		// and concurrent signals/pumps submit each frame exactly once.
+		TEST_METHOD(PartD1_MotionFeed_T1_T2_T3_SignalHandoverSlotTruthAndSingleSubmit)
+		{
+			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 128u);
+			std::mutex seqMutex;
+			std::vector<uint64_t> submittedSeqs;
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->job = [&](uint64_t, uint64_t toSeq) {
+				std::lock_guard<std::mutex> lk(seqMutex);
+				submittedSeqs.push_back(toSeq);
+				return true;
+			};
+
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			Assert::IsTrue(producer->StartForTest(seam));
+			producer->SetDepth(4);
+			producer->SetLead(4);
+
+			auto feed = std::make_shared<MotionAhead::MotionFeed>();
+			std::mutex readyMutex;
+			std::map<uint64_t, bool> p1Ready;
+			feed->SetTestP1Hooks(
+				[&](uint64_t seq) -> int {
+					std::lock_guard<std::mutex> lk(readyMutex);
+					auto it = p1Ready.find(seq);
+					return (it != p1Ready.end() && it->second) ? 1 : 0;
+				},
+				nullptr);
+			feed->Attach(nullptr, producer);
+			feed->SyncConfig(DefaultFeedConfig(1));
+
+			// T1 negative control + T2 slot-is-truth: arrival + false P1 signal (slot not ready) must submit 0.
+			feed->OnArrival(MakeFeedEntry(1u, 1u, buf));
+			feed->OnArrival(MakeFeedEntry(2u, 1u, buf));
+			feed->OnArrival(MakeFeedEntry(3u, 1u, buf));
+			feed->OnP1Published(1u);   // slot is still false -> wake-up ignored
+			Assert::AreEqual(0ull, feed->SnapshotStats().submits,
+				L"T2 slot-is-truth: false wake-up while slot not ready must not submit");
+
+			// T2 out-of-order P1: seq 2 becomes ready before seq 1 -> seq 2 must wait for seq 1 (strictly rising order).
+			{
+				std::lock_guard<std::mutex> lk(readyMutex);
+				p1Ready[2u] = true;
+			}
+			feed->OnP1Published(2u);
+			Assert::AreEqual(0ull, feed->SnapshotStats().submits,
+				L"T2 order: seq 2 must wait until seq 1 is published so submit order stays strictly rising");
+
+			// T1 positive: seq 1 becomes ready and P1-done signal fires -> submits seq 1 and seq 2 immediately (< 3 ms),
+			// with ZERO render-loop Pump() call.
+			{
+				std::lock_guard<std::mutex> lk(readyMutex);
+				p1Ready[1u] = true;
+			}
+			feed->OnP1Published(1u);
+			const auto s12 = feed->SnapshotStats();
+			Assert::AreEqual(2ull, s12.submits, L"T1: P1 signal immediately hands over seq 1 and unblocked seq 2");
+			Assert::AreEqual(0ull, s12.duplicateSubmits);
+			Assert::AreEqual(0ull, s12.nonMonotonicSubmits);
+			Assert::IsTrue(s12.p1ToSubmitCount >= 1u && s12.p1ToSubmitP95Ms < 3.0,
+				L"T1: P1-to-Submit p95 must be under 3 ms");
+
+			// T3: 100 frames driven concurrently by OnArrival, OnP1Published, Pump, and SyncConfig -> exactly 1 submit each.
+			{
+				std::lock_guard<std::mutex> lk(readyMutex);
+				p1Ready[3u] = true;
+			}
+			feed->OnP1Published(3u);
+			constexpr uint64_t kTotal = 100u;
+			std::atomic<bool> stopPump{ false };
+			std::thread pumper([&]() {
+				while (!stopPump.load(std::memory_order_acquire))
+					feed->Pump();
+			});
+			for (uint64_t seq = 4u; seq <= kTotal; ++seq)
+			{
+				feed->OnArrival(MakeFeedEntry(seq, 1u, buf));
+				{
+					std::lock_guard<std::mutex> lk(readyMutex);
+					p1Ready[seq] = true;
+				}
+				feed->OnP1Published(seq);
+				feed->OnP1Published(seq);   // redundant wake-up must never duplicate
+				if (seq > 4u)
+					feed->OnTaken(seq - 4u, 1u);
+			}
+			stopPump.store(true, std::memory_order_release);
+			pumper.join();
+			feed->Pump();
+
+			const auto sEnd = feed->SnapshotStats();
+			Assert::AreEqual(kTotal, sEnd.submits, L"T3: exactly 1 Submit per frame");
+			Assert::AreEqual(0ull, sEnd.duplicateSubmits, L"T3: zero duplicate submits");
+			Assert::AreEqual(0ull, sEnd.nonMonotonicSubmits, L"T2: strictly rising submit order");
+			Assert::AreEqual(kTotal, sEnd.lastSubmittedSeq);
+
+			feed->DetachSignal();
+			feed->Close();
+			producer->Stop();
+		}
+
+		// Part D1 T4 (queue events + buffer release), T5 (200-round shutdown/unsubscribe stress under concurrent P1 signals),
+		// and T6 (no-lane P1 offer exactly once per frame).
+		TEST_METHOD(PartD1_MotionFeed_T4_T5_T6_QueueEventsShutdownStressAndNoLaneOffer)
+		{
+			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 96u);
+
+			// ---- T4: Drop, Flush, Gap, Reset, Discontinuity, FormatChange release all buffers and honour break rules ----
+			{
+				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+				seam->job = [](uint64_t, uint64_t) { return true; };
+				auto producer = std::make_shared<MotionAhead::Producer>();
+				Assert::IsTrue(producer->StartForTest(seam));
+				auto feed = std::make_shared<MotionAhead::MotionFeed>();
+				std::atomic<int> readyState{ 0 };
+				feed->SetTestP1Hooks([&](uint64_t) { return readyState.load(std::memory_order_acquire); }, nullptr);
+				feed->Attach(nullptr, producer);
+				feed->SyncConfig(DefaultFeedConfig(1));
+
+				// Drop: entries before survivor are dropped and released; survivor submits immediately with breakBefore=true!
+				auto ka10 = std::make_shared<int>(10);
+				auto ka11 = std::make_shared<int>(11);
+				auto ka12 = std::make_shared<int>(12);
+				std::weak_ptr<int> w10 = ka10, w11 = ka11, w12 = ka12;
+				feed->OnArrival(MakeFeedEntry(10u, 1u, buf, ka10));
+				feed->OnArrival(MakeFeedEntry(11u, 1u, buf, ka11));
+				feed->OnArrival(MakeFeedEntry(12u, 1u, buf, ka12));
+				ka10.reset(); ka11.reset(); ka12.reset();
+
+				RendererExtension::QueueFacts dropF;
+				dropF.kind = RendererExtension::QueueEvent::Drop;
+				dropF.seq = 12;
+				feed->OnQueueEvent(dropF);
+				Assert::IsTrue(w10.expired() && w11.expired(), L"T4 Drop: dropped entries release frameKeepAlive");
+				Assert::IsFalse(w12.expired(), L"T4 Drop: survivor remains queued");
+
+				// Once P1 is ready, survivor (seq 12) must submit immediately (not blocked by blockingGap!).
+				readyState.store(1, std::memory_order_release);
+				feed->OnP1Published(12u);
+				Assert::AreEqual(1ull, feed->SnapshotStats().submits,
+					L"T4 Drop: survivor submits immediately with breakBefore=true");
+				Assert::IsTrue(w12.expired(), L"T4 Drop: submitted survivor releases frameKeepAlive");
+
+				// Gap: frames >= gapSeq wait until taken.
+				readyState.store(0, std::memory_order_release);
+				auto ka20 = std::make_shared<int>(20);
+				std::weak_ptr<int> w20 = ka20;
+				feed->OnArrival(MakeFeedEntry(20u, 1u, buf, ka20));
+				ka20.reset();
+				RendererExtension::QueueFacts gapF;
+				gapF.kind = RendererExtension::QueueEvent::Gap;
+				gapF.seq = 20;
+				feed->OnQueueEvent(gapF);
+				readyState.store(1, std::memory_order_release);
+				feed->OnP1Published(20u);
+				Assert::AreEqual(1ull, feed->SnapshotStats().submits,
+					L"T4 Gap: frame at gap boundary waits until taken");
+				feed->OnTaken(20u, 1u);
+				Assert::IsTrue(w20.expired(), L"T4 Gap: taken frame releases frameKeepAlive");
+
+				// Flush, Reset, Discontinuity, FormatChange each empty pending entries and release buffers.
+				const RendererExtension::QueueEvent wipeEvents[] = {
+					RendererExtension::QueueEvent::Flush,
+					RendererExtension::QueueEvent::Reset,
+					RendererExtension::QueueEvent::LiveQueueReset,
+					RendererExtension::QueueEvent::Discontinuity,
+					RendererExtension::QueueEvent::FormatChange,
+				};
+				readyState.store(0, std::memory_order_release);
+				uint64_t nextSeq = 30u;
+				for (RendererExtension::QueueEvent ev : wipeEvents)
+				{
+					auto ka = std::make_shared<int>(static_cast<int>(nextSeq));
+					std::weak_ptr<int> wk = ka;
+					feed->SyncConfig(DefaultFeedConfig(1));
+					feed->OnArrival(MakeFeedEntry(nextSeq++, 1u, buf, ka));
+					ka.reset();
+					Assert::IsFalse(wk.expired());
+					RendererExtension::QueueFacts f;
+					f.kind = ev;
+					f.generation = 1;
+					feed->OnQueueEvent(f);
+					Assert::IsTrue(wk.expired(), L"T4 wipe event must release all held frame buffers");
+				}
+				feed->DetachSignal();
+				feed->Close();
+				producer->Stop();
+			}
+
+			// ---- T5: 200 rounds of Attach/Detach/Close under concurrent P1 signals -> zero hangs, zero leaked buffers ----
+			{
+				VpSkeleton::PublishedSignalBroker broker;
+				int hostTag = 0;
+				std::atomic<bool> stopHammer{ false };
+				std::atomic<uint64_t> seqCounter{ 1u };
+				std::thread hammer([&]() {
+					while (!stopHammer.load(std::memory_order_acquire))
+						broker.Notify(&hostTag, VpSkeleton::kP1HalfLuma, seqCounter.fetch_add(1u, std::memory_order_relaxed));
+				});
+
+				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+				seam->job = [](uint64_t, uint64_t) { return true; };
+				auto producer = std::make_shared<MotionAhead::Producer>();
+				Assert::IsTrue(producer->StartForTest(seam));
+
+				for (int round = 0; round < 200; ++round)
+				{
+					const auto t0 = std::chrono::steady_clock::now();
+					auto feed = std::make_shared<MotionAhead::MotionFeed>();
+					feed->SetTestP1Hooks([](uint64_t) { return 0; }, nullptr);
+					feed->Attach(nullptr, producer);
+					feed->SyncConfig(DefaultFeedConfig(static_cast<uint64_t>(round + 1)));
+
+					std::atomic<bool> closedFlag{ false };
+					std::atomic<int> postCloseCalls{ 0 };
+					const std::weak_ptr<MotionAhead::MotionFeed> weakFeed = feed;
+					const uint64_t tok = broker.Subscribe(&hostTag, VpSkeleton::kP1HalfLuma,
+						[weakFeed, &closedFlag, &postCloseCalls](VpSkeleton::ProductId, uint64_t seq) {
+							if (closedFlag.load(std::memory_order_acquire))
+								++postCloseCalls;
+							if (auto s = weakFeed.lock())
+								s->OnP1Published(seq);
+						});
+
+					auto ka = std::make_shared<int>(round);
+					std::weak_ptr<int> wk = ka;
+					feed->OnArrival(MakeFeedEntry(static_cast<uint64_t>(round + 1), static_cast<uint64_t>(round + 1), buf, ka));
+					ka.reset();
+
+					// Exact 4-step shutdown order: 1. unsubscribe-and-wait, 2. close feed & release buffers.
+					broker.UnsubscribeAndWait(tok);
+					closedFlag.store(true, std::memory_order_release);
+					feed->Close();
+
+					const auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - t0).count();
+					Assert::IsTrue(dtMs < 2000, L"T5: round must never hang over 2 s");
+					Assert::AreEqual(0, postCloseCalls.load(), L"T5: zero callbacks after unsubscribe-and-wait");
+					Assert::IsTrue(wk.expired(), L"T5: zero frame buffers held after Close");
+				}
+				stopHammer.store(true, std::memory_order_release);
+				hammer.join();
+				producer->Stop();
+			}
+
+			// ---- T6: P1 without a lane (-1) offers to worker once per frame and submits cleanly ----
+			{
+				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+				seam->job = [](uint64_t, uint64_t) { return true; };
+				auto producer = std::make_shared<MotionAhead::Producer>();
+				Assert::IsTrue(producer->StartForTest(seam));
+				auto feed = std::make_shared<MotionAhead::MotionFeed>();
+				std::vector<uint64_t> offeredSeqs;
+				feed->SetTestP1Hooks(
+					[](uint64_t) { return -1; },   // no lane granted
+					[&](uint64_t seq, const VpvAnalysisLumaSource&) { offeredSeqs.push_back(seq); });
+				feed->Attach(nullptr, producer);
+				feed->SyncConfig(DefaultFeedConfig(1));
+
+				for (uint64_t seq = 1u; seq <= 6u; ++seq)
+					feed->OnArrival(MakeFeedEntry(seq, 1u, buf));
+				feed->Pump();
+
+				const auto st = feed->SnapshotStats();
+				Assert::AreEqual(6ull, st.noLaneOffers, L"T6: each frame offered once to worker P1CpuFill");
+				Assert::AreEqual<size_t>(6u, offeredSeqs.size());
+				Assert::AreEqual(6ull, st.submits, L"T6: pairs still submitted when no lane is granted");
+				Assert::AreEqual(0ull, st.duplicateSubmits);
+
+				feed->DetachSignal();
+				feed->Close();
+				producer->Stop();
+			}
 		}
 	};
 }
