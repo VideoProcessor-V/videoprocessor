@@ -93,8 +93,8 @@ public:
                     continue;
                 if (e->product != 0u && e->product != product)
                     continue;
+                e->inFlightThreads.push_back(self);   // push BEFORE ++inFlight so bad_alloc cannot leak inFlight
                 ++e->inFlight;
-                e->inFlightThreads.push_back(self);
                 targets.push_back(e);
             }
         }

@@ -78,6 +78,7 @@ namespace MotionAhead
 			double rateHz = 0.0;
 			bool gapBefore = false;
 			bool forceBreakBefore = false;
+			bool queueGapBarrier = false;   // set by OnQueueEvent(Gap); never cleared by OnArrival dedup
 			bool steadySubRateGap = false;
 			bool filmUpdate = false;
 			bool pendingEpochBoundary = false;
@@ -176,12 +177,22 @@ namespace MotionAhead
 		std::string StatusSegment() const;
 
 	private:
+		struct PendingOffer
+		{
+			uint64_t seq = 0;
+			VpvAnalysisLumaSource source;
+		};
 		static int64_t QueryQpcNow() noexcept;
 		static double QpcTicksPerMs() noexcept;
 		static void EmitLogs(const std::vector<std::string>& logs);
+		void RunOffersOutsideLock(const std::vector<PendingOffer>& offers, const void* host, const NoLaneOfferFn& testOffer);
 		void ResetStreamStateLocked();
-		int CheckP1StateLocked(uint64_t seq, const VpvAnalysisLumaSource& src, bool& alreadyOffered);
-		void PumpLocked(std::vector<Entry>& releasedOut, std::vector<std::string>& logsOut);
+		int CheckP1StateLocked(uint64_t seq, std::vector<VpSkeleton::LaneLease>& leasesOut,
+			const P1ReadyCheck& testReady, bool& hasLaneOut);
+		void PumpLocked(std::vector<Entry>& releasedOut, std::vector<std::string>& logsOut,
+			std::vector<VpSkeleton::LaneLease>& leasesOut, std::vector<PendingOffer>& offersOut,
+			const P1ReadyCheck& testReady);
+		void PumpWithSideEffects();
 		void RecordP1ToSubmitMsLocked(double ms);
 
 		mutable std::mutex lifecycleMutex_;   // serializes Attach vs DetachSignal (never acquired inside OnP1Published or mutex_)

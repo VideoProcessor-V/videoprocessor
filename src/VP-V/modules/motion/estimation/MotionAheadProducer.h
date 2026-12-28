@@ -629,6 +629,7 @@ namespace MotionAhead
 		struct Stats
 		{
 			unsigned long long frames = 0, pairs = 0, dropped = 0, failures = 0, late = 0;
+			unsigned long long submits = 0, duplicateSubmits = 0;   // Part D1 T3: real Producer::Submit call & duplicate counter
 			double lastPairMs = 0.0, lumaMs = 0.0, extrasMs = 0.0;
 			double pairMsSum = 0.0; /* SK-MV: the sum of all pair times, for the standing-cost line */
 			// CFA-4 (long pair, third job class): runs on the shared session; deferred = waited while a core pair or request was chosen
@@ -867,6 +868,8 @@ namespace MotionAhead
 		std::thread worker;
 		std::atomic<bool> running{ false }, engineReady{ false }, stoppingAtomic;
 		std::atomic<uint64_t> lastSubmitted{ 0 };
+		uint64_t lastSubmitSeqLocked_ = 0;
+		uint64_t lastSubmitGenLocked_ = 0;
 		std::atomic<size_t> maxPendingJobs{ 6 };
 		std::atomic<int> pendingDepth{ 0 }, pendingLead{ 0 };   // B1: the inputs of maxPendingJobs
 		std::atomic<double> sourcePeriodMs{ 0.0 };              // D1: measured source frame period in ms (0 = unknown)

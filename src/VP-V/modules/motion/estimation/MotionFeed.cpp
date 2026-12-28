@@ -49,6 +49,17 @@ namespace MotionAhead
 			DebugLog::Log("%s", line.c_str());
 	}
 
+	void MotionFeed::RunOffersOutsideLock(const std::vector<PendingOffer>& offers, const void* host, const NoLaneOfferFn& testOffer)
+	{
+		for (const PendingOffer& o : offers)
+		{
+			if (testOffer)
+				testOffer(o.seq, o.source);
+			else if (host != nullptr)
+				Vpv::FrameAnalysis::OfferP1CpuSource(host, o.seq, o.source);
+		}
+	}
+
 	void MotionFeed::ResetStreamStateLocked()
 	{
 		prevKnown_ = false;
@@ -65,7 +76,7 @@ namespace MotionAhead
 
 	void MotionFeed::Attach(const void* host, std::shared_ptr<Producer> producer)
 	{
-		// Serialize Attach vs DetachSignal so a concurrent Close/DetachSignal can never miss a newly subscribed token.
+		// Serialize Attach vs DetachSignal/Close so a closed feed can never remain subscribed.
 		std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
 		const uint64_t oldToken = publishedToken_.exchange(0u, std::memory_order_acq_rel);
 		if (oldToken != 0u)
@@ -81,6 +92,8 @@ namespace MotionAhead
 			producer_ = std::move(producer);
 			closed_ = (producer_ == nullptr);
 			nowClosed = closed_;
+			configSynced_ = false;
+			cfg_.generation = 0;
 			ResetStreamStateLocked();
 			if (closed_)
 			{
@@ -124,13 +137,15 @@ namespace MotionAhead
 
 	void MotionFeed::Close()
 	{
+		std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
 		std::vector<Entry> released;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			closed_ = true;
+			configSynced_ = false;
+			cfg_.generation = 0;
 			producer_.reset();
-			engaged_ = false;
-			prevKnown_ = false;
+			ResetStreamStateLocked();
 			released.assign(std::make_move_iterator(entries_.begin()),
 				std::make_move_iterator(entries_.end()));
 			entries_.clear();
@@ -149,8 +164,6 @@ namespace MotionAhead
 
 	void MotionFeed::SyncConfig(const Config& cfg)
 	{
-		std::vector<Entry> released;
-		std::vector<std::string> logs;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			const uint64_t prevGen = cfg_.generation;
@@ -160,10 +173,8 @@ namespace MotionAhead
 				cfg_.queueCapacity = 4;
 			if (prevGen != 0 && cfg_.generation != 0 && cfg_.generation != prevGen)
 				ResetStreamStateLocked();
-			PumpLocked(released, logs);
 		}
-		released.clear();
-		EmitLogs(logs);
+		PumpWithSideEffects();
 	}
 
 	void MotionFeed::OnArrival(Entry entry)
@@ -171,7 +182,7 @@ namespace MotionAhead
 		if (entry.seq == 0 || !entry.source.IsValid())
 			return;
 		std::vector<Entry> released;
-		std::vector<std::string> logs;
+		bool shouldPump = false;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (closed_ || !producer_)
@@ -200,15 +211,19 @@ namespace MotionAhead
 				else
 				{
 					// Deduplicate by seq: if already queued, keep existing entry (updating richer metadata if needed).
+					// Never clear queueGapBarrier set by OnQueueEvent(Gap).
 					bool found = false;
 					for (Entry& existing : entries_)
 					{
 						if (existing.seq == entry.seq && existing.generation == entry.generation)
 						{
-							if (!entry.pendingEpochBoundary && entry.generation == cfg_.generation)
-								existing.pendingEpochBoundary = false;
-							else if (entry.pendingEpochBoundary)
-								existing.pendingEpochBoundary = true;
+							if (!existing.queueGapBarrier)
+							{
+								if (!entry.pendingEpochBoundary && entry.generation == cfg_.generation)
+									existing.pendingEpochBoundary = false;
+								else if (entry.pendingEpochBoundary)
+									existing.pendingEpochBoundary = true;
+							}
 							if (entry.gapBefore)
 								existing.gapBefore = true;
 							if (entry.steadySubRateGap)
@@ -253,13 +268,14 @@ namespace MotionAhead
 							++stats_.overflowDropped;
 						}
 					}
-					PumpLocked(released, logs);
+					shouldPump = true;
 				}
 			}
 			stats_.waiting = entries_.size();
 		}
 		released.clear();
-		EmitLogs(logs);
+		if (shouldPump)
+			PumpWithSideEffects();
 	}
 
 	void MotionFeed::OnP1Published(uint64_t seq)
@@ -267,8 +283,7 @@ namespace MotionAhead
 		if (seq == 0)
 			return;
 		const int64_t nowQpc = QueryQpcNow();
-		std::vector<Entry> released;
-		std::vector<std::string> logs;
+		bool shouldPump = false;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			++stats_.p1Signals;
@@ -283,17 +298,16 @@ namespace MotionAhead
 					break;
 				}
 			}
-			PumpLocked(released, logs);
-			stats_.waiting = entries_.size();
+			shouldPump = true;
 		}
-		released.clear();
-		EmitLogs(logs);
+		if (shouldPump)
+			PumpWithSideEffects();
 	}
 
 	void MotionFeed::OnTaken(uint64_t seq, uint64_t generation)
 	{
 		std::vector<Entry> released;
-		std::vector<std::string> logs;
+		bool shouldPump = false;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (generation != 0 && cfg_.generation != generation)
@@ -327,12 +341,12 @@ namespace MotionAhead
 				}
 				break;
 			}
-			if (!closed_ && producer_)
-				PumpLocked(released, logs);
+			shouldPump = (!closed_ && producer_ != nullptr);
 			stats_.waiting = entries_.size();
 		}
 		released.clear();
-		EmitLogs(logs);
+		if (shouldPump)
+			PumpWithSideEffects();
 	}
 
 	void MotionFeed::OnQueueEvent(const RendererExtension::QueueFacts& f)
@@ -365,21 +379,34 @@ namespace MotionAhead
 				}
 				prevKnown_ = false;
 				break;
+			case RendererExtension::QueueEvent::BacklogFlush:
+				// Empty-queue backlog drop notifies BacklogFlush without Drop (f.seq <= 0).
+				// When a survivor exists, Drop already trimmed entries before survivor.
+				if (f.seq <= 0)
+				{
+					released.assign(std::make_move_iterator(entries_.begin()),
+						std::make_move_iterator(entries_.end()));
+					entries_.clear();
+					stats_.queueDropped += released.size();
+					ResetStreamStateLocked();
+				}
+				break;
 			case RendererExtension::QueueEvent::Flush:
 			case RendererExtension::QueueEvent::Reset:
 			case RendererExtension::QueueEvent::LiveQueueReset:
 			case RendererExtension::QueueEvent::Discontinuity:
 			case RendererExtension::QueueEvent::FormatChange:
+				// Never copy Bill's QueueFacts::generation into cfg_.generation (different namespace from
+				// MotionValidity::StreamGeneration()); SyncConfig / OnTaken remain the single source of truth.
 				released.assign(std::make_move_iterator(entries_.begin()),
 					std::make_move_iterator(entries_.end()));
 				entries_.clear();
 				stats_.queueDropped += released.size();
 				ResetStreamStateLocked();
-				if (f.generation > 0)
-					cfg_.generation = static_cast<uint64_t>(f.generation);
 				break;
 			case RendererExtension::QueueEvent::Gap:
 				// Entries from the gap frame on wait until that frame is taken (WALK:571-577).
+				// queueGapBarrier cannot be cleared by subsequent OnArrival dedup.
 				// When f.seq <= 0 (unknown gap seq from production NotifyQueue), still break the run at the front entry.
 				if (f.seq > 0)
 				{
@@ -387,7 +414,10 @@ namespace MotionAhead
 					for (Entry& e : entries_)
 					{
 						if (e.seq >= gapSeq)
+						{
 							e.pendingEpochBoundary = true;
+							e.queueGapBarrier = true;
+						}
 						if (e.seq == gapSeq)
 							e.gapBefore = true;
 					}
@@ -409,61 +439,75 @@ namespace MotionAhead
 
 	void MotionFeed::Pump()
 	{
-		std::vector<Entry> released;
-		std::vector<std::string> logs;
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			if (!closed_ && producer_)
-				PumpLocked(released, logs);
-			stats_.waiting = entries_.size();
-		}
-		released.clear();
-		EmitLogs(logs);
+		PumpWithSideEffects();
 	}
 
-	int MotionFeed::CheckP1StateLocked(uint64_t seq, const VpvAnalysisLumaSource& src, bool& alreadyOffered)
+	void MotionFeed::PumpWithSideEffects()
 	{
-		if (testP1Ready_)
+		// Keep all LaneLease drops, OfferP1CpuSource / testNoLaneOffer_ calls, frameKeepAlive releases,
+		// and DebugLog::Log calls strictly OUTSIDE MotionFeed::mutex_ (Pass 2 MF-2).
+		for (int pass = 0; pass < 64; ++pass)
 		{
-			const int st = testP1Ready_(seq);
-			if (st < 0 && !alreadyOffered)
+			std::vector<Entry> released;
+			std::vector<std::string> logs;
+			std::vector<VpSkeleton::LaneLease> leases;
+			std::vector<PendingOffer> offers;
+			const void* hostSnap = nullptr;
+			NoLaneOfferFn testOfferSnap;
 			{
-				if (testNoLaneOffer_)
-					testNoLaneOffer_(seq, src);
-				alreadyOffered = true;
-				++stats_.noLaneOffers;
+				std::lock_guard<std::mutex> lock(mutex_);
+				hostSnap = host_;
+				testOfferSnap = testNoLaneOffer_;
+				const P1ReadyCheck testReadySnap = testP1Ready_;
+				if (!closed_ && producer_)
+					PumpLocked(released, logs, leases, offers, testReadySnap);
+				stats_.waiting = entries_.size();
 			}
+			released.clear();
+			leases.clear();
+			EmitLogs(logs);
+			if (offers.empty())
+				break;
+			RunOffersOutsideLock(offers, hostSnap, testOfferSnap);
+		}
+	}
+
+	int MotionFeed::CheckP1StateLocked(uint64_t seq, std::vector<VpSkeleton::LaneLease>& leasesOut,
+		const P1ReadyCheck& testReady, bool& hasLaneOut)
+	{
+		if (testReady)
+		{
+			const int st = testReady(seq);
+			hasLaneOut = (st >= 0);
 			return st;
 		}
 		Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
 		if (host_ == nullptr || demand == nullptr || !demand->LaneExpected(host_))
 		{
-			if (host_ != nullptr && !alreadyOffered)
-			{
-				Vpv::FrameAnalysis::OfferP1CpuSource(host_, seq, src);
-				alreadyOffered = true;
-				++stats_.noLaneOffers;
-			}
+			hasLaneOut = false;
 			return -1;
 		}
-		const VpSkeleton::LaneLease lease = demand->LeaseFor(host_, VpSkeleton::kP1HalfLuma);
+		VpSkeleton::LaneLease lease = demand->LeaseFor(host_, VpSkeleton::kP1HalfLuma);
 		VpSkeleton::SlotSet* const set = lease.Valid() ? lease.table->Find(VpSkeleton::kP1HalfLuma) : nullptr;
+		const bool validLease = lease.Valid();
+		const VpIndicator::Indicator* const ind = lease.indicator;
+		if (validLease)
+			leasesOut.push_back(std::move(lease));   // destroyed strictly AFTER mutex_ unlocks
 		if (set == nullptr || !set->LaneGranted())
 		{
 			// Before Frame 1 seals, the lane is expected but its SlotTable has not been built yet:
 			// wait for the lane rather than prematurely falling back to no-lane offer.
-			if (!lease.Valid() && lastTakenSeq_ == 0)
-				return 0;
-			if (!alreadyOffered)
+			if (!validLease && lastTakenSeq_ == 0)
 			{
-				Vpv::FrameAnalysis::OfferP1CpuSource(host_, seq, src);
-				alreadyOffered = true;
-				++stats_.noLaneOffers;
+				hasLaneOut = true;
+				return 0;
 			}
+			hasLaneOut = false;
 			return -1;
 		}
+		hasLaneOut = true;
 		// The signal is only a wake-up; the slot is the truth (DESIGN-4K-FEED.md section A).
-		return VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator) ? 1 : 0;
+		return VpSkeleton::PublishedSlotValid(*set, seq, ind) ? 1 : 0;
 	}
 
 	void MotionFeed::RecordP1ToSubmitMsLocked(double ms)
@@ -480,7 +524,9 @@ namespace MotionAhead
 			++p1ToSubmitRingCount_;
 	}
 
-	void MotionFeed::PumpLocked(std::vector<Entry>& releasedOut, std::vector<std::string>& logsOut)
+	void MotionFeed::PumpLocked(std::vector<Entry>& releasedOut, std::vector<std::string>& logsOut,
+		std::vector<VpSkeleton::LaneLease>& leasesOut, std::vector<PendingOffer>& offersOut,
+		const P1ReadyCheck& testReady)
 	{
 		if (closed_ || !configSynced_ || !producer_ || !producer_->Running())
 			return;
@@ -544,17 +590,25 @@ namespace MotionAhead
 			}
 			// Epoch boundary (gap, discontinuity, format change) waits until that frame is taken (WALK:571-577).
 			const bool blockingGap = front.gapBefore && !front.steadySubRateGap;
-			if (blockingGap || front.pendingEpochBoundary || front.sourceDiscontinuity)
+			if (blockingGap || front.pendingEpochBoundary || front.queueGapBarrier || front.sourceDiscontinuity)
 				break;
 
 			// Respect look-ahead window above last taken frame: entry waits in feed until within window.
 			if (lastTakenSeq_ > 0 && front.seq > lastTakenSeq_ + allowedLead)
 				break;
 
-			// Check P1 slot truth (or no-lane offer for worker P1CpuFill).
-			const int p1State = CheckP1StateLocked(front.seq, front.source, front.p1Offered);
+			// Check P1 slot truth (or queue a no-lane offer to run strictly outside mutex_).
+			bool hasLane = true;
+			const int p1State = CheckP1StateLocked(front.seq, leasesOut, testReady, hasLane);
 			if (p1State == 0)
 				break;   // Stop at first unready frame so sequence order is never broken.
+			if (!hasLane && !front.p1Offered)
+			{
+				front.p1Offered = true;
+				++stats_.noLaneOffers;
+				offersOut.push_back(PendingOffer{ front.seq, front.source });
+				break;   // Unlock, run OfferP1CpuSource outside mutex_, then re-pump immediately so order stays exact.
+			}
 
 			// Duplicate-submit guard & monotonicity accounting (T3 / T2 invariants).
 			for (const SubmittedStamp& s : submittedRing_)

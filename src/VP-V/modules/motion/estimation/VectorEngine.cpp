@@ -801,7 +801,8 @@ namespace VpMotion
 			{
 				const std::string feedSeg = feed->StatusSegment();
 				if (!feedSeg.empty())
-					DebugLog::Log("%s", feedSeg.c_str());
+					DebugLog::Log("%s; producer submits %llu, producer dups %llu",
+						feedSeg.c_str(), producerStats.submits, producerStats.duplicateSubmits);
 			}
 			const FlowReadCounters fr = FlowReads();   // a CPU flow reader exists (FlowOf): its absences are visible, by reason
 			if (fr.requests)

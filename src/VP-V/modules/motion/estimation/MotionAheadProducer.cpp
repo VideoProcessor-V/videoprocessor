@@ -1251,6 +1251,8 @@ namespace MotionAhead
 			stopping = true;
 			stoppingAtomic.store(true, std::memory_order_release);
 			jobs.clear();
+			lastSubmitSeqLocked_ = 0;
+			lastSubmitGenLocked_ = 0;
 			requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: every waiting request answered
 			FailLongPairsLocked("the producer is stopping");
 		}
@@ -1289,6 +1291,22 @@ namespace MotionAhead
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			if (stopping) return;
+			++stats.submits;
+			if (sequence != 0 && generation == lastSubmitGenLocked_ && sequence == lastSubmitSeqLocked_)
+				++stats.duplicateSubmits;
+			else
+			{
+				for (const Job& existing : jobs)
+				{
+					if (existing.sequence == sequence && existing.generation == generation)
+					{
+						++stats.duplicateSubmits;
+						break;
+					}
+				}
+			}
+			lastSubmitSeqLocked_ = sequence;
+			lastSubmitGenLocked_ = generation;
 			// Never let the work pile up: at most a few frames waiting (the oldest dropped).
 			while (jobs.size() >= maxPendingJobs.load(std::memory_order_acquire))
 			{
