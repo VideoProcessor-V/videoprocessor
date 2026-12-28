@@ -851,7 +851,7 @@ namespace VpFrameAnalysis
 		// For limited-range packed DV tunnel, derive directly from view12 (>> 2, zero second unpack); full-range uses the A12 SIMD row decoder.
 		if (job.decodePlane)
 		{
-			const bool decoded10 = (dvSource && have12 && !job.source.fullRangeYuv)
+			const bool decoded10 = (have12 && Vpv::AnalysisDomain::Dv12DerivesShared10(job.source))
 				? PublishSharedLumaFrom12(job.source, view12)
 				: DecodeSharedLuma(job.source);
 			if (decoded10 && dvSource)

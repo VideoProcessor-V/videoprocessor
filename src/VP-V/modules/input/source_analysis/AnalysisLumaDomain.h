@@ -163,6 +163,13 @@ namespace Vpv { namespace AnalysisDomain
 		return source.IsValid() && !(planeFormat && !source.fullRangeYuv);
 	}
 
+	// A12: true when a packed Dolby Vision tunnel's 10-bit shared plane is identically (view12 >> 2)
+	// (limited range: no full->limited studio mapping needed).
+	inline bool Dv12DerivesShared10(const VpvAnalysisLumaSource& source)
+	{
+		return source.format == Vpv::AnalysisLuma::kPackedDolbyVision422 && !source.fullRangeYuv;
+	}
+
 	// Fills and publishes the source's shared plane once (the first caller that claims it): each row through the
 	// row decoder (SampleLumaRow), else pixel by pixel through Sample(). False when there is nothing to do (no plane,
 	// already claimed or published, an invalid source) or a pixel cannot be read (the plane is then never published and

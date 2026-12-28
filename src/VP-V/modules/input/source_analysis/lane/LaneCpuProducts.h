@@ -93,8 +93,8 @@ inline void Engine8QuarterRows(const uint8_t* half8, uint32_t hw, uint32_t hh, u
     if (rowEnd > qh)
         rowEnd = qh;
     for (uint32_t y = rowBegin; y < rowEnd; ++y) {
-        const uint8_t* r0 = half8 + size_t(VpUnit::HalfLuma::Tap0(y, hh)) * hw;
-        const uint8_t* r1 = half8 + size_t(VpUnit::HalfLuma::Tap1(y, hh)) * hw;
+        const uint8_t* r0 = half8 + size_t(VpUnit::HalfLuma::Tap0(y, hh)) * hw; // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract (A5)
+        const uint8_t* r1 = half8 + size_t(VpUnit::HalfLuma::Tap1(y, hh)) * hw; // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract (A5)
         uint8_t* dst = out + size_t(y) * qw;
         VpUnit::HalfLuma::Engine8QuarterRow(r0, r1, hw, dst);
     }
@@ -114,8 +114,8 @@ inline bool ComputeHalfLuma(const SourceFrameView& v, uint8_t* out, size_t outBy
     const uint32_t qh = (hh + 1u) / 2u;
     uint16_t* half = reinterpret_cast<uint16_t*>(out);
     uint16_t* quarter = reinterpret_cast<uint16_t*>(out + HalfLumaHalfBytes(d));
-    uint8_t* engine8Half = out + HalfLumaEngine8HalfOffset(d);
-    uint8_t* engine8Quarter = out + HalfLumaEngine8QuarterOffset(d);
+    uint8_t* engine8Half = out + HalfLumaEngine8HalfOffset(d); // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract (A5)
+    uint8_t* engine8Quarter = out + HalfLumaEngine8QuarterOffset(d); // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract (A5)
     HalfLumaRows(v, half, 0, hh, engine8Half);
     QuarterFromHalf(half, hw, hh, quarter, 0, qh);
     Engine8QuarterRows(engine8Half, hw, hh, engine8Quarter, 0, qh);
@@ -209,8 +209,8 @@ public:
         const uint32_t hw = HalfDim(dims_.width);
         uint16_t* half = reinterpret_cast<uint16_t*>(job.out);
         uint16_t* quarter = reinterpret_cast<uint16_t*>(job.out + HalfLumaHalfBytes(dims_));
-        uint8_t* engine8Half = job.out + HalfLumaEngine8HalfOffset(dims_);
-        uint8_t* engine8Quarter = job.out + HalfLumaEngine8QuarterOffset(dims_);
+        uint8_t* engine8Half = job.out + HalfLumaEngine8HalfOffset(dims_); // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract (A5)
+        uint8_t* engine8Quarter = job.out + HalfLumaEngine8QuarterOffset(dims_); // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract (A5)
         const uint64_t t0 = cost_.Now();
         uint32_t done = 0;
         if (phase_ == 0) {

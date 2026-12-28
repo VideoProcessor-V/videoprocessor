@@ -862,7 +862,7 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 		namespace R = DolbyVisionTunnelUnpackReference;
 		const uint32_t shift = R::ContainerShift(encoding, rgbBitAlignment == 1);
 		const bool bigEndian = R::ContainerBigEndian(encoding);
-		const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 4;
+		const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 4; // PRECISION-OK WIRE-BYTES: raw packed 4-byte DV tunnel row pointer
 		int i = 0;
 #if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
 		if (HasSse41RowSimd())
@@ -908,7 +908,7 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 		for (; i < count; ++i, pixel += 4)
 		{
 			const uint32_t word = bigEndian ? ReadBigEndian32(pixel) : ReadLittleEndian32(pixel);
-			const uint16_t code = static_cast<uint16_t>(R::Intensity(word, shift) >> 6);
+			const uint16_t code = static_cast<uint16_t>(R::Intensity(word, shift) >> 6); // PRECISION-OK ANALYSIS-10BIT: 10-bit shared analysis luma plane (12-bit tap uses DvTunnelTapLaw)
 			out[i] = fullRangeYuv ? fullToLimited[code] : code;
 		}
 		return true;
@@ -943,7 +943,7 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 				(bt601 ? (r210 ? BT601_R210 : BT601_R10) : (r210 ? BT709_R210 : BT709_R10));
 			// ReadRgb10's word layouts, decoded inline: r210 big-endian 2:10:10:10,
 			// R10b big-endian and R10l little-endian 10:10:10:2.
-			const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 4; // PRECISION-OK WIRE-BYTES: raw packed 4-byte pixel row pointer
+			const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 4; // PRECISION-OK WIRE-BYTES: raw packed 4-byte DV tunnel row pointer // PRECISION-OK WIRE-BYTES: raw packed 4-byte pixel row pointer
 			const bool bigEndian = encoding != VideoFrameEncoding::R10l;
 			const int shift = r210 ? 0 : 2;
 			// |sum| <= (222927 + 749942 + 75707) x 1023 < 2^31: exact in 32 bits.

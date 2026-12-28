@@ -29,6 +29,9 @@ namespace VpSkeleton {
 // (tests, host-owned planes) is only valid until the host retires/drops the frame. The render-side
 // mirror (LaneSourceRing::TryGet) carries no keepAlive: it is used at render start of a frame the
 // render itself holds.
+// The ONE MSB-align law (doc 91 D5): one raw luma sample scaled to the full 16-bit range, (raw << msbShift).
+inline uint16_t MsbAlignSample(uint16_t raw, uint8_t msbShift) noexcept { return uint16_t(uint32_t(raw) << msbShift); }
+
 struct SourceFrameView {
     uint64_t seq = 0;
     std::shared_ptr<const void> keepAlive;
@@ -37,7 +40,7 @@ struct SourceFrameView {
     uint8_t msbShift = 0, sourceBits = 0;   // G8 sourceBits: 8 / 10 / 12; 0 = unspecified
     bool Valid() const { return luma != nullptr && width > 0 && height > 0 && strideSamples >= width; }
     // The ONE MSB-align law (doc 91 D5): one raw luma sample scaled to the full 16-bit range, (raw << msbShift).
-    uint16_t MsbAlign(uint16_t raw) const { return uint16_t(uint32_t(raw) << msbShift); }
+    uint16_t MsbAlign(uint16_t raw) const { return MsbAlignSample(raw, msbShift); }
     // Row y, samples [x0, x0 + n), MSB-aligned into dst (n samples). The caller guarantees Valid() and the range.
     void Row16(uint32_t y, uint32_t x0, uint32_t n, uint16_t* dst) const {
         const uint16_t* src = luma + size_t(y) * strideSamples + x0;

@@ -714,7 +714,7 @@ namespace MotionAhead
 		// GF-P4 MUST-12: privateSite names the U3 private-copy count, recorded only when the private HalfLuma8 ran.
 		bool LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h,
 			const char* privateSite);
-		bool LumaAtTargetEx(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h,
+		bool LumaAtTargetEx(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h, // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract
 			const char* privateSite, VpSkeleton::P1ReadKind* outHow, bool countUnreadMiss);
 		// Slice 16 P2 (refs/105 s3.2): ENGINE submits NVOF + CopyResource + End(event) into one of kStagingSets
 		// sets; Map/Unmap run on ENGINE only once GetData(DONOTFLUSH) == S_OK, then the copied flow buffers ride

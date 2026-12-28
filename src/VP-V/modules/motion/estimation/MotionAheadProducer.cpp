@@ -1833,7 +1833,7 @@ namespace MotionAhead
 		return LumaAtTargetEx(sequence, luma, buffer, halfW, halfH, privateSite, nullptr, true);
 	}
 
-	bool Producer::LumaAtTargetEx(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& halfW, int& halfH,
+	bool Producer::LumaAtTargetEx(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& halfW, int& halfH, // PRECISION-OK NVOF-8BIT: NVOF 8-bit luma input contract
 		const char* privateSite, VpSkeleton::P1ReadKind* outHow, bool countUnreadMiss)
 	{
 		// The engine half (or prebuilt quarter at 4K lowRes, A5): the skeleton's P1 (one decode per frame, Acquire from this thread)

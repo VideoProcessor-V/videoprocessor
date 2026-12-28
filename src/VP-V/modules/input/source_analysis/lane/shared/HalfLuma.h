@@ -18,6 +18,8 @@
 // Header-only, C++14, no Windows or GPU headers.
 #pragma once
 
+#include <VP-V/core/LaneInterfaces.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -229,10 +231,10 @@ namespace HalfLuma
 		{
 			const uint32_t x0 = Tap0(x, width);
 			const uint32_t x1 = Tap1(x, width);
-			const uint32_t a = uint32_t(uint16_t(uint32_t(r0[x0]) << msbShift));
-			const uint32_t b = uint32_t(uint16_t(uint32_t(r0[x1]) << msbShift));
-			const uint32_t c = uint32_t(uint16_t(uint32_t(r1[x0]) << msbShift));
-			const uint32_t d = uint32_t(uint16_t(uint32_t(r1[x1]) << msbShift));
+			const uint32_t a = uint32_t(VpSkeleton::MsbAlignSample(r0[x0], msbShift));
+			const uint32_t b = uint32_t(VpSkeleton::MsbAlignSample(r0[x1], msbShift));
+			const uint32_t c = uint32_t(VpSkeleton::MsbAlignSample(r1[x0], msbShift));
+			const uint32_t d = uint32_t(VpSkeleton::MsbAlignSample(r1[x1], msbShift));
 			const uint16_t p1 = FinishP1(Box4(a, b, c, d));
 			dstHalf[x] = p1;
 			if (dstEngine8 != nullptr)
@@ -326,10 +328,10 @@ namespace HalfLuma
 		{
 			const uint32_t x0 = Tap0(x, width);
 			const uint32_t x1 = Tap1(x, width);
-			const uint32_t a = uint32_t(uint16_t(uint32_t(r0[x0]) << msbShift));
-			const uint32_t b = uint32_t(uint16_t(uint32_t(r0[x1]) << msbShift));
-			const uint32_t c = uint32_t(uint16_t(uint32_t(r1[x0]) << msbShift));
-			const uint32_t d = uint32_t(uint16_t(uint32_t(r1[x1]) << msbShift));
+			const uint32_t a = uint32_t(VpSkeleton::MsbAlignSample(r0[x0], msbShift));
+			const uint32_t b = uint32_t(VpSkeleton::MsbAlignSample(r0[x1], msbShift));
+			const uint32_t c = uint32_t(VpSkeleton::MsbAlignSample(r1[x0], msbShift));
+			const uint32_t d = uint32_t(VpSkeleton::MsbAlignSample(r1[x1], msbShift));
 			const uint16_t p1 = FinishP1(Box4(a, b, c, d));
 			dstHalf[x] = p1;
 			if (dstEngine8 != nullptr)
