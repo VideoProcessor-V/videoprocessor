@@ -1547,7 +1547,33 @@ namespace HalfLumaUnitTestsNs
 			for (int y = 0; y < k4kH; ++y)
 				DvTunnelTapLaw::TapRow12(dvBuf.data() + size_t(y) * dvRowBytes, k4kW, VideoFrameEncoding::R210, 1, false, dv12Simd.data() + size_t(y) * k4kW);
 			const double dv12NewMs = elapsedMs(tDv12New);
-			Assert::AreEqual(0, std::memcmp(dv12Simd.data(), dv12Old.data(), dv12Simd.size() * 2u), L"4K DV12 SIMD == scalar");
+			Assert::AreEqual(0, std::memcmp(dv12Simd.data(), dv12Old.data(), dv12Simd.size() * 2u), L"4K DV12 limited SIMD == scalar");
+			// 4K DV12 full range + 4K DV10 SampleLumaRow (SF-7)
+			for (int y = 0; y < k4kH; ++y)
+			{
+				DvTunnelTapLaw::TapRow12Scalar(dvBuf.data() + size_t(y) * dvRowBytes, k4kW, VideoFrameEncoding::R210, 1, true, dv12Old.data() + size_t(y) * k4kW);
+				DvTunnelTapLaw::TapRow12(dvBuf.data() + size_t(y) * dvRowBytes, k4kW, VideoFrameEncoding::R210, 1, true, dv12Simd.data() + size_t(y) * k4kW);
+			}
+			Assert::AreEqual(0, std::memcmp(dv12Simd.data(), dv12Old.data(), dv12Simd.size() * 2u), L"4K DV12 full SIMD == scalar");
+			{
+				VpvAnalysisLumaSource dv10Src{};
+				dv10Src.data = dvBuf.data(); dv10Src.dataBytes = dvBuf.size(); dv10Src.rowBytes = dvRowBytes;
+				dv10Src.width = k4kW; dv10Src.height = k4kH; dv10Src.encoding = VideoFrameEncoding::R210;
+				dv10Src.format = Vpv::AnalysisLuma::kPackedDolbyVision422; dv10Src.rgbBitAlignment = 1;
+				dv10Src.limitedDomain = true; dv10Src.fullRangeYuv = true;
+				std::vector<uint16_t> dv10RowSimd(k4kW), dv10RowScalar(k4kW);
+				for (int y : { 0, 1079, 2159 })
+				{
+					Assert::IsTrue(dv10Src.SampleLumaRow(0, y, k4kW, dv10RowSimd.data()));
+					for (int x = 0; x < k4kW; ++x)
+					{
+						AnalysisLumaSample s{};
+						Assert::IsTrue(dv10Src.Sample(x, y, s));
+						dv10RowScalar[size_t(x)] = s.luma;
+					}
+					Assert::AreEqual(0, std::memcmp(dv10RowSimd.data(), dv10RowScalar.data(), dv10RowSimd.size() * 2u), L"4K DV10 full SampleLumaRow == scalar");
+				}
+			}
 
 			// F80 measurement (CaptureImpl.inl:372-397): VpvDolbyVisionTunnelFormatter::UnpackPicture at 4K
 			VpvDolbyVisionTunnelFormatter dvFmt;
@@ -1590,6 +1616,16 @@ namespace HalfLumaUnitTestsNs
 			Assert::AreEqual(0, std::memcmp(p1QSimd.data(), p1QOld.data(), p1QSimd.size() * 2u), L"4K P1 quarter SIMD == scalar");
 			Assert::AreEqual(0, std::memcmp(p1E8hSimd.data(), p1E8hOld.data(), p1E8hSimd.size()), L"4K P1 engine8Half SIMD == scalar");
 			Assert::AreEqual(0, std::memcmp(p1E8qSimd.data(), p1E8qOld.data(), p1E8qSimd.size()), L"4K P1 engine8Quarter SIMD == scalar");
+			// 4K P1 shift=4 (DV tunnel 12-bit, SF-7)
+			for (uint32_t hy = 0; hy < kHh; ++hy)
+			{
+				VpUnit::HalfLuma::HalfRowScalar(dv12Simd.data() + size_t(2u * hy) * k4kW, dv12Simd.data() + size_t(2u * hy + 1u) * k4kW,
+					k4kW, 4u, p1HalfOld.data() + size_t(hy) * kHw, p1E8hOld.data() + size_t(hy) * kHw);
+				VpUnit::HalfLuma::HalfRow(dv12Simd.data() + size_t(2u * hy) * k4kW, dv12Simd.data() + size_t(2u * hy + 1u) * k4kW,
+					k4kW, 4u, p1HalfSimd.data() + size_t(hy) * kHw, p1E8hSimd.data() + size_t(hy) * kHw);
+			}
+			Assert::AreEqual(0, std::memcmp(p1HalfSimd.data(), p1HalfOld.data(), p1HalfSimd.size() * 2u), L"4K P1 shift=4 half SIMD == scalar");
+			Assert::AreEqual(0, std::memcmp(p1E8hSimd.data(), p1E8hOld.data(), p1E8hSimd.size()), L"4K P1 shift=4 engine8Half SIMD == scalar");
 
 			// 4d. P4 SourceStats 4K (T14)
 			VpUnit::SourceStats::Accumulator p4Old, p4New;
@@ -1637,7 +1673,8 @@ namespace HalfLumaUnitTestsNs
 				Assert::IsFalse(mv.PairEpochCurrent(e0), L"A7 negative control: SettingsChange refuses prior pairs");
 			}
 
-			// A11: plannedAhead sizes SystemRam rings from delay setting without inflating Vram rings.
+			// A11: plannedAhead sizes SystemRam rings from delay setting without inflating Vram rings,
+			// and RebuildReasons triggers 0 extra kRebuildQueue rebuilds when plannedAhead + 1 <= laneLead (SF-2).
 			{
 				GraphSettings gs;
 				gs.dims = Dims{ 3840, 2160 };
@@ -1658,58 +1695,69 @@ namespace HalfLumaUnitTestsNs
 				Assert::AreEqual(uint8_t(8), g.Find(kP4SourceStats)->ring, L"A11: P4 SystemRam ring uses plannedAhead + 1");
 				// P6 (Vram, history=1): ring = 1 + 1 + 0 + 1 + 1 = 4 (unchanged by plannedAhead)
 				Assert::AreEqual(uint8_t(4), g.Find(kP6EntranceAhead)->ring, L"A11: GPU Vram ring ignores plannedAhead");
+
+				GraphKey kA, kB;
+				kA.gs = gs; kA.gs.laneLead = 5; kA.gs.plannedAhead = 2;
+				kB.gs = gs; kB.gs.laneLead = 5; kB.gs.plannedAhead = 4;
+				Assert::AreEqual(uint32_t(0), RebuildReasons(kA, kB, true) & kRebuildQueue,
+					L"A11 SF-2: plannedAhead + 1 <= laneLead must not cause extra kRebuildQueue rebuild");
+				kB.gs.plannedAhead = 5;   // 5 + 1 = 6 > laneLead 5 -> genuine ring growth
+				Assert::IsTrue((RebuildReasons(kA, kB, true) & kRebuildQueue) != 0u,
+					L"A11 SF-2 negative control: plannedAhead + 1 > laneLead triggers kRebuildQueue");
 			}
 
-			// A13: lane P1 (from 12-bit ShareViewOf12) and no-lane P1CpuFill produce bit-identical bytes & engine8 views
-			// for packed DV tunnel in BOTH limited and full range.
-			std::mt19937 rng(1337u);
-			const int w = 64, h = 48;
-			const size_t rowBytes = size_t(w) * 4u;
-			std::vector<uint8_t> dvBuf(rowBytes * h);
-			for (uint8_t& b : dvBuf) b = static_cast<uint8_t>(rng() & 0xFFu);
-			for (bool full : { false, true })
+			// A10 + A11 WaitingSlot reason: verify real AnalysisLane::StepWorker(Cpu) runs P1 before P4 after each slice
+			// AND real WaitSlotSink reports WaitSlotReason::TooEarly when ring fills ahead of seal.
+			// (Note: A13 lane == no-lane P1CpuFill parity with negative control is tested in P1AcquireSourceTests::PartA13_UnifiedDv12BitP1_LaneMatchesNoLaneFill.)
 			{
-				VpvAnalysisLumaSource src{};
-				src.data = dvBuf.data();
-				src.dataBytes = dvBuf.size();
-				src.rowBytes = rowBytes;
-				src.width = w;
-				src.height = h;
-				src.encoding = VideoFrameEncoding::R210;
-				src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
-				src.rgbBitAlignment = 1;
-				src.limitedDomain = true;
-				src.fullRangeYuv = full;
-				VpFrameAnalysis::ReleasePlanePool(nullptr);
+				AnalysisLane lane;
+				CardProfile card;
+				card.vramBytes = 4ull * 1024u * 1024u * 1024u;
+				card.systemRamFreeBytes = 4ull * 1024u * 1024u * 1024u;
+				card.uploadGBps = 10.0;
+				lane.SetCard(card);
+				VpLaneProducts::HalfLumaProducer p1Prod;
+				VpLaneProducts::SourceStatsProducer p4Prod;
+				lane.RegisterProducer(&p1Prod);
+				lane.RegisterProducer(&p4Prod);
 
-				// Path 1: Lane P1 via 12-bit tap (msbShift == 4)
-				SourceFrameView view12;
-				Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(10u, src, view12, nullptr), L"ShareViewOf12");
-				Assert::AreEqual(uint8_t(4), view12.msbShift, L"12-bit DV tap shift 4");
-				const Dims dvDims{ uint32_t(w), uint32_t(h) };
-				std::vector<uint8_t> laneBytes(VpLaneProducts::HalfLumaBytes(dvDims));
-				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view12, laneBytes.data(), laneBytes.size()), L"lane ComputeHalfLuma");
+				std::vector<ProductId> pubOrder;
+				lane.SetPublishedSink([&](ProductId id, uint64_t) { pubOrder.push_back(id); });
+				int waitTooEarlyHits = 0;
+				lane.SetWaitSlotSink([&](ProductId id, uint64_t, WaitSlotReason r, uint8_t, uint64_t) {
+					if (id == kP1HalfLuma && r == WaitSlotReason::TooEarly)
+						++waitTooEarlyHits;
+				});
 
-				// Verify P1AcquireSource reads identical engine8 half AND quarter via shift 4 (A5 + A13).
-				VpFrameAnalysis::P1AcquireSource reader([&laneBytes](uint64_t) {
-					AcquireResult r;
-					r.status = AcquireStatus::Reused;
-					r.source = AcquireSource::LaneSlot;
-					r.cpu = laneBytes.data();
-					r.cpuBytes = laneBytes.size();
-					return r;
-				}, 4);
-				std::vector<uint8_t> e8h, e8q;
-				int hw = 0, hh = 0, qw = 0, qh = 0;
-				P1ReadKind howH = P1ReadKind::None, howQ = P1ReadKind::None;
-				Assert::IsTrue(reader.ReadEngine8AtTarget(10u, src, w / 2, h / 2, e8h, hw, hh, howH), L"ReadEngine8AtTarget half");
-				Assert::IsTrue(reader.ReadEngine8AtTarget(10u, src, w / 4, h / 4, e8q, qw, qh, howQ), L"ReadEngine8AtTarget quarter");
-				Assert::AreEqual(w / 2, hw); Assert::AreEqual(h / 2, hh);
-				Assert::AreEqual(w / 4, qw); Assert::AreEqual(h / 4, qh);
-				Assert::AreEqual(0, std::memcmp(e8h.data(), laneBytes.data() + VpLaneProducts::HalfLumaEngine8HalfOffset(dvDims), e8h.size()),
-					L"A5+A13: ReadEngine8AtTarget half matches P1 plane");
-				Assert::AreEqual(0, std::memcmp(e8q.data(), laneBytes.data() + VpLaneProducts::HalfLumaEngine8QuarterOffset(dvDims), e8q.size()),
-					L"A5+A13: ReadEngine8AtTarget quarter matches P1 plane");
+				LaneSettings ls;
+				ls.mode = LaneSettings::Mode::On;
+				ls.dims = Dims{ 64, 48 };
+				ls.laneLead = 1;
+				ls.queueDepth = 8;
+				ConsumerDecl c; c.id = 1; c.name = "a10"; AddConsume(c, kP4SourceStats);
+				lane.Configure(ls, { c }, nullptr, 1);
+
+				std::vector<uint16_t> pixels(64u * 48u, 512u);
+				auto makeView = [&](uint64_t seq) {
+					SourceFrameView v;
+					v.seq = seq; v.luma = pixels.data(); v.width = 64; v.height = 48; v.strideSamples = 64; v.msbShift = 6;
+					return v;
+				};
+				lane.OnSourceFrame(makeView(1));
+				lane.OnRenderStart(1);
+				lane.OnRenderEnd(1);
+				lane.OnFrameRetired(1, 0);
+				// Deliver frames 2 and 3 ahead: A10 requires P1(2) and P1(3) to publish BEFORE P4(2) completes on StepWorker.
+				lane.OnSourceFrame(makeView(2));
+				lane.OnSourceFrame(makeView(3));
+				for (int step = 0; step < 32 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
+				Assert::IsTrue(pubOrder.size() >= 2u, L"A10: lane published P1 and P4");
+				Assert::IsTrue(pubOrder[0] == kP1HalfLuma, L"A10: P1 must run first on the CPU lane thread");
+				// Deliver far ahead (seq 4..10) without retiring -> P1 ring fills and WaitSlotSink reports TooEarly (A11).
+				for (uint64_t seq = 4; seq <= 10; ++seq)
+					lane.OnSourceFrame(makeView(seq));
+				for (int step = 0; step < 64 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
+				Assert::IsTrue(waitTooEarlyHits > 0, L"A11: WaitSlotSink must report WaitSlotReason::TooEarly when ring fills");
 			}
 		}
 	};

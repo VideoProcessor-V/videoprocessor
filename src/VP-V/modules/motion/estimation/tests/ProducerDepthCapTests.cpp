@@ -379,17 +379,37 @@ namespace VideoProcessorTest
 			broker.Notify(&hostA, VpSkeleton::kP1HalfLuma, 14u);
 			Assert::AreEqual(1, cbCalls.load(), L"0 callbacks after UnsubscribeAndWait returns");
 
-			// Self-unsubscribe inside callback must not deadlock and must suppress subsequent calls.
+			// Self-unsubscribe inside callback WITH a concurrent Notify on another thread (MF-4 regression):
+			// must wait for the other thread's callback to finish and never self-deadlock.
 			std::atomic<uint64_t> selfTok{ 0 };
 			std::atomic<int> selfCalls{ 0 };
+			std::atomic<bool> t1In{ false }, t2In{ false }, t2Done{ false };
 			selfTok.store(broker.Subscribe(&hostB, VpSkeleton::kP1HalfLuma,
-				[&](VpSkeleton::ProductId, uint64_t) {
+				[&](VpSkeleton::ProductId, uint64_t seq) {
 					++selfCalls;
-					broker.UnsubscribeAndWait(selfTok.load(std::memory_order_acquire));
+					if (seq == 20u)
+					{
+						t1In.store(true, std::memory_order_release);
+						while (!t2In.load(std::memory_order_acquire))
+							std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						broker.UnsubscribeAndWait(selfTok.load(std::memory_order_acquire));
+					}
+					else if (seq == 21u)
+					{
+						t2In.store(true, std::memory_order_release);
+						std::this_thread::sleep_for(std::chrono::milliseconds(15));
+						t2Done.store(true, std::memory_order_release);
+					}
 				}), std::memory_order_release);
-			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 20u);
-			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 21u);
-			Assert::AreEqual(1, selfCalls.load(), L"self-unsubscribe stops further callbacks without deadlock");
+			std::thread nt1([&]() { broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 20u); });
+			while (!t1In.load(std::memory_order_acquire))
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			std::thread nt2([&]() { broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 21u); });
+			nt1.join();
+			nt2.join();
+			Assert::IsTrue(t2Done.load(std::memory_order_acquire), L"MF-4: concurrent re-entrant self-unsubscribe waits for other thread without deadlock");
+			broker.Notify(&hostB, VpSkeleton::kP1HalfLuma, 22u);
+			Assert::AreEqual(2, selfCalls.load(), L"self-unsubscribe stops further callbacks without deadlock");
 
 			broker.UnsubscribeAndWait(tokA);
 		}
@@ -503,19 +523,35 @@ namespace VideoProcessorTest
 		{
 			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 96u);
 
-			// ---- T4: Drop, Flush, Gap, Reset, Discontinuity, FormatChange release all buffers and honour break rules ----
+			// ---- T4: Drop, Flush, Gap (with seq and seq=-1), Reset, Discontinuity, FormatChange, seek/gen reset ----
 			{
+				std::mutex pairMtx;
+				std::vector<std::pair<uint64_t, uint64_t>> pairsRun;
 				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
-				seam->job = [](uint64_t, uint64_t) { return true; };
+				seam->job = [&](uint64_t fromSeq, uint64_t toSeq) {
+					std::lock_guard<std::mutex> lk(pairMtx);
+					pairsRun.emplace_back(fromSeq, toSeq);
+					return true;
+				};
 				auto producer = std::make_shared<MotionAhead::Producer>();
 				Assert::IsTrue(producer->StartForTest(seam));
 				auto feed = std::make_shared<MotionAhead::MotionFeed>();
-				std::atomic<int> readyState{ 0 };
+				std::atomic<int> readyState{ 1 };
 				feed->SetTestP1Hooks([&](uint64_t) { return readyState.load(std::memory_order_acquire); }, nullptr);
 				feed->Attach(nullptr, producer);
-				feed->SyncConfig(DefaultFeedConfig(1));
 
-				// Drop: entries before survivor are dropped and released; survivor submits immediately with breakBefore=true!
+				// SF-3 negative control: before first SyncConfig(), feed must NOT engage or submit with default Config.
+				feed->OnArrival(MakeFeedEntry(9u, 1u, buf));
+				Assert::AreEqual(0ull, feed->SnapshotStats().submits,
+					L"SF-3: MotionFeed must not engage or submit before first SyncConfig()");
+
+				feed->SyncConfig(DefaultFeedConfig(1));
+				// seq 9 now submits as first frame.
+				Assert::AreEqual(1ull, feed->SnapshotStats().submits);
+
+				// Drop: entries before survivor (10, 11) are dropped and released; survivor (12) submits immediately
+				// with breakBefore=true so NO pair (9, 12) crosses the hole, while (12, 13) runs cleanly!
+				readyState.store(0, std::memory_order_release);
 				auto ka10 = std::make_shared<int>(10);
 				auto ka11 = std::make_shared<int>(11);
 				auto ka12 = std::make_shared<int>(12);
@@ -523,6 +559,7 @@ namespace VideoProcessorTest
 				feed->OnArrival(MakeFeedEntry(10u, 1u, buf, ka10));
 				feed->OnArrival(MakeFeedEntry(11u, 1u, buf, ka11));
 				feed->OnArrival(MakeFeedEntry(12u, 1u, buf, ka12));
+				feed->OnArrival(MakeFeedEntry(13u, 1u, buf));
 				ka10.reset(); ka11.reset(); ka12.reset();
 
 				RendererExtension::QueueFacts dropF;
@@ -532,18 +569,32 @@ namespace VideoProcessorTest
 				Assert::IsTrue(w10.expired() && w11.expired(), L"T4 Drop: dropped entries release frameKeepAlive");
 				Assert::IsFalse(w12.expired(), L"T4 Drop: survivor remains queued");
 
-				// Once P1 is ready, survivor (seq 12) must submit immediately (not blocked by blockingGap!).
 				readyState.store(1, std::memory_order_release);
 				feed->OnP1Published(12u);
-				Assert::AreEqual(1ull, feed->SnapshotStats().submits,
-					L"T4 Drop: survivor submits immediately with breakBefore=true");
+				Assert::AreEqual(3ull, feed->SnapshotStats().submits,
+					L"T4 Drop: survivor 12 and successor 13 submit immediately");
 				Assert::IsTrue(w12.expired(), L"T4 Drop: submitted survivor releases frameKeepAlive");
+				const auto waitDrop = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (producer->GetStats().pairs < 1 && std::chrono::steady_clock::now() < waitDrop)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				{
+					std::lock_guard<std::mutex> lk(pairMtx);
+					bool sawCrossHole = false, sawGood12_13 = false;
+					for (const auto& pr : pairsRun)
+					{
+						if (pr.first == 9u && pr.second == 12u) sawCrossHole = true;
+						if (pr.first == 12u && pr.second == 13u) sawGood12_13 = true;
+					}
+					Assert::IsFalse(sawCrossHole, L"T4 Drop: no pair may cross the dropped hole (9->12)");
+					Assert::IsTrue(sawGood12_13, L"T4 Drop: first good pair (12->13) resumes immediately after survivor");
+				}
 
-				// Gap: frames >= gapSeq wait until taken.
+				// Gap with explicit seq (20): holds 20 until taken, then 21 resumes cleanly.
 				readyState.store(0, std::memory_order_release);
 				auto ka20 = std::make_shared<int>(20);
 				std::weak_ptr<int> w20 = ka20;
 				feed->OnArrival(MakeFeedEntry(20u, 1u, buf, ka20));
+				feed->OnArrival(MakeFeedEntry(21u, 1u, buf));
 				ka20.reset();
 				RendererExtension::QueueFacts gapF;
 				gapF.kind = RendererExtension::QueueEvent::Gap;
@@ -551,12 +602,20 @@ namespace VideoProcessorTest
 				feed->OnQueueEvent(gapF);
 				readyState.store(1, std::memory_order_release);
 				feed->OnP1Published(20u);
-				Assert::AreEqual(1ull, feed->SnapshotStats().submits,
+				Assert::AreEqual(3ull, feed->SnapshotStats().submits,
 					L"T4 Gap: frame at gap boundary waits until taken");
 				feed->OnTaken(20u, 1u);
 				Assert::IsTrue(w20.expired(), L"T4 Gap: taken frame releases frameKeepAlive");
+				// Also test production Gap with f.seq == -1 (MF-5): breaks run cleanly without stalling.
+				RendererExtension::QueueFacts gapUnknownF;
+				gapUnknownF.kind = RendererExtension::QueueEvent::Gap;
+				gapUnknownF.seq = -1;
+				feed->OnQueueEvent(gapUnknownF);
+				feed->OnArrival(MakeFeedEntry(22u, 1u, buf));
+				Assert::IsTrue(feed->SnapshotStats().submits >= 4ull, L"T4 Gap(seq=-1): stream resumes cleanly");
 
-				// Flush, Reset, Discontinuity, FormatChange each empty pending entries and release buffers.
+				// Flush, Reset, Discontinuity, FormatChange each wipe buffers AND reset stream state so a new stream
+				// starting back at seq=1 (after lastTakenSeq_=20) is NOT wedged as alreadyTaken (MF-1 & MF-5 regression!).
 				const RendererExtension::QueueEvent wipeEvents[] = {
 					RendererExtension::QueueEvent::Flush,
 					RendererExtension::QueueEvent::Reset,
@@ -564,21 +623,34 @@ namespace VideoProcessorTest
 					RendererExtension::QueueEvent::Discontinuity,
 					RendererExtension::QueueEvent::FormatChange,
 				};
-				readyState.store(0, std::memory_order_release);
-				uint64_t nextSeq = 30u;
+				uint64_t gen = 2u;
 				for (RendererExtension::QueueEvent ev : wipeEvents)
 				{
-					auto ka = std::make_shared<int>(static_cast<int>(nextSeq));
+					readyState.store(0, std::memory_order_release);
+					auto ka = std::make_shared<int>(static_cast<int>(gen));
 					std::weak_ptr<int> wk = ka;
-					feed->SyncConfig(DefaultFeedConfig(1));
-					feed->OnArrival(MakeFeedEntry(nextSeq++, 1u, buf, ka));
+					feed->SyncConfig(DefaultFeedConfig(gen));
+					feed->OnArrival(MakeFeedEntry(30u, gen, buf, ka));
 					ka.reset();
 					Assert::IsFalse(wk.expired());
 					RendererExtension::QueueFacts f;
 					f.kind = ev;
-					f.generation = 1;
+					f.generation = static_cast<int64_t>(gen + 1u);
 					feed->OnQueueEvent(f);
 					Assert::IsTrue(wk.expired(), L"T4 wipe event must release all held frame buffers");
+					// Old-generation frame arriving after Flush/Reset must be rejected as stale (MF-5).
+					const uint64_t staleBefore = feed->SnapshotStats().staleDropped;
+					feed->OnArrival(MakeFeedEntry(31u, gen, buf));
+					Assert::AreEqual(staleBefore + 1u, feed->SnapshotStats().staleDropped,
+						L"T4: old-generation frame after wipe event must be rejected as stale");
+					// New stream restarting at seq=1 on gen+1 must submit cleanly (MF-1: lastTakenSeq_ reset!).
+					++gen;
+					readyState.store(1, std::memory_order_release);
+					const uint64_t subsBefore = feed->SnapshotStats().submits;
+					feed->SyncConfig(DefaultFeedConfig(gen));
+					feed->OnArrival(MakeFeedEntry(1u, gen, buf));
+					Assert::AreEqual(subsBefore + 1u, feed->SnapshotStats().submits,
+						L"MF-1: new stream starting at seq=1 after Flush/Reset/FormatChange must not be wedged");
 				}
 				feed->DetachSignal();
 				feed->Close();
@@ -625,7 +697,8 @@ namespace VideoProcessorTest
 					feed->OnArrival(MakeFeedEntry(static_cast<uint64_t>(round + 1), static_cast<uint64_t>(round + 1), buf, ka));
 					ka.reset();
 
-					// Exact 4-step shutdown order: 1. unsubscribe-and-wait, 2. close feed & release buffers.
+					// Exact 4-step shutdown order: 1. unsubscribe-and-wait (both broker and feed->DetachSignal), 2. close feed.
+					feed->DetachSignal();
 					broker.UnsubscribeAndWait(tok);
 					closedFlag.store(true, std::memory_order_release);
 					feed->Close();
