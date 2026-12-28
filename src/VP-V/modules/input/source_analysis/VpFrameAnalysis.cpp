@@ -21,7 +21,7 @@
 #include <map>
 #include <new>
 #include <set>
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(__SSE2__)
 #include <immintrin.h>
 #endif
 
@@ -820,7 +820,7 @@ namespace VpFrameAnalysis
 				const uint16_t* srcRow = view12.luma + static_cast<size_t>(y) * view12.strideSamples;
 				uint16_t* dstRow = plane->codes.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
 				int x = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(__SSE2__)
 				for (; x + 8 <= width; x += 8)
 				{
 					const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x));

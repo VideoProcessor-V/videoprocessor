@@ -22,8 +22,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 namespace VpUnit
@@ -237,6 +240,23 @@ namespace HalfLuma
 		}
 	}
 
+	inline bool HasSse41() noexcept
+	{
+		static const bool supported = []() noexcept -> bool {
+#if defined(__SSE4_1__)
+			return true;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+			int regs[4] = {};
+			__cpuid(regs, 1);
+			constexpr int kReq = (1 << 9) | (1 << 19);   // SSSE3 (phaddw/phaddd) + SSE4.1 (packusdw)
+			return (regs[2] & kReq) == kReq;
+#else
+			return false;
+#endif
+		}();
+		return supported;
+	}
+
 	// SIMD one half row: exact bit-for-bit match to HalfRowScalar for all widths, shifts, and samples.
 	// For msbShift == 6 (10-bit codes <= 1023): sum <= 4092 < 32767; FinishP1(sum << 6) = sum << 4 (max 65472).
 	// For msbShift == 4 (12-bit DV codes <= 4095): sum <= 16380 < 32767; FinishP1(sum << 4) = sum << 2 (max 65520).
@@ -246,7 +266,9 @@ namespace HalfLuma
 	{
 		const uint32_t hw = HalfDim(width);
 		uint32_t x = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+		if (HasSse41())
+		{
 		const uint32_t fullPairs = width / 2u;
 		if (msbShift == 6u || msbShift == 4u)
 		{
@@ -298,6 +320,7 @@ namespace HalfLuma
 				}
 			}
 		}
+		}
 #endif
 		for (; x < hw; ++x)
 		{
@@ -331,7 +354,9 @@ namespace HalfLuma
 	{
 		const uint32_t qw = (hw + 1u) / 2u;
 		uint32_t x = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+		if (HasSse41())
+		{
 		const uint32_t fullPairs = hw / 2u;
 		const __m128i zero = _mm_setzero_si128();
 		const __m128i two = _mm_set1_epi32(2);
@@ -345,6 +370,7 @@ namespace HalfLuma
 			const __m128i sum = _mm_hadd_epi32(vlo, vhi);
 			const __m128i q = _mm_srli_epi32(_mm_add_epi32(sum, two), 2);
 			_mm_storel_epi64(reinterpret_cast<__m128i*>(dstQuarter + x), _mm_packus_epi32(q, q));
+		}
 		}
 #endif
 		for (; x < qw; ++x)
@@ -372,7 +398,9 @@ namespace HalfLuma
 	{
 		const uint32_t qw = (hw + 1u) / 2u;
 		uint32_t x = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+		if (HasSse41())
+		{
 		const uint32_t fullPairs = hw / 2u;
 		const __m128i zero = _mm_setzero_si128();
 		const __m128i two = _mm_set1_epi16(2);
@@ -386,6 +414,7 @@ namespace HalfLuma
 			const __m128i sum = _mm_hadd_epi16(vlo, vhi);
 			const __m128i q = _mm_srli_epi16(_mm_add_epi16(sum, two), 2);
 			_mm_storel_epi64(reinterpret_cast<__m128i*>(dstQuarter8 + x), _mm_packus_epi16(q, q));
+		}
 		}
 #endif
 		for (; x < qw; ++x)

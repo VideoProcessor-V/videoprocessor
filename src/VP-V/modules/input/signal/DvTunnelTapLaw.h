@@ -29,8 +29,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 namespace DvTunnelTapLaw
@@ -139,7 +142,24 @@ namespace DvTunnelTapLaw
 		}
 	}
 
-	// W21-1 / A2: one row of the 12-bit tap (width pixels of 4 bytes at `row`) with SSE4.1 SIMD under the AVX baseline.
+	inline bool HasSse41() noexcept
+	{
+		static const bool supported = []() noexcept -> bool {
+#if defined(__SSE4_1__)
+			return true;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+			int regs[4] = {};
+			__cpuid(regs, 1);
+			constexpr int kReq = (1 << 9) | (1 << 19);   // SSSE3 (pshufb) + SSE4.1 (packusdw)
+			return (regs[2] & kReq) == kReq;
+#else
+			return false;
+#endif
+		}();
+		return supported;
+	}
+
+	// W21-1 / A2: one row of the 12-bit tap (width pixels of 4 bytes at `row`) with runtime-checked SSE4.1 SIMD.
 	// Bit-identical to TapRow12Scalar for all containers (R210/R10b/R10l), alignments (1/2), widths, and ranges.
 	// Derivation from R::Intensity(p, s) >> 4 for s in {0, 2, 4}:
 	//   Intensity(p, s) = ((p >> (2 + s)) & 0xFF00) | ((p << (4 - s)) & 0xF0)
@@ -154,7 +174,8 @@ namespace DvTunnelTapLaw
 		const bool bigEndian = R::ContainerBigEndian(container);
 		const uint16_t* const rangeLut = fullRange ? FullRangeTable() : nullptr;
 		int x = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+		if (HasSse41())
 		{
 			const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
 			const __m128i vShift = _mm_cvtsi32_si128(static_cast<int>(shift));

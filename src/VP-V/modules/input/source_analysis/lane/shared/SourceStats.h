@@ -30,8 +30,11 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 #include "../../../../../core/RobustStats.h"   // C6-2 U24: grain = the Upper rule of the owner
@@ -557,16 +560,37 @@ public:
         }
     }
 
+    static bool HasSse41() noexcept
+    {
+        static const bool supported = []() noexcept -> bool {
+#if defined(__SSE4_1__)
+            return true;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+            int regs[4] = {};
+            __cpuid(regs, 1);
+            constexpr int kReq = (1 << 9) | (1 << 19);   // SSSE3 (pabsd) + SSE4.1 (pminuw/pmaxuw/phminposuw)
+            return (regs[2] & kReq) == kReq;
+#else
+            return false;
+#endif
+        }();
+        return supported;
+    }
+
     void AddRows(const uint16_t* half, uint32_t rowBegin, uint32_t rowEnd)
     {
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+        if (!HasSse41()) {
+            AddRowsScalar(half, rowBegin, rowEnd);
+            return;
+        }
         if (rowEnd > hh_)
             rowEnd = hh_;
         if (rowBegin >= rowEnd || hw_ == 0u)
             return;
         const __m128i zero = _mm_setzero_si128();
         const __m128i allOnes = _mm_set1_epi16(static_cast<short>(0xFFFFu));
-        auto sumSqSecondDiff8 = [&zero](__m128i vA, __m128i vC, __m128i vB) -> uint64_t {
+        auto sumSqSecondDiff8Vec = [&zero](__m128i vA, __m128i vC, __m128i vB) -> __m128i {
             const __m128i aLo = _mm_unpacklo_epi16(vA, zero);
             const __m128i aHi = _mm_unpackhi_epi16(vA, zero);
             const __m128i cLo = _mm_unpacklo_epi16(vC, zero);
@@ -577,14 +601,23 @@ public:
             const __m128i dHi = _mm_sub_epi32(_mm_add_epi32(aHi, bHi), _mm_slli_epi32(cHi, 1));
             const __m128i absLo = _mm_abs_epi32(dLo);
             const __m128i absHi = _mm_abs_epi32(dHi);
+            const __m128i absLoS = _mm_srli_epi64(absLo, 32);
+            const __m128i absHiS = _mm_srli_epi64(absHi, 32);
             const __m128i sqLo0 = _mm_mul_epu32(absLo, absLo);
-            const __m128i sqLo1 = _mm_mul_epu32(_mm_srli_epi64(absLo, 32), _mm_srli_epi64(absLo, 32));
+            const __m128i sqLo1 = _mm_mul_epu32(absLoS, absLoS);
             const __m128i sqHi0 = _mm_mul_epu32(absHi, absHi);
-            const __m128i sqHi1 = _mm_mul_epu32(_mm_srli_epi64(absHi, 32), _mm_srli_epi64(absHi, 32));
-            const __m128i sum64 = _mm_add_epi64(_mm_add_epi64(sqLo0, sqLo1), _mm_add_epi64(sqHi0, sqHi1));
+            const __m128i sqHi1 = _mm_mul_epu32(absHiS, absHiS);
+            return _mm_add_epi64(_mm_add_epi64(sqLo0, sqLo1), _mm_add_epi64(sqHi0, sqHi1));
+        };
+        auto hsum64 = [](__m128i v) -> uint64_t {
+#if defined(_M_X64) || defined(__x86_64__)
+            return static_cast<uint64_t>(_mm_cvtsi128_si64(v))
+                 + static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(v, 8)));
+#else
             alignas(16) uint64_t lanes[2];
-            _mm_store_si128(reinterpret_cast<__m128i*>(lanes), sum64);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lanes), v);
             return lanes[0] + lanes[1];
+#endif
         };
         uint32_t* const hist = q6Hist_.data();
         uint32_t* const col32 = colSum32_.data();
@@ -701,15 +734,15 @@ public:
                 const __m128i vL = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x - 1u));
                 const __m128i vC = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x));
                 const __m128i vR = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x + 1u));
-                uint64_t bsq = sumSqSecondDiff8(vL, vC, vR);
+                __m128i bsqVec = sumSqSecondDiff8Vec(vL, vC, vR);
                 uint32_t bn = kGrainBlock;
                 if (vInterior) {
                     const __m128i vU = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rUp + x));
                     const __m128i vD = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rDn + x));
-                    bsq += sumSqSecondDiff8(vU, vC, vD);
+                    bsqVec = _mm_add_epi64(bsqVec, sumSqSecondDiff8Vec(vU, vC, vD));
                     bn += kGrainBlock;
                 }
-                blockSq_[rowBlockBase + bx] += bsq;
+                blockSq_[rowBlockBase + bx] += hsum64(bsqVec);
                 blockN_[rowBlockBase + bx] += bn;
             }
             for (; x < hw_; ++x)

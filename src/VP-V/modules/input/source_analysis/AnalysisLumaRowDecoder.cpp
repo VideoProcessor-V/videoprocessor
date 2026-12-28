@@ -13,7 +13,8 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
-#if defined(__AVX__)
+#include <CpuFeatures.h>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
 #include <immintrin.h>
 #endif
 
@@ -21,6 +22,22 @@ using namespace Vpv::AnalysisDomain;
 
 namespace
 {
+	bool HasSse41RowSimd() noexcept
+	{
+		static const bool supported = []() noexcept -> bool {
+#if defined(__SSE4_1__)
+			return true;
+#elif defined(_M_X64) || defined(_M_IX86)
+			constexpr uint32_t kReq = (1u << 9) | (1u << 19);   // SSSE3 (pshufb) + SSE4.1 (packusdw)
+			const auto& diag = CpuFeatures::GetDiagnostics();
+			return diag.cpu.maxLeaf >= 1u && (diag.cpu.leaf1Ecx & kReq) == kReq;
+#else
+			return false;
+#endif
+		}();
+		return supported;
+	}
+
 	bool CheckedMultiply(size_t left, size_t right, size_t& result)
 	{
 		if (left != 0 && right > (std::numeric_limits<size_t>::max)() / left)
@@ -781,7 +798,8 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 		static constexpr int lumaShift[6] = { 10, 0, 20, 10, 0, 20 };
 		const uint8_t* row = data + static_cast<size_t>(y) * rowBytes;
 		int i = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+		if (HasSse41RowSimd())
 		{
 			// Scalar prefix until (x0 + i) aligns to a 6-pixel (16-byte) v210 group boundary.
 			for (; i < count && ((x0 + i) % 6) != 0; ++i)
@@ -846,7 +864,8 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 		const bool bigEndian = R::ContainerBigEndian(encoding);
 		const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 4;
 		int i = 0;
-#if defined(__AVX__)
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE4_1__)
+		if (HasSse41RowSimd())
 		{
 			const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
 			const __m128i vShift = _mm_cvtsi32_si128(static_cast<int>(shift));
