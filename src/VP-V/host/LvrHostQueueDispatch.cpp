@@ -619,6 +619,9 @@ void VpvHostAccess::OnFrameDequeued(
 			0,
 			frameW,
 			frameH);
+		// Part D1 (DESIGN-4K-FEED.md section A): Signal 3 (Taken) — frame `sourceSequence` is now being shown
+		// and Begin just sealed it. Drops entries <= sourceSequence (counting late) and pumps; never waits.
+		s->vectorEngine.OnMotionFeedTaken(sourceSequence, s->motionValidity.StreamGeneration());
 		// On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. queueSteadyPolicy = 2),
 		// if the pre-Begin preview-ahead walk deferred frame N+1 because the skeleton lane's
 		// ahead window was still anchored at the previous seal (lastSeal_ == sourceSequence - 1),

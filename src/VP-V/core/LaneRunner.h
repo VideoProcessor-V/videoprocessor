@@ -137,6 +137,9 @@ public:
     // Args: (product, seq, reason, ringSlots, lastSealedSeq).
     using WaitSlotSink = std::function<void(ProductId, uint64_t, WaitSlotReason, uint8_t, uint64_t)>;
     void SetWaitSlotSink(WaitSlotSink f) { waitSlotSink_ = std::move(f); }
+    // Part D1 (DESIGN-4K-FEED.md section A): general skeleton "published" signal invoked strictly AFTER cpuChunkMutex is released.
+    using PublishedSink = std::function<void(ProductId, uint64_t)>;
+    void SetPublishedSink(PublishedSink f) { publishedSink_ = std::move(f); }
     void SetReadsSource(ProductId id, bool reads)
     {
         if (State* st = StateOf(id))
@@ -328,7 +331,7 @@ private:
     static void RecordWorkerBeganLocked(State& st, uint64_t seq, const VpIndicator::Stamp& honoured);
 
     // Precondition: cpuChunkMutex is held and phase is Running or Completing with st.seq matching caller.
-    StepOutcome TakeOverLocked(State& st, SourceFrameView* droppedSrc);
+    StepOutcome TakeOverLocked(State& st, SourceFrameView* droppedSrc, uint64_t* publishedSeqOut = nullptr);
 
     State* StateOf(ProductId id) { return id < states_.size() ? &states_[id] : nullptr; }
     const State* StateOf(ProductId id) const { return id < states_.size() ? &states_[id] : nullptr; }
@@ -352,10 +355,10 @@ private:
     // Completing, or Abandoning). False: the Step ends with *out.
     bool PrepareJob(State& st, StepOutcome* out);
 
-    StepOutcome RunJobLocked(State& st, uint32_t budgetUs, bool completeOnDone, SourceFrameView* droppedOut);
+    StepOutcome RunJobLocked(State& st, uint32_t budgetUs, bool completeOnDone, SourceFrameView* droppedOut, uint64_t* publishedSeqOut = nullptr);
     StepOutcome RunJob(State& st, uint32_t budgetUs, bool completeOnDone);
 
-    StepOutcome CompleteJobLocked(State& st, SourceFrameView* droppedOut);
+    StepOutcome CompleteJobLocked(State& st, SourceFrameView* droppedOut, uint64_t* publishedSeqOut = nullptr);
     StepOutcome CompleteJob(State& st);
 
     StepOutcome AbandonJobLocked(State& st, SourceFrameView* droppedOut);
@@ -381,6 +384,7 @@ private:
     std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> carriedAdopt_;
     std::function<void(ProductId)> carriedAdoptedSink_;
     WaitSlotSink waitSlotSink_;
+    PublishedSink publishedSink_;
     std::atomic<uint64_t> arrived_{ 0 };
     std::atomic<uint64_t> skipBefore_{ 0 };
     std::atomic<uint64_t> lateSkipBefore_{ 0 };   // B3 X1: SetLateSkipBefore (lowered by each node's sealLag)

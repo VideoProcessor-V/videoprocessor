@@ -334,7 +334,11 @@ namespace VpMotion
 				if (motionProducer)
 					DetachLongPairExecutor();
 				motionProducerGeneration_ = NextGenerationToken();
-				PublishProducer(std::shared_ptr<MotionAhead::Producer>(std::move(producer)));   // hardening: atomic publish (HOOKS.md section 2)
+				const std::shared_ptr<MotionAhead::Producer> startedProducer(std::move(producer));
+				PublishProducer(startedProducer);   // hardening: atomic publish (HOOKS.md section 2)
+				// Part D1 (DESIGN-4K-FEED.md section A): attach MotionFeed to the started producer and subscribe to P1 published.
+				if (host_ != nullptr)
+					EnsureMotionFeed()->Attach(host_, startedProducer);
 			}
 			else
 			{
@@ -361,6 +365,12 @@ namespace VpMotion
 			const std::string deadError = act.latchStartFailed
 				? (motionProducer->Error().empty() ? std::string("producer stopped before running") : motionProducer->Error())
 				: std::string();
+			// Part D1 exact shutdown order: 1. unsubscribe-and-wait, 2. close feed & release buffers, 3. stop producer.
+			if (const std::shared_ptr<MotionAhead::MotionFeed> feed = std::atomic_load(&motionFeed_))
+			{
+				feed->DetachSignal();
+				feed->Close();
+			}
 			DetachLongPairExecutor();
 			motionProducer->SetComputeEpochSource(nullptr);
 			motionProducer->SetComputeStampSource(nullptr);   // B6 M-2: detach raw `this` before Stop / release
@@ -787,6 +797,12 @@ namespace VpMotion
 				statsLine += ", shallow backward " + std::to_string(shallowBack);
 			statsLine += ")";
 			DebugLog::Log("%s", statsLine.c_str());
+			if (const std::shared_ptr<MotionAhead::MotionFeed> feed = std::atomic_load(&motionFeed_))
+			{
+				const std::string feedSeg = feed->StatusSegment();
+				if (!feedSeg.empty())
+					DebugLog::Log("%s", feedSeg.c_str());
+			}
 			const FlowReadCounters fr = FlowReads();   // a CPU flow reader exists (FlowOf): its absences are visible, by reason
 			if (fr.requests)
 				DebugLog::Log("Vector engine: flow reads %llu, served %llu, absent %llu (no producer %llu, no pair %llu, invalidated %llu, size unknown %llu)",
@@ -1141,6 +1157,12 @@ namespace VpMotion
 
 	VectorEngine::~VectorEngine()
 	{
+		// Part D1 exact shutdown order: 1. unsubscribe-and-wait, 2. close feed, 3. stop producer.
+		if (const std::shared_ptr<MotionAhead::MotionFeed> feed = std::atomic_load(&motionFeed_))
+		{
+			feed->DetachSignal();
+			feed->Close();
+		}
 		// F44 / MO-03 / B4-MED-01: clear window board and release all flowLeases_ on renderer stop / engine destruction.
 		SetQueueWindowBoard(nullptr);
 		if (auto prod = LoopProducer())
@@ -1297,6 +1319,42 @@ namespace VpMotion
 		return Engines();
 	}
 
+	std::shared_ptr<MotionAhead::MotionFeed> VectorEngine::EnsureMotionFeed()
+	{
+		std::shared_ptr<MotionAhead::MotionFeed> cur = std::atomic_load(&motionFeed_);
+		if (cur)
+			return cur;
+		auto created = std::make_shared<MotionAhead::MotionFeed>();
+		std::shared_ptr<MotionAhead::MotionFeed> expected;
+		if (std::atomic_compare_exchange_strong(&motionFeed_, &expected, created))
+			return created;
+		return expected ? expected : std::atomic_load(&motionFeed_);
+	}
+
+	void VectorEngine::OnMotionFeedArrival(MotionAhead::MotionFeed::Entry entry)
+	{
+		if (const std::shared_ptr<MotionAhead::MotionFeed> feed = std::atomic_load(&motionFeed_))
+			feed->OnArrival(std::move(entry));
+	}
+
+	void VectorEngine::OnMotionFeedTaken(uint64_t seq, uint64_t generation)
+	{
+		if (const std::shared_ptr<MotionAhead::MotionFeed> feed = std::atomic_load(&motionFeed_))
+			feed->OnTaken(seq, generation);
+	}
+
+	void VectorEngine::OnMotionFeedQueueEventFor(const void* host, const RendererExtension::QueueFacts& f)
+	{
+		if (!host)
+			return;
+		std::shared_ptr<MotionAhead::MotionFeed> feed;
+		Engines().WithEngine(host, [&](VectorEngine& engine) {
+			feed = std::atomic_load(&engine.motionFeed_);
+		});
+		if (feed)
+			feed->OnQueueEvent(f);
+	}
+
 	bool VectorEngine::RequestInvalidationFor(const void* host, MotionValidity::Cause cause, const char* gapDetail)
 	{
 		if (!host)
@@ -1343,12 +1401,14 @@ namespace VpMotion
 	bool VectorEngine::ReleaseProducerFor(const void* host)
 	{
 		std::shared_ptr<MotionAhead::Producer> producer;
+		std::shared_ptr<MotionAhead::MotionFeed> feed;
 		std::shared_ptr<VpLongPair::Service> lpSvc;
 		uint64_t engineToken = 0;
 		uint64_t detachedProducerGen = 0;
 		if (host)
 			Engines().WithEngine(host, [&](VectorEngine& engine) {
 				engineToken = engine.engineGeneration_;
+				feed = std::atomic_load(&engine.motionFeed_);
 				producer = std::atomic_exchange(&engine.motionProducer, std::shared_ptr<MotionAhead::Producer>());
 				detachedProducerGen = NextGenerationToken();
 				engine.motionProducerGeneration_ = detachedProducerGen;
@@ -1366,6 +1426,12 @@ namespace VpMotion
 				engine.activeEstimatePixels_ = 0;
 				engine.lastMatcherGpuPassMs_ = 0.0;
 			});
+		// Part D1 exact shutdown order: 1. unsubscribe-and-wait, 2. close feed & empty buffers, 3. stop producer.
+		if (feed)
+		{
+			feed->DetachSignal();
+			feed->Close();
+		}
 		if (host)
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host, false);
 		// L1-3: drain long-pair executor strictly BEFORE clearing compute sources and calling producer->Stop().
@@ -2763,6 +2829,8 @@ namespace VpMotion
 				append(buf);
 			}
 		}
+		if (const std::shared_ptr<MotionAhead::MotionFeed> feed = std::atomic_load(&motionFeed_))
+			append(feed->StatusSegment());
 		// BBP-A-COUNTS-CTRLALTD: the P2 CPU form's declines (Config status / Ctrl+Alt+D), shown with or without a producer.
 		append(P2CpuFormStatusSegment());
 		const unsigned long long deferred = motionAheadP1Deferred.load(std::memory_order_relaxed);

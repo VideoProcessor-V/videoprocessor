@@ -1026,6 +1026,14 @@ namespace Vpv
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
 					std::atomic_load(&qualityFactory_),
 					&st.entranceLiveDriven, st.host, std::move(externalLiveFill), &st.tapCounters);
+				{
+					const std::shared_ptr<VpSkeleton::PublishedSignalBroker> broker = publishedBroker_;
+					const void* const pubHost = st.host;
+					b->lane.SetPublishedSink([broker, pubHost](VpSkeleton::ProductId id, uint64_t pubSeq) {
+						if (broker)
+							broker->Notify(pubHost, id, pubSeq);
+					});
+				}
 				b->lane.SetRegulatorSheddingEnabled(GetRegulatorGate() == RegulatorGate::Act);
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;

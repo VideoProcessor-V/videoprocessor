@@ -1,0 +1,631 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+#include <pch.h>
+#include "MotionFeed.h"
+
+#include <DebugLog.h>
+#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/input/source_analysis/lane/P1CpuFill.h>
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+
+namespace MotionAhead
+{
+	int64_t MotionFeed::QueryQpcNow() noexcept
+	{
+		LARGE_INTEGER now{};
+		QueryPerformanceCounter(&now);
+		return static_cast<int64_t>(now.QuadPart);
+	}
+
+	double MotionFeed::QpcTicksPerMs() noexcept
+	{
+		static const double ticksPerMs = []() noexcept -> double {
+			LARGE_INTEGER freq{};
+			if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
+				return static_cast<double>(freq.QuadPart) / 1000.0;
+			return 0.0;
+		}();
+		return ticksPerMs;
+	}
+
+	MotionFeed::MotionFeed() = default;
+
+	MotionFeed::~MotionFeed()
+	{
+		DetachSignal();
+		Close();
+	}
+
+	void MotionFeed::Attach(const void* host, std::shared_ptr<Producer> producer)
+	{
+		// Detach any prior subscription cleanly outside mutex_ before re-attaching.
+		DetachSignal();
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			host_ = host;
+			producer_ = std::move(producer);
+			closed_ = (producer_ == nullptr);
+			prevKnown_ = false;
+			prevGen_ = 0;
+			engaged_ = false;
+			engagedGen_ = 0;
+			lastSubmittedSeq_ = 0;
+			lastSubmittedGen_ = 0;
+			submittedRing_.fill(SubmittedStamp{});
+			submittedRingHead_ = 0;
+			if (closed_)
+			{
+				released.assign(std::make_move_iterator(entries_.begin()),
+					std::make_move_iterator(entries_.end()));
+				entries_.clear();
+				stats_.waiting = 0;
+			}
+		}
+		released.clear();
+
+		if (host != nullptr && !closed_)
+		{
+			if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+			{
+				const std::weak_ptr<MotionFeed> weakSelf = weak_from_this();
+				const uint64_t token = demand->SubscribePublished(
+					host,
+					VpSkeleton::kP1HalfLuma,
+					[weakSelf](VpSkeleton::ProductId id, uint64_t seq) {
+						if (id != VpSkeleton::kP1HalfLuma)
+							return;
+						if (const std::shared_ptr<MotionFeed> self = weakSelf.lock())
+							self->OnP1Published(seq);
+					});
+				publishedToken_.store(token, std::memory_order_release);
+			}
+		}
+	}
+
+	void MotionFeed::DetachSignal()
+	{
+		const uint64_t token = publishedToken_.exchange(0u, std::memory_order_acq_rel);
+		if (token != 0u)
+		{
+			if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+				demand->UnsubscribePublished(token);
+		}
+	}
+
+	void MotionFeed::Close()
+	{
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			closed_ = true;
+			producer_.reset();
+			engaged_ = false;
+			prevKnown_ = false;
+			released.assign(std::make_move_iterator(entries_.begin()),
+				std::make_move_iterator(entries_.end()));
+			entries_.clear();
+			stats_.waiting = 0;
+		}
+		// Frame keep-alives released strictly AFTER unlocking mutex_.
+		released.clear();
+	}
+
+	void MotionFeed::SetTestP1Hooks(P1ReadyCheck readyCheck, NoLaneOfferFn offerFn)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		testP1Ready_ = std::move(readyCheck);
+		testNoLaneOffer_ = std::move(offerFn);
+	}
+
+	void MotionFeed::SyncConfig(const Config& cfg)
+	{
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			const uint64_t prevGen = cfg_.generation;
+			cfg_ = cfg;
+			if (cfg_.queueCapacity < 4)
+				cfg_.queueCapacity = 4;
+			if (prevGen != 0 && cfg_.generation != 0 && cfg_.generation != prevGen)
+			{
+				prevKnown_ = false;
+				prevGen_ = 0;
+			}
+			PumpLocked(released);
+		}
+		released.clear();
+	}
+
+	void MotionFeed::OnArrival(Entry entry)
+	{
+		if (entry.seq == 0 || !entry.source.IsValid())
+			return;
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (closed_ || !producer_)
+			{
+				released.push_back(std::move(entry));
+			}
+			else
+			{
+				if (cfg_.generation == 0 && entry.generation != 0)
+					cfg_.generation = entry.generation;
+				if (entry.generation == 0)
+					entry.generation = cfg_.generation;
+				if (entry.arrivedQpc == 0)
+					entry.arrivedQpc = QueryQpcNow();
+
+				// Stale generation or already shown or already handed over: drop cleanly outside lock.
+				const bool staleGen = (cfg_.generation != 0 && entry.generation != cfg_.generation);
+				const bool alreadyTaken = (lastTakenSeq_ > 0 && entry.seq <= lastTakenSeq_ && !staleGen);
+				const bool alreadySubmitted = (lastSubmittedGen_ == entry.generation && entry.seq <= lastSubmittedSeq_);
+				if (staleGen || alreadyTaken || alreadySubmitted)
+				{
+					if (staleGen)
+						++stats_.staleDropped;
+					released.push_back(std::move(entry));
+				}
+				else
+				{
+					// Deduplicate by seq: if already queued, keep existing entry (updating richer metadata if needed).
+					bool found = false;
+					for (Entry& existing : entries_)
+					{
+						if (existing.seq == entry.seq && existing.generation == entry.generation)
+						{
+							if (entry.pendingEpochBoundary)
+								existing.pendingEpochBoundary = true;
+							if (entry.gapBefore)
+								existing.gapBefore = true;
+							if (entry.steadySubRateGap)
+								existing.steadySubRateGap = true;
+							if (entry.sourceDiscontinuity)
+								existing.sourceDiscontinuity = true;
+							if (entry.rateHz > 0.0 && existing.rateHz <= 0.0)
+								existing.rateHz = entry.rateHz;
+							found = true;
+							break;
+						}
+					}
+					if (found)
+					{
+						released.push_back(std::move(entry));
+					}
+					else
+					{
+						// Pick up any early P1-published timestamp recorded before OnArrival entered.
+						const EarlyP1Stamp& stamp = earlyP1_[entry.seq % kEarlyP1Ring];
+						if (stamp.seq == entry.seq && stamp.qpc > 0 && entry.p1PublishedQpc == 0)
+							entry.p1PublishedQpc = stamp.qpc;
+
+						// Keep entries_ sorted strictly ascending by seq (oldest first).
+						if (entries_.empty() || entries_.back().seq < entry.seq)
+						{
+							entries_.push_back(std::move(entry));
+						}
+						else
+						{
+							auto pos = entries_.begin();
+							while (pos != entries_.end() && pos->seq < entry.seq)
+								++pos;
+							entries_.insert(pos, std::move(entry));
+						}
+						// Hard limit = queue capacity; oldest dropped and counted.
+						const size_t cap = (std::max<size_t>)(4u, cfg_.queueCapacity);
+						while (entries_.size() > cap)
+						{
+							released.push_back(std::move(entries_.front()));
+							entries_.pop_front();
+							++stats_.overflowDropped;
+						}
+					}
+					PumpLocked(released);
+				}
+			}
+			stats_.waiting = entries_.size();
+		}
+		released.clear();
+	}
+
+	void MotionFeed::OnP1Published(uint64_t seq)
+	{
+		if (seq == 0)
+			return;
+		const int64_t nowQpc = QueryQpcNow();
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			++stats_.p1Signals;
+			earlyP1_[seq % kEarlyP1Ring] = EarlyP1Stamp{ seq, nowQpc };
+			if (closed_ || !producer_)
+				return;
+			for (Entry& e : entries_)
+			{
+				if (e.seq == seq && e.p1PublishedQpc == 0)
+				{
+					e.p1PublishedQpc = nowQpc;
+					break;
+				}
+			}
+			PumpLocked(released);
+			stats_.waiting = entries_.size();
+		}
+		released.clear();
+	}
+
+	void MotionFeed::OnTaken(uint64_t seq, uint64_t generation)
+	{
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (generation != 0 && cfg_.generation != generation)
+			{
+				cfg_.generation = generation;
+				prevKnown_ = false;
+				prevGen_ = 0;
+			}
+			if (seq > lastTakenSeq_)
+				lastTakenSeq_ = seq;
+			while (!entries_.empty())
+			{
+				const Entry& front = entries_.front();
+				const bool staleGen = (cfg_.generation != 0 && front.generation != cfg_.generation);
+				if (staleGen)
+				{
+					++stats_.staleDropped;
+					released.push_back(std::move(entries_.front()));
+					entries_.pop_front();
+					continue;
+				}
+				if (front.seq <= seq)
+				{
+					// Shown before it was handed over: the one drop for lateness before Submit.
+					++stats_.late;
+					released.push_back(std::move(entries_.front()));
+					entries_.pop_front();
+					continue;
+				}
+				break;
+			}
+			if (!closed_ && producer_)
+				PumpLocked(released);
+			stats_.waiting = entries_.size();
+		}
+		released.clear();
+	}
+
+	void MotionFeed::OnQueueEvent(const RendererExtension::QueueFacts& f)
+	{
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			switch (f.kind)
+			{
+			case RendererExtension::QueueEvent::Drop:
+				// Drift drop / backlog drop: f.seq names the survivor (when > 0); entries before it leave,
+				// survivor starts a new run, pairs already made stay intact (A7).
+				if (f.seq > 0)
+				{
+					const uint64_t survivor = static_cast<uint64_t>(f.seq);
+					while (!entries_.empty() && entries_.front().seq < survivor)
+					{
+						released.push_back(std::move(entries_.front()));
+						entries_.pop_front();
+						++stats_.queueDropped;
+					}
+					for (Entry& e : entries_)
+					{
+						if (e.seq == survivor)
+						{
+							e.forceBreakBefore = true;
+							break;
+						}
+					}
+				}
+				prevKnown_ = false;
+				break;
+			case RendererExtension::QueueEvent::Flush:
+				// Backlog flush: empty pending list; pairs already made stay subject to existing validity.
+				released.assign(std::make_move_iterator(entries_.begin()),
+					std::make_move_iterator(entries_.end()));
+				entries_.clear();
+				stats_.queueDropped += released.size();
+				prevKnown_ = false;
+				break;
+			case RendererExtension::QueueEvent::Reset:
+			case RendererExtension::QueueEvent::LiveQueueReset:
+			case RendererExtension::QueueEvent::Discontinuity:
+			case RendererExtension::QueueEvent::FormatChange:
+				released.assign(std::make_move_iterator(entries_.begin()),
+					std::make_move_iterator(entries_.end()));
+				entries_.clear();
+				stats_.queueDropped += released.size();
+				prevKnown_ = false;
+				prevGen_ = 0;
+				engaged_ = false;
+				if (f.generation > 0)
+					cfg_.generation = static_cast<uint64_t>(f.generation);
+				break;
+			case RendererExtension::QueueEvent::Gap:
+				// Entries from the gap frame on wait until that frame is taken (WALK:571-577).
+				if (f.seq > 0)
+				{
+					const uint64_t gapSeq = static_cast<uint64_t>(f.seq);
+					for (Entry& e : entries_)
+					{
+						if (e.seq >= gapSeq)
+							e.pendingEpochBoundary = true;
+						if (e.seq == gapSeq)
+							e.gapBefore = true;
+					}
+				}
+				break;
+			default:
+				break;
+			}
+			stats_.waiting = entries_.size();
+		}
+		released.clear();
+	}
+
+	void MotionFeed::Pump()
+	{
+		std::vector<Entry> released;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (!closed_ && producer_)
+				PumpLocked(released);
+			stats_.waiting = entries_.size();
+		}
+		released.clear();
+	}
+
+	int MotionFeed::CheckP1StateLocked(uint64_t seq, const VpvAnalysisLumaSource& src, bool& alreadyOffered)
+	{
+		if (testP1Ready_)
+		{
+			const int st = testP1Ready_(seq);
+			if (st < 0 && !alreadyOffered)
+			{
+				if (testNoLaneOffer_)
+					testNoLaneOffer_(seq, src);
+				alreadyOffered = true;
+				++stats_.noLaneOffers;
+			}
+			return st;
+		}
+		Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
+		if (host_ == nullptr || demand == nullptr || !demand->LaneExpected(host_))
+		{
+			if (host_ != nullptr && !alreadyOffered)
+			{
+				Vpv::FrameAnalysis::OfferP1CpuSource(host_, seq, src);
+				alreadyOffered = true;
+				++stats_.noLaneOffers;
+			}
+			return -1;
+		}
+		const VpSkeleton::LaneLease lease = demand->LeaseFor(host_, VpSkeleton::kP1HalfLuma);
+		VpSkeleton::SlotSet* const set = lease.Valid() ? lease.table->Find(VpSkeleton::kP1HalfLuma) : nullptr;
+		if (set == nullptr || !set->LaneGranted())
+		{
+			// Before Frame 1 seals, the lane is expected but its SlotTable has not been built yet:
+			// wait for the lane rather than prematurely falling back to no-lane offer.
+			if (!lease.Valid() && lastTakenSeq_ == 0)
+				return 0;
+			if (!alreadyOffered)
+			{
+				Vpv::FrameAnalysis::OfferP1CpuSource(host_, seq, src);
+				alreadyOffered = true;
+				++stats_.noLaneOffers;
+			}
+			return -1;
+		}
+		// The signal is only a wake-up; the slot is the truth (DESIGN-4K-FEED.md section A).
+		return VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator) ? 1 : 0;
+	}
+
+	void MotionFeed::RecordP1ToSubmitMsLocked(double ms)
+	{
+		if (!(ms >= 0.0) || !(ms < 60000.0))
+			return;
+		++stats_.p1ToSubmitCount;
+		p1ToSubmitSumMs_ += ms;
+		if (ms > p1ToSubmitMaxMs_)
+			p1ToSubmitMaxMs_ = ms;
+		p1ToSubmitRing_[p1ToSubmitRingHead_] = ms;
+		p1ToSubmitRingHead_ = (p1ToSubmitRingHead_ + 1u) % kLatencyRing;
+		if (p1ToSubmitRingCount_ < kLatencyRing)
+			++p1ToSubmitRingCount_;
+	}
+
+	void MotionFeed::PumpLocked(std::vector<Entry>& releasedOut)
+	{
+		if (closed_ || !producer_ || !producer_->Running())
+			return;
+
+		const uint64_t generation = cfg_.generation;
+		const size_t effectiveQueuedAhead = (std::max)(cfg_.queuedAhead, entries_.size());
+		const size_t engageAhead = cfg_.vectorDemandEnabled
+			? static_cast<size_t>(VectorDemand::EngageAhead(cfg_.configuredDepth, cfg_.queueAheadCapacity, cfg_.latencyMode))
+			: static_cast<size_t>((std::max)(1, cfg_.configuredDepth));
+
+		if (engaged_ && (engageAhead == 0 || effectiveQueuedAhead == 0 || generation != engagedGen_))
+		{
+			engaged_ = false;
+			DebugLog::Log("Motion ahead: waiting for %zu frames queued ahead (%s)", engageAhead,
+				engageAhead == 0 ? "competitive low latency (motion-free)"
+				: effectiveQueuedAhead == 0 ? "the queue holds none" : "the sequence broke: skip, seek or reset");
+		}
+		else if (!engaged_ && engageAhead > 0 && effectiveQueuedAhead >= engageAhead)
+		{
+			engaged_ = true;
+			engagedGen_ = generation;
+			DebugLog::Log("Motion ahead: engaged (%zu frames queued ahead, lead %d%s)", effectiveQueuedAhead,
+				MotionAhead::LeadFor(cfg_.activeDepth, effectiveQueuedAhead),
+				cfg_.lowLatencyAllowed ? "; vector engine: shallow queue" : "");
+		}
+		if (!engaged_)
+			return;
+
+		// Look-ahead limit: min(6, declared/active lead), or 1 on Games 1-ahead shallow queue.
+		const size_t allowedLead = (cfg_.queueAheadCapacity == 1)
+			? 1u
+			: static_cast<size_t>((std::max)(1, (std::min)(6, MotionAhead::LeadFor(cfg_.activeDepth, effectiveQueuedAhead))));
+		const double ticksPerMs = QpcTicksPerMs();
+
+		while (!entries_.empty())
+		{
+			Entry& front = entries_.front();
+			if (generation != 0 && front.generation != generation)
+			{
+				++stats_.staleDropped;
+				releasedOut.push_back(std::move(entries_.front()));
+				entries_.pop_front();
+				continue;
+			}
+			if (lastTakenSeq_ > 0 && front.seq <= lastTakenSeq_)
+			{
+				++stats_.late;
+				releasedOut.push_back(std::move(entries_.front()));
+				entries_.pop_front();
+				continue;
+			}
+			if (lastSubmittedGen_ == front.generation && front.seq <= lastSubmittedSeq_)
+			{
+				releasedOut.push_back(std::move(entries_.front()));
+				entries_.pop_front();
+				continue;
+			}
+			// Epoch boundary (gap, discontinuity, format change) waits until that frame is taken (WALK:571-577).
+			const bool blockingGap = front.gapBefore && !front.steadySubRateGap;
+			if (blockingGap || front.pendingEpochBoundary || front.sourceDiscontinuity)
+				break;
+
+			// Respect look-ahead window above last taken frame: entry waits in feed until within window.
+			if (lastTakenSeq_ > 0 && front.seq > lastTakenSeq_ + allowedLead)
+				break;
+
+			// Check P1 slot truth (or no-lane offer for worker P1CpuFill).
+			const int p1State = CheckP1StateLocked(front.seq, front.source, front.p1Offered);
+			if (p1State == 0)
+				break;   // Stop at first unready frame so sequence order is never broken.
+
+			// Duplicate-submit guard & monotonicity accounting (T3 / T2 invariants).
+			for (const SubmittedStamp& s : submittedRing_)
+			{
+				if (s.seq == front.seq && s.gen == front.generation)
+				{
+					++stats_.duplicateSubmits;
+					break;
+				}
+			}
+			if (lastSubmittedGen_ == front.generation && front.seq <= lastSubmittedSeq_)
+				++stats_.nonMonotonicSubmits;
+
+			const bool havePrev = prevKnown_ && prevGen_ == front.generation;
+			const bool breakBefore = front.forceBreakBefore || ComputeMotionAheadBreakBefore(
+				front.gapBefore,
+				front.filmUpdate,
+				cfg_.timingContinuityFixes,
+				front.rateHz,
+				front.dolbyVisionTunnel,
+				havePrev,
+				prevFrame_,
+				front.aheadFrame,
+				cfg_.motionHistoryFixes);
+
+			const int framesAheadOfThis = (lastTakenSeq_ > 0 && front.seq > lastTakenSeq_)
+				? static_cast<int>(front.seq - lastTakenSeq_)
+				: static_cast<int>((std::max<size_t>)(1u, effectiveQueuedAhead));
+
+			// THE ONLY CALLER OF Producer::Submit FOR LOOK-AHEAD FRAMES.
+			producer_->Submit(front.seq, front.generation, front.source, breakBefore, framesAheadOfThis);
+
+			if (front.p1PublishedQpc > 0 && ticksPerMs > 0.0)
+			{
+				const int64_t nowQpc = QueryQpcNow();
+				if (nowQpc >= front.p1PublishedQpc)
+					RecordP1ToSubmitMsLocked(static_cast<double>(nowQpc - front.p1PublishedQpc) / ticksPerMs);
+			}
+
+			lastSubmittedSeq_ = front.seq;
+			lastSubmittedGen_ = front.generation;
+			submittedRing_[submittedRingHead_] = SubmittedStamp{ front.seq, front.generation };
+			submittedRingHead_ = (submittedRingHead_ + 1u) % kSubmittedRing;
+			prevKnown_ = true;
+			prevGen_ = front.generation;
+			prevFrame_ = front.aheadFrame;
+			++stats_.handedOver;
+			++stats_.submits;
+			stats_.lastSubmittedSeq = front.seq;
+
+			releasedOut.push_back(std::move(entries_.front()));
+			entries_.pop_front();
+		}
+	}
+
+	bool MotionFeed::Engaged() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return engaged_;
+	}
+
+	uint64_t MotionFeed::EngagedGeneration() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return engagedGen_;
+	}
+
+	bool MotionFeed::Closed() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return closed_;
+	}
+
+	MotionFeed::Stats MotionFeed::SnapshotStats() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		Stats out = stats_;
+		out.waiting = entries_.size();
+		if (out.p1ToSubmitCount > 0)
+		{
+			out.p1ToSubmitMeanMs = p1ToSubmitSumMs_ / static_cast<double>(out.p1ToSubmitCount);
+			out.p1ToSubmitMaxMs = p1ToSubmitMaxMs_;
+			if (p1ToSubmitRingCount_ > 0)
+			{
+				std::array<double, kLatencyRing> sorted = p1ToSubmitRing_;
+				std::sort(sorted.begin(), sorted.begin() + p1ToSubmitRingCount_);
+				const size_t p95Idx = (p1ToSubmitRingCount_ * 95u) / 100u;
+				out.p1ToSubmitP95Ms = sorted[(std::min)(p95Idx, p1ToSubmitRingCount_ - 1u)];
+			}
+		}
+		return out;
+	}
+
+	std::string MotionFeed::StatusSegment() const
+	{
+		const Stats s = SnapshotStats();
+		if (s.handedOver == 0 && s.late == 0 && s.waiting == 0)
+			return std::string();
+		char buf[256];
+		std::snprintf(buf, sizeof(buf),
+			"motion feed: handed over %llu, late %llu, waiting %llu, P1 to Submit %.2f ms (p95 %.2f ms, max %.2f ms)",
+			static_cast<unsigned long long>(s.handedOver),
+			static_cast<unsigned long long>(s.late),
+			static_cast<unsigned long long>(s.waiting),
+			s.p1ToSubmitMeanMs,
+			s.p1ToSubmitP95Ms,
+			s.p1ToSubmitMaxMs);
+		return std::string(buf);
+	}
+}

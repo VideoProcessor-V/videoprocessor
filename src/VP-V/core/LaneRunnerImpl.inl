@@ -133,7 +133,7 @@ LaneRunner::OwnerFormClaim LaneRunner::BeginOwnerFormOrTakeOver(ProductId id, ui
         return OwnerFormClaim::Proceed;
     State& st = *sp;
     SourceFrameView droppedSrc;   // declared BEFORE lock: destroyed AFTER cpuChunkMutex is unlocked
-    std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+    std::unique_lock<std::mutex> lock(st.cpuChunkMutex);
     const VpIndicator::CounterMask contentReads = st.node->reads & ~VpIndicator::Bit(VpIndicator::kGraph);
     const Phase p = st.phase.load(std::memory_order_acquire);
     if ((p == Phase::Running || p == Phase::Completing) && st.seq == seq) {
@@ -156,9 +156,14 @@ LaneRunner::OwnerFormClaim LaneRunner::BeginOwnerFormOrTakeOver(ProductId id, ui
             return OwnerFormClaim::Proceed;
         }
         const bool alreadyBegan = st.began;
-        const StepOutcome res = TakeOverLocked(st, &droppedSrc);
-        if (res == StepOutcome::Published)
+        uint64_t publishedSeq = 0;
+        const StepOutcome res = TakeOverLocked(st, &droppedSrc, &publishedSeq);
+        if (res == StepOutcome::Published) {
+            lock.unlock();
+            if (publishedSink_)
+                publishedSink_(st.node->id, publishedSeq);
             return OwnerFormClaim::TookOverPublished;
+        }
         if (alreadyBegan)
             return OwnerFormClaim::InFlightFailed;       // TakeOver ended non-Published after Begin() already ran on seq (same stamp)
         st.ownerFormActiveSeqs.push_back(seq);
@@ -207,11 +212,17 @@ bool LaneRunner::TakeOverCpuInFlight(ProductId id, uint64_t seq)
         return false;
     State& st = *sp;
     SourceFrameView droppedSrc;   // declared BEFORE lock: destroyed AFTER cpuChunkMutex is unlocked (lock-order invariant)
-    std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-    const Phase p = st.phase.load(std::memory_order_acquire);
-    if ((p != Phase::Running && p != Phase::Completing) || st.seq != seq)
-        return false;
-    const StepOutcome res = TakeOverLocked(st, &droppedSrc);
+    uint64_t publishedSeq = 0;
+    StepOutcome res = StepOutcome::Ran;
+    {
+        std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+        const Phase p = st.phase.load(std::memory_order_acquire);
+        if ((p != Phase::Running && p != Phase::Completing) || st.seq != seq)
+            return false;
+        res = TakeOverLocked(st, &droppedSrc, &publishedSeq);
+    }
+    if (res == StepOutcome::Published && publishedSink_)
+        publishedSink_(st.node->id, publishedSeq);
     return res != StepOutcome::WaitingDevice;
 }
 
@@ -396,7 +407,7 @@ void LaneRunner::RecordWorkerBeganLocked(State& st, uint64_t seq, const VpIndica
         ++st.workerBeganCount;
 }
 
-StepOutcome LaneRunner::TakeOverLocked(State& st, SourceFrameView* droppedSrc)
+StepOutcome LaneRunner::TakeOverLocked(State& st, SourceFrameView* droppedSrc, uint64_t* publishedSeqOut)
 {
     const Phase p = st.phase.load(std::memory_order_acquire);
     if (p == Phase::Running) {
@@ -419,7 +430,7 @@ StepOutcome LaneRunner::TakeOverLocked(State& st, SourceFrameView* droppedSrc)
             return AbandonJobLocked(st, droppedSrc);
         }
     }
-    const StepOutcome res = CompleteJobLocked(st, droppedSrc);
+    const StepOutcome res = CompleteJobLocked(st, droppedSrc, publishedSeqOut);
     if (res == StepOutcome::Published)
         st.counters.renderAssisted.fetch_add(1, std::memory_order_relaxed);
     return res;
@@ -721,7 +732,7 @@ void LaneRunner::RecordWaitSlot(State& st, uint64_t seq, WaitSlotReason reason)
     }
 }
 
-StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool completeOnDone, SourceFrameView* droppedOut)
+StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool completeOnDone, SourceFrameView* droppedOut, uint64_t* publishedSeqOut)
 {
     if (st.phase.load(std::memory_order_acquire) != Phase::Running)
         return StepOutcome::Ran;   // already completed or abandoned by TakeOverCpuInFlight
@@ -742,7 +753,7 @@ StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool complete
         return StepOutcome::Ran;
     if (r == ChunkResult::Done) {
         st.phase.store(Phase::Completing, std::memory_order_release);
-        return completeOnDone ? CompleteJobLocked(st, droppedOut) : StepOutcome::Ran;
+        return completeOnDone ? CompleteJobLocked(st, droppedOut, publishedSeqOut) : StepOutcome::Ran;
     }
     st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
     st.phase.store(Phase::Abandoning, std::memory_order_release);
@@ -751,15 +762,23 @@ StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool complete
 
 StepOutcome LaneRunner::RunJob(State& st, uint32_t budgetUs, bool completeOnDone)
 {
+    uint64_t publishedSeq = 0;
+    StepOutcome res = StepOutcome::Ran;
     if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
         SourceFrameView droppedSrc;   // destroyed AFTER cpuChunkMutex is unlocked
-        std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-        return RunJobLocked(st, budgetUs, completeOnDone, &droppedSrc);
+        {
+            std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+            res = RunJobLocked(st, budgetUs, completeOnDone, &droppedSrc, &publishedSeq);
+        }
+    } else {
+        res = RunJobLocked(st, budgetUs, completeOnDone, nullptr, &publishedSeq);
     }
-    return RunJobLocked(st, budgetUs, completeOnDone, nullptr);
+    if (res == StepOutcome::Published && publishedSink_)
+        publishedSink_(st.node->id, publishedSeq);
+    return res;
 }
 
-StepOutcome LaneRunner::CompleteJobLocked(State& st, SourceFrameView* droppedOut)
+StepOutcome LaneRunner::CompleteJobLocked(State& st, SourceFrameView* droppedOut, uint64_t* publishedSeqOut)
 {
     if (st.phase.load(std::memory_order_acquire) != Phase::Completing)
         return StepOutcome::Ran;   // already completed by TakeOverCpuInFlight
@@ -771,15 +790,18 @@ StepOutcome LaneRunner::CompleteJobLocked(State& st, SourceFrameView* droppedOut
                                             st.began ? st.producer->ProducerCompleted() : ~uint64_t(0));
     if (r == PublishResult::NotComplete)
         return StepOutcome::WaitingDevice;
+    const uint64_t completedSeq = st.seq;
     st.pins.Unpin();
     ReleaseSource(st, droppedOut);
-    st.nextSeq = st.seq + 1u;
+    st.nextSeq = completedSeq + 1u;
     st.phase.store(Phase::Idle, std::memory_order_release);
     st.activeSeq.store(~uint64_t(0), std::memory_order_release);
     if (r == PublishResult::Published) {
         if (st.node->orderedChain)
-            st.chain.Published(st.seq);
+            st.chain.Published(completedSeq);
         st.counters.published.fetch_add(1, std::memory_order_relaxed);
+        if (publishedSeqOut)
+            *publishedSeqOut = completedSeq;
         return StepOutcome::Published;
     }
     st.counters.latePublishes.fetch_add(1, std::memory_order_relaxed);
@@ -788,12 +810,20 @@ StepOutcome LaneRunner::CompleteJobLocked(State& st, SourceFrameView* droppedOut
 
 StepOutcome LaneRunner::CompleteJob(State& st)
 {
+    uint64_t publishedSeq = 0;
+    StepOutcome res = StepOutcome::Ran;
     if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
         SourceFrameView droppedSrc;   // destroyed AFTER cpuChunkMutex is unlocked
-        std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-        return CompleteJobLocked(st, &droppedSrc);
+        {
+            std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+            res = CompleteJobLocked(st, &droppedSrc, &publishedSeq);
+        }
+    } else {
+        res = CompleteJobLocked(st, nullptr, &publishedSeq);
     }
-    return CompleteJobLocked(st, nullptr);
+    if (res == StepOutcome::Published && publishedSink_)
+        publishedSink_(st.node->id, publishedSeq);
+    return res;
 }
 
 StepOutcome LaneRunner::AbandonJobLocked(State& st, SourceFrameView* droppedOut)

@@ -32,6 +32,9 @@ namespace VpMotion
 		// PHASE 1 (refs/107 s2.4 item 1; owner E3): Bill's queue events are not motion invalidations in his pathway.
 		const bool originalPathway = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(f.host);
 		if (originalPathway) return;
+		// Part D1 (DESIGN-4K-FEED.md section A, step 2.3): handle Drop and Flush (and all queue events)
+		// for MotionFeed only; keep the motion-invalidation causes below unchanged.
+		VectorEngine::OnMotionFeedQueueEventFor(f.host, f);
 		MotionValidity::Cause cause = MotionValidity::Cause::Resync;
 		switch (f.kind)
 		{

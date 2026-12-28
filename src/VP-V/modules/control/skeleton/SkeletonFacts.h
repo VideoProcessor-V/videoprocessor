@@ -295,6 +295,14 @@ namespace Vpv
 			virtual std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* /*host*/) const { return nullptr; }
 			virtual void SetSealObserver(const void* /*host*/, SealObserver /*observer*/) {}
 			virtual void SetExternalLiveFill(const void* /*host*/, ExternalLiveFill /*fill*/) {}
+			// Part D1 (DESIGN-4K-FEED.md section A, step 2.1): general skeleton "published" signal ("tell me when product X
+			// of frame N is published"). Subscribe returns a non-zero token (product == 0 matches any product); UnsubscribePublished
+			// waits for any in-flight callback for that token to return before returning. NotifyPublished lets owner fills
+			// (e.g. P1CpuFill) fire the same signal after releasing all locks.
+			using PublishedCallback = std::function<void(VpSkeleton::ProductId, uint64_t)>;
+			virtual uint64_t SubscribePublished(const void* /*host*/, VpSkeleton::ProductId /*product*/, PublishedCallback /*cb*/) { return 0; }
+			virtual void UnsubscribePublished(uint64_t /*token*/) {}
+			virtual void NotifyPublished(const void* /*host*/, VpSkeleton::ProductId /*product*/, uint64_t /*seq*/) {}
 		protected:
 			~IExternalDemand() {}
 		};

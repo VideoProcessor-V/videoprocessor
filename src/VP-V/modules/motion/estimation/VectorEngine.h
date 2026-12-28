@@ -26,6 +26,7 @@
 #include <VP-V/modules/motion/estimation/VectorEngineState.h>
 #include <VP-V/modules/motion/estimation/VectorEngineLaneAhead.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
+#include <VP-V/modules/motion/estimation/MotionFeed.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 // VectorEngineHookTests.cpp:83 calls std::make_shared<CameraModel::GuidanceFrame>() without directly
 // including CameraGuidanceGpu.h; keep the complete definition reachable from VectorEngine.h while
@@ -183,6 +184,13 @@ namespace VpMotion
 		// for the invalidation log; other causes leave the stored detail alone. Runs under the directory's lock (a leaf lock: the sink only moves the two epochs), so
 		// the engine cannot go meanwhile. False = no engine for `host` (nothing requested).
 		static bool RequestInvalidationFor(const void* host, MotionValidity::Cause cause, const char* gapDetail);
+		// Part D1 (DESIGN-4K-FEED.md section A): deliver queue events (including Drop and Flush) to this host's MotionFeed.
+		static void OnMotionFeedQueueEventFor(const void* host, const RendererExtension::QueueFacts& f);
+		// Part D1: lazily creates MotionFeed ONLY on the VP-V pathway (never in Original mode: T13).
+		std::shared_ptr<MotionAhead::MotionFeed> MotionFeedPtr() const { return std::atomic_load(&motionFeed_); }
+		std::shared_ptr<MotionAhead::MotionFeed> EnsureMotionFeed();
+		void OnMotionFeedArrival(MotionAhead::MotionFeed::Entry entry);
+		void OnMotionFeedTaken(uint64_t seq, uint64_t generation);
 		// P5a-rest (item l; doc 30 F4 "fix C"): the GPU release of `host` (RendererExtension GpuReleased, from
 		// RetireOutput before the device goes) stops and drops that engine's optical-flow producer (its worker, its own
 		// D3D11 device and VRAM) instead of keeping it until the Impl is destroyed, and clears the start latches and back-off (W2-C1). Keyed by
@@ -768,6 +776,7 @@ namespace VpMotion
 		uint64_t motionProducerGeneration_ = 0;                     // bumped under EngineDirectory::mutex_ / render thread on producer publish/detach
 		mutable std::mutex longPairMutex_;                         // CFA-4: guards the pointer only (never held across a service call)
 		std::shared_ptr<VpLongPair::Service> longPairService_;      // CFA-4: made by the first SubmitLongPairPlanes; after the base state's members
+		std::shared_ptr<MotionAhead::MotionFeed> motionFeed_;       // Part D1: lazily created on VP-V only (null in Original mode); atomic_load/store
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision
 		std::string producerStartFailureForTesting_;   // C1-4 test seam (FailProducerStartsForTesting); empty in the product
 		struct FieldRecord

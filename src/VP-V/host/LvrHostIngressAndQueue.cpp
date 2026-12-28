@@ -302,6 +302,80 @@ namespace
 		return FrameAnalysis::Rect{};
 	}
 
+	template <typename QueuedFrameT>
+	void NotifyMotionFeedArrival(
+		VpvHostAccess::ImplState* s,
+		const QueuedFrameT& queued,
+		const VideoState& analysedState,
+		const VpvQueuedFrameMeta& meta,
+		const VpvAnalysisLumaSource& preparedSource,
+		ITimingClock* timingClock,
+		double measuredRateHz,
+		bool nativePlanarUnconverted) noexcept
+	{
+		if (!s || s->pipelineSlots.OriginalPathway() || queued.cadenceRepeat ||
+			!preparedSource.IsValid() || queued.sourceSequence == 0)
+		{
+			return;
+		}
+		const std::shared_ptr<MotionAhead::MotionFeed> feed = s->vectorEngine.MotionFeedPtr();
+		if (!feed || feed->Closed())
+			return;
+		try
+		{
+			MotionAhead::MotionFeed::Entry entry;
+			entry.seq = queued.sourceSequence;
+			entry.generation = s->motionValidity.StreamGeneration();
+			entry.source = preparedSource;
+			VideoFrame refFrame = queued.frame;
+			refFrame.SourceBufferAddRef();
+			entry.frameKeepAlive = std::shared_ptr<const void>(
+				reinterpret_cast<const void*>(1),
+				[refFrame](const void*) mutable { refFrame.SourceBufferRelease(); });
+
+			double frameTime = 0.0;
+			LARGE_INTEGER qpcFreq{};
+			const bool qpcKnown = QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0;
+			if (meta.filmHz > 0.0 && meta.arrivalQpc > 0 && qpcKnown)
+				frameTime = static_cast<double>(meta.arrivalQpc) / static_cast<double>(qpcFreq.QuadPart);
+			else if (timingClock && timingClock->TimingClockTicksPerSecond() > 0)
+				frameTime = static_cast<double>(queued.frame.GetTimingTimestamp()) / static_cast<double>(timingClock->TimingClockTicksPerSecond());
+			entry.aheadFrame.time = frameTime;
+			entry.aheadFrame.filmClock = std::isfinite(meta.filmHz) && meta.filmHz > 0.0;
+			if (queued.converted)
+			{
+				VideoFrameEncoding capEnc = Vpv::Capture::CaptureEncodingOf(*queued.converted);
+				if (capEnc == VideoFrameEncoding::UNKNOWN)
+					capEnc = analysedState.videoFrameEncoding;
+				entry.aheadFrame.kind = DejudderPolicy::ClassifyDolbyVisionPayload(*queued.converted, capEnc);
+				entry.aheadFrame.matrices = DejudderPolicy::DolbyVisionMatricesOf(queued.converted->dolby);
+			}
+			double rateHz = (std::isfinite(meta.filmHz) && meta.filmHz > 0.0) ? meta.filmHz : 0.0;
+			if (!(rateHz > 0.0))
+			{
+				const double displayRate = analysedState.displayMode ? analysedState.displayMode->RefreshRateHz() : 0.0;
+				rateHz = (std::isfinite(measuredRateHz) && measuredRateHz > 0.0)
+					? measuredRateHz
+					: ((std::isfinite(displayRate) && displayRate > 0.0) ? displayRate : 0.0);
+			}
+			entry.rateHz = rateHz;
+			entry.gapBefore = meta.gapBefore;
+			entry.steadySubRateGap = false;
+			entry.filmUpdate = meta.filmUpdate;
+			entry.pendingEpochBoundary =
+				(s->currentFrameGeneration != 0 && queued.generation != s->currentFrameGeneration);
+			entry.sourceDiscontinuity = queued.frame.IsSourceDiscontinuity();
+			entry.dolbyVisionTunnel = analysedState.dolbyVisionTunnel;
+			entry.nativePlanarUnconverted = nativePlanarUnconverted;
+			entry.arrivedQpc = meta.arrivalQpc;
+			feed->OnArrival(std::move(entry));
+		}
+		catch (...)
+		{
+			// Never let a MotionFeed arrival exception disturb capture ingress or conversion.
+		}
+	}
+
 	// Formats that bypass Bill's ConversionLoop (native planar P010/P210 and native RGB
 	// R10b/R10l/ARGB_8BIT/BGRA_8BIT, where formatter == nullptr) never reach OnConvertedPublished.
 	// Submit them to the off-thread FrameAnalysis::Producer right after RendererExtension::Ingress
@@ -312,7 +386,9 @@ namespace
 		VpvHostAccess::ImplState* s,
 		const QueuedFrameT& queued,
 		const VpvQueuedFrameMeta& meta,
-		VideoConversionOverride conversionOverride) noexcept
+		VideoConversionOverride conversionOverride,
+		ITimingClock* timingClock = nullptr,
+		double measuredRateHz = 0.0) noexcept
 	{
 		if (!s || s->pipelineSlots.OriginalPathway() || queued.cadenceRepeat ||
 			!queued.state || !queued.state->displayMode || queued.state->dolbyVisionTunnel ||
@@ -357,6 +433,9 @@ namespace
 					meta.arrivalQpc,
 					queued.cadenceRepeat,
 					meta.cadenceFacts.valid ? &cadenceRecord : nullptr);
+				// Part D1 (DESIGN-4K-FEED.md section A): Signal 1 (Arrived, unconverted/bypassed) right next to frameAnalysis.OnArrival.
+				const bool nativePlanar = IsNativePlanarUpload(analysedState.videoFrameEncoding, conversionOverride, analysedState.dolbyVisionTunnel);
+				NotifyMotionFeedArrival(s, queued, analysedState, meta, prepared.source, timingClock, measuredRateHz, nativePlanar);
 			}
 		}
 		catch (const std::exception& e)
@@ -1022,7 +1101,9 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	ic.measuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
 	ic.overflowSuccessor = static_cast<int64_t>(overflowSuccessorSeq);
 	RendererExtension::Ingress(ic);
-	SubmitBypassedIngressFrameAnalysis(s, queued, meta, r.m_videoConversionOverride);
+	SubmitBypassedIngressFrameAnalysis(
+		s, queued, meta, r.m_videoConversionOverride,
+		r.m_timingClock, r.m_measuredFrameRate.load(std::memory_order_relaxed));
 }
 
 // VPV-GATED
@@ -1165,6 +1246,10 @@ void VpvHostAccess::OnConvertedPublished(
 					analysedMeta.arrivalQpc,
 					analysed.cadenceRepeat,
 					analysedMeta.cadenceFacts.valid ? &cadenceRecord : nullptr);
+				// Part D1 (DESIGN-4K-FEED.md section A): Signal 1 (Arrived, converted) right next to frameAnalysis.OnArrival.
+				NotifyMotionFeedArrival(
+					s, analysed, analysedState, analysedMeta, prepared.source,
+					r.m_timingClock, r.m_measuredFrameRate.load(std::memory_order_relaxed), false);
 			}
 		}
 	}
@@ -1545,11 +1630,12 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 		for (const auto& pending : pendingBypassed)
 		{
 			SubmitBypassedIngressFrameAnalysis(
-				s, pending.queued, pending.meta, pending.conversionOverride);
+				s, pending.queued, pending.meta, pending.conversionOverride,
+				r.m_timingClock, r.m_measuredFrameRate.load(std::memory_order_relaxed));
 		}
 	}
 
-	if (!rs->m_motionAheadFrames.empty())
+	if (!rs->m_motionAheadFrames.empty() || s->vectorEngine.MotionFeedPtr() != nullptr)
 	{
 		const auto handoffStarted = SteadyClock::now();
 		MotionAhead::AheadView<

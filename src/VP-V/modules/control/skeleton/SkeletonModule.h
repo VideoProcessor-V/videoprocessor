@@ -20,6 +20,7 @@
 // form is deferred until the Entrance phase (M2 P4): declined and shown.
 
 #include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/PublishedSignalBroker.h>
 #include <VP-V/core/OverloadOrder.h>
 #include <VP-V/modules/control/skeleton/P2LaneFeed.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -405,6 +406,20 @@ namespace Vpv
 			void DeriveMemoWindow(const void* host, const std::shared_ptr<MemoHost>& mh, uint64_t seq, const std::shared_ptr<HostState>& st, bool sampleTiming = true);
 		public:
 			const VpSkeleton::QueueWindowBoard* WindowBoardOf(const void* host) const override;
+			uint64_t SubscribePublished(const void* host, VpSkeleton::ProductId product, PublishedCallback cb) override
+			{
+				return publishedBroker_ ? publishedBroker_->Subscribe(host, product, std::move(cb)) : 0u;
+			}
+			void UnsubscribePublished(uint64_t token) override
+			{
+				if (publishedBroker_)
+					publishedBroker_->UnsubscribeAndWait(token);
+			}
+			void NotifyPublished(const void* host, VpSkeleton::ProductId product, uint64_t seq) override
+			{
+				if (publishedBroker_)
+					publishedBroker_->Notify(host, product, seq);
+			}
 		private:
 			bool cardOverride_ = false;
 			bool startWorkers_ = true;
@@ -477,6 +492,7 @@ namespace Vpv
 				return q;
 			}
 			std::atomic<uint64_t> queueBits_{ uint64_t(1) << 8 };   // legacy 0-arg fallback snapshot; initial value = Pack of default QueueShape (0 / 1 / 0, nothing wired)
+			std::shared_ptr<VpSkeleton::PublishedSignalBroker> publishedBroker_ = std::make_shared<VpSkeleton::PublishedSignalBroker>();
 		};
 
 		// Adds SkeletonModule to the hub. Start-up only; idempotent. After RegisterResyncExtension.

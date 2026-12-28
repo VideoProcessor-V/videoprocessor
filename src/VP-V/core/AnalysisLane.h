@@ -453,6 +453,8 @@ public:
     }
     // A11: worker-thread observer invoked once per distinct (seq, reason) transition into WaitingSlot (zero locks held).
     void SetWaitSlotSink(LaneRunner::WaitSlotSink f) { waitSlotSink_ = std::move(f); }
+    // Part D1 (DESIGN-4K-FEED.md section A): worker-thread observer invoked strictly after publish and cpuChunkMutex release.
+    void SetPublishedSink(LaneRunner::PublishedSink f) { publishedSink_ = std::move(f); }
     // C5-SKREDS MUST-1: the lane WORKER's twin of SetPublishedLookup (LaneRunner::SetAdopt): a frame the product's owner fill already
     // published for an Acquire reader is copied into the worker's claimed slot, not computed again. Set like the sinks above (the
     // binder runs with the worker threads joined); called on the lane threads (the callee must be thread-safe: the memo's mutex).
@@ -799,6 +801,7 @@ private:
     std::function<void(ProductId)> sealReducedSink_;
     std::function<void(ProductId)> workerReusedSink_;
     LaneRunner::WaitSlotSink waitSlotSink_;
+    LaneRunner::PublishedSink publishedSink_;
     WorkerAdopt workerAdopt_;   // C5-SKREDS MUST-1 (SetWorkerAdopt)
     std::vector<ProductFrameResult> empty_;
     std::string error_;

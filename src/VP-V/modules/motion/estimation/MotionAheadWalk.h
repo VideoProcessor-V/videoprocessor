@@ -34,6 +34,7 @@
 #include <DebugLog.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/MotionFeed.h>
 #include <VP-V/modules/motion/estimation/OnDemandEstimate.h>   // OnDemandIssue.h: the on-demand stage (rule 32)
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
@@ -303,6 +304,128 @@ namespace MotionAhead
 		{
 			SyncP1DecodedInPlaceImpl(impl, HasP1DeferCap<decltype(impl.vectorEngine)>());
 		}
+		template <class Queued>
+		inline auto MakeFrameKeepAliveImpl(const Queued& q, int)
+			-> decltype((void)q.frame.SourceBufferAddRef(), (void)q.frame.SourceBufferRelease(), std::shared_ptr<const void>())
+		{
+			auto refFrame = q.frame;
+			refFrame.SourceBufferAddRef();
+			return std::shared_ptr<const void>(
+				reinterpret_cast<const void*>(1),
+				[refFrame](const void*) mutable { refFrame.SourceBufferRelease(); });
+		}
+		template <class Queued>
+		inline std::shared_ptr<const void> MakeFrameKeepAliveImpl(const Queued&, long)
+		{
+			return nullptr;
+		}
+
+		// Part D1 (DESIGN-4K-FEED.md section A, order step 2): when the host owns MotionFeed (real
+		// VpMotion::VectorEngine), MotionFeed::Pump is the ONE AND ONLY caller of Producer::Submit.
+		// Overloaded via SFINAE so unit-test FakeImpl mocks in LookAheadWalkTests.cpp stay untouched.
+		template <class View>
+		inline auto TryRunThroughMotionFeed(View& view, uint64_t generation, int)
+			-> decltype((void)view.impl.vectorEngine.MotionFeedPtr(), bool())
+		{
+			auto& impl = view.impl;
+			const std::shared_ptr<MotionFeed> feed = impl.vectorEngine.MotionFeedPtr();
+			if (!feed)
+				return true;   // real VectorEngine with no active producer: nothing to submit
+			MotionFeed::Config cfg;
+			cfg.generation = generation;
+			cfg.queuedAhead = impl.queuedFutureFrames.load(std::memory_order_acquire);
+			cfg.queueCapacity = (std::max<size_t>)(16u, cfg.queuedAhead + 4u);
+			cfg.configuredDepth = impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire);
+			cfg.activeDepth = impl.vectorEngine.motionAheadDepth.load(std::memory_order_acquire);
+			cfg.queueAheadCapacity = QueueAheadCapacityOf(impl);
+			cfg.latencyMode = EffectiveLatencyModeOf(impl);
+			cfg.vectorDemandEnabled = VpvSettingsOf(impl).vectorDemand;
+			cfg.lowLatencyAllowed = impl.vectorDemand.lowLatencyAllowed;
+			cfg.timingContinuityFixes = VpvSettingsOf(impl).timingContinuityFixes;
+			cfg.motionHistoryFixes = VpvSettingsOf(impl).motionHistoryFixes;
+			cfg.sourceCodingFixes = SourceCodingFixesOf(impl);
+			feed->SyncConfig(cfg);
+
+			LARGE_INTEGER aheadQpcFrequency{};
+			const bool aheadQpcKnown = QueryPerformanceFrequency(&aheadQpcFrequency) && aheadQpcFrequency.QuadPart > 0;
+			auto aheadTime = [&](const auto& q) -> double {
+				if (q.filmHz > 0.0 && q.arrivalQpc > 0 && aheadQpcKnown)
+					return static_cast<double>(q.arrivalQpc) / static_cast<double>(aheadQpcFrequency.QuadPart);
+				if (view.timingClock && view.timingClock->TimingClockTicksPerSecond() > 0)
+					return static_cast<double>(q.frame.GetTimingTimestamp()) / static_cast<double>(view.timingClock->TimingClockTicksPerSecond());
+				return 0.0;
+			};
+
+			using ImplT = typename std::remove_reference<decltype(impl)>::type;
+			for (auto& ahead : view.frames)
+			{
+				if (!ahead.state || !ahead.state->displayMode)
+					continue;
+				const auto& aheadState = *ahead.state;
+				const auto prepared = ImplT::PrepareFrameAnalysis(ahead.frame, aheadState, ahead.converted, ahead.analysis,
+					AnalysisSourceProfile::QueuedCapture, ahead.activePictureIdentity.sourceFormatGeneration, false,
+					aheadState.dolbyVisionTunnel);
+				if (!prepared.source.IsValid())
+					break;
+
+				double aheadRateHz = (std::isfinite(ahead.filmHz) && ahead.filmHz > 0.0) ? ahead.filmHz : 0.0;
+				if (!(aheadRateHz > 0.0))
+				{
+					const double measuredRate = view.measuredFrameRate.load(std::memory_order_relaxed);
+					const double displayRate = aheadState.displayMode ? aheadState.displayMode->RefreshRateHz() : 0.0;
+					aheadRateHz = (std::isfinite(measuredRate) && measuredRate > 0.0)
+						? measuredRate
+						: ((std::isfinite(displayRate) && displayRate > 0.0) ? displayRate : 0.0);
+				}
+				const bool blockingGap = ahead.gapBefore && !SteadySubRateGapOf(ahead);
+				const bool epochClear = !blockingGap &&
+					!PendingEpochBoundaryOf(ahead) &&
+					SameQueueGenerationOf(impl, ahead) &&
+					!IsSourceDiscontinuityOf(ahead);
+				if (epochClear && cfg.queueAheadCapacity == 1)
+				{
+					const VpvAnalysisLumaSource p1Source(prepared.source);
+					(void)EnsureShallowAheadP1Ready(&impl, ahead.sourceSequence, aheadRateHz,
+						&p1Source, cfg.sourceCodingFixes, aheadState.dolbyVisionTunnel);
+				}
+
+				MotionFeed::Entry entry;
+				entry.seq = ahead.sourceSequence;
+				entry.generation = generation;
+				entry.source = prepared.source;
+				entry.frameKeepAlive = MakeFrameKeepAliveImpl(ahead, 0);
+				entry.aheadFrame.time = aheadTime(ahead);
+				entry.aheadFrame.filmClock = std::isfinite(ahead.filmHz) && ahead.filmHz > 0.0;
+				if (ahead.converted)
+				{
+					entry.aheadFrame.kind = DejudderPolicy::ClassifyDolbyVisionPayload(
+						*ahead.converted,
+						PayloadCaptureEncodingOf(ahead, *ahead.converted));
+					entry.aheadFrame.matrices = DejudderPolicy::DolbyVisionMatricesOf(ahead.converted->dolby);
+				}
+				entry.rateHz = aheadRateHz;
+				entry.gapBefore = ahead.gapBefore;
+				entry.steadySubRateGap = SteadySubRateGapOf(ahead);
+				entry.filmUpdate = ahead.filmUpdate;
+				entry.pendingEpochBoundary = PendingEpochBoundaryOf(ahead) || !SameQueueGenerationOf(impl, ahead);
+				entry.sourceDiscontinuity = IsSourceDiscontinuityOf(ahead);
+				entry.dolbyVisionTunnel = aheadState.dolbyVisionTunnel;
+				entry.nativePlanarUnconverted = IsNativePlanarUnconvertedOf(ahead, aheadState);
+				entry.arrivedQpc = ahead.arrivalQpc;
+				feed->OnArrival(std::move(entry));
+			}
+			feed->Pump();
+			impl.vectorEngine.motionAheadEngaged = feed->Engaged();
+			impl.vectorEngine.motionAheadEngagedGeneration = feed->EngagedGeneration();
+			ResetP1DeferStreak(impl.vectorEngine);
+			SyncP1DeferFallback(impl, false, 0, 0);
+			return true;
+		}
+		template <class View>
+		inline bool TryRunThroughMotionFeed(View&, uint64_t, long)
+		{
+			return false;
+		}
 	}
 
 	// P10 D5 phase A (refs/118 s3), carrier (a): fills one core-level AheadFrame (core/SourceRingFeed.h) from a queued frame (seq, size, the extension slot as an opaque pointer). The
@@ -467,6 +590,9 @@ namespace MotionAhead
 			// The stream generation (resync / queue reset / seek / format change), as before
 			// step 1: a gap moves only the epoch, so the ahead pairs after it are kept.
 			const uint64_t generation = impl.motionValidity.StreamGeneration();
+			// Part D1: real VpMotion::VectorEngine routes 100% through MotionFeed::Pump (the ONE Submit caller).
+			if (detail::TryRunThroughMotionFeed(view, generation, 0))
+				return;
 			// Owner 2026-10-16: the look-ahead engages once 4 frames are queued ahead (the startup
 			// fill, a refilled queue), disengages with none queued or a broken sequence (a new
 			// generation: skip, seek, reset) and waits for 4 again; disengaged, the producer gets

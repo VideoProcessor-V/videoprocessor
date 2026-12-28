@@ -711,6 +711,8 @@ namespace Vpv
 										std::make_shared<const std::vector<uint8_t>>(out.bytes),
 										honouredCopy, p1CarryMask);
 								}
+								if (published && demand != nullptr)
+									demand->NotifyPublished(req.host, VpSkeleton::kP1HalfLuma, req.seq);
 								return true;
 							}
 							}
