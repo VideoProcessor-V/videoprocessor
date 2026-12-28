@@ -2330,6 +2330,8 @@ namespace Tests
 			unsigned long long waitReleasePending = 0;
 			unsigned long long waitPinned = 0;
 			unsigned long long waitOwnerForm = 0;
+			bool sawAnalysisSummary = false;
+			unsigned long long analysisProcessed = 0;
 			unsigned long long analysisDropped = 0;
 			unsigned long long renderThreadUnpacks = 0;
 			double shareUsedPct() const
@@ -2391,9 +2393,35 @@ namespace Tests
 				const size_t fd = line.find("Frame analysis: ");
 				if (fd != std::string::npos)
 				{
-					const size_t dr = line.find("dropped ", fd);
-					if (dr != std::string::npos)
-						m.analysisDropped = (std::max)(m.analysisDropped, std::strtoull(line.c_str() + dr + 8, nullptr, 10));
+					// Parse exact VpFrameAnalysis::Host teardown summary formats:
+					//   "[producer processed X, dropped Z]" (LvrHostTeardown.cpp)
+					//   ", producer X frames (last Y ms, Z dropped)" (VpFrameAnalysisHost.h::Summary)
+					const size_t pp = line.find("[producer processed ", fd);
+					if (pp != std::string::npos)
+					{
+						unsigned long long proc = 0, drop = 0;
+						if (sscanf_s(line.c_str() + pp, "[producer processed %llu, dropped %llu]", &proc, &drop) == 2)
+						{
+							m.sawAnalysisSummary = true;
+							m.analysisProcessed = (std::max)(m.analysisProcessed, proc);
+							m.analysisDropped = (std::max)(m.analysisDropped, drop);
+						}
+					}
+					else
+					{
+						const size_t pr = line.find(", producer ", fd);
+						if (pr != std::string::npos)
+						{
+							unsigned long long proc = 0, drop = 0;
+							double lastMs = 0.0;
+							if (sscanf_s(line.c_str() + pr, ", producer %llu frames (last %lf ms, %llu dropped)", &proc, &lastMs, &drop) == 3)
+							{
+								m.sawAnalysisSummary = true;
+								m.analysisProcessed = (std::max)(m.analysisProcessed, proc);
+								m.analysisDropped = (std::max)(m.analysisDropped, drop);
+							}
+						}
+					}
 				}
 			}
 			// Prefer the 5-second periodic "Vector engine: N pairs (ahead hits H, misses M)" samples over the
@@ -12723,8 +12751,8 @@ namespace Tests
 					if (ms > maxExitMs) maxExitMs = ms;
 				char summary[768];
 				std::snprintf(summary, sizeof(summary),
-					"B1b [%s]: presented=%d maxLate=%.2f ms analysisDropped=%llu renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | laneAhead=%.1f%% (%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
-					leg.name, r.presented ? 1 : 0, r.maxSourceLatenessMs, m.analysisDropped, m.renderThreadUnpacks, maxExitMs,
+					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | laneAhead=%.1f%% (%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
+					leg.name, r.presented ? 1 : 0, r.maxSourceLatenessMs, m.sawAnalysisSummary ? 1 : 0, m.analysisProcessed, m.analysisDropped, m.renderThreadUnpacks, maxExitMs,
 					cutDetectedCount, cutOnRightFrame ? 1 : 0, falseCutInShotA, fadeDetectedCount, fadeOnRightFrame ? 1 : 0,
 					m.shareUsedPct(), m.taken, m.taken + m.missed, aheadPct, laneAhead, laneInRender, laneDeclined,
 					r.presentationStatus.c_str(), r.skeletonStatus.c_str());
@@ -12732,8 +12760,11 @@ namespace Tests
 				const std::wstring wName = HarnessWide(leg.name);
 				AssertSourceKeptTime(r, wName.c_str());
 				Assert::IsTrue(r.presented, (wName + L": presented").c_str());
+				Assert::IsTrue(m.sawAnalysisSummary && m.analysisProcessed >= 200ull,
+					(wName + L": FrameAnalysis teardown summary must be observed with >= 200 processed frames (non-vacuous): " + HarnessWide(summary)).c_str());
 				Assert::AreEqual<unsigned long long>(0ull, m.analysisDropped, (wName + L": 0 analysis jobs dropped").c_str());
 				Assert::IsFalse(r.Logged("scene unknown"), (wName + L": P4 scene must be ready before render").c_str());
+				Assert::IsFalse(r.Logged("scene cuts: U7 has no answer"), (wName + L": U7 scene-cut fallback must never engage").c_str());
 				Assert::IsTrue(laneTotal >= 200ull, (wName + L": cumulative AnalysisLane counters must cover >= 200 frames (no single-frame snapshot): " + HarnessWide(summary)).c_str());
 				Assert::AreEqual<unsigned long long>(0ull, laneDeclined, (wName + L": 0 analysis lane products declined").c_str());
 				Assert::IsTrue(aheadPct >= 95.0,

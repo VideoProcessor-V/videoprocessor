@@ -618,38 +618,113 @@ namespace VideoProcessorTest
 					L"Pass 2 SF-1: OnArrival dedup must not erase OnQueueEvent(Gap) barrier");
 				feed->OnTaken(20u, 1u);
 				Assert::IsTrue(w20.expired(), L"T4 Gap: taken frame releases frameKeepAlive");
-				// Test production Gap with f.seq == -1 (Pass 2 MF-6): capture submits BEFORE frame 22, assert exact +1,
-				// and verify no pair (21, 22) crosses the gap!
-				const uint64_t subsBefore22 = feed->SnapshotStats().submits;
+				feed->OnTaken(21u, 1u);
+				Assert::AreEqual<size_t>(0u, feed->SnapshotStats().waiting,
+					L"T4: entries_ must be completely empty before empty-queue Gap(seq=-1) check");
+
+				// Pass 3 MF-1 / MF-3: real non-vacuous Gap(seq=-1) when entries_ is EMPTY!
+				// First submit 24 & 25 and wait until producer actually computes (24->25) so entries_ is empty
+				// AND producer's previousSequence == 25. Without pendingForceBreak_, frame 26 would form (25->26) (RED)!
+				auto hasPair = [&](uint64_t a, uint64_t b) -> bool {
+					std::lock_guard<std::mutex> lk(pairMtx);
+					for (const auto& pr : pairsRun)
+						if (pr.first == a && pr.second == b)
+							return true;
+					return false;
+				};
+				feed->OnArrival(MakeFeedEntry(24u, 1u, buf));
+				feed->OnArrival(MakeFeedEntry(25u, 1u, buf));
+				const auto wait24_25 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (!hasPair(24u, 25u) && std::chrono::steady_clock::now() < wait24_25)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assert::IsTrue(hasPair(24u, 25u), L"T4 precondition: producer must complete (24->25) before Gap(seq=-1)");
+				Assert::AreEqual<size_t>(0u, feed->SnapshotStats().waiting, L"T4 precondition: entries_ must be empty");
+
 				RendererExtension::QueueFacts gapUnknownF;
 				gapUnknownF.kind = RendererExtension::QueueEvent::Gap;
 				gapUnknownF.seq = -1;
 				feed->OnQueueEvent(gapUnknownF);
-				feed->OnArrival(MakeFeedEntry(22u, 1u, buf));
-				Assert::AreEqual(subsBefore22 + 1u, feed->SnapshotStats().submits,
-					L"T4 Gap(seq=-1): frame 22 must submit (+1 exact, non-vacuous)");
-				feed->OnArrival(MakeFeedEntry(23u, 1u, buf));
-				const auto waitGap22 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-				while (producer->GetStats().pairs < 2 && std::chrono::steady_clock::now() < waitGap22)
+				const uint64_t subsBefore26 = feed->SnapshotStats().submits;
+				feed->OnArrival(MakeFeedEntry(26u, 1u, buf));
+				Assert::AreEqual(subsBefore26 + 1u, feed->SnapshotStats().submits,
+					L"T4 Gap(seq=-1): frame 26 must submit (+1 exact, non-vacuous)");
+				feed->OnArrival(MakeFeedEntry(27u, 1u, buf));
+				const auto wait26_27 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (!hasPair(26u, 27u) && std::chrono::steady_clock::now() < wait26_27)
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assert::IsFalse(hasPair(25u, 26u),
+					L"Pass 3 MF-1/MF-3: Gap(seq=-1) on empty entries_ must latch pendingForceBreak_ so (25->26) is ABSENT");
+				Assert::IsTrue(hasPair(26u, 27u),
+					L"Pass 3 MF-1/MF-3: fresh pair (26->27) must resume cleanly after Gap(seq=-1)");
+
+				// Pass 3 MF-2: BacklogFlush(seq=survivor) preserves survivor & dedup state; BacklogFlush(seq=-1)
+				// wipes queued entries, latches pendingForceBreak_, and STILL preserves lastSubmittedSeq_ (no dup submits).
 				{
-					std::lock_guard<std::mutex> lk(pairMtx);
-					bool sawCross21_22 = false, sawGood22_23 = false;
-					for (const auto& pr : pairsRun)
-					{
-						if (pr.first == 21u && pr.second == 22u) sawCross21_22 = true;
-						if (pr.first == 22u && pr.second == 23u) sawGood22_23 = true;
-					}
-					Assert::IsFalse(sawCross21_22, L"T4 Gap(seq=-1): no pair may cross the gap (21->22)");
-					Assert::IsTrue(sawGood22_23, L"T4 Gap(seq=-1): fresh pair (22->23) resumes cleanly");
+					readyState.store(0, std::memory_order_release);
+					auto ka42 = std::make_shared<int>(42);
+					std::weak_ptr<int> w42 = ka42;
+					feed->OnArrival(MakeFeedEntry(40u, 1u, buf));
+					feed->OnArrival(MakeFeedEntry(41u, 1u, buf));
+					feed->OnArrival(MakeFeedEntry(42u, 1u, buf, ka42));
+					ka42.reset();
+					RendererExtension::QueueFacts bfDrop;
+					bfDrop.kind = RendererExtension::QueueEvent::Drop;
+					bfDrop.seq = 42;
+					feed->OnQueueEvent(bfDrop);
+					RendererExtension::QueueFacts bfSurv;
+					bfSurv.kind = RendererExtension::QueueEvent::BacklogFlush;
+					bfSurv.seq = 42;
+					feed->OnQueueEvent(bfSurv);
+					Assert::IsFalse(w42.expired(), L"Pass 3 MF-2: BacklogFlush(seq=42) must NOT wipe survivor 42");
+					readyState.store(1, std::memory_order_release);
+					const uint64_t subsBefore42 = feed->SnapshotStats().submits;
+					feed->OnP1Published(42u);
+					Assert::AreEqual(subsBefore42 + 1u, feed->SnapshotStats().submits,
+						L"Pass 3 MF-2: survivor 42 must submit once P1 is ready");
+					Assert::IsTrue(w42.expired(), L"Pass 3 MF-2: submitted survivor 42 releases frameKeepAlive");
+					// Re-arriving already-submitted 42 must NOT duplicate-submit.
+					feed->OnArrival(MakeFeedEntry(42u, 1u, buf));
+					Assert::AreEqual(subsBefore42 + 1u, feed->SnapshotStats().submits,
+						L"Pass 3 MF-2: BacklogFlush(seq=42) must preserve lastSubmittedSeq_ dedup");
+					// Submit 43 and wait for (42->43), then test empty-queue BacklogFlush(seq=-1).
+					feed->OnArrival(MakeFeedEntry(43u, 1u, buf));
+					const auto wait42_43 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasPair(42u, 43u) && std::chrono::steady_clock::now() < wait42_43)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsTrue(hasPair(42u, 43u), L"Pass 3 MF-2 precondition: (42->43) ran");
+					readyState.store(0, std::memory_order_release);
+					auto ka44 = std::make_shared<int>(44);
+					std::weak_ptr<int> w44 = ka44;
+					feed->OnArrival(MakeFeedEntry(44u, 1u, buf, ka44));
+					ka44.reset();
+					RendererExtension::QueueFacts bfEmpty;
+					bfEmpty.kind = RendererExtension::QueueEvent::BacklogFlush;
+					bfEmpty.seq = -1;
+					feed->OnQueueEvent(bfEmpty);
+					Assert::IsTrue(w44.expired(), L"Pass 3 MF-2: empty-queue BacklogFlush(seq=-1) wipes queued entries");
+					readyState.store(1, std::memory_order_release);
+					const uint64_t subsAfterBfEmpty = feed->SnapshotStats().submits;
+					feed->OnArrival(MakeFeedEntry(43u, 1u, buf));
+					Assert::AreEqual(subsAfterBfEmpty, feed->SnapshotStats().submits,
+						L"Pass 3 MF-2: empty-queue BacklogFlush(seq=-1) must preserve dedup for already-submitted 43");
+					Assert::AreEqual(0ull, producer->GetStats().duplicateSubmits,
+						L"Pass 3 MF-2: zero Producer::Submit duplicates across BacklogFlush");
+					feed->OnArrival(MakeFeedEntry(45u, 1u, buf));
+					feed->OnArrival(MakeFeedEntry(46u, 1u, buf));
+					const auto wait45_46 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasPair(45u, 46u) && std::chrono::steady_clock::now() < wait45_46)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsFalse(hasPair(43u, 45u),
+						L"Pass 3 MF-2: empty-queue BacklogFlush(seq=-1) must break pair (43->45)");
+					Assert::IsTrue(hasPair(45u, 46u),
+						L"Pass 3 MF-2: pair (45->46) resumes cleanly after empty-queue BacklogFlush");
 				}
 
-				// Flush, BacklogFlush(seq=-1), Reset, Discontinuity, FormatChange each wipe buffers AND reset stream state:
+				// Flush, Reset, LiveQueueReset, Discontinuity, FormatChange each wipe buffers AND reset stream state:
 				// - Pass 2 MF-1: Bill's mismatched f.generation (e.g. 999) in QueueFacts must NOT poison cfg_.generation!
 				// - Pass 1 MF-1: new stream restarting at seq=1 after Flush/Reset/FormatChange must submit cleanly (not wedged).
 				const RendererExtension::QueueEvent wipeEvents[] = {
 					RendererExtension::QueueEvent::Flush,
-					RendererExtension::QueueEvent::BacklogFlush,
 					RendererExtension::QueueEvent::Reset,
 					RendererExtension::QueueEvent::LiveQueueReset,
 					RendererExtension::QueueEvent::Discontinuity,
@@ -774,6 +849,62 @@ namespace VideoProcessorTest
 				Assert::AreEqual<size_t>(6u, offeredSeqs.size());
 				Assert::AreEqual(6ull, st.submits, L"T6: pairs still submitted when no lane is granted");
 				Assert::AreEqual(0ull, st.duplicateSubmits);
+
+				// Pass 3 SF-2: while Thread A is inside OfferP1CpuSource (OfferState::Offering), Thread B's
+				// concurrent Pump() MUST NOT submit seq=7 ahead of OfferP1CpuSource returning!
+				{
+					std::mutex om;
+					std::condition_variable ocv;
+					bool offerEntered = false;
+					bool allowOfferFinish = false;
+					std::atomic<uint64_t> submitsWhileOffering{ 999ull };
+					feed->SetTestP1Hooks(
+						[](uint64_t) { return -1; },
+						[&](uint64_t seq, const VpvAnalysisLumaSource&) {
+							if (seq == 7u)
+							{
+								std::unique_lock<std::mutex> lk(om);
+								offerEntered = true;
+								ocv.notify_all();
+								ocv.wait(lk, [&]() { return allowOfferFinish; });
+							}
+						});
+					const uint64_t subsBefore7 = feed->SnapshotStats().submits;
+					std::thread tOffer([&]() {
+						feed->OnArrival(MakeFeedEntry(7u, 1u, buf));
+					});
+					{
+						std::unique_lock<std::mutex> lk(om);
+						ocv.wait(lk, [&]() { return offerEntered; });
+					}
+					feed->Pump();
+					submitsWhileOffering.store(feed->SnapshotStats().submits, std::memory_order_release);
+					{
+						std::lock_guard<std::mutex> lk(om);
+						allowOfferFinish = true;
+					}
+					ocv.notify_all();
+					tOffer.join();
+					Assert::AreEqual(subsBefore7, submitsWhileOffering.load(std::memory_order_acquire),
+						L"Pass 3 SF-2: concurrent Pump() must NOT submit while OfferP1CpuSource is still in flight");
+					Assert::AreEqual(subsBefore7 + 1u, feed->SnapshotStats().submits,
+						L"Pass 3 SF-2: seq=7 submits immediately once OfferP1CpuSource finishes");
+				}
+
+				// Pass 3 SF-4: Producer::Submit 32-entry ring catches non-adjacent duplicates even after dequeue.
+				{
+					AnalysisLumaSource empty;
+					producer->Submit(100u, 9u, empty);
+					producer->Submit(101u, 9u, empty);
+					producer->Submit(102u, 9u, empty);
+					const auto wait102 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (producer->GetStats().submits < 10u && std::chrono::steady_clock::now() < wait102)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					const uint64_t dupsBefore = producer->GetStats().duplicateSubmits;
+					producer->Submit(100u, 9u, empty);   // non-adjacent duplicate of already-submitted 100
+					Assert::AreEqual(dupsBefore + 1u, producer->GetStats().duplicateSubmits,
+						L"Pass 3 SF-4: Producer::Submit must detect non-adjacent duplicate in 32-entry ring");
+				}
 
 				feed->DetachSignal();
 				feed->Close();
