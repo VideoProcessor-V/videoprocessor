@@ -176,7 +176,7 @@ namespace RendererExtension
 		const pl_render_params* params = nullptr;         // Draw: this frame's parameters
 		DrawResult result = DrawResult::Continue;         // Draw: out
 	};
-	struct QueueView { const void* queue = nullptr; size_t size = 0; };
+	struct QueueView { const void* queue = nullptr; size_t size = 0; uint8_t plannedAhead = 0; bool plannedAheadKnown = false; };
 
 	// R10 PlanOutputs (take-over; render loop, after the host's own timeline Begin, WITH renderMutex held: the loop's
 	// unique_lock, released only between draws (M2 P5b-1)). In: the facts.

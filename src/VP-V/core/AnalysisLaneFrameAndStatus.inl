@@ -591,6 +591,29 @@ bool AnalysisLane::StepWorker(Backend b, uint32_t budgetUs, const std::atomic<bo
     if (!st)
         return false;
     const uint32_t budget = budgetUs != 0 ? budgetUs : chunkCapUs_.load(std::memory_order_relaxed);
+    // A10 (DESIGN-4K-FEED step 1.3): on the CPU lane thread, P1 always runs ahead of P4 and other CPU products,
+    // and StepWorker returns after one progressed slice so a newly arrived P1 preempts P4 on the very next slice.
+    if (b == Backend::Cpu) {
+        const auto& order = st->workerOrder[size_t(b)];
+        for (ProductId id : order) {
+            if (id != kP1HalfLuma)
+                continue;
+            if (stop && stop->load(std::memory_order_acquire))
+                return false;
+            if (LaneStepProgressed(st->runner->Step(id, budget, true)))
+                return true;
+            break;
+        }
+        for (ProductId id : order) {
+            if (id == kP1HalfLuma)
+                continue;
+            if (stop && stop->load(std::memory_order_acquire))
+                return false;
+            if (LaneStepProgressed(st->runner->Step(id, budget, true)))
+                return true;
+        }
+        return false;
+    }
     bool progress = false;
     for (ProductId id : st->workerOrder[size_t(b)]) {
         if (stop && stop->load(std::memory_order_acquire))

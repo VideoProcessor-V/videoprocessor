@@ -29,6 +29,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(__AVX__)
+#include <immintrin.h>
+#endif
 
 namespace DvTunnelTapLaw
 {
@@ -108,10 +111,21 @@ namespace DvTunnelTapLaw
 		for (int code = 0; code < kLevels; ++code)
 			table[code] = FullLumaToLimited12(code);
 	}
-	// W21-1: one row of the 12-bit tap (width pixels of 4 bytes at `row`) with the container shift and endianness hoisted out of the
-	// per-pixel loop. Same law and same numbers as TapCode per pixel (pinned by the tests); the caller checks the frame (a valid packed DV
-	// frame always satisfies Supports, see the invariant above).
-	inline void TapRow12(const uint8_t* row, int width, VideoFrameEncoding container, int alignment, bool fullRange, uint16_t* dst)
+
+	// Process-wide L1-resident 12-bit full -> limited LUT (8 KB), exact by construction from BuildRangeTable().
+	inline const uint16_t* FullRangeTable()
+	{
+		struct Table
+		{
+			uint16_t codes[kLevels];
+			Table() { BuildRangeTable(codes); }
+		};
+		static const Table table;
+		return table.codes;
+	}
+
+	// Scalar reference implementation of TapRow12 (fallback on non-AVX CPUs and bit-exact reference for tests).
+	inline void TapRow12Scalar(const uint8_t* row, int width, VideoFrameEncoding container, int alignment, bool fullRange, uint16_t* dst)
 	{
 		namespace R = DolbyVisionTunnelUnpackReference;
 		const uint32_t shift = R::ContainerShift(container, alignment == 1);
@@ -122,6 +136,71 @@ namespace DvTunnelTapLaw
 			const uint32_t word = R::Word(row + at, bigEndian);   // the reference's own word assembly (rule 1: no private copy)
 			// The lane word (I in the high 12 of 16) back to the whole 12-bit code: the axis header's owned inverse (Code12FromLane16).
 			dst[x] = ToLimited(static_cast<uint16_t>(Vpv::AnalysisDomain::Code12FromLane16(R::Intensity(word, shift))), fullRange);
+		}
+	}
+
+	// W21-1 / A2: one row of the 12-bit tap (width pixels of 4 bytes at `row`) with SSE4.1 SIMD under the AVX baseline.
+	// Bit-identical to TapRow12Scalar for all containers (R210/R10b/R10l), alignments (1/2), widths, and ranges.
+	// Derivation from R::Intensity(p, s) >> 4 for s in {0, 2, 4}:
+	//   Intensity(p, s) = ((p >> (2 + s)) & 0xFF00) | ((p << (4 - s)) & 0xF0)
+	//   Intensity(p, s) >> 4 = ((p >> (6 + s)) & 0x0FF0) | ((p >> s) & 0x000F)
+	// Let w = p >> s: code12 = ((w >> 6) & 0x0FF0) | (w & 0x000F).
+	inline void TapRow12(const uint8_t* row, int width, VideoFrameEncoding container, int alignment, bool fullRange, uint16_t* dst)
+	{
+		if (!row || !dst || width <= 0)
+			return;
+		namespace R = DolbyVisionTunnelUnpackReference;
+		const uint32_t shift = R::ContainerShift(container, alignment == 1);
+		const bool bigEndian = R::ContainerBigEndian(container);
+		const uint16_t* const rangeLut = fullRange ? FullRangeTable() : nullptr;
+		int x = 0;
+#if defined(__AVX__)
+		{
+			const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+			const __m128i vShift = _mm_cvtsi32_si128(static_cast<int>(shift));
+			const __m128i maskHi = _mm_set1_epi32(0x0FF0);
+			const __m128i maskLo = _mm_set1_epi32(0x000F);
+			for (; x + 8 <= width; x += 8)
+			{
+				const uint8_t* p = row + static_cast<size_t>(x) * 4;
+				__m128i w0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+				__m128i w1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+				if (bigEndian)
+				{
+					w0 = _mm_shuffle_epi8(w0, bswap);
+					w1 = _mm_shuffle_epi8(w1, bswap);
+				}
+				w0 = _mm_srl_epi32(w0, vShift);
+				w1 = _mm_srl_epi32(w1, vShift);
+				const __m128i c0 = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(w0, 6), maskHi), _mm_and_si128(w0, maskLo));
+				const __m128i c1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(w1, 6), maskHi), _mm_and_si128(w1, maskLo));
+				const __m128i packed = _mm_packus_epi32(c0, c1);
+				if (!rangeLut)
+				{
+					_mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), packed);
+				}
+				else
+				{
+					alignas(16) uint16_t tmp[8];
+					_mm_store_si128(reinterpret_cast<__m128i*>(tmp), packed);
+					dst[x + 0] = rangeLut[tmp[0]];
+					dst[x + 1] = rangeLut[tmp[1]];
+					dst[x + 2] = rangeLut[tmp[2]];
+					dst[x + 3] = rangeLut[tmp[3]];
+					dst[x + 4] = rangeLut[tmp[4]];
+					dst[x + 5] = rangeLut[tmp[5]];
+					dst[x + 6] = rangeLut[tmp[6]];
+					dst[x + 7] = rangeLut[tmp[7]];
+				}
+			}
+		}
+#endif
+		for (; x < width; ++x)
+		{
+			const size_t at = static_cast<size_t>(x) * 4;
+			const uint32_t word = R::Word(row + at, bigEndian);
+			const uint16_t code12 = static_cast<uint16_t>(Vpv::AnalysisDomain::Code12FromLane16(R::Intensity(word, shift)));
+			dst[x] = rangeLut ? rangeLut[code12] : code12;
 		}
 	}
 

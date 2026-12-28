@@ -671,6 +671,10 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
         if (workerReusedSink_)
             workerReusedSink_(id);
     });
+    if (waitSlotSink_) {
+        const LaneRunner::WaitSlotSink sink = waitSlotSink_;
+        st->runner->SetWaitSlotSink(sink);
+    }
     const std::shared_ptr<CarriedCpuCache> carried = carried_;
     st->runner->SetAdopt([sp, carried, this](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
         const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;

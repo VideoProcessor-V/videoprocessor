@@ -62,6 +62,7 @@ struct GraphSettings {
     Dims dims;                    // source active picture
     uint8_t renderAhead = 0;      // R
     uint8_t laneLead = 1;         // L, measured to render start (0: backward pairs on arrival)
+    uint8_t plannedAhead = 0;     // A11 (C1): planned frames after the take from delay setting (SystemRam ring sizing only)
     uint16_t queueDepth = 0;      // queue capacity in frames (derived from the fixed-ms queue)
     uint16_t lookAheadWalk = 0;   // frames the look-ahead walks copy out of the queue
     QueueMode queueMode = QueueMode::Normal;

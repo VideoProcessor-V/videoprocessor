@@ -491,7 +491,11 @@ bool LaneRunner::StartJob(State& st, StepOutcome* out)
         *out = StepOutcome::Late;
         return false;
     case ClaimResult::TooEarly:
+        RecordWaitSlot(st, seq, WaitSlotReason::TooEarly);
+        *out = StepOutcome::WaitingSlot;
+        return false;
     case ClaimResult::ReleasePending:
+        RecordWaitSlot(st, seq, WaitSlotReason::ReleasePending);
         *out = StepOutcome::WaitingSlot;
         return false;
     default:
@@ -521,6 +525,7 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
             st.pinWaitCounted = true;
             st.set->MutableCounters().writeWaitPinned.fetch_add(1, std::memory_order_relaxed);
         }
+        RecordWaitSlot(st, st.seq, WaitSlotReason::Pinned);
         *out = StepOutcome::WaitingSlot;
         return false;
     }
@@ -604,10 +609,12 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
 
     SourceFrameView droppedSrc;   // declared BEFORE cpuChunkMutex: destroyed AFTER unlock (lock-order invariant)
     bool adoptedCarriedOwnerForm = false;
+    bool ownerFormWaited = false;
     auto enterWritingAndBegin = [&]() -> bool {
         if (st.node->backend == Backend::Cpu && HasOwnerFormActiveLocked(st, st.seq)) {
             st.pins.Unpin();
             ReleaseSource(st, &droppedSrc);
+            ownerFormWaited = true;
             *out = StepOutcome::WaitingSlot;
             return false;
         }
@@ -678,10 +685,40 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
     } else {
         entered = enterWritingAndBegin();
     }
-    // Notify SkeletonMemo strictly AFTER unlocking cpuChunkMutex (preserves stepMutex -> SkeletonMemo::mutex_ -> cpuChunkMutex).
+    // Notify SkeletonMemo / wait-slot observer strictly AFTER unlocking cpuChunkMutex.
+    if (ownerFormWaited)
+        RecordWaitSlot(st, st.seq, WaitSlotReason::OwnerForm);
     if (adoptedCarriedOwnerForm && carriedAdoptedSink_)
         carriedAdoptedSink_(st.node->id);
     return entered;
+}
+
+void LaneRunner::RecordWaitSlot(State& st, uint64_t seq, WaitSlotReason reason)
+{
+    if (st.lastWaitSlotSeq == seq && st.lastWaitSlotReason == reason)
+        return;
+    st.lastWaitSlotSeq = seq;
+    st.lastWaitSlotReason = reason;
+    switch (reason) {
+    case WaitSlotReason::TooEarly:
+        st.counters.waitSlotTooEarly.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case WaitSlotReason::ReleasePending:
+        st.counters.waitSlotReleasePending.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case WaitSlotReason::Pinned:
+        st.counters.waitSlotPinned.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case WaitSlotReason::OwnerForm:
+        st.counters.waitSlotOwnerForm.fetch_add(1, std::memory_order_relaxed);
+        break;
+    default:
+        return;
+    }
+    if (waitSlotSink_) {
+        const uint64_t sealed = (indicator_ && indicator_->HasSealed()) ? indicator_->LastSealed() : 0u;
+        waitSlotSink_(st.node->id, seq, reason, st.node->ring, sealed);
+    }
 }
 
 StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool completeOnDone, SourceFrameView* droppedOut)

@@ -587,6 +587,8 @@ namespace Vpv
 						// QKP B: a memo-only host delivers the lane lead term too (its window needs L).
 						const uint8_t size = view.size > 255u ? uint8_t(255) : uint8_t(view.size);
 						PublishLaneLead(c.host, double(LowestLeadSample(mhq->leadMutex, mhq->leadWindow, nowUs_(), size)));
+						if (view.plannedAheadKnown)
+							PublishPlannedAhead(c.host, view.plannedAhead);
 					}
 					// Pre-Begin initial window publication (render thread — single writer with Begin/DeriveMemoWindow):
 					// MotionAhead::CollectQueueAhead raises CollectAhead and immediately calls SourceRing::Feed()
@@ -818,6 +820,8 @@ namespace Vpv
 		{
 			const uint8_t size = view.size > 255u ? uint8_t(255) : uint8_t(view.size);
 			PublishLaneLead(st.host, double(LowestLeadSample(st.leadMutex, st.leadWindow, nowUs_(), size)));
+			if (view.plannedAheadKnown)
+				PublishPlannedAhead(st.host, view.plannedAhead);
 		}
 
 		void SkeletonModule::Begin(HostState& st, int64_t seqIn, int hintWidth, int hintHeight)
@@ -1050,7 +1054,11 @@ namespace Vpv
 			QueueShape queue = fedQueue;
 			// The ring slots bound R + L together (RingSlotBudget); a feed above them is capped here, and the cap is shown (skeleton_lane_lead).
 			queue.renderAhead = uint8_t(CappedRenderAhead(fedQueue.renderAhead));
-			queue.laneLead = uint8_t((std::min<unsigned>)(fedQueue.laneLead, LaneLeadCap(fedQueue.renderAhead)));
+			const unsigned leadCap = LaneLeadCap(fedQueue.renderAhead);
+			queue.laneLead = uint8_t((std::min<unsigned>)(fedQueue.laneLead, leadCap));
+			// A11: cap plannedAhead so plannedAhead + 1 stays within the same ring-slot headroom budget.
+			const unsigned plannedCap = leadCap > 0u ? (leadCap - 1u) : 0u;
+			queue.plannedAhead = uint8_t((std::min<unsigned>)(fedQueue.plannedAhead, plannedCap));
 			st.queueFed = fedQueue;
 			st.queueUsed = queue;
 			if (fedQueue.wired & QueueShape::kLaneLead)
@@ -1174,6 +1182,7 @@ namespace Vpv
 				gs.dims = dims;
 				gs.renderAhead = queue.renderAhead;
 				gs.laneLead = queue.laneLead;
+				gs.plannedAhead = (queue.wired & QueueShape::kPlannedAhead) ? queue.plannedAhead : 0u;
 				const size_t capacity = resync->queueCapacity.load(std::memory_order_acquire);
 				gs.queueDepth = static_cast<uint16_t>((std::max<size_t>)(4u, (std::min<size_t>)(capacity, 64u)));
 				gs.lookAheadWalk = queue.lookAheadWalk;

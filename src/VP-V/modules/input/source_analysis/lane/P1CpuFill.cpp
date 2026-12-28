@@ -338,10 +338,20 @@ namespace Vpv
 							out.declineReason = "p1_cpu: no source offered for frame";
 							return false;
 						}
-						VpFrameAnalysis::DecodeSharedLuma(src);
+						// A13: ONE law for packed Dolby Vision tunnel P1 (12-bit ShareViewOf12, msbShift == 4),
+						// matching the analysis lane's tap view byte-for-byte for both limited and full range.
 						VpSkeleton::SourceFrameView view;
-						if (!VpFrameAnalysis::SourceViewOf(src, view)
-							|| view.msbShift != VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift)
+						bool haveView = false;
+						if (src.format == Vpv::AnalysisLuma::kPackedDolbyVision422)
+						{
+							haveView = VpFrameAnalysis::ShareViewOf12(req.seq, src, view, req.host);
+						}
+						if (!haveView)
+						{
+							VpFrameAnalysis::DecodeSharedLuma(src);
+							haveView = VpFrameAnalysis::SourceViewOf(src, view);
+						}
+						if (!haveView || !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShift(view.msbShift))
 						{
 							out.declineReason = "p1_cpu: source view unavailable";
 							return false;

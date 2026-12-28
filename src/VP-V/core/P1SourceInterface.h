@@ -40,6 +40,14 @@ public:
     virtual ~IP1Source() {}
     virtual bool ReadEngine8(uint64_t seq, const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& hw, int& hh, // PRECISION-OK NVOF-8BIT: NVOF engine 8-bit luma input contract
                              P1ReadKind& how) = 0;
+    // A5: optional direct read of the prebuilt 8-bit engine quarter view when target matches QuarterDim(w) x QuarterDim(h).
+    virtual bool ReadEngine8AtTarget(uint64_t seq, const VpvAnalysisLumaSource& source, int targetW, int targetH, // PRECISION-OK NVOF-8BIT: NVOF engine 8-bit luma input contract
+                                     std::vector<uint8_t>& out, int& outW, int& outH, P1ReadKind& how)
+    {
+        (void)targetW;
+        (void)targetH;
+        return ReadEngine8(seq, source, out, outW, outH, how);
+    }
 };
 
 } // namespace VpSkeleton

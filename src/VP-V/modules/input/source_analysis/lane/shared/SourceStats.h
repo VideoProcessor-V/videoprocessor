@@ -30,6 +30,9 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__AVX__)
+#include <immintrin.h>
+#endif
 
 #include "../../../../../core/RobustStats.h"   // C6-2 U24: grain = the Upper rule of the owner
 #include "../../AnalysisAxis10.h" // S-2a: the Q6 axis (kAxisFractionBits, kAxisBins): one decode law, rule 20
@@ -486,6 +489,8 @@ public:
         max_ = 0;
         rowSum_.assign(hh, 0);
         colSum_.assign(hw, 0);
+        colSum32_.assign(hw, 0u);
+        colSum32Rows_ = 0u;
         bw_ = (hw + kGrainBlock - 1u) / kGrainBlock;
         bh_ = (hh + kGrainBlock - 1u) / kGrainBlock;
         blockSq_.assign(size_t(bw_) * bh_, 0);
@@ -498,12 +503,16 @@ public:
         for (uint32_t gy = 0; gy < kGridRows; ++gy)
             for (uint32_t y = uint32_t(uint64_t(gy) * hh / kGridRows); y < uint32_t(uint64_t(gy + 1u) * hh / kGridRows); ++y)
                 rowCell_[y] = gy;
-        for (uint32_t gx = 0; gx < kGridCols; ++gx)
-            for (uint32_t x = uint32_t(uint64_t(gx) * hw / kGridCols); x < uint32_t(uint64_t(gx + 1u) * hw / kGridCols); ++x)
+        for (uint32_t gx = 0; gx < kGridCols; ++gx) {
+            cellColStart_[gx] = uint32_t(uint64_t(gx) * hw / kGridCols);
+            cellColEnd_[gx] = uint32_t(uint64_t(gx + 1u) * hw / kGridCols);
+            for (uint32_t x = cellColStart_[gx]; x < cellColEnd_[gx]; ++x)
                 colCell_[x] = gx;
+        }
     }
 
-    void AddRows(const uint16_t* half, uint32_t rowBegin, uint32_t rowEnd)
+    // Scalar reference & fallback (exact integer arithmetic; identical to AddRows bit for bit).
+    void AddRowsScalar(const uint16_t* half, uint32_t rowBegin, uint32_t rowEnd)
     {
         if (rowEnd > hh_)
             rowEnd = hh_;
@@ -546,6 +555,170 @@ public:
             rowSum_[y] = rs;
             sum_ += rs;
         }
+    }
+
+    void AddRows(const uint16_t* half, uint32_t rowBegin, uint32_t rowEnd)
+    {
+#if defined(__AVX__)
+        if (rowEnd > hh_)
+            rowEnd = hh_;
+        if (rowBegin >= rowEnd || hw_ == 0u)
+            return;
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i allOnes = _mm_set1_epi16(static_cast<short>(0xFFFFu));
+        auto sumSqSecondDiff8 = [&zero](__m128i vA, __m128i vC, __m128i vB) -> uint64_t {
+            const __m128i aLo = _mm_unpacklo_epi16(vA, zero);
+            const __m128i aHi = _mm_unpackhi_epi16(vA, zero);
+            const __m128i cLo = _mm_unpacklo_epi16(vC, zero);
+            const __m128i cHi = _mm_unpackhi_epi16(vC, zero);
+            const __m128i bLo = _mm_unpacklo_epi16(vB, zero);
+            const __m128i bHi = _mm_unpackhi_epi16(vB, zero);
+            const __m128i dLo = _mm_sub_epi32(_mm_add_epi32(aLo, bLo), _mm_slli_epi32(cLo, 1));
+            const __m128i dHi = _mm_sub_epi32(_mm_add_epi32(aHi, bHi), _mm_slli_epi32(cHi, 1));
+            const __m128i absLo = _mm_abs_epi32(dLo);
+            const __m128i absHi = _mm_abs_epi32(dHi);
+            const __m128i sqLo0 = _mm_mul_epu32(absLo, absLo);
+            const __m128i sqLo1 = _mm_mul_epu32(_mm_srli_epi64(absLo, 32), _mm_srli_epi64(absLo, 32));
+            const __m128i sqHi0 = _mm_mul_epu32(absHi, absHi);
+            const __m128i sqHi1 = _mm_mul_epu32(_mm_srli_epi64(absHi, 32), _mm_srli_epi64(absHi, 32));
+            const __m128i sum64 = _mm_add_epi64(_mm_add_epi64(sqLo0, sqLo1), _mm_add_epi64(sqHi0, sqHi1));
+            alignas(16) uint64_t lanes[2];
+            _mm_store_si128(reinterpret_cast<__m128i*>(lanes), sum64);
+            return lanes[0] + lanes[1];
+        };
+        uint32_t* const hist = q6Hist_.data();
+        uint32_t* const col32 = colSum32_.data();
+        for (uint32_t y = rowBegin; y < rowEnd; ++y) {
+            const uint16_t* const r = half + size_t(y) * hw_;
+            const bool vInterior = y >= 1u && y + 1u < hh_;
+            uint64_t rs = 0;
+            uint64_t* const cellRow = cellSum_ + size_t(rowCell_[y]) * kGridCols;
+            uint32_t* const cellRowN = cellN_ + size_t(rowCell_[y]) * kGridCols;
+            __m128i vmin = allOnes;
+            __m128i vmax = zero;
+            bool ranVec = false;
+            for (uint32_t gx = 0; gx < kGridCols; ++gx) {
+                const uint32_t x0 = cellColStart_[gx];
+                const uint32_t x1 = cellColEnd_[gx];
+                if (x0 >= x1)
+                    continue;
+                uint64_t csum = 0;
+                uint32_t x = x0;
+                if (x + 8u <= x1) {
+                    ranVec = true;
+                    __m128i vsum32 = zero;
+                    uint32_t vecIter = 0;
+                    for (; x + 8u <= x1; x += 8u) {
+                        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x));
+                        vmin = _mm_min_epu16(vmin, v);
+                        vmax = _mm_max_epu16(vmax, v);
+                        const __m128i vlo = _mm_unpacklo_epi16(v, zero);
+                        const __m128i vhi = _mm_unpackhi_epi16(v, zero);
+                        vsum32 = _mm_add_epi32(vsum32, _mm_add_epi32(vlo, vhi));
+                        const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(col32 + x));
+                        const __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(col32 + x + 4u));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(col32 + x), _mm_add_epi32(c0, vlo));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(col32 + x + 4u), _mm_add_epi32(c1, vhi));
+                        if (++vecIter == 16384u) {
+                            alignas(16) uint32_t lanes[4];
+                            _mm_store_si128(reinterpret_cast<__m128i*>(lanes), vsum32);
+                            csum += uint64_t(lanes[0]) + lanes[1] + lanes[2] + lanes[3];
+                            vsum32 = zero;
+                            vecIter = 0;
+                        }
+                    }
+                    alignas(16) uint32_t lanes[4];
+                    _mm_store_si128(reinterpret_cast<__m128i*>(lanes), vsum32);
+                    csum += uint64_t(lanes[0]) + lanes[1] + lanes[2] + lanes[3];
+                }
+                for (; x < x1; ++x) {
+                    const uint32_t s = r[x];
+                    csum += s;
+                    col32[x] += s;
+                    if (s < min_)
+                        min_ = s;
+                    if (s > max_)
+                        max_ = s;
+                }
+                cellRow[gx] += csum;
+                cellRowN[gx] += (x1 - x0);
+                rs += csum;
+            }
+            if (ranVec) {
+                const uint32_t rowMin = static_cast<uint32_t>(_mm_extract_epi16(_mm_minpos_epu16(vmin), 0));
+                const uint32_t invMax = static_cast<uint32_t>(_mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(vmax, allOnes)), 0));
+                const uint32_t rowMax = 0xFFFFu - invMax;
+                if (rowMin < min_)
+                    min_ = rowMin;
+                if (rowMax > max_)
+                    max_ = rowMax;
+            }
+            rowSum_[y] = rs;
+            sum_ += rs;
+            if (++colSum32Rows_ >= 32768u)
+                FlushColSum32();
+
+            // 4-way unrolled full-resolution Q6 histogram (exact uint16 sample value).
+            uint32_t xh = 0;
+            for (; xh + 4u <= hw_; xh += 4u) {
+                ++hist[r[xh]];
+                ++hist[r[xh + 1u]];
+                ++hist[r[xh + 2u]];
+                ++hist[r[xh + 3u]];
+            }
+            for (; xh < hw_; ++xh)
+                ++hist[r[xh]];
+
+            // 8-pixel block grain (exact 64-bit squared second differences).
+            const uint16_t* const rUp = vInterior ? (half + size_t(y - 1u) * hw_) : nullptr;
+            const uint16_t* const rDn = vInterior ? (half + size_t(y + 1u) * hw_) : nullptr;
+            const size_t rowBlockBase = size_t(y / kGrainBlock) * bw_;
+            auto addGrainScalar = [&](uint32_t x) {
+                const int64_t s = int64_t(r[x]);
+                int64_t sq = 0;
+                uint32_t n = 0;
+                if (x >= 1u && x + 1u < hw_) {
+                    const int64_t d = int64_t(r[x - 1u]) - 2 * s + int64_t(r[x + 1u]);
+                    sq += d * d;
+                    ++n;
+                }
+                if (vInterior) {
+                    const int64_t d = int64_t(rUp[x]) - 2 * s + int64_t(rDn[x]);
+                    sq += d * d;
+                    ++n;
+                }
+                if (n != 0) {
+                    const size_t b = rowBlockBase + (x / kGrainBlock);
+                    blockSq_[b] += uint64_t(sq);
+                    blockN_[b] += n;
+                }
+            };
+            const uint32_t firstEnd = (std::min)(uint32_t(kGrainBlock), hw_);
+            for (uint32_t x = 0; x < firstEnd; ++x)
+                addGrainScalar(x);
+            uint32_t x = kGrainBlock;
+            for (uint32_t bx = 1u; x + kGrainBlock < hw_; ++bx, x += kGrainBlock) {
+                const __m128i vL = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x - 1u));
+                const __m128i vC = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x));
+                const __m128i vR = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r + x + 1u));
+                uint64_t bsq = sumSqSecondDiff8(vL, vC, vR);
+                uint32_t bn = kGrainBlock;
+                if (vInterior) {
+                    const __m128i vU = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rUp + x));
+                    const __m128i vD = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rDn + x));
+                    bsq += sumSqSecondDiff8(vU, vC, vD);
+                    bn += kGrainBlock;
+                }
+                blockSq_[rowBlockBase + bx] += bsq;
+                blockN_[rowBlockBase + bx] += bn;
+            }
+            for (; x < hw_; ++x)
+                addGrainScalar(x);
+        }
+        FlushColSum32();
+#else
+        AddRowsScalar(half, rowBegin, rowEnd);
+#endif
     }
 
     void Finish(Record* rec) const
@@ -644,15 +817,30 @@ private:
         return Vpv::AnalysisDomain::BinCenterQ6(i >= 0 ? static_cast<uint32_t>(i) : kHistBins - 1u);
     }
 
+    void FlushColSum32()
+    {
+        if (colSum32Rows_ == 0u)
+            return;
+        for (uint32_t x = 0; x < hw_; ++x) {
+            colSum_[x] += colSum32_[x];
+            colSum32_[x] = 0u;
+        }
+        colSum32Rows_ = 0u;
+    }
+
     uint32_t hw_ = 0, hh_ = 0, bw_ = 0, bh_ = 0;
     std::vector<uint32_t> q6Hist_;   // kQ6Values counts after Reset: one per 16-bit half-plane sample value
     uint64_t sum_ = 0;
     uint32_t min_ = 0xFFFFu;
     uint32_t max_ = 0;
     std::vector<uint64_t> rowSum_, colSum_, blockSq_;
+    std::vector<uint32_t> colSum32_;
+    uint32_t colSum32Rows_ = 0;
     std::vector<uint32_t> blockN_;
     uint64_t cellSum_[kGridCells] = {};
     uint32_t cellN_[kGridCells] = {};
+    uint32_t cellColStart_[kGridCols] = {};
+    uint32_t cellColEnd_[kGridCols] = {};
     std::vector<uint32_t> rowCell_, colCell_;
 };
 

@@ -164,6 +164,17 @@ namespace Vpv
 			{
 				lane.SetExternalSeal(true);   // FrameSeal owns the one seal
 				lane.SetDeferAheadOnDiscontinuity(true);   // Begin() triggers Configure on NeedsDiscontinuityRebuild(seq)
+				// A11: log distinct (seq, reason) P1 WaitingSlot transitions so ring/pin/fence waits are observed directly.
+				lane.SetWaitSlotSink([](VpSkeleton::ProductId id, uint64_t waitSeq, VpSkeleton::WaitSlotReason reason, uint8_t ring, uint64_t sealed) {
+					if (id == VpSkeleton::kP1HalfLuma)
+					{
+						DebugLog::Log("Skeleton: P1 WaitingSlot seq=%llu reason=%s ring=%u sealed=%llu",
+							static_cast<unsigned long long>(waitSeq),
+							VpSkeleton::WaitSlotReasonName(reason),
+							static_cast<unsigned>(ring),
+							static_cast<unsigned long long>(sealed));
+					}
+				});
 				if (externalLiveFill)
 					lane.SetExternalLiveFill(std::move(externalLiveFill));
 				lane.RegisterProducer(p1.get());

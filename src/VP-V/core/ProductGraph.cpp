@@ -63,8 +63,8 @@ uint32_t RebuildReasons(const GraphKey& before, const GraphKey& after, bool hasR
         r |= kRebuildAxis;
     const GraphSettings& a = before.gs;
     const GraphSettings& b = after.gs;
-    if (a.renderAhead != b.renderAhead || a.laneLead != b.laneLead || a.queueDepth != b.queueDepth
-        || a.lookAheadWalk != b.lookAheadWalk || a.queueMode != b.queueMode
+    if (a.renderAhead != b.renderAhead || a.laneLead != b.laneLead || a.plannedAhead != b.plannedAhead
+        || a.queueDepth != b.queueDepth || a.lookAheadWalk != b.lookAheadWalk || a.queueMode != b.queueMode
         || a.laneJobsInFlight != b.laneJobsInFlight)
         r |= kRebuildQueue;
     if (a.cardProfileKey != b.cardProfileKey || a.ofaPresent != b.ofaPresent)
@@ -365,6 +365,12 @@ Graph BuildGraph(const Registry& reg, const std::vector<ConsumerDecl>& consumers
         node.holdsSpan = span[p] != 0;
         const bool lane = d.backend != Backend::RenderOnly;
         const unsigned L = lane ? gs.laneLead : 0u;
+        // A11 (DESIGN-4K-FEED C1): size SystemRam lane rings (P1, P4, ...) from the delay setting (planned frames after
+        // the take plus the arriving frame, never less than L) so brief queue dips never starve P1 with WaitingSlot.
+        // GPU-resident products keep L unchanged.
+        const unsigned ringL = (lane && d.residency == Residency::SystemRam && gs.plannedAhead > 0)
+            ? (std::max<unsigned>)(L, unsigned(gs.plannedAhead) + 1u)
+            : L;
         const unsigned q = lane ? 1u : 0u;
         node.lead = EffectiveLead(d, gs);
         node.declaredLead = MaxDeclaredLead(d);
@@ -386,7 +392,7 @@ Graph BuildGraph(const Registry& reg, const std::vector<ConsumerDecl>& consumers
         const unsigned spanExtra = node.holdsSpan ? 1u : 0u;
         const unsigned ring = d.singletonStore
             ? kSingletonStoreBuffers
-            : unsigned(node.history) + 1u + R + L + q + spanExtra + unsigned(node.leadRead) + K;
+            : unsigned(node.history) + 1u + R + ringL + q + spanExtra + unsigned(node.leadRead) + K;
         if (ring > kSlotCountMax) {
             // Never clamped: a ring smaller than history + 1 would starve the lane with no sign of it. Same visible reject as an overflowing read list.
             g.error = "a product needs more than 255 ring slots (history, render-ahead and lane lead together); the analysis graph was not built";

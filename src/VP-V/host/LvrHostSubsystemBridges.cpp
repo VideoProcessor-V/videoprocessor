@@ -190,6 +190,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 				Vpv::Capture::DvTunnelHighAlignedOf(*converted) ? 1u : 2u;
 		}
 	}
+	bool isOriginalPath = !input.vpLimitedDomain && Vpv::RunningPathway::Original();
 	if (!state.dolbyVisionTunnel)
 	{
 		uint8_t queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
@@ -235,7 +236,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 			(matchedIdx < candidates.size() || candidates.size() == 1) ? 0u : AlphaSourceFormatKey(state);
 		const ActiveImplCandidate* matched = VpvResolvePreparedAnalysisOwner(
 			candidates, matchedIdx, generation, stateFormatKey);
-		const bool isOriginalPath = (matched && matched->havePublished)
+		isOriginalPath = (matched && matched->havePublished)
 			? matched->originalPathway
 			: (!input.vpLimitedDomain && Vpv::RunningPathway::Original());
 		const auto* rawExt = hasNonPlanarEarlyConverted ? Vpv::Capture::RawOf(*converted) : nullptr;
@@ -250,7 +251,12 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 			converted != nullptr && converted->pixels.empty(),
 			converted != nullptr ? converted->contract.sampleRange : VideoFrameSampleRange::UNKNOWN);
 	}
-	return VpvPrepareAnalysisFrame(input, failureReason);
+	VpvPreparedAnalysisFrame prepared = VpvPrepareAnalysisFrame(input, failureReason);
+	// A6 (4K motion feed): attach the shared luma plane once per prepared frame on the VP-V pathway so every reader
+	// shares one unpack instead of decoding privately.
+	if (!isOriginalPath && prepared.source.IsValid())
+		VpFrameAnalysis::Host::AttachIfEnabled(prepared.source);
+	return prepared;
 }
 
 // ---- 2b. LED / ambient intent forwarding --------------------------------

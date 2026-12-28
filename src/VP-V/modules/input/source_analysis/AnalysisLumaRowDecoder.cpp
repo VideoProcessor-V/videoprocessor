@@ -776,11 +776,58 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 	}
 	if (format == AnalysisLumaFormat::NativeYuv422 && encoding == VideoFrameEncoding::V210)
 	{
-		// Each 16-byte group carries six lumas (ReadNativeYuv422's layout).
+		// A1: Each 16-byte group carries six 10-bit lumas (ReadNativeYuv422's layout).
 		static constexpr int lumaWord[6] = { 0, 1, 1, 2, 3, 3 };
 		static constexpr int lumaShift[6] = { 10, 0, 20, 10, 0, 20 };
 		const uint8_t* row = data + static_cast<size_t>(y) * rowBytes;
-		for (int i = 0; i < count; ++i)
+		int i = 0;
+#if defined(__AVX__)
+		{
+			// Scalar prefix until (x0 + i) aligns to a 6-pixel (16-byte) v210 group boundary.
+			for (; i < count && ((x0 + i) % 6) != 0; ++i)
+			{
+				const int x = x0 + i, k = x % 6;
+				const uint8_t* group = row + static_cast<size_t>(x / 6) * 16;
+				const uint16_t code = static_cast<uint16_t>(
+					(ReadLittleEndian32(group + lumaWord[k] * 4) >> lumaShift[k]) & 0x3ff);
+				out[i] = mapYuv ? fullToLimited[code] : code;
+			}
+			// SSE4.1 (AVX baseline): unpack 6 pixels per 16-byte v210 group.
+			// Byte pairs (1,2),(4,5),(6,7),(9,10),(12,13),(14,15) hold Y0..Y5 shifted right by
+			// (2,0,4,2,0,4) bits; multiplying by (4,16,1,4,16,1) aligns all 6 codes to bits [13:4].
+			const __m128i shuf = _mm_setr_epi8(1, 2, 4, 5, 6, 7, 9, 10, 12, 13, 14, 15, -1, -1, -1, -1);
+			const __m128i mul = _mm_setr_epi16(4, 16, 1, 4, 16, 1, 0, 0);
+			const __m128i mask = _mm_set1_epi16(0x03ff);
+			const uint8_t* group = row + static_cast<size_t>((x0 + i) / 6) * 16;
+			if (!mapYuv)
+			{
+				// Store 8 uint16_t per iteration (slots 6..7 overwritten by next iter or tail), safe while i + 8 <= count.
+				for (; i + 8 <= count; i += 6, group += 16)
+				{
+					const __m128i g = _mm_loadu_si128(reinterpret_cast<const __m128i*>(group));
+					const __m128i v = _mm_and_si128(_mm_srli_epi16(_mm_mullo_epi16(_mm_shuffle_epi8(g, shuf), mul), 4), mask);
+					_mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), v);
+				}
+			}
+			else
+			{
+				for (; i + 6 <= count; i += 6, group += 16)
+				{
+					const __m128i g = _mm_loadu_si128(reinterpret_cast<const __m128i*>(group));
+					const __m128i v = _mm_and_si128(_mm_srli_epi16(_mm_mullo_epi16(_mm_shuffle_epi8(g, shuf), mul), 4), mask);
+					alignas(16) uint16_t tmp[8];
+					_mm_store_si128(reinterpret_cast<__m128i*>(tmp), v);
+					out[i + 0] = fullToLimited[tmp[0]];
+					out[i + 1] = fullToLimited[tmp[1]];
+					out[i + 2] = fullToLimited[tmp[2]];
+					out[i + 3] = fullToLimited[tmp[3]];
+					out[i + 4] = fullToLimited[tmp[4]];
+					out[i + 5] = fullToLimited[tmp[5]];
+				}
+			}
+		}
+#endif
+		for (; i < count; ++i)
 		{
 			const int x = x0 + i, k = x % 6;
 			const uint8_t* group = row + static_cast<size_t>(x / 6) * 16;
@@ -790,8 +837,64 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 		}
 		return true;
 	}
-	// SdrTunnelRgb and kPackedDolbyVision422 take the generic loop below:
-	// SampleUnchecked() applies range / container word unpacking.
+	if (format == Vpv::AnalysisLuma::kPackedDolbyVision422)
+	{
+		// A12: Fast SIMD 10-bit row decode for packed Dolby Vision tunnel (bit-identical to SampleUnchecked:
+		// Intensity(word, shift) >> 6, then fullToLimited when fullRangeYuv).
+		namespace R = DolbyVisionTunnelUnpackReference;
+		const uint32_t shift = R::ContainerShift(encoding, rgbBitAlignment == 1);
+		const bool bigEndian = R::ContainerBigEndian(encoding);
+		const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 4;
+		int i = 0;
+#if defined(__AVX__)
+		{
+			const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+			const __m128i vShift = _mm_cvtsi32_si128(static_cast<int>(shift));
+			const __m128i maskHi = _mm_set1_epi32(0x0FF0);
+			const __m128i maskLo = _mm_set1_epi32(0x000F);
+			for (; i + 8 <= count; i += 8, pixel += 32)
+			{
+				__m128i w0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pixel));
+				__m128i w1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pixel + 16));
+				if (bigEndian)
+				{
+					w0 = _mm_shuffle_epi8(w0, bswap);
+					w1 = _mm_shuffle_epi8(w1, bswap);
+				}
+				w0 = _mm_srl_epi32(w0, vShift);
+				w1 = _mm_srl_epi32(w1, vShift);
+				const __m128i c0 = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(w0, 6), maskHi), _mm_and_si128(w0, maskLo));
+				const __m128i c1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(w1, 6), maskHi), _mm_and_si128(w1, maskLo));
+				const __m128i c10 = _mm_srli_epi16(_mm_packus_epi32(c0, c1), 2);
+				if (!fullRangeYuv)
+				{
+					_mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), c10);
+				}
+				else
+				{
+					alignas(16) uint16_t tmp[8];
+					_mm_store_si128(reinterpret_cast<__m128i*>(tmp), c10);
+					out[i + 0] = fullToLimited[tmp[0]];
+					out[i + 1] = fullToLimited[tmp[1]];
+					out[i + 2] = fullToLimited[tmp[2]];
+					out[i + 3] = fullToLimited[tmp[3]];
+					out[i + 4] = fullToLimited[tmp[4]];
+					out[i + 5] = fullToLimited[tmp[5]];
+					out[i + 6] = fullToLimited[tmp[6]];
+					out[i + 7] = fullToLimited[tmp[7]];
+				}
+			}
+		}
+#endif
+		for (; i < count; ++i, pixel += 4)
+		{
+			const uint32_t word = bigEndian ? ReadBigEndian32(pixel) : ReadLittleEndian32(pixel);
+			const uint16_t code = static_cast<uint16_t>(R::Intensity(word, shift) >> 6);
+			out[i] = fullRangeYuv ? fullToLimited[code] : code;
+		}
+		return true;
+	}
+	// SdrTunnelRgb takes the generic loop below: SampleUnchecked() applies range / container word unpacking.
 	if (format == AnalysisLumaFormat::NativeRgb)
 	{
 		// Sample()'s luma arithmetic without the chroma, honouring FullRangeLevels().

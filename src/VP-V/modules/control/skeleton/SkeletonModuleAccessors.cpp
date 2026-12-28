@@ -276,6 +276,11 @@ namespace Vpv
 			MergeHostQueue(host, [l](QueueShape& q) { q.laneLead = uint8_t(l); q.wired = uint8_t(q.wired | QueueShape::kLaneLead); });
 		}
 
+		void SkeletonModule::PublishPlannedAhead(const void* host, uint8_t frames)
+		{
+			MergeHostQueue(host, [frames](QueueShape& q) { q.plannedAhead = frames; q.wired = uint8_t(q.wired | QueueShape::kPlannedAhead); });
+		}
+
 		void SkeletonModule::UnpublishRenderAhead()
 		{
 			MergeAllQueues([](QueueShape& q) { q.renderAhead = 0; q.wired = uint8_t(q.wired & ~QueueShape::kRenderAhead); });

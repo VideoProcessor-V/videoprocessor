@@ -37,34 +37,52 @@ namespace VpFrameAnalysis
 		// from the producer's frame without waiting on the render thread (default empty: backwards-compatible).
 		using OfferFn = std::function<void(uint64_t seq, const VpvAnalysisLumaSource&)>;
 
-		// The one P1 tap shift Engine8Half is exact for: the lane's 10-bit tap views (SourceViewOf, codes << 6).
+		// A13: exact P1 tap shifts for the 8-bit engine view:
+		//   - shift 6 (10-bit taps, codes << 6): P1 = (a+b+c+d) << 4, top byte = (a+b+c+d) >> 4 = FinishEngine8(sum)
+		//   - shift 4 (12-bit DV tunnel taps, codes << 4): P1 = (a+b+c+d) << 2, top byte = (a+b+c+d) >> 6 (mean 12-bit code / 16)
 		static constexpr uint8_t kExactP1TapMsbShift = 6;
+		static constexpr uint8_t kExactP1Dv12TapMsbShift = 4;
+		static constexpr bool IsExactP1TapMsbShift(uint8_t shift)
+		{
+			return shift == kExactP1TapMsbShift || shift == kExactP1Dv12TapMsbShift;
+		}
 
-		// `p1TapMsbShift`: the msbShift of the tap view the P1 behind `acquire` is built from. The P1 bytes carry no shift, so
-		// the owner states it; any shift other than 6 (e.g. SourceViewOf12's 4 for a 12-bit lane) gives other P1 codes and
-		// Engine8Half is then not the producer's law: such a reader refuses every read (counted OwnDecode, no Acquire made).
+		// `p1TapMsbShift`: the msbShift of the tap view the P1 behind `acquire` is built from (6 for 10-bit taps,
+		// 4 for 12-bit DV tunnel taps). Any other shift refuses every read before Acquire (counted OwnDecode).
 		explicit P1AcquireSource(AcquireFn acquire = AcquireFn(), uint8_t p1TapMsbShift = kExactP1TapMsbShift,
 			OfferFn offer = OfferFn())
 			: m_acquire(std::move(acquire)), m_p1TapMsbShift(p1TapMsbShift), m_offer(std::move(offer)) {}
 		P1AcquireSource(const P1AcquireSource&) = delete;
 		P1AcquireSource& operator=(const P1AcquireSource&) = delete;
 
-		// PRECISION-OK 119#5: the motion engine's design 8-bit input view (IP1Source::ReadEngine8, Engine8Half = HalfLuma.h law; P1 itself stays 16-bit)
+		// PRECISION-OK 119#5: the motion engine's design 8-bit input view (IP1Source::ReadEngine8, prebuilt inside P1 by HalfLuma.h; P1 itself stays 16-bit)
 		bool ReadEngine8(uint64_t seq, const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& hw, int& hh,
 			VpSkeleton::P1ReadKind& how) override
+		{
+			return ReadEngine8Internal(seq, source, 0, 0, out, hw, hh, how);
+		}
+
+		bool ReadEngine8AtTarget(uint64_t seq, const VpvAnalysisLumaSource& source, int targetW, int targetH,
+			std::vector<uint8_t>& out, int& outW, int& outH, VpSkeleton::P1ReadKind& how) override
+		{
+			return ReadEngine8Internal(seq, source, targetW, targetH, out, outW, outH, how);
+		}
+
+	private:
+		bool ReadEngine8Internal(uint64_t seq, const VpvAnalysisLumaSource& source, int targetW, int targetH,
+			std::vector<uint8_t>& out, int& outW, int& outH, VpSkeleton::P1ReadKind& how)
 		{
 			how = VpSkeleton::P1ReadKind::None;
 			if (!m_acquire || source.width <= 0 || source.height <= 0)
 				return false;
-			if (m_p1TapMsbShift != kExactP1TapMsbShift)
+			if (!IsExactP1TapMsbShift(m_p1TapMsbShift))
 			{
-				// Another tap depth (Engine8Half not exact). RGB / full-range formats are served like every other (MAP-RGB-LUMA-PROXY).
 				m_ownDecode.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
 			const VpSkeleton::Dims dims{ static_cast<uint32_t>(source.width), static_cast<uint32_t>(source.height) };
-			const uint32_t w = VpLaneProducts::HalfDim(dims.width), h = VpLaneProducts::HalfDim(dims.height);
-			const size_t halfBytes = VpLaneProducts::HalfLumaHalfBytes(dims);
+			const uint32_t hw = VpLaneProducts::HalfDim(dims.width), hh = VpLaneProducts::HalfDim(dims.height);
+			const uint32_t qw = VpLaneProducts::QuarterDim(dims.width), qh = VpLaneProducts::QuarterDim(dims.height);
 			if (m_offer)
 				m_offer(seq, source);
 			const VpSkeleton::AcquireResult r = m_acquire(seq);
@@ -75,14 +93,9 @@ namespace VpFrameAnalysis
 				m_released.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
-			// Exact size: the P1 product of THIS source's dims is half + quarter (HalfLumaBytes), as the lane's own published
-			// read requires (AnalysisLane.h ReadPublishedBytes); any other size is another frame geometry, never reinterpreted.
+			// Exact size: the P1 product of THIS source's dims is half + quarter + engine8Half + engine8Quarter (HalfLumaBytes).
 			if (!r.Ok())
 			{
-				// MOA-1: when the lane/skeleton owns this frame's P1 and it is unavailable (LanePending, NotQueued,
-				// NotPlannedAhead, ReadbackPending, OverBudget, ...), report Unread so the caller skips the pair with no
-				// private U3 decode. No-memo (None), no registered owner (NoOwnerFill), or an owner decline (OwnerDeclined)
-				// are not lane-bound misses: preserve how = None while still counting Unread.
 				if (r.cause != VpSkeleton::AcquireCause::None
 					&& r.cause != VpSkeleton::AcquireCause::NoOwnerFill
 					&& r.cause != VpSkeleton::AcquireCause::OwnerDeclined)
@@ -97,17 +110,20 @@ namespace VpFrameAnalysis
 				m_unread.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
-			// Bit depth: guarded above (m_p1TapMsbShift); an RGB / full-range view never reaches here either (OwnDecode).
-			// The memo / slot bytes are byte-addressed: copy the half plane out aligned (the pin holds them only for this call).
-			std::vector<uint16_t> half(static_cast<size_t>(w) * h);
-			std::memcpy(half.data(), r.cpu, halfBytes);
-			out.resize(half.size());
-			VpLaneProducts::Engine8Half(half.data(), w, h, out.data());
-			hw = static_cast<int>(w);
-			hh = static_cast<int>(h);
-			// P1ReadKind has no memo value: a lane-slot hit is LanePublished; a memo result (built by the owner fill at read, or
-			// a later reader reusing that one build) is labelled LiveFill, because it was filled for the frame at read time,
-			// not published ahead by the lane. The two memo cases are told apart by the FilledAtRead / MemoReused counters.
+			// A5: copy the prebuilt 8-bit engine view (quarter when target matches 1/4-res, else half) directly out of P1
+			// with zero 16-bit temporary allocation and zero per-frame 16->8 conversion on the producer thread.
+			const bool wantQuarter = targetW > 0 && targetH > 0
+				&& static_cast<uint32_t>(targetW) == qw && static_cast<uint32_t>(targetH) == qh;
+			const size_t offset = wantQuarter
+				? VpLaneProducts::HalfLumaEngine8QuarterOffset(dims)
+				: VpLaneProducts::HalfLumaEngine8HalfOffset(dims);
+			const size_t copyBytes = wantQuarter
+				? VpLaneProducts::HalfLumaEngine8QuarterBytes(dims)
+				: VpLaneProducts::HalfLumaEngine8HalfBytes(dims);
+			out.resize(copyBytes);
+			std::memcpy(out.data(), r.cpu + offset, copyBytes);
+			outW = static_cast<int>(wantQuarter ? qw : hw);
+			outH = static_cast<int>(wantQuarter ? qh : hh);
 			how = r.source == VpSkeleton::AcquireSource::LaneSlot ? VpSkeleton::P1ReadKind::LanePublished
 				: VpSkeleton::P1ReadKind::LiveFill;
 			if (r.source == VpSkeleton::AcquireSource::Memo)
@@ -116,6 +132,8 @@ namespace VpFrameAnalysis
 			m_acquired.fetch_add(1, std::memory_order_relaxed);
 			return true;
 		}
+
+	public:
 
 		// Threading + lifetime: ReadEngine8 runs on the producer thread; the AcquireFn the owner supplies (VectorEngine) captures
 		// only the renderer host key (host_), which outlives the producer (VectorEngine owns it and stops the producer first).

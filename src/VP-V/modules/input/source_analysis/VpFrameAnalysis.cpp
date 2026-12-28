@@ -21,6 +21,9 @@
 #include <map>
 #include <new>
 #include <set>
+#if defined(__AVX__)
+#include <immintrin.h>
+#endif
 
 namespace VpFrameAnalysis
 {
@@ -799,6 +802,37 @@ namespace VpFrameAnalysis
 			view.seq = job.identity.seq;
 			SourceFrameTap::Deliver(job.owner, view);
 		}
+		// A12: derive the 10-bit shared luma plane directly from the already-decoded 12-bit DV tunnel view
+		// for limited-range frames (code10 = code12 >> 2, bit-identical to SampleUnchecked without a second container unpack).
+		bool PublishSharedLumaFrom12(const VpvAnalysisLumaSource& source, const VpSkeleton::SourceFrameView& view12)
+		{
+			AnalysisLumaPlane* plane = source.sharedLuma.get();
+			if (!plane || !source.IsValid() || plane->Ready() || !plane->TryClaim())
+				return false;
+			if (!view12.luma || view12.width != static_cast<uint32_t>(source.width) ||
+				view12.height != static_cast<uint32_t>(source.height) || view12.msbShift != DvTunnelTapLaw::kLaneShift)
+				return false;
+			const int width = source.width, height = source.height;
+			plane->Bind(source);
+			plane->codes.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+			for (int y = 0; y < height; ++y)
+			{
+				const uint16_t* srcRow = view12.luma + static_cast<size_t>(y) * view12.strideSamples;
+				uint16_t* dstRow = plane->codes.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+				int x = 0;
+#if defined(__AVX__)
+				for (; x + 8 <= width; x += 8)
+				{
+					const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x));
+					_mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x), _mm_srli_epi16(v, 2));
+				}
+#endif
+				for (; x < width; ++x)
+					dstRow[x] = static_cast<uint16_t>(srcRow[x] >> 2);
+			}
+			plane->Publish();
+			return true;
+		}
 	}
 
 	void Process(FrameAnalysis::Store& store, const Job& job)
@@ -806,16 +840,23 @@ namespace VpFrameAnalysis
 		// Every compute-once note below and inside (SourceViewOf12's "analysis.tap12") is on this job's frame.
 		::ComputeOnce::FrameScope frame(static_cast<int64_t>(job.identity.seq), "frame-analysis", 0);
 		const bool dvSource = job.source.format == Vpv::AnalysisLuma::kPackedDolbyVision422;
-		// The retained 10-bit DV decode (the shared plane Bill's readers use), its own counted unit; counted only when it really ran.
-		if (job.decodePlane && DecodeSharedLuma(job.source) && dvSource)
-			VPV_COMPUTE_ONCE_AT("analysis.luma10", job.identity.seq, Vpv::AnalysisDomain::kAxisBits);
 		const bool wantTap = job.owner && SourceFrameTap::Wants(job.owner);
 		VpSkeleton::SourceFrameView view12;
 		bool have12 = false;
-		// ONE 12-bit decode per frame (rule 1), shared by the tap, the measure and the look-ahead walk (ShareViewOf12). IsValid() implies
-		// the 12-bit law, so the only refusal is an unallocatable plane, counted in SourceViewOf12; the 10-bit read is then its fallback.
+		// A12: ONE 12-bit decode per frame FIRST for packed DV tunnel (rule 1), shared by the tap, the measure,
+		// the look-ahead walk (ShareViewOf12), and (for limited range) the retained 10-bit shared plane below.
 		if (dvSource && job.source.IsValid() && (wantTap || job.measure))
 			have12 = ShareViewOf12(job.identity.seq, job.source, view12, job.host);
+		// The retained 10-bit decode (the shared plane Bill's readers use), its own counted unit; counted only when it really ran.
+		// For limited-range packed DV tunnel, derive directly from view12 (>> 2, zero second unpack); full-range uses the A12 SIMD row decoder.
+		if (job.decodePlane)
+		{
+			const bool decoded10 = (dvSource && have12 && !job.source.fullRangeYuv)
+				? PublishSharedLumaFrom12(job.source, view12)
+				: DecodeSharedLuma(job.source);
+			if (decoded10 && dvSource)
+				VPV_COMPUTE_ONCE_AT("analysis.luma10", job.identity.seq, Vpv::AnalysisDomain::kAxisBits);
+		}
 		if (wantTap)
 			DeliverToTap(job, have12 ? &view12 : nullptr);
 		if (!job.measure)

@@ -394,6 +394,13 @@ namespace MotionAhead
 		{
 			RendererExtension::QueueView laneView;
 			laneView.size = cappedLaneAhead;
+			// A11 (DESIGN-4K-FEED C1): pass the planned ahead capacity from QueueAheadCapacityForTarget so SystemRam
+			// lane rings (P1, P4) size from the delay setting rather than dipping on transient queue wobbles.
+			if (aheadCap >= 0)
+			{
+				laneView.plannedAhead = static_cast<uint8_t>((std::min<int>)(aheadCap, 255));
+				laneView.plannedAheadKnown = true;
+			}
 			RendererExtension::FrameContext laneContext;
 			laneContext.host = impl;
 			laneContext.phase = RendererExtension::FramePhase::CollectAhead;

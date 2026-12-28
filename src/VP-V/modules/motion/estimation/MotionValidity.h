@@ -512,11 +512,11 @@ namespace MotionValidity
 		{
 			return (pairGeneration != 0 ? pairGeneration : kInitialEpoch) == StreamGeneration();
 		}
-		// MOA-4 / RA1-M3: a stored pair computed in `computeEpoch` (the epoch at compute start; 0 = unstamped -> fail-closed,
-		// counted visibly in EpochUnstamped()) is still servable when no cause other than a Gap moved the epoch since (a Gap moves it
-		// for frames the pair does not span: ahead pairs for the frames after a gap stay valid, see StreamGeneration).
-		// SettingsChange / MotionSourceChange / SmoothMotionMix / RebaseChange refuse it, and so do CadenceRepeat / DriftDrop / Resync
-		// (every non-Gap cause). Deliberately NOT strict Epoch() equality: that would drop the look-ahead pairs after every gap.
+		// MOA-4 / RA1-M3 / A7: a stored pair computed in `computeEpoch` (the epoch at compute start; 0 = unstamped -> fail-closed,
+		// counted visibly in EpochUnstamped()) is still servable when no cause other than a presentation hole (Gap or DriftDrop) moved
+		// the epoch since: ahead pairs for frames after the hole stay valid (the pair across the hole itself is refused by its frame
+		// numbers via Adjacent(from, to)). SettingsChange / MotionSourceChange / SmoothMotionMix / RebaseChange / CadenceRepeat / Resync
+		// refuse it. OnlyGapMovedSince keeps strict Gap-only tracking via lastNonGapEpoch.
 		bool PairEpochCurrent(uint64_t computeEpoch) const noexcept
 		{
 			if (computeEpoch == 0)
@@ -524,7 +524,7 @@ namespace MotionValidity
 				epochUnstamped_.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
-			return lastNonGapEpoch.load(std::memory_order_acquire) <= computeEpoch;
+			return lastNonHoleEpoch.load(std::memory_order_acquire) <= computeEpoch;
 		}
 		// RA1-M3: pairs refused because computeEpoch == 0 (unstamped; fail-closed, never silently served).
 		uint64_t EpochUnstamped() const noexcept { return epochUnstamped_.load(std::memory_order_relaxed); }
@@ -667,6 +667,8 @@ namespace MotionValidity
 			const uint64_t moved = epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
 			if (cause != Cause::Gap)
 				lastNonGapEpoch.store(moved, std::memory_order_release);
+			if (cause != Cause::Gap && cause != Cause::DriftDrop)
+				lastNonHoleEpoch.store(moved, std::memory_order_release);
 			return moved;
 		}
 
@@ -710,6 +712,7 @@ namespace MotionValidity
 		std::atomic<uint64_t> epoch{ kInitialEpoch };
 		std::atomic<int> lastCause{ static_cast<int>(Cause::None) };   // MOA-3: a fresh state's last cause is not Gap
 		std::atomic<uint64_t> lastNonGapEpoch{ 0 };   // MOA-3: the epoch after the most recent non-Gap move (0 = none)
+		std::atomic<uint64_t> lastNonHoleEpoch{ 0 };  // A7: the epoch after the most recent non-(Gap|DriftDrop) move (0 = none)
 		std::atomic<bool> releasePending{ false };
 		std::array<std::atomic<uint64_t>, kCauseCount> counts{};
 		std::atomic<uint64_t> repeats{ 0 };

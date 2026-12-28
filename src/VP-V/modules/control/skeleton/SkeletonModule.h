@@ -265,14 +265,16 @@ namespace Vpv
 			// the next frame, like a moved source period.
 			struct QueueShape
 			{
-				static constexpr uint8_t kRenderAhead = 1, kLaneLead = 2, kLookAhead = 4, kAll = 7;
+				static constexpr uint8_t kRenderAhead = 1, kLaneLead = 2, kLookAhead = 4, kAll = 7, kPlannedAhead = 8;
 				uint8_t renderAhead = 0;
 				uint8_t laneLead = 1;
 				uint16_t lookAheadWalk = 0;
+				uint8_t plannedAhead = 0;   // A11 (C1): planned frames after dequeue from QueueAheadCapacityForTarget
 				uint8_t wired = 0;
 				bool operator==(const QueueShape& o) const
 				{
-					return renderAhead == o.renderAhead && laneLead == o.laneLead && lookAheadWalk == o.lookAheadWalk && wired == o.wired;
+					return renderAhead == o.renderAhead && laneLead == o.laneLead && lookAheadWalk == o.lookAheadWalk
+						&& plannedAhead == o.plannedAhead && wired == o.wired;
 				}
 				bool operator!=(const QueueShape& o) const { return !(*this == o); }
 			};
@@ -307,6 +309,9 @@ namespace Vpv
 			// (0..255); the render thread caps it to the ring-slot budget when it builds the graph (LaneLeadCap, shown).
 			void PublishLaneLead(double frames);
 			void PublishLaneLead(const void* host, double frames);
+			// A11 (DESIGN-4K-FEED C1): planned frames after the take (from QueueAheadCapacityForTarget). Used only to size
+			// SystemRam lane rings (P1, P4) so transient dips in laneLead never starve P1 with WaitingSlot.
+			void PublishPlannedAhead(const void* host, uint8_t frames);
 			// The ring-slot budget the queue terms share (Products.h kRingHeadroomFrames: a ring holds record history + 1 + R + L + the queue
 			// and span slots + the largest lead read, and a graph that needs more than 255 slots is rejected, so the lane would be lost): the
 			// room left for render-ahead + lane lead when the record histories sit at their cap.
@@ -457,7 +462,9 @@ namespace Vpv
 				if (!(q.wired & QueueShape::kRenderAhead)) q.renderAhead = 0;
 				if (!(q.wired & QueueShape::kLaneLead)) q.laneLead = 1;
 				if (!(q.wired & QueueShape::kLookAhead)) q.lookAheadWalk = 0;
-				return uint64_t(q.renderAhead) | (uint64_t(q.laneLead) << 8) | (uint64_t(q.lookAheadWalk) << 16) | (uint64_t(q.wired) << 32);
+				if (!(q.wired & QueueShape::kPlannedAhead)) q.plannedAhead = 0;
+				return uint64_t(q.renderAhead) | (uint64_t(q.laneLead) << 8) | (uint64_t(q.lookAheadWalk) << 16)
+					| (uint64_t(q.wired) << 32) | (uint64_t(q.plannedAhead) << 40);
 			}
 			static QueueShape Unpack(uint64_t bits)
 			{
@@ -466,6 +473,7 @@ namespace Vpv
 				q.laneLead = uint8_t((bits >> 8) & 0xFF);
 				q.lookAheadWalk = uint16_t((bits >> 16) & 0xFFFF);
 				q.wired = uint8_t((bits >> 32) & 0xFF);
+				q.plannedAhead = uint8_t((bits >> 40) & 0xFF);
 				return q;
 			}
 			std::atomic<uint64_t> queueBits_{ uint64_t(1) << 8 };   // legacy 0-arg fallback snapshot; initial value = Pack of default QueueShape (0 / 1 / 0, nothing wired)

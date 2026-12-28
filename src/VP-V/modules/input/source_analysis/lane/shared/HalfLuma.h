@@ -22,6 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#if defined(__AVX__)
+#include <immintrin.h>
+#endif
 
 namespace VpUnit
 {
@@ -33,10 +36,17 @@ namespace HalfLuma
 
 	inline uint32_t HalfDim(uint32_t v) { return (v + 1u) / 2u; }
 	inline uint32_t QuarterDim(uint32_t v) { return (v + 3u) / 4u; }
-	// P1 buffer: the half plane (uint16) then the quarter plane (uint16), tightly packed.
+	// P1 buffer (A5): half plane (uint16), quarter plane (uint16), 8-bit engine half (uint8), 8-bit engine quarter (uint8), tightly packed.
 	inline size_t HalfBytes(uint32_t w, uint32_t h) { return size_t(HalfDim(w)) * HalfDim(h) * 2u; }
 	inline size_t QuarterBytes(uint32_t w, uint32_t h) { return size_t(QuarterDim(w)) * QuarterDim(h) * 2u; }
-	inline size_t TotalBytes(uint32_t w, uint32_t h) { return HalfBytes(w, h) + QuarterBytes(w, h); }
+	inline size_t Engine8HalfBytes(uint32_t w, uint32_t h) { return size_t(HalfDim(w)) * HalfDim(h); }
+	inline size_t Engine8QuarterBytes(uint32_t w, uint32_t h) { return size_t(QuarterDim(w)) * QuarterDim(h); }
+	inline size_t Engine8HalfOffset(uint32_t w, uint32_t h) { return HalfBytes(w, h) + QuarterBytes(w, h); }
+	inline size_t Engine8QuarterOffset(uint32_t w, uint32_t h) { return Engine8HalfOffset(w, h) + Engine8HalfBytes(w, h); }
+	inline size_t TotalBytes(uint32_t w, uint32_t h)
+	{
+		return HalfBytes(w, h) + QuarterBytes(w, h) + Engine8HalfBytes(w, h) + Engine8QuarterBytes(w, h);
+	}
 
 	// Source tap indices of output sample x along an axis of n samples: 2x and min(2x + 1, n - 1).
 	template <class I>
@@ -206,6 +216,186 @@ namespace HalfLuma
 		return indent + "ivec2 local = ivec2(gl_LocalInvocationID.xy) * 4;\n" +
 			GlslBox4x4Sum(indent, "lq_tile_[(local.y + y) * 64 + local.x + x]");
 	}
+	// A3 / A5: scalar reference & SSE4.1 SIMD row kernels inside the U3 owner (zero second copy of the law).
+	// Scalar reference for one half row: 2x2 box mean of MsbAlign(raw, msbShift), optional fused 8-bit engine half.
+	inline void HalfRowScalar(const uint16_t* r0, const uint16_t* r1, uint32_t width, uint8_t msbShift,
+		uint16_t* dstHalf, uint8_t* dstEngine8 = nullptr)
+	{
+		const uint32_t hw = HalfDim(width);
+		for (uint32_t x = 0; x < hw; ++x)
+		{
+			const uint32_t x0 = Tap0(x, width);
+			const uint32_t x1 = Tap1(x, width);
+			const uint32_t a = uint32_t(uint16_t(uint32_t(r0[x0]) << msbShift));
+			const uint32_t b = uint32_t(uint16_t(uint32_t(r0[x1]) << msbShift));
+			const uint32_t c = uint32_t(uint16_t(uint32_t(r1[x0]) << msbShift));
+			const uint32_t d = uint32_t(uint16_t(uint32_t(r1[x1]) << msbShift));
+			const uint16_t p1 = FinishP1(Box4(a, b, c, d));
+			dstHalf[x] = p1;
+			if (dstEngine8 != nullptr)
+				dstEngine8[x] = Engine8FromP1(p1);
+		}
+	}
+
+	// SIMD one half row: exact bit-for-bit match to HalfRowScalar for all widths, shifts, and samples.
+	// For msbShift == 6 (10-bit codes <= 1023): sum <= 4092 < 32767; FinishP1(sum << 6) = sum << 4 (max 65472).
+	// For msbShift == 4 (12-bit DV codes <= 4095): sum <= 16380 < 32767; FinishP1(sum << 4) = sum << 2 (max 65520).
+	// For any other shift (e.g. msbShift == 0 on 16-bit samples): exact 32-bit widening SSE4.1 path.
+	inline void HalfRow(const uint16_t* r0, const uint16_t* r1, uint32_t width, uint8_t msbShift,
+		uint16_t* dstHalf, uint8_t* dstEngine8 = nullptr)
+	{
+		const uint32_t hw = HalfDim(width);
+		uint32_t x = 0;
+#if defined(__AVX__)
+		const uint32_t fullPairs = width / 2u;
+		if (msbShift == 6u || msbShift == 4u)
+		{
+			const int outShift = (msbShift == 6u) ? 4 : 2;
+			const __m128i maskCode = _mm_set1_epi16(msbShift == 6u ? 0x03FF : 0x0FFF);
+			for (; x + 8u <= fullPairs; x += 8u)
+			{
+				const uint32_t sx = x * 2u;
+				const __m128i a0 = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx)), maskCode);
+				const __m128i a1 = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx + 8u)), maskCode);
+				const __m128i b0 = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx)), maskCode);
+				const __m128i b1 = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx + 8u)), maskCode);
+				const __m128i v0 = _mm_add_epi16(a0, b0);
+				const __m128i v1 = _mm_add_epi16(a1, b1);
+				// Max sum = 4 * 4095 = 16380 <= 32767: _mm_hadd_epi16 never overflows signed 16-bit.
+				const __m128i sum = _mm_hadd_epi16(v0, v1);
+				const __m128i p1 = _mm_slli_epi16(sum, outShift);
+				_mm_storeu_si128(reinterpret_cast<__m128i*>(dstHalf + x), p1);
+				if (dstEngine8 != nullptr)
+				{
+					const __m128i e8 = _mm_srli_epi16(p1, 8);
+					_mm_storel_epi64(reinterpret_cast<__m128i*>(dstEngine8 + x), _mm_packus_epi16(e8, e8));
+				}
+			}
+		}
+		else if (msbShift == 0u)
+		{
+			const __m128i zero = _mm_setzero_si128();
+			const __m128i two = _mm_set1_epi32(2);
+			for (; x + 4u <= fullPairs; x += 4u)
+			{
+				const uint32_t sx = x * 2u;
+				const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx));
+				const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx));
+				const __m128i vlo = _mm_add_epi32(_mm_unpacklo_epi16(a, zero), _mm_unpacklo_epi16(b, zero));
+				const __m128i vhi = _mm_add_epi32(_mm_unpackhi_epi16(a, zero), _mm_unpackhi_epi16(b, zero));
+				const __m128i sum = _mm_hadd_epi32(vlo, vhi);
+				const __m128i q = _mm_srli_epi32(_mm_add_epi32(sum, two), 2);
+				const __m128i p1 = _mm_packus_epi32(q, q);
+				_mm_storel_epi64(reinterpret_cast<__m128i*>(dstHalf + x), p1);
+				if (dstEngine8 != nullptr)
+				{
+					const __m128i e8 = _mm_srli_epi16(p1, 8);
+					const uint32_t packed4 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(e8, e8)));
+					dstEngine8[x + 0] = static_cast<uint8_t>(packed4 & 0xFFu);
+					dstEngine8[x + 1] = static_cast<uint8_t>((packed4 >> 8) & 0xFFu);
+					dstEngine8[x + 2] = static_cast<uint8_t>((packed4 >> 16) & 0xFFu);
+					dstEngine8[x + 3] = static_cast<uint8_t>((packed4 >> 24) & 0xFFu);
+				}
+			}
+		}
+#endif
+		for (; x < hw; ++x)
+		{
+			const uint32_t x0 = Tap0(x, width);
+			const uint32_t x1 = Tap1(x, width);
+			const uint32_t a = uint32_t(uint16_t(uint32_t(r0[x0]) << msbShift));
+			const uint32_t b = uint32_t(uint16_t(uint32_t(r0[x1]) << msbShift));
+			const uint32_t c = uint32_t(uint16_t(uint32_t(r1[x0]) << msbShift));
+			const uint32_t d = uint32_t(uint16_t(uint32_t(r1[x1]) << msbShift));
+			const uint16_t p1 = FinishP1(Box4(a, b, c, d));
+			dstHalf[x] = p1;
+			if (dstEngine8 != nullptr)
+				dstEngine8[x] = Engine8FromP1(p1);
+		}
+	}
+
+	// Scalar reference for one quarter row from two half-plane uint16 rows.
+	inline void QuarterRowScalar(const uint16_t* r0, const uint16_t* r1, uint32_t hw, uint16_t* dstQuarter)
+	{
+		const uint32_t qw = (hw + 1u) / 2u;
+		for (uint32_t x = 0; x < qw; ++x)
+		{
+			const uint32_t x0 = Tap0(x, hw);
+			const uint32_t x1 = Tap1(x, hw);
+			dstQuarter[x] = FinishP1(Box4(r0[x0], r0[x1], r1[x0], r1[x1]));
+		}
+	}
+
+	// SIMD one quarter row from two half-plane uint16 rows (exact 32-bit zero-extended arithmetic, overflow-free for 0..65535).
+	inline void QuarterRow(const uint16_t* r0, const uint16_t* r1, uint32_t hw, uint16_t* dstQuarter)
+	{
+		const uint32_t qw = (hw + 1u) / 2u;
+		uint32_t x = 0;
+#if defined(__AVX__)
+		const uint32_t fullPairs = hw / 2u;
+		const __m128i zero = _mm_setzero_si128();
+		const __m128i two = _mm_set1_epi32(2);
+		for (; x + 4u <= fullPairs; x += 4u)
+		{
+			const uint32_t sx = x * 2u;
+			const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx));
+			const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx));
+			const __m128i vlo = _mm_add_epi32(_mm_unpacklo_epi16(a, zero), _mm_unpacklo_epi16(b, zero));
+			const __m128i vhi = _mm_add_epi32(_mm_unpackhi_epi16(a, zero), _mm_unpackhi_epi16(b, zero));
+			const __m128i sum = _mm_hadd_epi32(vlo, vhi);
+			const __m128i q = _mm_srli_epi32(_mm_add_epi32(sum, two), 2);
+			_mm_storel_epi64(reinterpret_cast<__m128i*>(dstQuarter + x), _mm_packus_epi32(q, q));
+		}
+#endif
+		for (; x < qw; ++x)
+		{
+			const uint32_t x0 = Tap0(x, hw);
+			const uint32_t x1 = Tap1(x, hw);
+			dstQuarter[x] = FinishP1(Box4(r0[x0], r0[x1], r1[x0], r1[x1]));
+		}
+	}
+
+	// Scalar reference for one 8-bit engine quarter row from two 8-bit engine half rows.
+	inline void Engine8QuarterRowScalar(const uint8_t* r0, const uint8_t* r1, uint32_t hw, uint8_t* dstQuarter8)
+	{
+		const uint32_t qw = (hw + 1u) / 2u;
+		for (uint32_t x = 0; x < qw; ++x)
+		{
+			const uint32_t x0 = Tap0(x, hw);
+			const uint32_t x1 = Tap1(x, hw);
+			dstQuarter8[x] = QuarterEngine8(r0[x0], r0[x1], r1[x0], r1[x1]);
+		}
+	}
+
+	// SIMD one 8-bit engine quarter row from two 8-bit engine half rows (exact 16-bit zero-extended arithmetic).
+	inline void Engine8QuarterRow(const uint8_t* r0, const uint8_t* r1, uint32_t hw, uint8_t* dstQuarter8)
+	{
+		const uint32_t qw = (hw + 1u) / 2u;
+		uint32_t x = 0;
+#if defined(__AVX__)
+		const uint32_t fullPairs = hw / 2u;
+		const __m128i zero = _mm_setzero_si128();
+		const __m128i two = _mm_set1_epi16(2);
+		for (; x + 8u <= fullPairs; x += 8u)
+		{
+			const uint32_t sx = x * 2u;
+			const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + sx));
+			const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + sx));
+			const __m128i vlo = _mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
+			const __m128i vhi = _mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
+			const __m128i sum = _mm_hadd_epi16(vlo, vhi);
+			const __m128i q = _mm_srli_epi16(_mm_add_epi16(sum, two), 2);
+			_mm_storel_epi64(reinterpret_cast<__m128i*>(dstQuarter8 + x), _mm_packus_epi16(q, q));
+		}
+#endif
+		for (; x < qw; ++x)
+		{
+			const uint32_t x0 = Tap0(x, hw);
+			const uint32_t x1 = Tap1(x, hw);
+			dstQuarter8[x] = QuarterEngine8(r0[x0], r0[x1], r1[x0], r1[x1]);
+		}
+	}
+
 	// Fused planar-16 (P010/P210) 2x2 half-luma row decimation -> 8-bit NVOF engine luma (U3 owner law).
 	inline void FusedPlanar16HalfLuma8Row(const uint16_t* row0, const uint16_t* row1, int w, int halfW, uint8_t* dst) // PRECISION-OK NVOF-8BIT: NVOF engine 8-bit luma row output
 	{

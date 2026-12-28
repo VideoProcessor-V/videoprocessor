@@ -41,6 +41,25 @@ enum class StepOutcome : uint8_t {
     Failed,         // the claim is out of range
 };
 
+enum class WaitSlotReason : uint8_t {
+    None,
+    TooEarly,        // ClaimResult::TooEarly: ring slot still held by an unretired earlier frame
+    ReleasePending,  // ClaimResult::ReleasePending: slot's release fence has not completed yet
+    Pinned,          // !Writable: a reader still pins the slot's previous tenant
+    OwnerForm,       // HasOwnerFormActiveLocked: render thread is computing the owner form for this seq
+};
+
+inline const char* WaitSlotReasonName(WaitSlotReason r) noexcept
+{
+    switch (r) {
+    case WaitSlotReason::TooEarly: return "too_early";
+    case WaitSlotReason::ReleasePending: return "release_pending";
+    case WaitSlotReason::Pinned: return "pinned";
+    case WaitSlotReason::OwnerForm: return "owner_form";
+    default: return "none";
+    }
+}
+
 struct LaneProductCounters {
     std::atomic<uint64_t> published{ 0 };
     std::atomic<uint64_t> staleSkips{ 0 };
@@ -57,6 +76,11 @@ struct LaneProductCounters {
     std::atomic<uint64_t> workerAdopted{ 0 };    // C5-SKREDS MUST-1: frames a reader's owner fill had published (the memo's spot): copied, not recomputed
     std::atomic<uint64_t> renderAssisted{ 0 };   // R22: in-flight pure-CPU jobs finished cooperatively on the render thread (0 duplicate computes)
     std::atomic<uint64_t> discontinuityDeferred{ 0 }; // distinct frames deferred because Indicator discontinuity already moved past this graph's built stamp
+    // A11: distinct (seq, reason) transitions into StepOutcome::WaitingSlot so the exact cause of P1/lane waits is observed, not inferred.
+    std::atomic<uint64_t> waitSlotTooEarly{ 0 };
+    std::atomic<uint64_t> waitSlotReleasePending{ 0 };
+    std::atomic<uint64_t> waitSlotPinned{ 0 };
+    std::atomic<uint64_t> waitSlotOwnerForm{ 0 };
 };
 
 // Discontinuity stamp comparison matching GraphOwner::KeyOf / RebuildReasons: compares `era` and the
@@ -109,6 +133,10 @@ public:
     void SetCarriedAdopt(std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> f) { carriedAdopt_ = std::move(f); }
     // Invoked on the worker thread STRICTLY AFTER unlocking cpuChunkMutex when carriedAdopt_ succeeded.
     void SetCarriedAdoptedSink(std::function<void(ProductId)> f) { carriedAdoptedSink_ = std::move(f); }
+    // A11: invoked on the worker thread (zero locks held) once per distinct (seq, reason) transition into WaitingSlot.
+    // Args: (product, seq, reason, ringSlots, lastSealedSeq).
+    using WaitSlotSink = std::function<void(ProductId, uint64_t, WaitSlotReason, uint8_t, uint64_t)>;
+    void SetWaitSlotSink(WaitSlotSink f) { waitSlotSink_ = std::move(f); }
     void SetReadsSource(ProductId id, bool reads)
     {
         if (State* st = StateOf(id))
@@ -256,6 +284,8 @@ private:
         bool suppressAbandonedCount = false;               // sticky across WaitingDevice retries when BlitRingToLive already counted latePublishes
         uint64_t nextSeq = 0;
         uint64_t lastDeferredSeq = ~uint64_t(0);   // dedupe discontinuityDeferred to distinct frames
+        uint64_t lastWaitSlotSeq = ~uint64_t(0);   // A11: dedupe WaitingSlot logs/counters per (seq, reason)
+        WaitSlotReason lastWaitSlotReason = WaitSlotReason::None;
         uint64_t seq = 0;
         LaneTicket ticket;
         LaneInputs pins;
@@ -332,6 +362,7 @@ private:
     StepOutcome AbandonJob(State& st);
 
     static void RecordDiscontinuityDeferred(State& st, uint64_t seq);
+    void RecordWaitSlot(State& st, uint64_t seq, WaitSlotReason reason);
     bool DiscontinuityMoved(uint64_t seq, const VpIndicator::Stamp* stampOpt = nullptr) const;
 
     SlotTable& table_;
@@ -349,6 +380,7 @@ private:
     std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> adopt_;
     std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> carriedAdopt_;
     std::function<void(ProductId)> carriedAdoptedSink_;
+    WaitSlotSink waitSlotSink_;
     std::atomic<uint64_t> arrived_{ 0 };
     std::atomic<uint64_t> skipBefore_{ 0 };
     std::atomic<uint64_t> lateSkipBefore_{ 0 };   // B3 X1: SetLateSkipBefore (lowered by each node's sealLag)

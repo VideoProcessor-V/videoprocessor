@@ -1221,6 +1221,8 @@ namespace MotionAhead
 		ReleaseLongPairTextures();   // CFA-4
 		sizeW = sizeH = 0; hwSizeW = hwSizeH = 0;
 		havePrevious = false;
+		hasDeferredUnread = false;
+		deferredUnreadJob = Job{};
 		hintSequence = UINT64_MAX;
 	}
 
@@ -1634,6 +1636,29 @@ namespace MotionAhead
 	bool Producer::Process(const Job& job, bool& engineRan)
 	{
 		engineRan = false;
+		// A8 (4K motion feed): if the immediately preceding frame N missed with transient P1ReadKind::Unread,
+		// retry N once before processing N+1 so one late half picture never costs both (N-1, N) and (N, N+1).
+		if (hasDeferredUnread)
+		{
+			Job retry = std::move(deferredUnreadJob);
+			hasDeferredUnread = false;
+			deferredUnreadJob = Job{};
+			if (!job.breakBefore && retry.generation == job.generation && retry.sequence + 1 == job.sequence)
+			{
+				bool retryRan = false;
+				(void)ProcessInternal(retry, retryRan, /*allowDeferredRetry=*/false);
+				engineRan = engineRan || retryRan;
+			}
+		}
+		bool curRan = false;
+		const bool ok = ProcessInternal(job, curRan, /*allowDeferredRetry=*/true);
+		engineRan = engineRan || curRan;
+		return ok;
+	}
+
+	bool Producer::ProcessInternal(const Job& job, bool& engineRan, bool allowDeferredRetry)
+	{
+		engineRan = false;
 		const auto started = std::chrono::steady_clock::now();
 		const double queueWaitMs = job.submitTime.time_since_epoch().count() != 0 ?
 			(std::max)(0.0, std::chrono::duration<double, std::milli>(started - job.submitTime).count()) : 0.0;
@@ -1647,8 +1672,16 @@ namespace MotionAhead
 			return true;
 		}
 		int halfW = 0, halfH = 0;
-		if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, "motion_ahead"))
+		VpSkeleton::P1ReadKind readHow = VpSkeleton::P1ReadKind::None;
+		if (!LumaAtTargetEx(job.sequence, job.luma, lumaBuffer, halfW, halfH, "motion_ahead", &readHow, allowDeferredRetry))
+		{
+			if (allowDeferredRetry && readHow == VpSkeleton::P1ReadKind::Unread)
+			{
+				deferredUnreadJob = job;
+				hasDeferredUnread = true;
+			}
 			return true;   // not a readable frame, flushed/released, or a size this producer does not make: nothing published (the consumer takes the matcher path, shown as a fallback)
+		}
 		const double lumaMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 		if (!EnsureSize(halfW, halfH)) return false;
 		ReleaseStaleRequestTextures(halfW, halfH);   // W2-C5b
@@ -1797,9 +1830,18 @@ namespace MotionAhead
 	bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& halfW, int& halfH,
 		const char* privateSite)
 	{
-		// The engine half: the skeleton's P1 (one decode per frame, Acquire from this thread) when it has the frame and the
-		// codes are the engine's (every format since MAP-RGB-LUMA-PROXY); on no source or a miss HalfLuma8 reads the same shared luma
-		// plane / sampler (no private luma law) and the miss is counted (requestStats.p1OwnReads) and shown (VectorEngine::ProducerStatusSegment).
+		return LumaAtTargetEx(sequence, luma, buffer, halfW, halfH, privateSite, nullptr, true);
+	}
+
+	bool Producer::LumaAtTargetEx(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& halfW, int& halfH,
+		const char* privateSite, VpSkeleton::P1ReadKind* outHow, bool countUnreadMiss)
+	{
+		// The engine half (or prebuilt quarter at 4K lowRes, A5): the skeleton's P1 (one decode per frame, Acquire from this thread)
+		// when it has the frame and the codes are the engine's (every format since MAP-RGB-LUMA-PROXY); on no source or a miss
+		// HalfLuma8 reads the same shared luma plane / sampler (no private luma law) and the miss is counted (requestStats.p1OwnReads)
+		// and shown (VectorEngine::ProducerStatusSegment).
+		if (outHow)
+			*outHow = VpSkeleton::P1ReadKind::None;
 		if (stoppingAtomic.load(std::memory_order_acquire))
 			return false;
 		std::shared_ptr<VpSkeleton::IP1Source> p1;
@@ -1807,9 +1849,12 @@ namespace MotionAhead
 			std::lock_guard<std::mutex> lock(p1Mutex);
 			p1 = p1Source;
 		}
+		const int tw = targetW.load(std::memory_order_acquire), th = targetH.load(std::memory_order_acquire);
 		VpSkeleton::P1ReadKind how = VpSkeleton::P1ReadKind::None;
-		if (!(p1 && luma.IsValid() && p1->ReadEngine8(sequence, luma, buffer, halfW, halfH, how) && how != VpSkeleton::P1ReadKind::None))
+		if (!(p1 && luma.IsValid() && p1->ReadEngine8AtTarget(sequence, luma, tw, th, buffer, halfW, halfH, how) && how != VpSkeleton::P1ReadKind::None))
 		{
+			if (outHow)
+				*outHow = how;
 			// R22: a frame invalidated/flushed (BumpEpoch/FrameReleased) or a stopping producer must skip cleanly
 			// rather than falling back to a private HalfLuma8 U3 CPU decode on a dead frame; counted visibly.
 			if (how == VpSkeleton::P1ReadKind::Released)
@@ -1822,7 +1867,8 @@ namespace MotionAhead
 			// A tap-depth refusal (None) and no bound source keep the own decode: the lane product is not this unit's.
 			if (how == VpSkeleton::P1ReadKind::Unread)
 			{
-				p1MissSkippedCount.fetch_add(1, std::memory_order_relaxed);
+				if (countUnreadMiss)
+					p1MissSkippedCount.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
 			if (stoppingAtomic.load(std::memory_order_acquire))
@@ -1835,9 +1881,12 @@ namespace MotionAhead
 				p1OwnReadCount.fetch_add(1, std::memory_order_relaxed);   // atomic: callers may hold `mutex`
 		}
 		else
+		{
+			if (outHow)
+				*outHow = how;
 			p1ReadCount.fetch_add(1, std::memory_order_relaxed);
+		}
 		// The de-judder's engine size: the half size, or up to kMaxExtraHalvings (4) further halvings (4K/6K/8K/16K lowRes inner).
-		const int tw = targetW.load(std::memory_order_acquire), th = targetH.load(std::memory_order_acquire);
 		if (tw > 0 && th > 0 && !(tw == halfW && th == halfH))
 		{
 			static constexpr int kMaxExtraHalvings = 4;   // matches DejudderPolicy::SearchHalvingsFor / VectorEngine::SeedFieldFrom

@@ -40,10 +40,16 @@ inline uint32_t HalfDim(uint32_t v) { return VpUnit::HalfLuma::HalfDim(v); }
 inline uint32_t QuarterDim(uint32_t v) { return VpUnit::HalfLuma::QuarterDim(v); }
 inline size_t HalfLumaHalfBytes(Dims d) { return VpUnit::HalfLuma::HalfBytes(d.width, d.height); }
 inline size_t HalfLumaQuarterBytes(Dims d) { return VpUnit::HalfLuma::QuarterBytes(d.width, d.height); }
+inline size_t HalfLumaEngine8HalfBytes(Dims d) { return VpUnit::HalfLuma::Engine8HalfBytes(d.width, d.height); }
+inline size_t HalfLumaEngine8QuarterBytes(Dims d) { return VpUnit::HalfLuma::Engine8QuarterBytes(d.width, d.height); }
+inline size_t HalfLumaEngine8HalfOffset(Dims d) { return VpUnit::HalfLuma::Engine8HalfOffset(d.width, d.height); }
+inline size_t HalfLumaEngine8QuarterOffset(Dims d) { return VpUnit::HalfLuma::Engine8QuarterOffset(d.width, d.height); }
 inline size_t HalfLumaBytes(Dims d) { return VpUnit::HalfLuma::TotalBytes(d.width, d.height); }
 
 // Half rows [rowBegin, rowEnd) of the 2x2 box mean of the 16-bit-scaled samples; odd edges replicate.
-inline void HalfLumaRows(const SourceFrameView& v, uint16_t* half, uint32_t rowBegin, uint32_t rowEnd)
+// Optionally writes the fused 8-bit engine half plane in the same L1-hot pass (A3 + A5, U3 owner law).
+inline void HalfLumaRows(const SourceFrameView& v, uint16_t* half, uint32_t rowBegin, uint32_t rowEnd,
+                         uint8_t* engine8Half = nullptr)
 {
     const uint32_t hw = HalfDim(v.width);
     const uint32_t hh = HalfDim(v.height);
@@ -55,15 +61,8 @@ inline void HalfLumaRows(const SourceFrameView& v, uint16_t* half, uint32_t rowB
         const uint16_t* r0 = v.luma + size_t(y0) * v.strideSamples;
         const uint16_t* r1 = v.luma + size_t(y1) * v.strideSamples;
         uint16_t* dst = half + size_t(y) * hw;
-        for (uint32_t x = 0; x < hw; ++x) {
-            const uint32_t x0 = VpUnit::HalfLuma::Tap0(x, v.width);
-            const uint32_t x1 = VpUnit::HalfLuma::Tap1(x, v.width);
-            const uint32_t a = uint32_t(v.MsbAlign(r0[x0]));
-            const uint32_t b = uint32_t(v.MsbAlign(r0[x1]));
-            const uint32_t c = uint32_t(v.MsbAlign(r1[x0]));
-            const uint32_t d = uint32_t(v.MsbAlign(r1[x1]));
-            dst[x] = VpUnit::HalfLuma::FinishP1(VpUnit::HalfLuma::Box4(a, b, c, d));
-        }
+        uint8_t* dst8 = engine8Half ? (engine8Half + size_t(y) * hw) : nullptr;
+        VpUnit::HalfLuma::HalfRow(r0, r1, v.width, v.msbShift, dst, dst8);
     }
 }
 
@@ -81,15 +80,27 @@ inline void QuarterFromHalf(const uint16_t* half, uint32_t hw, uint32_t hh, uint
         const uint16_t* r0 = half + size_t(y0) * hw;
         const uint16_t* r1 = half + size_t(y1) * hw;
         uint16_t* dst = quarter + size_t(y) * qw;
-        for (uint32_t x = 0; x < qw; ++x) {
-            const uint32_t x0 = VpUnit::HalfLuma::Tap0(x, hw);
-            const uint32_t x1 = VpUnit::HalfLuma::Tap1(x, hw);
-            dst[x] = VpUnit::HalfLuma::FinishP1(VpUnit::HalfLuma::Box4(r0[x0], r0[x1], r1[x0], r1[x1]));
-        }
+        VpUnit::HalfLuma::QuarterRow(r0, r1, hw, dst);
     }
 }
 
-// The live-fill form: the whole product at once. False when the frame is invalid or the buffer short.
+// Engine8Quarter rows [rowBegin, rowEnd) from the finished 8-bit engine half plane (hw x hh); odd edges replicate.
+inline void Engine8QuarterRows(const uint8_t* half8, uint32_t hw, uint32_t hh, uint8_t* out, uint32_t rowBegin,
+                               uint32_t rowEnd)
+{
+    const uint32_t qw = (hw + 1u) / 2u;
+    const uint32_t qh = (hh + 1u) / 2u;
+    if (rowEnd > qh)
+        rowEnd = qh;
+    for (uint32_t y = rowBegin; y < rowEnd; ++y) {
+        const uint8_t* r0 = half8 + size_t(VpUnit::HalfLuma::Tap0(y, hh)) * hw;
+        const uint8_t* r1 = half8 + size_t(VpUnit::HalfLuma::Tap1(y, hh)) * hw;
+        uint8_t* dst = out + size_t(y) * qw;
+        VpUnit::HalfLuma::Engine8QuarterRow(r0, r1, hw, dst);
+    }
+}
+
+// The live-fill form: the whole product at once (half R16 + quarter R16 + engine8 half + engine8 quarter).
 inline bool ComputeHalfLuma(const SourceFrameView& v, uint8_t* out, size_t outBytes)
 {
     if (!v.Valid() || out == nullptr)
@@ -100,17 +111,19 @@ inline bool ComputeHalfLuma(const SourceFrameView& v, uint8_t* out, size_t outBy
     VPV_COMPUTE_ONCE("U3", ::ComputeOnce::Variant(v.width, v.height));   // counted only when the product is computed
     const uint32_t hw = HalfDim(v.width);
     const uint32_t hh = HalfDim(v.height);
+    const uint32_t qh = (hh + 1u) / 2u;
     uint16_t* half = reinterpret_cast<uint16_t*>(out);
     uint16_t* quarter = reinterpret_cast<uint16_t*>(out + HalfLumaHalfBytes(d));
-    HalfLumaRows(v, half, 0, hh);
-    QuarterFromHalf(half, hw, hh, quarter, 0, (hh + 1u) / 2u);
+    uint8_t* engine8Half = out + HalfLumaEngine8HalfOffset(d);
+    uint8_t* engine8Quarter = out + HalfLumaEngine8QuarterOffset(d);
+    HalfLumaRows(v, half, 0, hh, engine8Half);
+    QuarterFromHalf(half, hw, hh, quarter, 0, qh);
+    Engine8QuarterRows(engine8Half, hw, hh, engine8Quarter, 0, qh);
     return true;
 }
 
-// C9 commit A (doc 93 C9P s2a): the optical-flow engine's 8-bit views of P1, one law for every reader.
-// Engine8Half: the engine half (hw x hh, tightly packed) from the finished P1 half plane. Exact for a 10-bit source view
-// (msbShift 6, every lane tap view): byte-identical to the producer's own half (FinishEngine8 on the same codes).
-// ONLY for msbShift 6: another shift gives other P1 codes and the >> 8 is then not FinishEngine8 (LiveEngine8 refuses it).
+// C9 commit A (doc 93 C9P s2a) + A5/A13: the optical-flow engine's 8-bit views of P1, one law for every reader.
+// Engine8Half: exact for 10-bit (msbShift 6: (a+b+c+d)>>4) and 12-bit DV tunnel (msbShift 4: (a+b+c+d)>>6).
 inline void Engine8Half(const uint16_t* half, uint32_t hw, uint32_t hh, uint8_t* out)
 {
     const size_t n = size_t(hw) * hh;
@@ -119,21 +132,9 @@ inline void Engine8Half(const uint16_t* half, uint32_t hw, uint32_t hh, uint8_t*
 }
 
 // Engine8Quarter: the engine quarter (ceil(hw/2) x ceil(hh/2)) from the 8-bit engine half (hw x hh); odd edges replicate.
-// The producer's own law on the 8-bit half view (QuarterEngine8), not derived from the P1 quarter.
 inline void Engine8Quarter(const uint8_t* half8, uint32_t hw, uint32_t hh, uint8_t* out)
 {
-    const uint32_t qw = (hw + 1u) / 2u;
-    const uint32_t qh = (hh + 1u) / 2u;
-    for (uint32_t y = 0; y < qh; ++y) {
-        const uint8_t* r0 = half8 + size_t(VpUnit::HalfLuma::Tap0(y, hh)) * hw;
-        const uint8_t* r1 = half8 + size_t(VpUnit::HalfLuma::Tap1(y, hh)) * hw;
-        uint8_t* dst = out + size_t(y) * qw;
-        for (uint32_t x = 0; x < qw; ++x) {
-            const uint32_t x0 = VpUnit::HalfLuma::Tap0(x, hw);
-            const uint32_t x1 = VpUnit::HalfLuma::Tap1(x, hw);
-            dst[x] = VpUnit::HalfLuma::QuarterEngine8(r0[x0], r0[x1], r1[x0], r1[x1]);
-        }
-    }
+    Engine8QuarterRows(half8, hw, hh, out, 0, (hh + 1u) / 2u);
 }
 
 // Rows per chunk from a budget and a measured cost per row (scheduling only). An unknown cost
@@ -208,11 +209,13 @@ public:
         const uint32_t hw = HalfDim(dims_.width);
         uint16_t* half = reinterpret_cast<uint16_t*>(job.out);
         uint16_t* quarter = reinterpret_cast<uint16_t*>(job.out + HalfLumaHalfBytes(dims_));
+        uint8_t* engine8Half = job.out + HalfLumaEngine8HalfOffset(dims_);
+        uint8_t* engine8Quarter = job.out + HalfLumaEngine8QuarterOffset(dims_);
         const uint64_t t0 = cost_.Now();
         uint32_t done = 0;
         if (phase_ == 0) {
             done = RowsForBudget(budgetUs, cost_.UsPerRow(), halfRows_ - row_);
-            HalfLumaRows(*job.source, half, row_, row_ + done);
+            HalfLumaRows(*job.source, half, row_, row_ + done, engine8Half);
             row_ += done;
             if (row_ >= halfRows_) {
                 phase_ = 1;
@@ -221,6 +224,7 @@ public:
         } else {
             done = RowsForBudget(budgetUs, cost_.UsPerRow(), quarterRows_ - row_);
             QuarterFromHalf(half, hw, halfRows_, quarter, row_, row_ + done);
+            Engine8QuarterRows(engine8Half, hw, halfRows_, engine8Quarter, row_, row_ + done);
             row_ += done;
         }
         cost_.Observe(t0, done);

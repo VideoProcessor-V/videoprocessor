@@ -699,6 +699,7 @@ namespace MotionAhead
 		static void FinishLongPair(LongPairWork& work, bool ok, const std::string& why, bool hintBound);
 		size_t FailLongPairsLocked(const char* why);   // under mutex: every waiting long pair declined (stop, restart)
 		bool Process(const Job& job, bool& engineRan);
+		bool ProcessInternal(const Job& job, bool& engineRan, bool allowDeferredRetry);
 		bool ProcessJobForTest(const Job& job);
 		// W2-C5b; false = an engine failure (counted like a job's). engineRan = the engine did work (only that resets the
 		// consecutive-failure count; a Late / FromSlot / nothing-to-run answer does not).
@@ -713,6 +714,8 @@ namespace MotionAhead
 		// GF-P4 MUST-12: privateSite names the U3 private-copy count, recorded only when the private HalfLuma8 ran.
 		bool LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h,
 			const char* privateSite);
+		bool LumaAtTargetEx(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h,
+			const char* privateSite, VpSkeleton::P1ReadKind* outHow, bool countUnreadMiss);
 		// Slice 16 P2 (refs/105 s3.2): ENGINE submits NVOF + CopyResource + End(event) into one of kStagingSets
 		// sets; Map/Unmap run on ENGINE only once GetData(DONOTFLUSH) == S_OK, then the copied flow buffers ride
 		// BackQueue to BACK (parallel 2-wide FlowGlobal vote + FlowExtras + ordered P2 Publish / Request Answer).
@@ -956,6 +959,8 @@ namespace MotionAhead
 		HalfLumaPool frontPool;
 		bool havePrevious = false;
 		uint64_t previousSequence = 0, previousGeneration = 0;
+		bool hasDeferredUnread = false;   // A8: retry one transient P1 Unread frame when N+1 arrives so one late P1 never costs two pairs
+		Job deferredUnreadJob;
 		uint64_t hintSequence = UINT64_MAX, hintGeneration = 0;   // the "to" frame of the engine's last pair
 		std::vector<uint8_t> lumaBuffer;
 		std::shared_ptr<const std::vector<uint8_t>> previousLuma;   // R3: frame previousSequence's engine luma (a copy, only while the camera consumes the stream) // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract

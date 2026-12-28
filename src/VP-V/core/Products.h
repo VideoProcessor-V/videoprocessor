@@ -691,15 +691,13 @@ inline Registry FirstProducts()
     p0.refRenderMs = 0.01f;
     d.push_back(p0);
 
-    // P1: half luma plus quarter luma, 16-bit.
-    // Format (doc 51 section 3): half luma R16 + quarter luma R16 (what HalfLumaProducer makes today: 5.2 MB at 4K).
-    // The engine-size 8-bit half-luma VIEW the optical-flow producer takes (MotionAheadProducer HalfLuma8, 2.1 MB at
-    // 4K) is added to this declaration with SA4, when the producer's own CPU copy is retired and the lane layout
-    // changes with it: declaring it now would disagree with the producer's real layout (LaneProductsTests pins it).
+    // P1: half luma R16 (2 B/px) + engine8 half (1 B/px) = 3 B/half-px;
+    //     quarter luma R16 (2 B/px) + engine8 quarter (1 B/px) = 3 B/quarter-px (A4 SystemRam, A5 engine views).
     ProductDecl p1 = Make(kP1HalfLuma, "p1_half_luma", "half luma", Backend::Cpu, 1, Tier::T0, fullOnly, 0);
     p1.sourceFrame = true;
-    AddTerm(p1, 1, 2);
-    AddTerm(p1, 2, 2);
+    p1.residency = Residency::SystemRam;
+    AddTerm(p1, 1, 3);
+    AddTerm(p1, 2, 3);
     p1.refRenderMs = 0.6f;
     d.push_back(p1);
 
@@ -1196,6 +1194,7 @@ inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     {
         ProductDecl cv = Make(kComposedVectors, "composed_vectors", "composed vectors (chain)", Backend::Cpu, 1, Tier::T1,
                               Bit(kFull) | Bit(kContinuity), Bit(kSettingsMotion));
+        cv.residency = Residency::SystemRam;
         cv.missingInputForm = true;
         cv.refRenderMs = 0.4f;
         AddInput(cv, kP2VectorPair, 0);
