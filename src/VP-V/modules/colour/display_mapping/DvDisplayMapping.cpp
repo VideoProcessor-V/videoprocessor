@@ -2524,8 +2524,16 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 				else if (m_hdr10PlusDtmFallback.Current().active)
 				{
 					// Preserve active DTM fallback envelope / cut-snap status from PrepareHdr10PlusDtmFallback.
-					const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(*f.scene);
-					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
+					// Stay identity when uninitialized (awaiting valid measured peak) so static MaxCLL never enters.
+					if (m_hdr10PlusDtmFallback.IsInitialized())
+					{
+						const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(*f.scene);
+						m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
+					}
+					else
+					{
+						m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					}
 					PublishHdr10PlusStatus(m_hdr10PlusDtmFallback.Current().statusText, true);
 				}
 				else
@@ -2566,9 +2574,16 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 				}
 				else if (m_hdr10PlusDtmFallback.Current().active)
 				{
-					const SceneDescriptor baseScene = f.scene ? *f.scene : SceneDescriptor{};
-					const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(baseScene);
-					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
+					if (m_hdr10PlusDtmFallback.IsInitialized())
+					{
+						const SceneDescriptor baseScene = f.scene ? *f.scene : SceneDescriptor{};
+						const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(baseScene);
+						m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
+					}
+					else
+					{
+						m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					}
 					PublishHdr10PlusStatus(m_hdr10PlusDtmFallback.Current().statusText, true);
 				}
 				else if (f.scene && f.scene->source == SceneMetadataSource::Measured && f.scene->valid)

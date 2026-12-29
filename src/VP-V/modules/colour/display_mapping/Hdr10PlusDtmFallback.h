@@ -80,6 +80,64 @@ namespace Hdr10PlusDtmFallback
 		outAvgNits = DvMath::NitsFromPq(codeToPq(meanNorm));
 	}
 
+	// Single source of truth called by CoreSegments.inl for HDR10+ DTM fallback measurement input.
+	// Priority:
+	//   1. Valid dynamic HDR10+ scene peak/average.
+	//   2. Upstream measured PQ luminance (renderImage.color.hdr.max_pq_y > 0).
+	//   3. P4 source stats (Q6 codes).
+	// When P4 is missing (`haveP4 == false`), ALWAYS outputs 0.0 / 0.0 — NEVER substitutes static
+	// HDR10 MaxCLL / masteringDisplayMaxLuminance / MaxFALL into the DTM envelope tracker.
+	struct FallbackMeasurementInput
+	{
+		bool hasValidDynamic = false;
+		bool dynamicPeakPresent = false;
+		double dynamicPeakNits = 0.0;
+		bool dynamicAvgPresent = false;
+		double dynamicAvgNits = 0.0;
+		float upstreamMaxPqY = 0.0f;
+		float upstreamAvgPqY = 0.0f;
+		bool haveP4 = false;
+		uint32_t p4MaxCodeQ6 = 0u;
+		uint32_t p4HiBin = 0u;
+		bool p4HasNonZeroHist = false;
+		double p4MeanNorm = 0.0;
+		bool p4InStudioDomain = true;
+		// Carried explicitly so callers and tests exercise the contract that static HDR10 InfoFrame
+		// values never enter the tracker when P4 is unavailable.
+		double staticMaxCll = 0.0;
+		double staticMasteringMaxNits = 0.0;
+		double staticMaxFall = 0.0;
+	};
+
+	inline void ResolveFallbackMeasurement(
+		const FallbackMeasurementInput& in,
+		double& outPeakNits,
+		double& outAvgNits)
+	{
+		outPeakNits = 0.0;
+		outAvgNits = 0.0;
+		if (in.hasValidDynamic)
+		{
+			outPeakNits = in.dynamicPeakPresent ? in.dynamicPeakNits : 0.0;
+			outAvgNits = in.dynamicAvgPresent ? in.dynamicAvgNits : 0.0;
+			return;
+		}
+		if (in.upstreamMaxPqY > 0.0f)
+		{
+			outPeakNits = DvMath::NitsFromPq(static_cast<double>(in.upstreamMaxPqY));
+			outAvgNits = in.upstreamAvgPqY > 0.0f
+				? DvMath::NitsFromPq(static_cast<double>(in.upstreamAvgPqY))
+				: 0.0;
+			return;
+		}
+		if (in.haveP4)
+		{
+			MeasureNitsFromP4Codes(
+				in.p4MaxCodeQ6, in.p4HiBin, in.p4HasNonZeroHist, in.p4MeanNorm,
+				in.p4InStudioDomain, outPeakNits, outAvgNits);
+		}
+	}
+
 	struct Params
 	{
 		double tauAttackSeconds = kDefaultTauAttackSeconds;
@@ -91,6 +149,7 @@ namespace Hdr10PlusDtmFallback
 		bool active = false;             // true while substituting for missing/dropped HDR10+ metadata
 		bool droppedMidStream = false;   // true if HDR10+ dynamic metadata was previously present and vanished
 		bool snappedOnCut = false;       // true on the frame an immediate U7 cut snap occurred
+		bool pendingCutSnap = false;     // true when a confirmed cut fell on a missing-P4 frame and waits for next valid peak
 		double trackedPeakNits = 0.0;    // smoothed scene peak luminance (cd/m^2)
 		double trackedAvgNits = 0.0;     // smoothed scene average luminance (cd/m^2)
 		uint64_t fallbackFrames = 0;     // monotonic count of frames served by DTM fallback
@@ -110,6 +169,7 @@ namespace Hdr10PlusDtmFallback
 			m_initialized = false;
 			m_avgInitialized = false;
 			m_seenDynamicMetadata = false;
+			m_pendingCutSnap = false;
 			m_state = State{};
 		}
 
@@ -120,9 +180,11 @@ namespace Hdr10PlusDtmFallback
 		{
 			auto clampSt2084 = [](double nits) { return nits > kMaxSt2084LuminanceNits ? kMaxSt2084LuminanceNits : nits; };
 			m_seenDynamicMetadata = true;
+			m_pendingCutSnap = false;
 			m_state.active = false;
 			m_state.droppedMidStream = false;
 			m_state.snappedOnCut = false;
+			m_state.pendingCutSnap = false;
 			m_state.statusText.clear();
 			if (std::isfinite(scenePeakNits) && scenePeakNits > 0.0)
 			{
@@ -159,13 +221,20 @@ namespace Hdr10PlusDtmFallback
 
 			if (!peakValid)
 			{
+				// Preserve cut snap across missing-P4 frames: keep it pending so the first valid
+				// measurement of the new shot snaps cleanly instead of decaying over tau_release.
+				// A second cut before any valid measurement simply keeps the snap pending (replaces it).
+				if (confirmedCut && m_initialized)
+					m_pendingCutSnap = true;
+				m_state.pendingCutSnap = m_pendingCutSnap;
 				if (m_initialized)
 				{
-					char buf[192];
+					char buf[224];
 					std::snprintf(buf, sizeof(buf),
-						"HDR10+ DTM fallback: %s (no valid measured peak; holding %.0f nits)",
+						"HDR10+ DTM fallback: %s (no valid measured peak; holding %.0f nits%s)",
 						m_state.droppedMidStream ? "metadata dropped mid-stream" : "dynamic metadata absent",
-						m_state.trackedPeakNits);
+						m_state.trackedPeakNits,
+						m_pendingCutSnap ? ", cut snap pending" : "");
 					m_state.statusText = buf;
 				}
 				else
@@ -177,7 +246,11 @@ namespace Hdr10PlusDtmFallback
 				return m_state;
 			}
 
-			if (!m_initialized || confirmedCut)
+			const bool applyCutSnap = confirmedCut || m_pendingCutSnap;
+			m_pendingCutSnap = false;
+			m_state.pendingCutSnap = false;
+
+			if (!m_initialized || applyCutSnap)
 			{
 				const bool wasInitialized = m_initialized;
 				m_state.trackedPeakNits = clampedPeak;
@@ -186,13 +259,13 @@ namespace Hdr10PlusDtmFallback
 					m_state.trackedAvgNits = clampedAvg;
 					m_avgInitialized = clampedAvg > 0.0;
 				}
-				else if (confirmedCut)
+				else if (applyCutSnap)
 				{
 					m_state.trackedAvgNits = 0.0;
 					m_avgInitialized = false;
 				}
 				m_initialized = true;
-				if (wasInitialized && confirmedCut)
+				if (wasInitialized && applyCutSnap)
 				{
 					m_state.snappedOnCut = true;
 					++m_state.cutSnaps;
@@ -241,6 +314,7 @@ namespace Hdr10PlusDtmFallback
 
 		const State& Current() const { return m_state; }
 		bool IsInitialized() const { return m_initialized; }
+		bool PendingCutSnap() const { return m_pendingCutSnap; }
 		const Params& Parameters() const { return m_params; }
 
 	private:
@@ -259,5 +333,6 @@ namespace Hdr10PlusDtmFallback
 		bool m_initialized = false;
 		bool m_avgInitialized = false;
 		bool m_seenDynamicMetadata = false;
+		bool m_pendingCutSnap = false;
 	};
 }

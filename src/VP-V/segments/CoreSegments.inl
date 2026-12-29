@@ -491,27 +491,29 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                     frameScene, tmpDp, shadowMappingPolicy);
             }
             // Feed measured scene luminance + shared U7 cut verdict into the fast-attack / slow-release DTM fallback.
-            double measuredPeakNits = 0.0;
-            double measuredAvgNits = 0.0;
-            if (hasValidDynamic)
+            // Missing P4 passes 0.0 / 0.0 via ResolveFallbackMeasurement — NEVER static MaxCLL / mastering peak.
+            Hdr10PlusDtmFallback::FallbackMeasurementInput dtmIn{};
+            dtmIn.hasValidDynamic = hasValidDynamic;
+            dtmIn.dynamicPeakPresent = frameScene.sceneMax.present;
+            dtmIn.dynamicPeakNits = frameScene.sceneMax.present ? static_cast<double>(frameScene.sceneMax.nits) : 0.0;
+            dtmIn.dynamicAvgPresent = frameScene.sceneAvg.present;
+            dtmIn.dynamicAvgNits = frameScene.sceneAvg.present ? static_cast<double>(frameScene.sceneAvg.nits) : 0.0;
+            dtmIn.upstreamMaxPqY = renderImage.color.hdr.max_pq_y;
+            dtmIn.upstreamAvgPqY = renderImage.color.hdr.avg_pq_y;
+            if (state.hdrData)
             {
-                measuredPeakNits = frameScene.sceneMax.present ? static_cast<double>(frameScene.sceneMax.nits) : 0.0;
-                measuredAvgNits = frameScene.sceneAvg.present ? static_cast<double>(frameScene.sceneAvg.nits) : 0.0;
+                dtmIn.staticMaxCll = state.hdrData->maxCll;
+                dtmIn.staticMasteringMaxNits = state.hdrData->masteringDisplayMaxLuminance;
+                dtmIn.staticMaxFall = state.hdrData->maxFall;
             }
-            else if (renderImage.color.hdr.max_pq_y > 0.0f)
-            {
-                measuredPeakNits = DvMath::NitsFromPq(static_cast<double>(renderImage.color.hdr.max_pq_y));
-                measuredAvgNits = renderImage.color.hdr.avg_pq_y > 0.0f
-                    ? DvMath::NitsFromPq(static_cast<double>(renderImage.color.hdr.avg_pq_y))
-                    : 0.0;
-            }
-            else
+            if (!hasValidDynamic && !(renderImage.color.hdr.max_pq_y > 0.0f))
             {
                 VpUnit::SourceStats::Record p4Stats{};
                 if (VpSkeleton::SceneRecordReader::AcquireSourceStatsForOwner(&h, sourceSequence, p4Stats, nullptr) &&
                     p4Stats.pixelCount > 0u)
                 {
-                    const bool p4InStudioDomain =
+                    dtmIn.haveP4 = true;
+                    dtmIn.p4InStudioDomain =
                         (h.vpvSettings.sourceCodingFixes && !h.pipelineSlots.OriginalPathway()) ||
                         (pl_color_levels_guess(&renderImage.repr) != PL_COLOR_LEVELS_FULL);
                     uint32_t hiBin = 0;
@@ -524,19 +526,15 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                             hasNonZeroHist = true;
                         }
                     }
-                    const double meanNorm = VpUnit::SourceStats::NormalisedMean(p4Stats);
-                    Hdr10PlusDtmFallback::MeasureNitsFromP4Codes(
-                        p4Stats.maxCode, hiBin, hasNonZeroHist, meanNorm, p4InStudioDomain,
-                        measuredPeakNits, measuredAvgNits);
-                }
-                else if (state.hdrData)
-                {
-                    measuredPeakNits = state.hdrData->maxCll > 0.0
-                        ? state.hdrData->maxCll
-                        : state.hdrData->masteringDisplayMaxLuminance;
-                    measuredAvgNits = state.hdrData->maxFall;
+                    dtmIn.p4MaxCodeQ6 = p4Stats.maxCode;
+                    dtmIn.p4HiBin = hiBin;
+                    dtmIn.p4HasNonZeroHist = hasNonZeroHist;
+                    dtmIn.p4MeanNorm = VpUnit::SourceStats::NormalisedMean(p4Stats);
                 }
             }
+            double measuredPeakNits = 0.0;
+            double measuredAvgNits = 0.0;
+            Hdr10PlusDtmFallback::ResolveFallbackMeasurement(dtmIn, measuredPeakNits, measuredAvgNits);
             h.lastMeasuredPeakNits = measuredPeakNits;
             h.lastMeasuredAvgNits = measuredAvgNits;
             bool confirmedCut = false;
