@@ -523,6 +523,12 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
     NotifyWake();
 }
 
+uint64_t AnalysisLane::NextExpectedRetire() const
+{
+    const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
+    return st ? st->nextExpectedRetire : 0u;
+}
+
 void AnalysisLane::OnFrameTiming(uint64_t seq, double slackMs, double renderOnlyMs, bool missed)
 {
     if (settings_.mode == LaneSettings::Mode::Off)

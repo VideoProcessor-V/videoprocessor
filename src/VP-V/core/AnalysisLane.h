@@ -558,6 +558,9 @@ public:
     // The frame will never be rendered: free its slot on every set.
     void OnFrameDropped(uint64_t seq);
 
+    // Render thread: next sequence expected to retire or drop in monotonic order (0 if unconfigured).
+    uint64_t NextExpectedRetire() const;
+
     // Per presented frame: the regulator's input (slack, render-only time, deadline missed) plus the
     // lanes' lateness since the last frame; the regulator's states are applied to the runner.
     void OnFrameTiming(uint64_t seq, double slackMs, double renderOnlyMs, bool missed);

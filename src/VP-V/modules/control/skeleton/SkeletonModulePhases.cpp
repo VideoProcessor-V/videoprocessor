@@ -1514,10 +1514,34 @@ namespace Vpv
 				b->threads.Start();   // false (no thread) while the lane has no graph; retried each frame
 
 			// Drops reported by the queue thread, applied here (the lane is render-thread state).
+			// Sort, deduplicate, skip already-retired sequences, and discard any un-notified skipped frames in
+			// [nextExpectedRetire, seq) once any prior rendered frame has retired so ahead-published P1/P4 slots
+			// can never wedge the ring on ClaimResult::TooEarly after overflow/backlog drops.
 			std::vector<uint64_t> drops;
 			{
 				std::lock_guard<std::mutex> lock(st.dropMutex);
 				drops.swap(st.drops);
+			}
+			const uint64_t preDropNextRetire = b->lane.NextExpectedRetire();
+			if (preDropNextRetire > 0u)
+			{
+				drops.erase(
+					std::remove_if(drops.begin(), drops.end(),
+						[preDropNextRetire](uint64_t d) { return d < preDropNextRetire; }),
+					drops.end());
+			}
+			const bool priorFrameRetired =
+				(st.lastRenderBeginSeq <= 0) || (preDropNextRetire > static_cast<uint64_t>(st.lastRenderBeginSeq));
+			if (priorFrameRetired && preDropNextRetire > 0u && seq > preDropNextRetire && (seq - preDropNextRetire) <= 256u)
+			{
+				drops.reserve(drops.size() + static_cast<size_t>(seq - preDropNextRetire));
+				for (uint64_t d = preDropNextRetire; d < seq; ++d)
+					drops.push_back(d);
+			}
+			if (drops.size() > 1u)
+			{
+				std::sort(drops.begin(), drops.end());
+				drops.erase(std::unique(drops.begin(), drops.end()), drops.end());
 			}
 			for (uint64_t d : drops)
 			{

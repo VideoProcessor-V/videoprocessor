@@ -2215,6 +2215,21 @@ namespace VpMotion
 				lease->y[i] = static_cast<float>(flow->forward[i * 2 + 1] / 32.0 * scaleY);
 			}
 			slot = std::move(lease);
+			if (!camera && flow->globalSet && OpticalFlowTrust::GlobalUsable(flow->global[0]) && to > from)
+			{
+				char pairLogBuf[8] = {};
+				if (GetEnvironmentVariableA("VP_TEST_LOG_PAIR_MOTION", pairLogBuf, sizeof(pairLogBuf)) > 0 && pairLogBuf[0] == '1')
+				{
+					const double periods = static_cast<double>(to - from);
+					const double gx = 4.0 * scaleX * static_cast<double>(flow->global[0][0]) / periods;
+					const double gy = 4.0 * scaleY * static_cast<double>(flow->global[0][1]) / periods;
+					DebugLog::Log("VP_TEST_PAIR seq=%llu->%llu gx=%.2f gy=%.2f",
+						static_cast<unsigned long long>(from),
+						static_cast<unsigned long long>(to),
+						gx,
+						gy);
+				}
+			}
 		}
 		const std::shared_ptr<FlowLease>& flowLease_ = slot;
 		out.x = flowLease_->x.data();
