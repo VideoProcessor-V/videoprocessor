@@ -49,6 +49,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostIngressAndQueue.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostQueueDispatch.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostRenderEntrance.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostGrainPinTestExport.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostStatusAndDiagnostics.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\renderer\VpvRenderer.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegmentsMerge.cpp" />

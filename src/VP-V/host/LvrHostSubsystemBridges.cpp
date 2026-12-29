@@ -2951,7 +2951,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		ef.sourceSequence = 1u;
 		ef.nextSourceSequence = 2u;
 		ef.callbackQpc = nowLi.QuadPart - (qpc / 100);
-		ef.mainCallQpc = nowLi.QuadPart - (qpc / 500);
+		ef.mainCallQpc = nowLi.QuadPart - ((qpc * 2) / 1000);
 		ef.swapEndQpc = nowLi.QuadPart;
 		ef.captureRateHz = 24.0;
 		ef.workMs = 2.0;

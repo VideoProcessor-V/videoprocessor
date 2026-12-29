@@ -369,6 +369,12 @@ namespace Vpv
 						hst->queueDiscontinuityDone.fetch_add(1u, std::memory_order_release);
 						hst->resetSparePending.store(true, std::memory_order_release);
 						hst->resetActiveRenderSeqPending.store(true, std::memory_order_release);
+						if (f.kind == RE::QueueEvent::Gap)
+						{
+							std::lock_guard<std::mutex> dropLock(hst->dropMutex);
+							hst->resetLaneRingPending.store(true, std::memory_order_release);
+							hst->drops.clear();
+						}
 						if (f.kind == RE::QueueEvent::Flush)
 						{
 							std::lock_guard<std::mutex> runLock(hst->sceneRunMutex);
@@ -399,12 +405,14 @@ namespace Vpv
 			// before it: the dropped frames are [seq - frames, seq).
 			const uint64_t survivor = static_cast<uint64_t>(f.seq);
 			const uint64_t count = (std::min<uint64_t>)(f.frames, survivor);
+			std::lock_guard<std::mutex> lock(st->dropMutex);
+			if (st->resetLaneRingPending.load(std::memory_order_acquire))
+				return;
 			// ASSUMPTION (backlog-flush call site): the frames dropped before the survivor carry consecutive
 			// sequences. Counted and shown (dropsInferred); a hole would discard the wrong slot, never a wrong product.
 			st->dropsInferred.fetch_add(count, std::memory_order_relaxed);
 			if (count > kMaxDropsPerEvent)
 				st->dropsLost.fetch_add(count - kMaxDropsPerEvent, std::memory_order_relaxed);
-			std::lock_guard<std::mutex> lock(st->dropMutex);
 			for (uint64_t i = 0; i < count && i < kMaxDropsPerEvent; ++i)
 			{
 				if (st->drops.size() >= kDropQueue)
@@ -953,11 +961,16 @@ namespace Vpv
 			const uint64_t beginDiscDone = st.queueDiscontinuityDone.load(std::memory_order_acquire);
 			const uint64_t beginDiscGen = st.queueDiscontinuityGen.load(std::memory_order_acquire);
 			const bool discQuietAtBegin = (beginDiscGen == beginDiscDone);
+			bool resetLaneRing = false;
+			{
+				std::lock_guard<std::mutex> dropLock(st.dropMutex);
+				resetLaneRing = st.resetLaneRingPending.exchange(false, std::memory_order_acq_rel);
+			}
 			const std::shared_ptr<Bundle> pendingCarry = std::atomic_exchange(&st.pendingCarryBundle, std::shared_ptr<Bundle>());
 			const uint64_t pendingCarryEpoch = st.pendingCarryEpoch.exchange(0u, std::memory_order_acq_rel);
 			const uint64_t pendingCarryDiscGen = st.pendingCarryDiscGen.exchange(0u, std::memory_order_acq_rel);
-			std::shared_ptr<Bundle> carrySource = discQuietAtBegin ? current : std::shared_ptr<Bundle>();
-			if (current && !discQuietAtBegin)
+			std::shared_ptr<Bundle> carrySource = (discQuietAtBegin && !resetLaneRing) ? current : std::shared_ptr<Bundle>();
+			if (current && (!discQuietAtBegin || resetLaneRing))
 				current->lane.ClearCarried();
 			const bool rebuild = !current || !SameDims(current->dims, dims) || !current->wiring.Same(wiring);
 			std::shared_ptr<Bundle> b = current;
@@ -976,7 +989,7 @@ namespace Vpv
 					if (pendingCarry)
 						pendingCarry->lane.ClearCarried();
 				}
-				else if (pendingCarry && pendingCarry->memo == hostMemo && discQuietAtBegin && pendingCarryDiscGen == beginDiscGen)
+				else if (pendingCarry && pendingCarry->memo == hostMemo && discQuietAtBegin && !resetLaneRing && pendingCarryDiscGen == beginDiscGen)
 				{
 					carrySource = pendingCarry;
 					memoEpochPreSeed = pendingCarryEpoch;
@@ -1104,7 +1117,7 @@ namespace Vpv
 				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames)
 				|| b->framesSinceConfigure >= kNoLaneReplanFrames;
 			const bool discontinuityRebuild = b->lane.NeedsDiscontinuityRebuild(seq);
-			if (rebuild || discontinuityRebuild || ((b->configuredGen != gen || wantNonDiscontinuityReconfig) && !b->lane.HasInFlightGpuJob()))
+			if (rebuild || discontinuityRebuild || resetLaneRing || ((b->configuredGen != gen || wantNonDiscontinuityReconfig) && !b->lane.HasInFlightGpuJob()))
 			{
 				CardProfile card;
 				std::string why;
@@ -1269,8 +1282,12 @@ namespace Vpv
 					b->threads.Stop();
 				b->lane.SetHost(st.host);
 				b->lane.SetExternalProducts(outside);
-				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
-					startWorkers_ ? (seq + 1u) : seq);
+				if (resetLaneRing && !rebuild)
+					b->lane.RebuildCleanWithoutCarry(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
+						startWorkers_ ? (seq + 1u) : seq);
+				else
+					b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
+						startWorkers_ ? (seq + 1u) : seq);
 				const auto discontinuityMoved = [&]() -> bool {
 					return b->memo->Epoch() != memoEpochPreSeed
 						|| st.queueDiscontinuityGen.load(std::memory_order_acquire) != discGenPreSeed

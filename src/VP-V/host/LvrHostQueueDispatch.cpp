@@ -581,6 +581,7 @@ void VpvHostAccess::OnFrameDequeued(
 		// resize purge, display-refresh drop) that are outside the cadence drift-drop suffix [driftStart, sourceSequence).
 		// Chunk contiguous runs at <= 16 frames (SkeletonModule::kMaxDropsPerEvent) so dropsLost stays 0 and
 		// SkeletonModule / AnalysisLane / SkeletonMemo / MotionFeed never wedge P1/P4 slots.
+		bool emittedOverflowGap = false;
 		if (pendingDropOverflowCount > 0u)
 		{
 			DebugLog::Log(
@@ -588,6 +589,20 @@ void VpvHostAccess::OnFrameDequeued(
 				static_cast<unsigned long long>(pendingDropOverflowCount),
 				static_cast<unsigned long long>(sourceSequence),
 				VpvHostAccess::RendererState::QueueFlightState::kMaxPendingDropSeqs);
+			// Emit QueueEvent::Gap before FramePhase::Begin so SkeletonModule resets the
+			// AnalysisLane slot ring and NextExpectedRetire instead of wedging permanently
+			// on evicted drop sequences that can no longer be sent via QueueEvent::Drop.
+			RendererExtension::NotifyQueue(
+				RendererExtension::QueueEvent::Gap,
+				s,
+				-1,
+				0,
+				0,
+				0,
+				(dequeuedMeta.gapBefore && dequeuedMeta.gapCause != nullptr)
+					? dequeuedMeta.gapCause
+					: "queue drop tracker overflow");
+			emittedOverflowGap = true;
 		}
 		if (!pendingDrops.empty())
 		{
@@ -614,7 +629,7 @@ void VpvHostAccess::OnFrameDequeued(
 				static_cast<uint32_t>((std::min<uint64_t>)(driftDropDelta, (std::numeric_limits<uint32_t>::max)())),
 				Vpv::Resync::kDropDriftDrop);
 		}
-		if (dequeuedMeta.gapBefore)
+		if (dequeuedMeta.gapBefore && !emittedOverflowGap)
 		{
 			RendererExtension::NotifyQueue(
 				RendererExtension::QueueEvent::Gap,

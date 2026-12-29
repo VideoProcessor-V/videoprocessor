@@ -677,7 +677,7 @@ namespace
 	constexpr size_t kMinPlacementVotes = 16;
 
 	bool LooksLikeTunnelWith(const TunnelWordReader& readWord, uint32_t width,
-		uint32_t height, bool bugHuntFixes)
+		uint32_t height, bool bugHuntFixes, bool allowNeutralRHeuristic = true)
 	{
 		// audit 2026-10-16: cheap content check, evaluated only while a locked
 		// tunnel has no CRC-valid header. In the RGB8 tunnel G = I[11:4] (smooth,
@@ -738,7 +738,11 @@ namespace
 			// R = G and used to hold the SDR exit off indefinitely; tunnel black
 			// has G near 0 with R near 128. Mid-grey tunnel content relies on the
 			// noisy-B cue above.
-			if (neutral[placement] * 10 >= pairs * 2 * 8 &&
+			// F82: gate Cue 2 on allowNeutralRHeuristic (enabled only once a
+			// tunnel is confirmed) so unconfirmed progressive non-DV SDR scenes
+			// (e.g., smooth dark teal/green/brown UI) are never black-screened.
+			if (allowNeutralRHeuristic &&
+				neutral[placement] * 10 >= pairs * 2 * 8 &&
 				(!bugHuntFixes || rDistanceFromG[placement] > 32 * pairs * 2))
 				return true;
 		}
@@ -929,14 +933,15 @@ bool VpvDolbyVisionTunnelFormatter::ReadPacketCopies(const uint8_t* source,
 	return ok;
 }
 
-bool VpvDolbyVisionTunnelFormatter::LooksLikeTunnel(const uint8_t* source) const
+bool VpvDolbyVisionTunnelFormatter::LooksLikeTunnel(const uint8_t* source,
+	bool allowNeutralRHeuristic) const
 {
 	TunnelWordReader reader;
 	reader.source = source;
 	reader.width = m_width;
 	reader.stride = m_stride;
 	reader.layout = ToLayout(static_cast<int>(m_wordLayout));
-	return LooksLikeTunnelWith(reader, m_width, m_height, m_bugHuntFixes);
+	return LooksLikeTunnelWith(reader, m_width, m_height, m_bugHuntFixes, allowNeutralRHeuristic);
 }
 
 namespace
@@ -1449,9 +1454,13 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 	// On source exit, ordinary RGB/blank pixels must never use cached DV matrices.
 	m_currentPictureHasValidHeader = supportedHeader;
 	m_currentPictureDmAccepted = acceptedMetadata;
-	// F82: detect tunnel-like content on unconfirmed frames BEFORE the first good header lock
-	// so a damaged first tunnel frame is never silently passed through as normal SDR RGB.
-	const bool currentLooksLikeTunnel = !supportedHeader && LooksLikeTunnel(source);
+	// F82: detect tunnel-like content on unconfirmed progressive frames BEFORE the first good
+	// header lock so a damaged first tunnel frame is never silently passed through as normal
+	// SDR RGB. Never run on !m_tunnelCapable signals (interlaced rasters are SDR passthrough
+	// only), and restrict unconfirmed frames (!m_tunnelConfirmed) to Cue 1 (noisy low-nibble B
+	// vs smooth G) so ordinary smooth progressive SDR scenes are never falsely black-screened.
+	const bool currentLooksLikeTunnel = m_tunnelCapable && !supportedHeader &&
+		LooksLikeTunnel(source, m_tunnelConfirmed);
 	m_currentPictureLooksLikeTunnel = currentLooksLikeTunnel;
 	if (acceptedMetadata)
 	{

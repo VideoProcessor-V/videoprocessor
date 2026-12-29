@@ -133,7 +133,7 @@ private:
 	uint32_t ReadTunnelWord(const uint8_t* source, size_t pixel) const; // PRECISION-OK WIRE-BYTES: raw packed DV tunnel byte buffer pointer
 	bool ReadPacketCopies(const uint8_t* source, size_t index, bool leftAligned,
 		uint8_t* packet);
-	bool LooksLikeTunnel(const uint8_t* source) const;
+	bool LooksLikeTunnel(const uint8_t* source, bool allowNeutralRHeuristic) const;
 	void BeginTitle();
 	void LogTitleLevels(const char* reason);
 	// Every row, split over the row workers at 1080p and above.

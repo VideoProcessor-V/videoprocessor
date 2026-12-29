@@ -634,6 +634,7 @@ namespace Vpv
 			}
 			{
 				std::lock_guard<std::mutex> lock(st->dropMutex);
+				st->resetLaneRingPending.store(false, std::memory_order_release);
 				st->drops.clear();
 			}
 			{

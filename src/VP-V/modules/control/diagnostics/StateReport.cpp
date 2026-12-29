@@ -187,10 +187,34 @@ namespace StateReport
 			size_t end = lastSeparator + 1;
 			while (end < text.size() && end < index && text[end] != ' ')
 				++end;
-			// A trailing sentence period or colon is not part of the name.
-			while (end > lastSeparator + 1 && (text[end - 1] == '.' || text[end - 1] == ':'))
+			// A trailing sentence period or colon is not part of the name, except keep a bare
+			// parent-directory component ("..") intact so RedactPaths detects and redacts it.
+			const size_t compStart = lastSeparator + 1;
+			while (end > compStart && (text[end - 1] == '.' || text[end - 1] == ':'))
+			{
+				if (end - compStart == 2 && text[compStart] == '.' && text[compStart + 1] == '.')
+					break;
 				--end;
+			}
 			return end;
+		}
+
+		// True when a raw or JSON-escaped path contains a parent-directory ("..") traversal component
+		// between slash/backslash runs or at the end (e.g. \..\, /../, \\..\\, \.., /.., \\..).
+		bool HasParentTraversal(const std::string& path)
+		{
+			size_t pos = 0;
+			while (pos < path.size())
+			{
+				while (pos < path.size() && (path[pos] == '\\' || path[pos] == '/'))
+					++pos;
+				const size_t start = pos;
+				while (pos < path.size() && path[pos] != '\\' && path[pos] != '/')
+					++pos;
+				if (pos - start == 2 && path[start] == '.' && path[start + 1] == '.')
+					return true;
+			}
+			return false;
 		}
 
 		std::string RedactPaths(const std::string& text, const RedactionContext& context)
@@ -205,34 +229,37 @@ namespace StateReport
 					const size_t end = PathEnd(text, index);
 					const std::string path = text.substr(index, end - index);
 					bool kept = false;
-					for (const auto& root : context.keptRoots)
+					if (!HasParentTraversal(path))
 					{
-						const auto tryKeepPrefix = [&](const std::string& prefix) -> bool
+						for (const auto& root : context.keptRoots)
 						{
-							if (prefix.size() < 3 || !StartsWithNoCase(path, 0, prefix))
-								return false;
-							const size_t after = prefix.size();
-							if (after == path.size() || path[after] == '\\' || path[after] == '/')
+							const auto tryKeepPrefix = [&](const std::string& prefix) -> bool
 							{
-								std::string rest = path.substr(after);
-								// A kept root's remainder may still hold a user name
-								// (rare); the word pass below handles it.
-								out += root.second;
-								out += rest;
-								return true;
+								if (prefix.size() < 3 || !StartsWithNoCase(path, 0, prefix))
+									return false;
+								const size_t after = prefix.size();
+								if (after == path.size() || path[after] == '\\' || path[after] == '/')
+								{
+									std::string rest = path.substr(after);
+									// A kept root's remainder may still hold a user name
+									// (rare); the word pass below handles it.
+									out += root.second;
+									out += rest;
+									return true;
+								}
+								return false;
+							};
+							if (tryKeepPrefix(root.first))
+							{
+								kept = true;
+								break;
 							}
-							return false;
-						};
-						if (tryKeepPrefix(root.first))
-						{
-							kept = true;
-							break;
-						}
-						const std::string escapedRoot = JsonEscape(root.first);
-						if (escapedRoot != root.first && tryKeepPrefix(escapedRoot))
-						{
-							kept = true;
-							break;
+							const std::string escapedRoot = JsonEscape(root.first);
+							if (escapedRoot != root.first && tryKeepPrefix(escapedRoot))
+							{
+								kept = true;
+								break;
+							}
 						}
 					}
 					if (!kept)
