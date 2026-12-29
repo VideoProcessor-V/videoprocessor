@@ -566,7 +566,10 @@ namespace MotionAhead
 			return;
 
 		const uint64_t generation = cfg_.generation;
-		const size_t effectiveQueuedAhead = (std::max)(cfg_.queuedAhead, entries_.size());
+		const size_t seqAhead = (!entries_.empty() && lastTakenSeq_ > 0 && entries_.back().seq > lastTakenSeq_)
+			? static_cast<size_t>(entries_.back().seq - lastTakenSeq_)
+			: 0u;
+		const size_t effectiveQueuedAhead = (std::max)(cfg_.queuedAhead, (std::max)(entries_.size(), seqAhead));
 		const size_t engageAhead = cfg_.vectorDemandEnabled
 			? static_cast<size_t>(VectorDemand::EngageAhead(cfg_.configuredDepth, cfg_.queueAheadCapacity, cfg_.latencyMode))
 			: static_cast<size_t>((std::max)(1, cfg_.configuredDepth));
@@ -590,13 +593,15 @@ namespace MotionAhead
 				cfg_.lowLatencyAllowed ? "; vector engine: shallow queue" : "");
 			logsOut.emplace_back(buf);
 		}
-		if (!engaged_)
+		if (!engaged_ || cfg_.activeDepth <= 0)
 			return;
 
-		// Look-ahead limit: min(6, declared/active lead), or 1 on Games 1-ahead shallow queue.
+		// Look-ahead ceiling (DESIGN-4K-FEED.md section A, Doc 91 C): kMaxLead (6), or 1 on Games 1-ahead shallow queue.
+		// Never clamp newly arrived frames to the render thread's stale pre-arrival cfg_.queuedAhead snapshot, which
+		// would force frame N+4 at 200 ms (or under a render stall) to wait for OnTaken on the render thread.
 		const size_t allowedLead = (cfg_.queueAheadCapacity == 1)
 			? 1u
-			: static_cast<size_t>((std::max)(1, (std::min)(6, MotionAhead::LeadFor(cfg_.activeDepth, effectiveQueuedAhead))));
+			: static_cast<size_t>(MotionAhead::kMaxLead);
 		const double ticksPerMs = QpcTicksPerMs();
 
 		while (!entries_.empty())
