@@ -47,6 +47,7 @@
     <ClInclude Include="include\DjBaseConfig.h" />
     <ClInclude Include="include\DjPackFormat.h" />
     <ClInclude Include="include\DjPackLoader.h" />
+    <ClInclude Include="include\FrameFetchContract.h" />
     <ClInclude Include="include\Station1Clock.h" />
     <ClInclude Include="include\DjBaseGpuPipeline.h" />
   </ItemGroup>

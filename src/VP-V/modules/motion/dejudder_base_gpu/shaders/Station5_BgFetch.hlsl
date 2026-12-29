@@ -11,6 +11,7 @@
 //     (strictly 1 source frame per pixel/patch, zero multi-frame blending).
 
 #include "Access.hlsli"
+#include "FrameFetchContract.hlsli"
 
 cbuffer BgFetchParams : register(b0) {
     uint gW4;
@@ -118,6 +119,7 @@ void CSSoft3Half(uint3 id : SV_DispatchThreadID) {
 
 float4 EvalAgreeCand(
     uint slot,
+    int frameDelta,
     Texture2D<uint> maskTex,
     Texture2D<float4> softTex,
     float2 ptHalf,
@@ -126,11 +128,9 @@ float4 EvalAgreeCand(
     bool active = ((gAvailMask & (1u << slot)) != 0u) && !(gSkipA != 0u && slot == 0u);
     float4 res = float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (active) {
-        int2 ixy = int2(floor(2.0f * ptHalf));
-        bool ins = (ixy.x >= 0 && ixy.x < fullDim.x && ixy.y >= 0 && ixy.y < fullDim.y);
-        int2 cl4 = clamp(ixy, int2(0, 0), fullDim - 1);
-        uint m = maskTex.Load(int3(cl4 >> 1, 0));
-        bool ok = ins && ((m & kBitZone) == 0u) && ((m & kBitUn) == 0u);
+        FramePlaceLocation loc = LocateFramePlaceAt(
+            frameDelta, 0, true, ptHalf, maskTex, kFrameFetchThingBg, fullDim);
+        bool ok = (loc.visibility == kFrameFetchVisible) && (loc.trust >= 1.0f);
         float3 col = SampleBilinearFP32_Float4(softTex, ptHalf, halfDim).xyz * kUnormToCode10;
         res = float4(col, ok ? 1.0f : 0.0f);
     }
@@ -164,10 +164,10 @@ void CSBgAgreeSamples(uint3 id : SV_DispatchThreadID) {
         p3 = p1 + SampleBgMotion(tBaBbB, false, p1, halfDim);
     }
 
-    uCandSample0[id.xy] = EvalAgreeCand(0u, tMask0, tSoft0, p0, halfDim, fullDim);
-    uCandSample1[id.xy] = EvalAgreeCand(1u, tMask1, tSoft1, p1, halfDim, fullDim);
-    uCandSample2[id.xy] = EvalAgreeCand(2u, tMask2, tSoft2, p2, halfDim, fullDim);
-    uCandSample3[id.xy] = EvalAgreeCand(3u, tMask3, tSoft3, p3, halfDim, fullDim);
+    uCandSample0[id.xy] = EvalAgreeCand(0u,  0, tMask0, tSoft0, p0, halfDim, fullDim);
+    uCandSample1[id.xy] = EvalAgreeCand(1u,  1, tMask1, tSoft1, p1, halfDim, fullDim);
+    uCandSample2[id.xy] = EvalAgreeCand(2u, -1, tMask2, tSoft2, p2, halfDim, fullDim);
+    uCandSample3[id.xy] = EvalAgreeCand(3u,  2, tMask3, tSoft3, p3, halfDim, fullDim);
 }
 
 // -----------------------------------------------------------------------------
@@ -263,6 +263,7 @@ struct AssembleCandResult {
 
 AssembleCandResult EvalAssembleCand(
     uint slot,
+    int frameDelta,
     Texture2D<uint> maskTex,
     float2 ptHalf,
     uint agreeBad,
@@ -275,19 +276,15 @@ AssembleCandResult EvalAssembleCand(
 
     bool active = ((gAvailMask & (1u << slot)) != 0u) && !(gSkipA != 0u && slot == 0u);
     if (active) {
-        float2 p4 = 2.0f * ptHalf;
-        int2 ixy = int2(floor(p4));
-        bool ins = (ixy.x >= 0 && ixy.x < fullDim.x && ixy.y >= 0 && ixy.y < fullDim.y);
-        int2 cl4 = clamp(ixy, int2(0, 0), fullDim - 1);
-        uint m = maskTex.Load(int3(cl4 >> 1, 0));
-        bool ok = ins && ((m & kBitZone) == 0u);
-        bool isUn = ((m & kBitUn) != 0u);
+        FramePlaceLocation loc = LocateFramePlaceAt(
+            frameDelta, 0, true, ptHalf, maskTex, kFrameFetchThingBg, fullDim);
         bool isBad = ((agreeBad & (1u << slot)) != 0u);
+        bool isVis = (loc.visibility == kFrameFetchVisible);
 
-        r.okVal = ok && !isUn && !isBad;
-        r.okLast = (gUseCoveredBg != 0u) && ok && isUn;
-        r.flatQ = uint(cl4.y) * gW4 + uint(cl4.x);
-        r.fracQ = saturate(p4 - float2(cl4));
+        r.okVal = isVis && (loc.trust >= 1.0f) && !isBad;
+        r.okLast = (gUseCoveredBg != 0u) && isVis && (loc.trust > 0.0f) && (loc.trust < 1.0f);
+        r.flatQ = uint(loc.wholeXY4.y) * gW4 + uint(loc.wholeXY4.x);
+        r.fracQ = loc.frac4K;
     }
     return r;
 }
@@ -317,10 +314,10 @@ void CSBgAssemble(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint g
         }
 
         uint agreeBad = (gUseAgree != 0u) ? tAgreeBad.Load(int3(int2(id.xy / 2u), 0)) : 0u;
-        AssembleCandResult c0 = EvalAssembleCand(0u, tMask0, p0, agreeBad, fullDim);
-        AssembleCandResult c1 = EvalAssembleCand(1u, tMask1, p1, agreeBad, fullDim);
-        AssembleCandResult c2 = EvalAssembleCand(2u, tMask2, p2, agreeBad, fullDim);
-        AssembleCandResult c3 = EvalAssembleCand(3u, tMask3, p3, agreeBad, fullDim);
+        AssembleCandResult c0 = EvalAssembleCand(0u,  0, tMask0, p0, agreeBad, fullDim);
+        AssembleCandResult c1 = EvalAssembleCand(1u,  1, tMask1, p1, agreeBad, fullDim);
+        AssembleCandResult c2 = EvalAssembleCand(2u, -1, tMask2, p2, agreeBad, fullDim);
+        AssembleCandResult c3 = EvalAssembleCand(3u,  2, tMask3, p3, agreeBad, fullDim);
 
         uint chosenSlot = kFrSlotInvalid;
         uint chosenIdx = 0u;
@@ -435,10 +432,10 @@ float FetchSlotY(uint slot, int2 ixiy, float2 frac, int2 fullDim) {
     bool hasPre = ((gPrefilterMask & (1u << slot)) != 0u);
     float2 p4 = float2(ixiy) + frac;
     float outVal = 0.0f;
-    if (slot == 0u)      outVal = SamplePrefilterY(tSrcY0, tPreY0, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
-    else if (slot == 1u) outVal = SamplePrefilterY(tSrcY1, tPreY1, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
-    else if (slot == 2u) outVal = SamplePrefilterY(tSrcY2, tPreY2, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
-    else                 outVal = SamplePrefilterY(tSrcY3, tPreY3, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
+    if (slot == 0u)      outVal = SampleFramePlaceLuma(tSrcY0, tPreY0, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
+    else if (slot == 1u) outVal = SampleFramePlaceLuma(tSrcY1, tPreY1, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
+    else if (slot == 2u) outVal = SampleFramePlaceLuma(tSrcY2, tPreY2, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
+    else                 outVal = SampleFramePlaceLuma(tSrcY3, tPreY3, sLinearClamp, ixiy, p4, fullDim, usePart, hasPre);
     return outVal;
 }
 
@@ -467,10 +464,10 @@ float2 FetchSlotUV(uint slot, int2 halfXY, int2 dxdy4K, float2 p4Even, int2 half
     bool usePart = (gPartPixelLuma != 0u);
     bool hasPre = ((gPrefilterMask & (1u << slot)) != 0u);
     float2 outVal = float2(0.0f, 0.0f);
-    if (slot == 0u)      outVal = SamplePrefilterUV(tSrcUV0, tPreUV0, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
-    else if (slot == 1u) outVal = SamplePrefilterUV(tSrcUV1, tPreUV1, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
-    else if (slot == 2u) outVal = SamplePrefilterUV(tSrcUV2, tPreUV2, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
-    else                 outVal = SamplePrefilterUV(tSrcUV3, tPreUV3, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
+    if (slot == 0u)      outVal = SampleFramePlaceChroma(tSrcUV0, tPreUV0, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
+    else if (slot == 1u) outVal = SampleFramePlaceChroma(tSrcUV1, tPreUV1, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
+    else if (slot == 2u) outVal = SampleFramePlaceChroma(tSrcUV2, tPreUV2, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
+    else                 outVal = SampleFramePlaceChroma(tSrcUV3, tPreUV3, sLinearClamp, halfXY, dxdy4K, p4Even, halfDim, usePart, hasPre);
     return outVal;
 }
 
