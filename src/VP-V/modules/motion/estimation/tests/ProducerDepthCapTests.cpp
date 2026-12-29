@@ -560,6 +560,30 @@ namespace VideoProcessorTest
 				const uint64_t subsOff = feed->SnapshotStats().submits;
 				feed->OnArrival(MakeFeedEntry(110u, 1u, buf));
 				Assert::AreEqual(subsOff, feed->SnapshotStats().submits, L"activeDepth == 0 must not submit");
+
+				// Pass 7 MF-2 regression: stale gen-1 entry (seq=500) must be purged on SyncConfig(gen=2) and
+				// must never inflate seqAhead to spuriously engage gen=2 on a single frame.
+				auto ka500 = std::make_shared<int>(500);
+				std::weak_ptr<int> w500 = ka500;
+				feed->OnArrival(MakeFeedEntry(500u, 1u, buf, ka500));
+				ka500.reset();
+				const uint64_t staleBeforeGen2 = feed->SnapshotStats().staleDropped;
+				MotionAhead::MotionFeed::Config gen2Cfg = DefaultFeedConfig(2);
+				gen2Cfg.queuedAhead = 0;
+				gen2Cfg.configuredDepth = 2;
+				gen2Cfg.activeDepth = 2;
+				feed->SyncConfig(gen2Cfg);
+				Assert::IsTrue(w500.expired(), L"Pass 7 MF-2: SyncConfig gen bump must purge and release stale gen-1 entries");
+				Assert::IsTrue(feed->SnapshotStats().staleDropped >= staleBeforeGen2 + 1u,
+					L"Pass 7 MF-2: purged stale gen-1 entry must be counted in staleDropped");
+				feed->OnTaken(99u, 2u);
+				feed->OnArrival(MakeFeedEntry(100u, 2u, buf));
+				Assert::IsFalse(feed->Engaged(),
+					L"Pass 7 MF-2: 1 frame of gen=2 must NOT spuriously engage from stale gen-1 seq=500");
+				const uint64_t staleWhileDisengaged = feed->SnapshotStats().staleDropped;
+				feed->OnArrival(MakeFeedEntry(501u, 1u, buf));
+				Assert::AreEqual(staleWhileDisengaged + 1u, feed->SnapshotStats().staleDropped,
+					L"Pass 7 SF-3: stale gen-1 arrival must be drained immediately even while !engaged_");
 			}
 
 			feed->DetachSignal();

@@ -13071,7 +13071,7 @@ namespace Tests
 			plan.rateDenominator = 1001;
 			plan.preRenderCount = 8;
 			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, true,
-				"[vpv]\npipeline_original_pathway: on\ndejudder_strength: 0.25\n", false, &plan);
+				"dejudder_strength: 0.25\n[vpv]\npipeline_original_pathway: on\n", false, &plan);
 			Assert::IsTrue(r.presented, L"T13: Original mode presents frames cleanly");
 			Assert::AreEqual(0, CountLogged(r, "Motion feed: created"), L"T13: Original mode must NEVER construct MotionFeed");
 			Assert::IsFalse(r.Logged("motion feed:"), L"T13: Original mode must emit no motion feed status");
