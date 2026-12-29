@@ -96,6 +96,7 @@ constexpr uint32_t kExpectedFieldRefineUnit = 1;
 constexpr uint32_t kExpectedTdMapsViewUnit = 1;
 constexpr uint32_t kExpectedRoomLightUnit = 1;   // CF-1 CAM-2: room_light held state (LED intent publishes, appearance reads)
 constexpr uint32_t kExpectedFaceMaskUnit = 1;    // FACE-C: face.mask unit version (input/source_analysis/face/FaceMask.h kUnitVersion)
+constexpr uint32_t kExpectedSceneCameraUnit = 1; // CAMERA-BUILD-SPEC-2 s6: scene_camera unit version (scene_camera/SceneCameraEngine.h kUnitVersion)
 
 // Doc 83 MV4: SERVICE products. The long-pair field is not a per-frame ring product (its pair distance is the measured GOP length and the
 // service is asynchronous), so it has no id in the per-frame registry (adding one would move kSkeletonProductEnd and the live-fill owner
@@ -190,6 +191,8 @@ inline const std::vector<ProductRow>& ProductRows()
         { kRebasedPlanes, "scaling/rebase", kExpectedRebaseUnit, "" },
         // F34 M3: grain.split.d (id 39), kept single-frame R32F D band extracted once per frame from P10 for the grain window.
         { kP10dSingleSplitD, "repair/grain_split", kExpectedGrainSplitUnit, "single-frame D band owner fill (Acquire; kept per grain window)" },
+        // CAMERA-BUILD-SPEC-2 s6: scene_camera (id 40), per-pair scene camera record produced inside MotionWarp::Estimate (read-only owner fill).
+        { kSceneCamera, "motion/estimation", kExpectedSceneCameraUnit, "scene camera (MotionWarp estimate; read-only owner fill)" },
     };
     return rows;
 }

@@ -43,10 +43,12 @@ namespace VpMotion
 		bool OnFrame(RendererExtension::FrameContext& c) override;
 		bool P3FieldRegistered() const;
 		bool PairGlobalRegistered() const;
+		bool SceneCameraRegistered() const;
 
 	private:
 		std::atomic<bool> p3Registered_{ false };
 		std::atomic<bool> pairGlobalRegistered_{ false };
+		std::atomic<bool> sceneCameraRegistered_{ false };
 	};
 
 	// Adds VectorEngineExtension to the hub. Start-up only; idempotent.

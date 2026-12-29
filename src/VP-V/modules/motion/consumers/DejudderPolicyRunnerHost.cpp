@@ -235,6 +235,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// never open or run the legacy unhinted Flow::camera NVOF session in production.
 	vectorFacts.sceneCameraModel = vpvSettings.sceneCameraModel && !pipelineSlots.OriginalPathway() && vpvSettings.vectorDemand;
 	vectorFacts.disableLegacyCameraStream = true;
+	if (!vpvSettings.sceneCameraModel || pipelineSlots.OriginalPathway())
+	{
+		SyncFallback(FallbackCatalog::Released("camera_model"));
+		UpdateSceneCameraStatus(std::string());
+	}
 	// Batch B (plan-motion-engine-switch.md): the engine is ONE switch (vector_demand); any registered want is served, there is no
 	// starter. The wants are previous-frame state (VectorDemandInput).
 	VectorDemand::Input vectorInput = VectorDemandInput(interlaced);

@@ -284,7 +284,7 @@ namespace FallbackPlainText
 			{ "camera_scene", "Camera-motion pairs ran without a shared scene-change record" },
 			{ "camera_lag_bridge", "Camera-motion fitting is running on its private lag bridge instead of on-time shared slots" },
 			{ "camera_settings", "An invalid camera-motion setting was ignored and kept at its safe default" },
-			{ "camera_model", "The camera-motion model is switched on, but its link or vector engine is not active yet" },
+			{ "camera_model", "The scene camera model is unavailable for this session; motion vectors continue without camera correction" },
 			{ "camera_model_overlay", "The camera-motion diagnostic overlay cannot draw in the current state" },
 			{ "camera_dump", "The camera-motion diagnostic dump writer fell behind and dropped items" },
 			{ "camera.no_model.late", "Camera-motion fit arrived too late for this frame, so steps ran without a camera model" },

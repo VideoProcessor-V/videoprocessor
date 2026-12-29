@@ -1070,6 +1070,8 @@ struct VpvHostAccess::ImplState
 	LowLatencyPaceAnchor llPaceAnchor;
 	mutable std::mutex lowLatencyStatusMutex;
 	std::string lowLatencyStatus;
+	mutable std::mutex sceneCameraStatusMutex;
+	std::string sceneCameraStatus;
 	// Wave B (T-A4): live temporal grain separation host connection (0 VRAM when Off/Original).
 	Vpv::GrainSeparationHost::Connection grainSeparationHost;
 	// Wave B (T-A5): HDMI link bit-depth backend & per-monitor cache (queried off hot render path; never loaded on Original).
@@ -1269,6 +1271,16 @@ struct VpvHostAccess::ImplState
 	{
 		std::lock_guard<std::mutex> guard(outputDepthStatusMutex);
 		return outputDepthStatus;
+	}
+	void UpdateSceneCameraStatus(const std::string& status)
+	{
+		std::lock_guard<std::mutex> guard(sceneCameraStatusMutex);
+		sceneCameraStatus = status;
+	}
+	std::string SceneCameraStatusShown() const
+	{
+		std::lock_guard<std::mutex> guard(sceneCameraStatusMutex);
+		return sceneCameraStatus;
 	}
 	void SyncGrainSeparationConfig(const RendererSettingsExtension& settings);
 	void OfferGrainSeparationFrame(const pl_frame& renderImage, uint64_t sourceSequence, double sourceRateHz, bool discontinuity, bool isPreOffer = false);

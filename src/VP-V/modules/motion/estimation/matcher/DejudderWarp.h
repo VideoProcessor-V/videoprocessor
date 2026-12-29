@@ -16,6 +16,13 @@
 
 namespace MotionAhead { struct Flow; }
 namespace CameraModel { struct GuidanceFrame; }
+namespace VpSceneCamera
+{
+	class SceneCameraEngine;
+	struct SceneCameraRecord;
+	enum class CorrectionMode : uint8_t;
+	enum class TrustOption : int32_t;
+}
 namespace VpSkeleton
 {
 	class SkeletonMemo;
@@ -24,6 +31,7 @@ namespace VpMotion
 {
 	struct P2PairRecord;
 }
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -426,6 +434,9 @@ namespace Dejudder
 		// fast content must predict B more exactly to move.
 		float pixelFastFrom = 0.0f;
 		float pixelFastFloor = 0.4f;
+		// CAMERA-BUILD-SPEC-2: scene camera model inside the motion stage (default false here so
+		// standalone matcher unit tests stay unchanged; MatcherSettingsFromProfile copies profile.sceneCameraModel).
+		bool sceneCamera = false;
 	};
 
 	// The warp-side defines for the given settings (SPLIT, FEATHER, TAPER) in
@@ -446,6 +457,8 @@ namespace Dejudder
 		struct Set
 		{
 			pl_tex field = nullptr, frameTrust = nullptr, subField = nullptr, grainError = nullptr;
+			pl_tex cameraAux = nullptr;   // CAMERA-BUILD-SPEC-2 s6: stated error (.r) + marks (.g, bits 1|2|4|8)
+			int auxCellSizePx = 16;       // Order prep item c: cell size in source px (16 in V1; future joint pass may use 8)
 			uint64_t from = 0, to = 0;
 		};
 		virtual ~IFieldSource() {}
@@ -638,6 +651,21 @@ namespace Dejudder
 		pl_tex SnapFrameTrust() const { return SnapSetRead().frameTrust; }
 		pl_tex SnapSubField() const { return SnapSetRead().subField; }
 		pl_tex SnapCamera() const { return snapCameraValid && settings.objectStrength < 1.0f && settings.globalPrior ? snapCamera : nullptr; }
+		// CAMERA-BUILD-SPEC-2 s6: per-cell stated error + marks beside the finished field (null when off/silent-uninit).
+		pl_tex SceneCameraAux() const;
+		pl_tex SnapSceneCameraAux() const { return SnapSetRead().cameraAux; }
+		int SceneCameraAuxCellSizePx() const { return 16; }
+		void SetSceneCameraMeta(uint64_t streamEra, int outerW, int outerH, bool outerLowResAll, bool repeatFrame = false);
+		bool SceneCameraRecordOf(uint64_t toSeq, uint64_t streamEra, VpSceneCamera::SceneCameraRecord& out) const;
+		void WithdrawSceneCameraFromCut(uint64_t cutSeq, uint64_t streamEra);
+		void SweepSceneCameraLateCuts(uint64_t streamEra, const std::function<bool(uint64_t)>& isConfirmedCut);
+		std::string SceneCameraStatusText() const;
+		bool SceneCameraSessionDisabled() const;
+		std::string SceneCameraSessionDisabledReason() const;
+		// Internal test-only switches (NOT exposed in Config; Spec Section 6 & Order item b).
+		void SetSceneCameraCorrectionModeForTest(VpSceneCamera::CorrectionMode mode);
+		void SetSceneCameraTrustOptionForTest(VpSceneCamera::TrustOption opt);
+		void FlushSceneCameraReadbacksForTest();
 		// M6: A's pixel weights (half resolution), nullptr unless pixelTrust.
 		pl_tex PixelMask() const { return settings.pixelTrust && pixelMaskReady ? pixelMask : nullptr; }
 		pl_tex SnapPixelMask() const { return settings.pixelTrust && snapMaskValid ? snapMask : nullptr; }
@@ -726,6 +754,7 @@ namespace Dejudder
 			}
 			if (inner)
 				inner->ForgetHistory();
+			ForgetSceneCameraHistory();
 		}
 		// How many times the search input is halved (lowRes: once, an 8K input twice).
 		int SearchHalvings() const
@@ -757,6 +786,8 @@ namespace Dejudder
 			// H2's state belongs to the old settings (audit 2026-10-14).
 			if (value.holdHysteresis != settings.holdHysteresis || value.estSplit != settings.estSplit)
 				holdResetPending = true;
+			if (!value.sceneCamera && (sceneCameraEngine || sceneCameraAuxUp || snapSceneCameraAux))
+				ReleaseSceneCamera();
 			settings = value;
 		}
 		// Whether this matcher searches on a half-size copy (lowRes): for
@@ -902,6 +933,23 @@ namespace Dejudder
 		pl_tex snapMask = nullptr;
 		pl_tex snapVectorOk = nullptr;
 		bool snapMaskValid = false;
+		// CAMERA-BUILD-SPEC-2 Step 4: scene camera engine (lazy, allocated ONLY when settings.sceneCamera is on)
+		// and enlarged/snapshot auxiliary error+marks textures (120x68 at 1080p, enlarged 240x135 at 4K lowRes=all).
+		std::unique_ptr<VpSceneCamera::SceneCameraEngine> sceneCameraEngine;
+		bool sceneCameraAuxEngineValid = false;
+		pl_tex sceneCameraAuxUp = nullptr;
+		bool sceneCameraAuxUpValid = false;
+		pl_tex snapSceneCameraAux = nullptr;
+		bool snapSceneCameraAuxValid = false;
+		uint64_t sceneCameraEra = 0;
+		int sceneCameraOuterW = 0, sceneCameraOuterH = 0;
+		bool sceneCameraOuterLowResAll = false;
+		bool sceneCameraRepeatFrame = false;
+		uint8_t sceneCameraCorrectionMode = 1; // VpSceneCamera::CorrectionMode::CameraRule
+		int32_t sceneCameraTrustMode = 0;      // VpSceneCamera::TrustOption::A_KeepMatcher
+		bool RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Cut, bool u7Fade);
+		void ReleaseSceneCamera();
+		void ForgetSceneCameraHistory();
 		pl_tex stillField = nullptr, stillSub = nullptr;   // the identical-block pass's scratch outputs (copied back)
 		pl_tex verifyField = nullptr;   // M5's output, swapped with the field
 		bool holdResetPending = false;  // H2's state cleared at the next Estimate
@@ -993,6 +1041,8 @@ namespace Dejudder
 			members.field = snapField;
 			members.frameTrust = snapTrust;
 			members.subField = snapSubValid ? snapSub : nullptr;
+			members.cameraAux = snapSceneCameraAuxValid ? snapSceneCameraAux : nullptr;
+			members.auxCellSizePx = 16;
 			if (!fieldSource)
 				return members;
 			IFieldSource::Set captured;

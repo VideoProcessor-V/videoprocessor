@@ -15,6 +15,7 @@
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/modules/motion/estimation/global_model/MatcherGlobalD1.h>
 #include <VP-V/modules/motion/estimation/global_model/PairGlobalGpu.h>
+#include <VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/core/RobustStatsShaders.h>
@@ -2989,12 +2990,15 @@ if (q.x < size.x && q.y < size.y) {
 	{
 		ReleaseBorrowed();   // L-B4: the product's textures are borrowed, never destroyed here; the scratch ones go back to their slots
 		ClearRetainedGrain();
+		// Release scene camera engine BEFORE destroying ofFlow[0..1] or inner so cached SRVs and wrapped pl_tex go cleanly.
+		ReleaseSceneCamera();
 		for (pl_tex* tex : { &halfA, &halfB, &l1A, &l1B, &l2A, &l2B, &halfK, &l1K, &l2K, &forward, &backward,
 			&field, &frameTrust, &occlusion[0], &occlusion[1], &grainError, &warpedLuma, &warpedChroma, &processedLuma, &processedChroma,
 			&rawField, &globalVector[0], &globalVector[1], &strengthState[0], &strengthState[1], &fillOcclusion,
 			&sweep[0], &sweep[1], &ofSearch[0], &ofSearch[1], &ofNone, &previousSearch[0], &previousSearch[1], &qpelField, &subField,
 			&subSearch[0], &subSearch[1], &holdState[0], &holdState[1], &subHoldState[0], &subHoldState[1],
 			&hystField, &hystSub, &globalSad2, &globalSad1, &globalPick, &globalBothSad2, &globalBothSad1, &globalBothPick, &snapField, &snapTrust, &snapSub, &snapCamera, &camera, &globalSecond[0], &globalSecond[1], &fadeState[0], &fadeState[1], &aheadTrust, &verifyField, &stillField, &stillSub, &pixelMask, &snapMask, &vectorOk, &snapVectorOk, &picture,
+			&sceneCameraAuxUp, &snapSceneCameraAux,
 			&camSearch[0], &camSearch[1], &camFlowTex[0], &camFlowTex[1], &camWeight,
 			&ofFlowTex[0], &ofFlowTex[1], &ofWeight, &cgGuide, &cgCode, &cgKeep[0], &cgKeep[1], &cgCounts[0], &cgCounts[1], &seedCheck })
 			pl_tex_destroy(gpu, tex);
@@ -4115,6 +4119,7 @@ if (li == 0) {
 		snapGeneration = 0;   // the copies are being replaced: any lease on the previous snapshot is lost from here
 		snapSubValid = false;
 		snapCameraValid = false;
+		snapSceneCameraAuxValid = false;
 		if (!estimated || !field || !frameTrust)
 		{
 			error = "snapshot without an estimate";
@@ -4188,6 +4193,13 @@ if (li == 0) {
 				return false;
 			snapMaskValid = true;
 		}
+		// CAMERA-BUILD-SPEC-2 s6: snapshot copy of scene-camera error + marks beside the field.
+		if (pl_tex aux = SceneCameraAux())
+		{
+			if (!copy(aux, &snapSceneCameraAux))
+				return false;
+			snapSceneCameraAuxValid = true;
+		}
 		// SK-MV pass-through: the copies are complete. A new lease generation; a bound source captures the shared view of the snapshot.
 		snapGeneration = NextSnapshotGeneration();
 		if (fieldSource)
@@ -4196,6 +4208,8 @@ if (li == 0) {
 			copies.field = snapField;
 			copies.frameTrust = snapTrust;
 			copies.subField = snapSubValid ? snapSub : nullptr;
+			copies.cameraAux = snapSceneCameraAuxValid ? snapSceneCameraAux : nullptr;
+			copies.auxCellSizePx = 16;
 			fieldSource->CaptureSnapshot(copies, snapGeneration);
 		}
 		return true;
@@ -4551,6 +4565,18 @@ if (q.x < s.x && q.y < s.y) {
 }
 )GLSL";
 
+		// CAMERA-BUILD-SPEC-2 s6: enlarge scene-camera auxiliary error + marks (120x68 -> 240x135 at 4K lowRes=all):
+		// double stated error (.r), copy marks (.g) and reserved fields (.ba).
+		const char* const SCENE_CAM_AUX_UP_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 s = imageSize(dst);
+if (q.x < s.x && q.y < s.y) {
+    vec4 v = texelFetch(src, min(q / 2, textureSize(src, 0) - ivec2(1)), 0);
+    v.r *= 2.0;
+    imageStore(dst, q, v);
+}
+)GLSL";
+
 		// lowRes: the previous frame trust for the inner's E4 gate (b = mean
 		// |v| in source pixels; the inner's pixels are two of them).
 		const char* const TRUST_SCALE_BODY = R"GLSL(
@@ -4679,6 +4705,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		inner->SetWarmUp(warmUpEstimate);
 		inner->SetSkeletonMemo(skeletonMemo, skeletonSeq);
 		inner->SetSceneVerdictReader(sceneVerdictReader);
+		inner->SetSceneCameraMeta(
+			sceneCameraEra,
+			sceneCameraOuterW > 0 ? sceneCameraOuterW : width,
+			sceneCameraOuterH > 0 ? sceneCameraOuterH : height,
+			sceneCameraOuterLowResAll || settings.lowResAll,
+			sceneCameraRepeatFrame);
+		inner->sceneCameraCorrectionMode = sceneCameraCorrectionMode;
+		inner->sceneCameraTrustMode = sceneCameraTrustMode;
+		if (inner->sceneCameraEngine)
+		{
+			inner->sceneCameraEngine->SetCorrectionMode(static_cast<VpSceneCamera::CorrectionMode>(sceneCameraCorrectionMode));
+			inner->sceneCameraEngine->SetTrustOption(static_cast<VpSceneCamera::TrustOption>(sceneCameraTrustMode));
+		}
 		if (!inner->Estimate(la, lb, -1, false))
 		{
 			lastPairGlobalFallback = inner->LastPairGlobalFallback();
@@ -4724,6 +4763,31 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// The inner's field, sub-field and trust at this grid.
 			if (!up(inner->Field(), field))
 				return false;
+			sceneCameraAuxUpValid = false;
+			if (settings.sceneCamera)
+			{
+				if (pl_tex innerAux = inner->SceneCameraAux())
+				{
+					pl_fmt auxFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+						static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+					if (!auxFmt)
+						auxFmt = innerAux->params.format;
+					pl_tex_params auxParams{};
+					auxParams.w = field->params.w;
+					auxParams.h = field->params.h;
+					auxParams.format = auxFmt;
+					auxParams.sampleable = true;
+					auxParams.storable = true;
+					auxParams.host_readable = settings.hostReadable && auxFmt && (auxFmt->caps & PL_FMT_CAP_HOST_READABLE);
+					if (auxFmt && pl_tex_recreate(gpu, &sceneCameraAuxUp, &auxParams))
+					{
+						const pl_shader_desc ad[2] = { Sampled("src", innerAux, false), Storage("dst", sceneCameraAuxUp) };
+						if (Dispatch("VideoProcessor de-judder: scene camera aux to source grid (lowRes)", nullptr,
+								SCENE_CAM_AUX_UP_BODY, ad, 2, nullptr, 0, sceneCameraAuxUp->params.w, sceneCameraAuxUp->params.h, 8))
+							sceneCameraAuxUpValid = true;
+					}
+				}
+			}
 			if (settings.estSplit && inner->subField && subField && !up(inner->subField, subField))
 				return false;
 			const float twice = 2.0f;
@@ -5204,6 +5268,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			w->lastGrainKnown = false;
 			w->lastGrainStatus = "grain unknown";
 			w->activeExternalFlow.reset();
+			w->sceneCameraAuxEngineValid = false;
+			w->sceneCameraAuxUpValid = false;
 		}
 		grainErrorValid = false;
 		fillReady = false;
@@ -6136,6 +6202,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				}
 				holdIndex = next;
 			}
+			// CAMERA-BUILD-SPEC-2 s5: directly after hold hysteresis and before fill occlusion.
+			// Off (settings.sceneCamera == false) or warmUpEstimate: 0 passes, 0 MB, 0 shaders.
+			if (settings.sceneCamera && !warmUpEstimate && !searchOnly)
+			{
+				(void)RunSceneCameraStep(a, b, u7Cut, u7Fade);
+			}
 		}
 		const bool wantDitherOcclusion = (occlusionSlot == 0 || occlusionSlot == 1);
 		bool ditherOcclusionDone = false;
@@ -6276,6 +6348,201 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		keptSequence = b.sequence;
 		commitEstimate = true;
 		estimated = true;
+		return true;
+	}
+
+	pl_tex MotionWarp::SceneCameraAux() const
+	{
+		IFieldSource::Set set;
+		if (fieldSource && fieldSource->LiveFieldSet(set))
+			return set.cameraAux;
+		if (sceneCameraAuxUpValid && sceneCameraAuxUp)
+			return sceneCameraAuxUp;
+		if (sceneCameraAuxEngineValid && sceneCameraEngine)
+			return sceneCameraEngine->AuxTex();
+		return nullptr;
+	}
+
+	void MotionWarp::SetSceneCameraMeta(uint64_t streamEra, int outerW, int outerH, bool outerLowResAll, bool repeatFrame)
+	{
+		sceneCameraEra = streamEra;
+		sceneCameraOuterW = outerW;
+		sceneCameraOuterH = outerH;
+		sceneCameraOuterLowResAll = outerLowResAll;
+		sceneCameraRepeatFrame = repeatFrame;
+	}
+
+	bool MotionWarp::SceneCameraRecordOf(uint64_t toSeq, uint64_t streamEra, VpSceneCamera::SceneCameraRecord& out) const
+	{
+		out = VpSceneCamera::SceneCameraRecord{};
+		if (!base.sceneCamera)
+			return false;
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraRecordOf(toSeq, streamEra, out);
+		return sceneCameraEngine && sceneCameraEngine->RecordOf(toSeq, streamEra, out);
+	}
+
+	void MotionWarp::WithdrawSceneCameraFromCut(uint64_t cutSeq, uint64_t streamEra)
+	{
+		if (sceneCameraEngine)
+			sceneCameraEngine->WithdrawFromCut(cutSeq, streamEra);
+		if (inner)
+			inner->WithdrawSceneCameraFromCut(cutSeq, streamEra);
+	}
+
+	void MotionWarp::SweepSceneCameraLateCuts(uint64_t streamEra, const std::function<bool(uint64_t)>& isConfirmedCut)
+	{
+		if (sceneCameraEngine)
+			sceneCameraEngine->SweepLateCuts(streamEra, isConfirmedCut);
+		if (inner)
+			inner->SweepSceneCameraLateCuts(streamEra, isConfirmedCut);
+	}
+
+	std::string MotionWarp::SceneCameraStatusText() const
+	{
+		if (!base.sceneCamera)
+			return std::string();
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraStatusText();
+		if (sceneCameraEngine)
+			return sceneCameraEngine->StatusText();
+		return "none: waiting";
+	}
+
+	bool MotionWarp::SceneCameraSessionDisabled() const
+	{
+		if (!base.sceneCamera)
+			return false;
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraSessionDisabled();
+		return sceneCameraEngine && sceneCameraEngine->SessionDisabled();
+	}
+
+	std::string MotionWarp::SceneCameraSessionDisabledReason() const
+	{
+		if (!base.sceneCamera)
+			return std::string();
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraSessionDisabledReason();
+		return sceneCameraEngine ? sceneCameraEngine->SessionDisabledReason() : std::string();
+	}
+
+	void MotionWarp::SetSceneCameraCorrectionModeForTest(VpSceneCamera::CorrectionMode mode)
+	{
+		sceneCameraCorrectionMode = static_cast<uint8_t>(mode);
+		if (sceneCameraEngine)
+			sceneCameraEngine->SetCorrectionMode(mode);
+		if (inner)
+			inner->SetSceneCameraCorrectionModeForTest(mode);
+	}
+
+	void MotionWarp::SetSceneCameraTrustOptionForTest(VpSceneCamera::TrustOption opt)
+	{
+		sceneCameraTrustMode = static_cast<int32_t>(opt);
+		if (sceneCameraEngine)
+			sceneCameraEngine->SetTrustOption(opt);
+		if (inner)
+			inner->SetSceneCameraTrustOptionForTest(opt);
+	}
+
+	void MotionWarp::FlushSceneCameraReadbacksForTest()
+	{
+		if (sceneCameraEngine)
+			sceneCameraEngine->FlushReadbacksForTest();
+		if (inner)
+			inner->FlushSceneCameraReadbacksForTest();
+	}
+
+	void MotionWarp::ReleaseSceneCamera()
+	{
+		if (sceneCameraEngine)
+		{
+			sceneCameraEngine->Shutdown();
+			sceneCameraEngine.reset();
+		}
+		sceneCameraAuxEngineValid = false;
+		sceneCameraAuxUpValid = false;
+		snapSceneCameraAuxValid = false;
+		if (gpu)
+		{
+			if (sceneCameraAuxUp) pl_tex_destroy(gpu, &sceneCameraAuxUp);
+			if (snapSceneCameraAux) pl_tex_destroy(gpu, &snapSceneCameraAux);
+		}
+		if (inner)
+			inner->ReleaseSceneCamera();
+	}
+
+	void MotionWarp::ForgetSceneCameraHistory()
+	{
+		if (sceneCameraEngine)
+			sceneCameraEngine->ForgetHistory("waiting");
+	}
+
+	bool MotionWarp::RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Cut, bool u7Fade)
+	{
+		sceneCameraAuxEngineValid = false;
+		if (!settings.sceneCamera || warmUpEstimate || searchOnly || !field)
+			return true;
+		if (!sceneCameraEngine)
+		{
+			sceneCameraEngine = std::make_unique<VpSceneCamera::SceneCameraEngine>(gpu);
+			sceneCameraEngine->SetCorrectionMode(static_cast<VpSceneCamera::CorrectionMode>(sceneCameraCorrectionMode));
+			sceneCameraEngine->SetTrustOption(static_cast<VpSceneCamera::TrustOption>(sceneCameraTrustMode));
+		}
+
+		VpSceneCamera::PairInput in{};
+		in.gpu = gpu;
+		in.fromSeq = a.sequence;
+		in.toSeq = b.sequence;
+		in.streamEra = sceneCameraEra;
+		in.outerWidth = sceneCameraOuterW > 0 ? sceneCameraOuterW : width;
+		in.outerHeight = sceneCameraOuterH > 0 ? sceneCameraOuterH : height;
+		in.outerLowResAll = sceneCameraOuterLowResAll;
+		in.searchWidth = width;
+		in.searchHeight = height;
+		in.filmRateHz = settings.sourceHz;
+		in.opticalFlowEnabled = settings.opticalFlow;
+		in.estSplit = settings.estSplit;
+		in.u7Cut = u7Cut;
+		in.u7Fade = u7Fade;
+		in.isRepeat = sceneCameraRepeatFrame;
+		for (int i = 0; i < 4; ++i)
+			in.pictureRect[i] = pictureGiven[i];
+		in.flow = ActiveExternalFlow();
+		in.nvofFwdTex = SharedNvofFlowTexture(0);
+		in.nvofBwdTex = SharedNvofFlowTexture(1);
+
+		const VpSceneCamera::PrepareResult prep = sceneCameraEngine->PrepareForPair(in);
+		if (prep == VpSceneCamera::PrepareResult::Silent)
+		{
+			if (pl_tex aux = sceneCameraEngine->AuxTex())
+			{
+				const float silentAux[4] = { 9.0f, 0.0f, 0.0f, 0.0f };
+				pl_tex_clear(gpu, aux, silentAux);
+				sceneCameraAuxEngineValid = true;
+			}
+			return true;
+		}
+		if (prep == VpSceneCamera::PrepareResult::ReuseSamePair)
+		{
+			if (sceneCameraEngine->LastFieldModified() && sceneCameraEngine->FieldOutTex())
+				(void)Copy(sceneCameraEngine->FieldOutTex(), field);
+			sceneCameraAuxEngineValid = (sceneCameraEngine->AuxTex() != nullptr);
+			return true;
+		}
+
+		// Native D3D11 on the render device (Spec Section 5): copy matcher field into wrapped D3D11 input,
+		// flush libplacebo, run native D3D11 compute passes (which unbind all CS slots on exit), then copy back.
+		pl_tex fieldIn = sceneCameraEngine->FieldInTex();
+		if (!fieldIn || !Copy(field, fieldIn))
+			return true;
+		pl_gpu_flush(gpu);
+
+		VpSceneCamera::PairOutput out{};
+		const bool ran = sceneCameraEngine->ExecutePreparedPair(in, out);
+		if (ran && out.fieldModified && sceneCameraEngine->FieldOutTex())
+			(void)Copy(sceneCameraEngine->FieldOutTex(), field);
+		sceneCameraAuxEngineValid = ran && out.auxValid && (sceneCameraEngine->AuxTex() != nullptr);
 		return true;
 	}
 

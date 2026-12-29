@@ -116,6 +116,12 @@ namespace VpMotion
 		// Wave D (Pack #1): indexed snapshot sub-field & camera accessors (never silently alias slot 0 for other slots).
 		virtual pl_tex SnapSubFieldAt(int) const { return nullptr; }
 		virtual pl_tex SnapCameraAt(int) const { return nullptr; }
+		// CAMERA-BUILD-SPEC-2 s6: scene camera auxiliary error+marks beside the field & stored camera record lookup.
+		virtual pl_tex LiveCameraAux() const { return nullptr; }
+		virtual pl_tex SnapCameraAuxAt(int) const { return nullptr; }
+		virtual int CameraAuxCellSizePx() const { return 16; }
+		virtual bool SceneCameraOf(uint64_t /*toSeq*/, uint64_t /*streamEra*/, VpSceneCamera::SceneCameraRecord& /*out*/) const { return false; }
+		virtual void SweepSceneCameraLateCuts(uint64_t /*streamEra*/, const std::function<bool(uint64_t)>& /*isConfirmedCut*/) const {}
 	};
 
 	// K4: the guidance sink handed to the pre-estimate hook, 1:1 onto the matcher's SetCameraGuidance.
@@ -420,6 +426,7 @@ namespace VpMotion
 		uint64_t LatestVerifiedFieldSeq() const override;
 		uint64_t FieldEra() const override;                  // the validity epoch
 		bool FieldOf(uint64_t seq, VerifiedField& out) const override;
+		bool SceneCameraOf(uint64_t pairTo, VpSceneCamera::SceneCameraRecord& out) const override;
 		float FieldScale() const override { return 1.0f; }   // the field is in source px
 		// F2: the seed of the live pair under FieldOf's rules (VectorEngine.cpp; HOOKS.md section 7).
 		bool SeedFieldOf(uint64_t pairTo, SeedField& out) const override;

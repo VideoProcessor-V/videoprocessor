@@ -298,7 +298,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			// The optical-flow engine and its camera estimate (audit 2026-10-16: never reached a live matcher).
 			current.opticalFlow != next.opticalFlow || current.opticalFlowGlobal != next.opticalFlowGlobal ||
 			current.opticalFlowGlobalFallback != next.opticalFlowGlobalFallback ||
-			current.opticalFlowCostTrust != next.opticalFlowCostTrust || current.opticalFlowFbCheck != next.opticalFlowFbCheck;
+			current.opticalFlowCostTrust != next.opticalFlowCostTrust || current.opticalFlowFbCheck != next.opticalFlowFbCheck ||
+			current.sceneCamera != next.sceneCamera;
 		// The measured content rate (it follows the source; converts the per-frame values) and
 		// the switch itself change no vector's meaning.
 		if (meaningChanged || current.sourceHz != next.sourceHz || current.referenceRateHz != next.referenceRateHz ||
@@ -495,6 +496,14 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	// and reads what it did right after. No hook registered (camera guidance off) = the matcher's Estimate only, as
 	// before: nothing bound, no extra GPU work. Never for the warm-up's dummy A -> A estimate.
 	dejudder->SetWarmUp(vectorEstimate.motionEngineWarming);
+	dejudder->SetSceneCameraMeta(
+		motionValidity.Epoch(),
+		width,
+		height,
+		vpvSettings.dejudderLowRes == "all",
+		aSequence != 0 && aSequence == bSequence);
+	if (!vectorEstimate.motionEngineWarming && vpvSettings.sceneCameraModel)
+		dejudder->SweepSceneCameraLateCuts(motionValidity.Epoch(), [this](uint64_t seq) { return motionValidity.IsConfirmedCut(seq); });
 	VpMotion::MatcherSkeletonMemoScope<Dejudder::MotionWarp> memoScope(*dejudder,
 		vectorEstimate.motionEngineWarming ? std::shared_ptr<VpSkeleton::SkeletonMemo>() : vectorEngine.SkeletonMemoFor(bSequence), bSequence);
 	auto runEstimate = [&]() {
@@ -515,7 +524,15 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		motionEstimated = runEstimate();
 	}
 	memoScope.Release();
-	if (!vectorEstimate.motionEngineWarming) Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
+	if (!vectorEstimate.motionEngineWarming)
+	{
+		Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
+		if (vpvSettings.sceneCameraModel && dejudder->SceneCameraSessionDisabled())
+			SyncFallback(FallbackCatalog::Engaged("camera_model", dejudder->SceneCameraSessionDisabledReason()));
+		else
+			SyncFallback(FallbackCatalog::Released("camera_model"));
+		UpdateSceneCameraStatus(vpvSettings.sceneCameraModel ? dejudder->SceneCameraStatusText() : std::string());
+	}
 	dejudder->SetWarmUp(false);
 	if (motionEstimated && !vectorEstimate.motionEngineWarming)
 		++vectorEngine.WorkCounters().matcherEstimates;   // W2-C1 (B9): the warm-up's dummy estimate is counted as a warm-up
@@ -568,7 +585,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		else if (dejudder->ExternalFlowUsed())
 			motionSrc = VpMotion::Source::EngineAhead;
 		motionSegment.Publish(VpMotion::Direction::Forward, aSequence, bSequence,
-			MotionShadowField{ aSequence, bSequence, dejudder->Field(), dejudder->FrameTrust(), dejudder->SubField(), dejudder->Camera(), dejudder->GrainError() },   // SK-MV: P3 (+P2/P2m by the source) published with its textures
+			MotionShadowField{ aSequence, bSequence, dejudder->Field(), dejudder->FrameTrust(), dejudder->SubField(), dejudder->Camera(), dejudder->GrainError(), dejudder->SceneCameraAux(), dejudder->SceneCameraAuxCellSizePx() },   // SK-MV: P3 (+P2/P2m by the source) published with its textures
 			motionSrc,   // W2-C5b: EngineAtRender = served on demand
 			motionShadowEpoch, 0, isGapPair || bSequence != aSequence + 1);
 	}

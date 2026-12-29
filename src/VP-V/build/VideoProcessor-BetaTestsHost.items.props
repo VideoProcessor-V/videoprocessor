@@ -29,6 +29,10 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\drive\led_measure\NativeCopyReadback.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\drive\led_measure\NativeReadback.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\MotionAheadProducer.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\scene_camera\SceneCameraEngine.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\lane\P1EngineHalf.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

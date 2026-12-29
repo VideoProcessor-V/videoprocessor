@@ -298,6 +298,16 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 						sa.statusU7Cuts.load(std::memory_order_relaxed), sa.statusUnanswered.load(std::memory_order_relaxed)).c_str());
 					lines.sceneCuts.Set(true, sceneCuts.GetString());
 				}
+				// CAMERA-BUILD-SPEC-2 s7: "Camera:" status line (on / none: <reason>; absent when camera_model = off or Original).
+				if (impl->vpvSettings.sceneCameraModel)
+				{
+					const std::string camLine = impl->SceneCameraStatusShown();
+					if (!camLine.empty())
+					{
+						const CString cam(camLine.c_str());
+						lines.camera.Set(true, cam.GetString());
+					}
+				}
 				std::vector<std::string> extensionLines;
 				RendererExtension::CollectStatusLines(
 					RendererExtension::StatusKind::Lines, impl.get(), extensionLines);

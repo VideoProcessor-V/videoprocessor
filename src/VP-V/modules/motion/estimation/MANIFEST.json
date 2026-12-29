@@ -240,6 +240,11 @@
     "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.h",
     "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.cpp",
     "src/VP-V/modules/motion/estimation/scene_camera/SceneCameraInput.h",
+    "src/VP-V/modules/motion/estimation/scene_camera/scene_camera.hlsl",
+    "src/VP-V/modules/motion/estimation/scene_camera/SceneCameraShaderSource.h",
+    "src/VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.h",
+    "src/VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.cpp",
+    "src/VP-V/modules/motion/estimation/SceneCameraFill.h",
     "src/VP-V/modules/motion/estimation/scene_camera/README.md",
     "src/VP-V/modules/motion/estimation/scene_camera/tests/CardCameraStep1CpuTests.cpp",
     "src/VP-V/modules/motion/estimation/scene_camera/tests/CardCameraStep1GpuTests.cpp"

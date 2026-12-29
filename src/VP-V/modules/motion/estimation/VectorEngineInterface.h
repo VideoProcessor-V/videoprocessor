@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace CameraModel { struct GuidanceFrame; }
+namespace VpSceneCamera { struct SceneCameraRecord; }
 
 namespace VpMotion
 {
@@ -50,6 +51,12 @@ namespace VpMotion
 		float scaleToSourcePx = 1.0f;              // multiply a field vector by this to get source px
 		VpIndicator::Stamp stamp;                  // the stamp the field was computed under
 		int matcherSlot = -1;                      // -1 = live slot (fields_[0]), >= 0 = matcher snapshot slot
+		// CAMERA-BUILD-SPEC-2 s6 & Order prep c: per-cell error + marks beside the finished field (null when off),
+		// plus reserved empty fields for the future joint-correction pass (8 px cells, thing id, repaired mark).
+		pl_tex cameraAux = nullptr;
+		int auxCellSizePx = 16;
+		pl_tex thingId = nullptr;
+		pl_tex repairedMask = nullptr;
 	};
 
 	// F2 (camera fit input): the optical-flow engine's SEED of one source pair (the searching matcher's ofSearch pair, the
@@ -298,6 +305,9 @@ namespace VpMotion
 			why = "p2 cpu form: no pair store";
 			return false;
 		}
+		// CAMERA-BUILD-SPEC-2 s6: read-only lookup of the stored scene camera record ending at `pairTo`
+		// (asking never calculates, never starts the matcher or NVOF producer). Default: absent (fakes).
+		virtual bool SceneCameraOf(uint64_t /*pairTo*/, VpSceneCamera::SceneCameraRecord& /*out*/) const { return false; }
 	};
 
 	// What Query(kVectorEngineQueryId) returns. EngineFor(host) = the engine of that renderer (host = the pointer the

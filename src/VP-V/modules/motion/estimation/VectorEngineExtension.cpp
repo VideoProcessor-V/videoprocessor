@@ -6,6 +6,7 @@
 
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/motion/estimation/SceneCameraFill.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/global_model/PairGlobalFill.h>
@@ -71,13 +72,17 @@ namespace VpMotion
 	bool VectorEngineExtension::OnFrame(RE::FrameContext& c)
 	{
 		if (c.phase != RE::FramePhase::Entrance
-			|| (p3Registered_.load(std::memory_order_acquire) && pairGlobalRegistered_.load(std::memory_order_acquire))
+			|| (p3Registered_.load(std::memory_order_acquire)
+				&& pairGlobalRegistered_.load(std::memory_order_acquire)
+				&& sceneCameraRegistered_.load(std::memory_order_acquire))
 			|| Vpv::Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 			return false;
 		if (!p3Registered_.load(std::memory_order_acquire) && TryRegisterP3FieldFill())
 			p3Registered_.store(true, std::memory_order_release);
 		if (!pairGlobalRegistered_.load(std::memory_order_acquire) && TryRegisterPairGlobalCpuFill())
 			pairGlobalRegistered_.store(true, std::memory_order_release);
+		if (!sceneCameraRegistered_.load(std::memory_order_acquire) && TryRegisterSceneCameraFill())
+			sceneCameraRegistered_.store(true, std::memory_order_release);
 		return false;
 	}
 
@@ -89,6 +94,11 @@ namespace VpMotion
 	bool VectorEngineExtension::PairGlobalRegistered() const
 	{
 		return pairGlobalRegistered_.load(std::memory_order_acquire);
+	}
+
+	bool VectorEngineExtension::SceneCameraRegistered() const
+	{
+		return sceneCameraRegistered_.load(std::memory_order_acquire);
 	}
 
 	void RegisterVectorEngineExtension()

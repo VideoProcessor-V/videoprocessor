@@ -8,6 +8,7 @@
 #include <VP-V/modules/motion/consumers/FrameInterpolator.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/motion/estimation/MotionWarmup.h>
+#include <VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.h>
 #include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/core/VramUsers.h>
@@ -283,6 +284,17 @@ namespace VpMotionWarmup
 				return false;
 			if (Cancelled())
 				return false;
+			// CAMERA-BUILD-SPEC-2 s5: compile all 33 + 4 scene camera HLSL shaders on the motion warm-up
+			// worker thread (NEVER on the drawing thread); off = 0 scene camera shaders compiled.
+			if (contract.sceneCamera && (featureLevel == 0 || featureLevel >= static_cast<int>(D3D_FEATURE_LEVEL_11_1)))
+			{
+				Optional("scene camera shaders", [] {
+					std::string err;
+					return VpSceneCamera::PrecompileAllSceneCameraShaders(&err);
+				});
+				if (Cancelled())
+					return false;
+			}
 			Optional("interpolator", [&] { return WarmInterpolator(owned, gpu); });
 			if (Cancelled())
 				return false;
@@ -686,6 +698,11 @@ namespace VpMotionWarmup
 			engageSeen = false;
 			if (!wanted)
 				return out;
+			// Even when the libplacebo disk cache already satisfies the matcher contract (or cacheEnabled is false),
+			// ensure the 37 native D3D11 scene camera HLSL shaders precompile on a background worker thread
+			// (NEVER on the drawing thread) whenever camera_model is on.
+			if (contract.sceneCamera)
+				EnsureSceneCameraBackgroundWarmup(context);
 			prepared.store(true, std::memory_order_release);
 			cacheEnabled.store(context.cacheEnabled, std::memory_order_release);
 			const KeyInfo& k = Refresh(contract);
@@ -817,6 +834,8 @@ namespace VpMotionWarmup
 			}
 			if (activeWorker)
 				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire, reaperOwnerId);
+			if (sceneCameraWorker)
+				VpWarmupReaper::Retire(std::move(sceneCameraWorker), nullptr, reaperOwnerId);
 			worker.Invalidate(true);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
@@ -871,6 +890,8 @@ namespace VpMotionWarmup
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(true);
+			if (sceneCameraWorker)
+				sceneCameraWorker->Invalidate(false);
 			worker.Invalidate(true);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
@@ -960,8 +981,32 @@ namespace VpMotionWarmup
 			Publish(out, std::string());
 		}
 
+		void EnsureSceneCameraBackgroundWarmup(const Context& context)
+		{
+			if (stopped.load(std::memory_order_acquire) ||
+				VpSceneCamera::AreSceneCameraShadersReady() ||
+				VpSceneCamera::DidSceneCameraShaderCompileFail())
+				return;
+			if (context.device && context.device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1)
+				return;
+			if (!sceneCameraWorker)
+				sceneCameraWorker = std::make_shared<NlsPipelinePreparation>();
+			static const std::string kSceneCamKey = "scene_camera_hlsl_v1";
+			if (sceneCameraWorker->Get(kSceneCamKey) == NlsPipelinePreparation::Status::Missing)
+			{
+				(void)sceneCameraWorker->Submit(kSceneCamKey, []() {
+					std::string err;
+					const bool ok = VpSceneCamera::PrecompileAllSceneCameraShaders(&err);
+					if (!ok && !err.empty())
+						DebugLog::Log("Scene camera shader warm-up failed (%s)", err.c_str());
+					return ok;
+				});
+			}
+		}
+
 		NlsPipelinePreparation worker;   // retained for MotionWarmupControllerTests ABI; production jobs run on activeWorker
 		std::shared_ptr<NlsPipelinePreparation> activeWorker;
+		std::shared_ptr<NlsPipelinePreparation> sceneCameraWorker;
 		uint64_t reaperOwnerId = 0;
 		mutable std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;

@@ -21,6 +21,7 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/motion/estimation/VectorEngineFallbackSync.h>
+#include <VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.h>
 #include <VP-V/core/AnalysisLane.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/ProductCatalog.h>
@@ -1775,6 +1776,7 @@ namespace VpMotion
 		pl_tex fwd = nullptr;
 		pl_tex trust = nullptr;
 		pl_tex bwd = nullptr;
+		pl_tex cameraAux = nullptr;
 		for (size_t i = 0; i < kFieldSlots; ++i)
 		{
 			const FieldRecord& rec = fields_[i];
@@ -1792,6 +1794,7 @@ namespace VpMotion
 				{
 					trust = matcher_->LiveTrust();
 					bwd = matcher_->LiveBwd();
+					cameraAux = matcher_->LiveCameraAux();
 				}
 			}
 			else
@@ -1806,6 +1809,7 @@ namespace VpMotion
 				{
 					trust = matcher_->SnapTrustAt(rec.matcherSlot);
 					bwd = matcher_->SnapBwdAt(rec.matcherSlot);
+					cameraAux = matcher_->SnapCameraAuxAt(rec.matcherSlot);
 				}
 			}
 			if (candidate != nullptr)
@@ -1832,6 +1836,35 @@ namespace VpMotion
 		// The stamp of the pair's later frame from the bound Indicator (resync on); unbound: the default Stamp.
 		motionValidity.StampAt(matched->to, out.stamp);
 		out.matcherSlot = matchedSlot;
+		out.cameraAux = cameraAux;
+		out.auxCellSizePx = matcher_->CameraAuxCellSizePx();
+		out.thingId = nullptr;
+		out.repairedMask = nullptr;
+		return true;
+	}
+
+	bool VectorEngine::SceneCameraOf(uint64_t pairTo, VpSceneCamera::SceneCameraRecord& out) const
+	{
+		out = VpSceneCamera::SceneCameraRecord{};
+		if (!matcher_ || pairTo == 0)
+			return false;
+		const uint64_t epoch = motionValidity.Epoch();
+		matcher_->SweepSceneCameraLateCuts(epoch, [this](uint64_t seq) { return motionValidity.IsConfirmedCut(seq); });
+		if (!matcher_->SceneCameraOf(pairTo, epoch, out) || !out.valid)
+		{
+			out = VpSceneCamera::SceneCameraRecord{};
+			return false;
+		}
+		if (out.fromFrame <= 0 || out.toFrame != static_cast<int64_t>(pairTo) ||
+			!motionValidity.PairServes(
+				static_cast<uint64_t>(out.fromFrame),
+				static_cast<uint64_t>(out.toFrame),
+				out.streamEra,
+				epoch))
+		{
+			out = VpSceneCamera::SceneCameraRecord{};
+			return false;
+		}
 		return true;
 	}
 

@@ -73,6 +73,7 @@ namespace VpMotionWarmup
 		int grain = 0;
 		unsigned long long renderSignature = 0;
 		bool dejudderConfigured = true;          // true: source/rendered de-judder may run (default true keeps existing callers/tests unchanged)
+		bool sceneCamera = false;                // CAMERA-BUILD-SPEC-2 s5: precompile 33+4 scene camera HLSL shaders in motion warm-up
 	};
 
 	namespace detail
@@ -122,7 +123,7 @@ namespace VpMotionWarmup
 				m.blockTaper, m.motionRolloff, m.lowRes, m.lowResAll, m.globalTwo, m.regionalHold, m.fadeMatch, m.verifyPixels, m.pixelTrust,
 				m.sourceWarpCatmull, m.generalRates, m.pictureArea, m.opticalFlow, m.opticalFlowCandidate, m.opticalFlowSeed,
 				m.opticalFlowGlobal, m.opticalFlowGlobalFallback, m.opticalFlowCostTrust, m.opticalFlowFbCheck, m.historyFixes,
-				m.pixelTrustedVectors, m.pixelTrustMotion })
+				m.pixelTrustedVectors, m.pixelTrustMotion, m.sceneCamera })
 				sink.Int(v ? 1 : 0);
 		}
 	}
@@ -161,6 +162,7 @@ namespace VpMotionWarmup
 		sink.Int(c.grain);
 		sink.Int(static_cast<long long>(c.renderSignature));
 		sink.Int(c.dejudderConfigured ? 1 : 0);
+		sink.Int(c.sceneCamera ? 1 : 0);
 		return !c.planeFormats.empty() && !c.planeFormats[0].empty() && c.matchWidth > 0 && c.matchHeight > 0;
 	}
 

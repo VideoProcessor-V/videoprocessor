@@ -44,6 +44,12 @@ namespace VpMotion
 		bool valid = false;
 		pl_tex field = nullptr, frameTrust = nullptr, subField = nullptr, grainError = nullptr;
 		pl_tex camera = nullptr, pixelMask = nullptr, vectorOk = nullptr;
+		// CAMERA-BUILD-SPEC-2 s6 & Order prep c: per-cell stated error + marks beside the field (empty when off),
+		// plus reserved empty fields for the future joint-correction pass.
+		pl_tex cameraAux = nullptr;
+		int auxCellSizePx = 16;
+		pl_tex thingId = nullptr;
+		pl_tex repairedMask = nullptr;
 		bool Usable() const { return field != nullptr && frameTrust != nullptr; }
 	};
 	// The renderer's validity rules for the matcher's live outputs, as pure functions (render-thread state passed in; CPU-testable).
@@ -177,6 +183,32 @@ namespace VpMotion
 				? dejudder->SnapCamera()
 				: nullptr;
 		}
+		pl_tex LiveCameraAux() const override
+		{
+			return dejudder ? dejudder->SceneCameraAux() : nullptr;
+		}
+		pl_tex SnapCameraAuxAt(int slot) const override
+		{
+			if (slot != 0 || !dejudder)
+				return nullptr;
+			Dejudder::IFieldSource::Set s;
+			return SnapshotFieldSet(dejudder->SnapshotGeneration(), s) == Dejudder::IFieldSource::SnapshotState::Valid
+				? s.cameraAux
+				: nullptr;
+		}
+		int CameraAuxCellSizePx() const override
+		{
+			return dejudder ? dejudder->SceneCameraAuxCellSizePx() : 16;
+		}
+		bool SceneCameraOf(uint64_t toSeq, uint64_t streamEra, VpSceneCamera::SceneCameraRecord& out) const override
+		{
+			return dejudder && dejudder->SceneCameraRecordOf(toSeq, streamEra, out);
+		}
+		void SweepSceneCameraLateCuts(uint64_t streamEra, const std::function<bool(uint64_t)>& isConfirmedCut) const override
+		{
+			if (dejudder)
+				dejudder->SweepSceneCameraLateCuts(streamEra, isConfirmedCut);
+		}
 
 		// ---- SK-MV pass-through (TEMPORARY until P5c): Dejudder::IFieldSource ----------------------------------
 		// ONE source for the renderer's motion reads when the matcher is bound (RunDejudderEstimate binds it). Live: the motion segment's
@@ -197,6 +229,8 @@ namespace VpMotion
 			set.frameTrust = d.field->frameTrust;
 			set.subField = d.field->subField;
 			set.grainError = d.field->grainError;
+			set.cameraAux = d.field->cameraAux;
+			set.auxCellSizePx = d.field->auxCellSizePx;
 			set.from = d.field->from;
 			set.to = d.field->to;
 			return true;
@@ -287,6 +321,10 @@ namespace VpMotion
 			s.camera = dejudder->Camera();
 			s.pixelMask = dejudder->PixelMask();
 			s.vectorOk = dejudder->VectorOk();
+			s.cameraAux = dejudder->SceneCameraAux();
+			s.auxCellSizePx = dejudder->SceneCameraAuxCellSizePx();
+			s.thingId = nullptr;
+			s.repairedMask = nullptr;
 			return s;
 		}
 		// T-AR3-N1 (AUDIT-R 1fa78cdb9 N1; doc 91 D "PairValidAt everywhere"): the P3 view's validity is the pair form the other
@@ -335,6 +373,10 @@ namespace VpMotion
 			pl_tex Camera() const { return matcher ? matcher->SnapCamera() : nullptr; }
 			pl_tex PixelMask() const { return matcher ? matcher->SnapPixelMask() : nullptr; }
 			pl_tex VectorOk() const { return matcher ? matcher->SnapVectorOk() : nullptr; }
+			pl_tex CameraAux() const { return matcher ? matcher->SnapSceneCameraAux() : nullptr; }
+			int AuxCellSizePx() const { return matcher ? matcher->SceneCameraAuxCellSizePx() : 16; }
+			pl_tex ThingId() const { return nullptr; }       // Order prep c: reserved empty for future joint pass
+			pl_tex RepairedMask() const { return nullptr; }  // Order prep c: reserved empty for future joint pass
 			bool Usable() const { return Field() && FrameTrust(); }
 		};
 		P3Snapshot Snapshot() const {

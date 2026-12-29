@@ -74,6 +74,7 @@ namespace MatcherSettingsFromProfile
 		settings.holdHysteresis = profile.dejudderHoldHysteresis;
 		settings.blockTaper = profile.dejudderBlockTaper;
 		settings.taperSad = static_cast<float>(profile.dejudderTaperSad);
+		settings.sceneCamera = profile.sceneCameraModel;
 		return settings;
 	}
 }

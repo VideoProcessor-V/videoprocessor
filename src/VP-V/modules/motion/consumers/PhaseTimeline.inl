@@ -228,6 +228,8 @@ void VpvHostAccess::ImplState::ReleaseDejudder()
 	VpMotion::SyncPolicyMotionWarpRelease(VpMotion::DecisionOutcome::ReleaseBranch,
 		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 	SyncFallback(FallbackCatalog::Released("product.interpolator"));
+	SyncFallback(FallbackCatalog::Released("camera_model"));
+	UpdateSceneCameraStatus(std::string());
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, true);
 	dejudderLiveFieldFrom = 0;
 	motionSegment.Retract(VpMotion::Direction::Forward);

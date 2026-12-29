@@ -101,6 +101,7 @@ void VpvHostAccess::ImplState::PlanMotionWarmup(const pl_frame& renderImage, con
 		contract.interpolator = vpvSettings.interpolation != decltype(vpvSettings.interpolation)::Off || vpvSettings.interpolationFillGaps;
 		contract.dejudderConfigured = facts.extrasConfigured;
 		contract.grain = static_cast<int>(vpvSettings.interpolationGrain);
+		contract.sceneCamera = matcher.sceneCamera && !pipelineSlots.OriginalPathway();
 	}
 	const VpMotionWarmup::Context context{ renderImage, target, renderParams, ready ? d3d11->device : nullptr, cache, shaderCacheEnabled,
 		nlsPreparationNoCompute };
