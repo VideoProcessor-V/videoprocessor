@@ -104,7 +104,8 @@ Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_s
     const int32_t k = static_cast<int32_t>(std::floor(p + 1e-9));
     const double s = p - static_cast<double>(k);
 
-    if (tolerance_ms_ > 0.0 && film_hz_ > 0.0) {
+    // Never snap during "drifting": doing so would bypass the pixel-motion veto (px / motion_px).
+    if (state_ != "drifting" && tolerance_ms_ > 0.0 && film_hz_ > 0.0) {
         const double tol_frames = EffectiveClockToleranceFrames(tolerance_ms_, film_hz_, active_grid_num);
         if (s <= tol_frames) {
             return { k, 0.0, state_ };

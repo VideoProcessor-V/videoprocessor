@@ -170,7 +170,7 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
             return;
         }
 
-        // Re-fetch active chroma if source touched bar or sits within 4 full-res px of bar border.
+        // Re-fetch active chroma if source touched bar or sits within 4 full-res px of an actual bar border.
         float2 uvCur = tSnapUV.Load(int3(hxy, 0)).xy;
         uint packed = tFrIdxIn.Load(int3(xy4, 0));
         uint slot = UnpackSlot(packed);
@@ -180,8 +180,10 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
             int2 srcXY = int2(int(flatIdx % gW4), int(flatIdx / gW4));
             bool fromBar = (srcXY.x < gBarBox4.x) || (srcXY.x >= gBarBox4.z)
                 || (srcXY.y < gBarBox4.y) || (srcXY.y >= gBarBox4.w);
-            bool nearBorder = (xy4.x < gBarBox4.x + 4) || (xy4.x >= gBarBox4.z - 4)
-                || (xy4.y < gBarBox4.y + 4) || (xy4.y >= gBarBox4.w - 4);
+            bool nearBorder = ((gBarBox4.x > 0) && (srcXY.x < gBarBox4.x + 4))
+                || ((gBarBox4.z < int(gW4)) && (srcXY.x >= gBarBox4.z - 4))
+                || ((gBarBox4.y > 0) && (srcXY.y < gBarBox4.y + 4))
+                || ((gBarBox4.w < int(gH4)) && (srcXY.y >= gBarBox4.w - 4));
             if (fromBar || nearBorder) {
                 int lxLo = clamp(gBarBox4.x, 0, int(gW4) - 1);
                 int lxHi = max(clamp(gBarBox4.z - 1, 0, int(gW4) - 1), lxLo);

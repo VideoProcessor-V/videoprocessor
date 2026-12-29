@@ -499,6 +499,7 @@ int main(int argc, char** argv) {
         int32_t pairK,
         double sReq,
         const std::string& clockState,
+        int32_t gridNum,
         const std::string& labelForClip,
         bool allowReuseCache,
         std::vector<uint16_t>* outY,
@@ -509,7 +510,7 @@ int main(int argc, char** argv) {
         StationTimingsMs* outTimings,
         FallbackTelemetry* outTel) -> bool {
         const Station1TimeDecision td = ResolveStation1Time(
-            opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step, clockState);
+            opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step, clockState, gridNum);
 
         const int32_t dirInt = td.mirrored ? 1 : 0;
         const char* dirTag = td.mirrored ? "mir" : "fwd";
@@ -658,6 +659,8 @@ int main(int argc, char** argv) {
 
     if (opt.mode == "parity") {
         // Parity mode: corner label is strictly disabled (empty string)!
+        Station1Clock parityClock(opt.film_rate, opt.display_rate, 0.01, 0.5, 12, 2.5e-3, sw.time_tolerance_ms);
+        const int32_t parityGridNum = parityClock.HasGrid() ? parityClock.GridNum() : 0;
         std::vector<uint16_t> outY, outUV, bgY, bgUV;
         std::vector<uint32_t> frIdx;
         std::vector<StationTimingsMs> samples;
@@ -666,7 +669,7 @@ int main(int argc, char** argv) {
             resetSlotCaches();
             StationTimingsMs tm{};
             if (!loadAndExecuteOnePicture(
-                    opt.pair_k, opt.shift_s, "direct", "", false, &outY, &outUV, &bgY, &bgUV, &frIdx, &tm, &tel)) {
+                    opt.pair_k, opt.shift_s, "direct", parityGridNum, "", false, &outY, &outUV, &bgY, &bgUV, &frIdx, &tm, &tel)) {
                 std::cerr << "Parity run failed: " << err << "\n";
                 return 4;
             }
@@ -733,8 +736,9 @@ int main(int argc, char** argv) {
 
             StationTimingsMs tm{};
             FallbackTelemetry tel{};
+            const int32_t clipGridNum = clock.HasGrid() ? clock.GridNum() : 0;
             if (!loadAndExecuteOnePicture(
-                    kCur, sCur, clockStateCur, opt.corner_label, true, &outY, &outUV, nullptr, nullptr, nullptr, &tm, &tel)) {
+                    kCur, sCur, clockStateCur, clipGridNum, opt.corner_label, true, &outY, &outUV, nullptr, nullptr, nullptr, &tm, &tel)) {
                 std::cerr << "Clip frame " << shownIdx << " (k=" << kCur << ", s=" << sCur << ") failed: " << err << "\n";
                 _pclose(ffPipe);
                 return 4;
