@@ -1235,5 +1235,199 @@ namespace QueueFlightStateTestsNs
 					L"negative control: call outside if (!originalOnDequeue) closing brace must be rejected");
 			}
 		}
+
+		// Fix 6: LvrHostQueueDispatch::OnFrameDequeued must emit RendererExtension::QueueEvent::Gap
+		// when pendingDropOverflowCount > 0u strictly inside if (!originalOnDequeue) and before
+		// FramePhase::Begin, while preventing duplicate Gap emission via emittedOverflowGap when
+		// dequeuedMeta.gapBefore is also true.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DropOverflowEmitsSingleGapBeforeBeginInsideOriginalGate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DropOverflowEmitsSingleGapBeforeBeginInsideOriginalGate)
+		{
+			// Brace-balanced Original-gate verifier matching callInsideOriginalGate over comment/string-stripped code.
+			auto callInsideOriginalGate = [](const std::string& rawSrc, const std::string& callToken) -> bool {
+				const std::string code = StripCommentsAndStrings(rawSrc);
+				const size_t callPos = code.find(callToken);
+				if (callPos == std::string::npos)
+					return false;
+				size_t searchPos = 0u;
+				while (true)
+				{
+					const size_t gatePos = code.find("if (!originalOnDequeue)", searchPos);
+					if (gatePos == std::string::npos || gatePos > callPos)
+						return false;
+					const size_t openBrace = code.find('{', gatePos);
+					if (openBrace == std::string::npos || openBrace > callPos)
+						return false;
+					const size_t closeBrace = FindEnclosingBlockEnd(code, openBrace + 1u);
+					if (closeBrace == std::string::npos)
+						return false;
+					if (callPos > openBrace && callPos < closeBrace)
+						return true;
+					searchPos = gatePos + 1u;
+				}
+			};
+
+			auto verifyOverflowGapContract = [&](const std::string& rawSrc) -> bool {
+				const std::string code = StripCommentsAndStrings(rawSrc);
+				const size_t ovfTokenPos = code.find("if (pendingDropOverflowCount > 0u)");
+				if (ovfTokenPos == std::string::npos)
+					return false;
+				if (!callInsideOriginalGate(rawSrc, "if (pendingDropOverflowCount > 0u)"))
+					return false;
+
+				// Extract the enclosing brace-balanced if (!originalOnDequeue) { ... } body.
+				size_t gateOpen = std::string::npos;
+				size_t gateClose = std::string::npos;
+				size_t searchPos = 0u;
+				while (true)
+				{
+					const size_t gatePos = code.find("if (!originalOnDequeue)", searchPos);
+					if (gatePos == std::string::npos || gatePos > ovfTokenPos)
+						return false;
+					const size_t openBrace = code.find('{', gatePos);
+					if (openBrace == std::string::npos || openBrace > ovfTokenPos)
+						return false;
+					const size_t closeBrace = FindEnclosingBlockEnd(code, openBrace + 1u);
+					if (closeBrace == std::string::npos)
+						return false;
+					if (ovfTokenPos > openBrace && ovfTokenPos < closeBrace)
+					{
+						gateOpen = openBrace;
+						gateClose = closeBrace;
+						break;
+					}
+					searchPos = gatePos + 1u;
+				}
+				const std::string gateBody = code.substr(gateOpen + 1u, gateClose - (gateOpen + 1u));
+
+				const size_t ovfIf = gateBody.find("if (pendingDropOverflowCount > 0u)");
+				const size_t flagDecl = gateBody.find("bool emittedOverflowGap = false;");
+				if (ovfIf == std::string::npos || flagDecl == std::string::npos || flagDecl > ovfIf)
+					return false;
+				const size_t ovfOpen = gateBody.find('{', ovfIf);
+				if (ovfOpen == std::string::npos)
+					return false;
+				const size_t ovfClose = FindEnclosingBlockEnd(gateBody, ovfOpen + 1u);
+				if (ovfClose == std::string::npos)
+					return false;
+				const std::string ovfBody = gateBody.substr(ovfOpen + 1u, ovfClose - (ovfOpen + 1u));
+				if (ovfBody.find("RendererExtension::NotifyQueue") == std::string::npos ||
+					ovfBody.find("RendererExtension::QueueEvent::Gap") == std::string::npos ||
+					ovfBody.find("emittedOverflowGap = true;") == std::string::npos)
+				{
+					return false;
+				}
+
+				// dequeuedMeta.gapBefore must be guarded by && !emittedOverflowGap (no unguarded duplicate Gap).
+				if (gateBody.find("if (dequeuedMeta.gapBefore)") != std::string::npos)
+					return false;
+				const size_t gapGuardIf = gateBody.find("if (dequeuedMeta.gapBefore && !emittedOverflowGap)");
+				if (gapGuardIf == std::string::npos || gapGuardIf < ovfClose)
+					return false;
+				const size_t gapOpen = gateBody.find('{', gapGuardIf);
+				if (gapOpen == std::string::npos)
+					return false;
+				const size_t gapClose = FindEnclosingBlockEnd(gateBody, gapOpen + 1u);
+				if (gapClose == std::string::npos)
+					return false;
+				const std::string gapBody = gateBody.substr(gapOpen + 1u, gapClose - (gapOpen + 1u));
+				if (gapBody.find("RendererExtension::NotifyQueue") == std::string::npos ||
+					gapBody.find("RendererExtension::QueueEvent::Gap") == std::string::npos)
+				{
+					return false;
+				}
+
+				// Both Gap emissions must execute strictly before FramePhase::Begin.
+				const size_t beginPos = gateBody.find("RendererExtension::FramePhase::Begin");
+				return beginPos != std::string::npos && ovfClose < beginPos && gapClose < beginPos;
+			};
+
+			// 1. Verify production LvrHostQueueDispatch.cpp satisfies the full contract.
+			const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
+			Assert::IsTrue(callInsideOriginalGate(dispatchSrc, "if (pendingDropOverflowCount > 0u)"),
+				L"LvrHostQueueDispatch.cpp must check pendingDropOverflowCount strictly inside if (!originalOnDequeue)");
+			Assert::IsTrue(verifyOverflowGapContract(dispatchSrc),
+				L"LvrHostQueueDispatch.cpp must emit QueueEvent::Gap on drop overflow before Begin and suppress duplicate Gap via emittedOverflowGap");
+
+			// 2. Mandatory in-test negative controls fed into the exact same verifiers:
+			// (a) Pre-fix code: logs on pendingDropOverflowCount > 0u without emitting QueueEvent::Gap.
+			const std::string badNoGapOnOverflow =
+				"if (!originalOnDequeue) {\n"
+				"  bool emittedOverflowGap = false;\n"
+				"  if (pendingDropOverflowCount > 0u) { DebugLog::Log(\"ovf\"); }\n"
+				"  if (dequeuedMeta.gapBefore && !emittedOverflowGap) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"  }\n"
+				"  RendererExtension::NotifyFrame(RendererExtension::FramePhase::Begin, s);\n"
+				"}\n";
+			Assert::IsFalse(verifyOverflowGapContract(badNoGapOnOverflow),
+				L"Negative control: overflow branch without QueueEvent::Gap emission must be rejected");
+
+			// (b) Original-pathway leak: overflow Gap placed outside if (!originalOnDequeue).
+			const std::string badOutsideOriginalGate =
+				"if (!originalOnDequeue) { int ok = 1; (void)ok; }\n"
+				"bool emittedOverflowGap = false;\n"
+				"if (pendingDropOverflowCount > 0u) {\n"
+				"  RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"  emittedOverflowGap = true;\n"
+				"}\n"
+				"if (dequeuedMeta.gapBefore && !emittedOverflowGap) {\n"
+				"  RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"}\n"
+				"RendererExtension::NotifyFrame(RendererExtension::FramePhase::Begin, s);\n";
+			Assert::IsFalse(callInsideOriginalGate(badOutsideOriginalGate, "if (pendingDropOverflowCount > 0u)"),
+				L"Negative control: overflow check outside if (!originalOnDequeue) must be rejected by callInsideOriginalGate");
+			Assert::IsFalse(verifyOverflowGapContract(badOutsideOriginalGate),
+				L"Negative control: overflow Gap outside if (!originalOnDequeue) must be rejected");
+
+			// (c) Duplicate Gap bug: unguarded if (dequeuedMeta.gapBefore) without && !emittedOverflowGap.
+			const std::string badDuplicateGap =
+				"if (!originalOnDequeue) {\n"
+				"  bool emittedOverflowGap = false;\n"
+				"  if (pendingDropOverflowCount > 0u) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"    emittedOverflowGap = true;\n"
+				"  }\n"
+				"  if (dequeuedMeta.gapBefore) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"  }\n"
+				"  RendererExtension::NotifyFrame(RendererExtension::FramePhase::Begin, s);\n"
+				"}\n";
+			Assert::IsFalse(verifyOverflowGapContract(badDuplicateGap),
+				L"Negative control: unguarded dequeuedMeta.gapBefore duplicate Gap emission must be rejected");
+
+			// (d) Missing emittedOverflowGap = true assignment inside the overflow branch.
+			const std::string badMissingFlagSet =
+				"if (!originalOnDequeue) {\n"
+				"  bool emittedOverflowGap = false;\n"
+				"  if (pendingDropOverflowCount > 0u) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"  }\n"
+				"  if (dequeuedMeta.gapBefore && !emittedOverflowGap) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"  }\n"
+				"  RendererExtension::NotifyFrame(RendererExtension::FramePhase::Begin, s);\n"
+				"}\n";
+			Assert::IsFalse(verifyOverflowGapContract(badMissingFlagSet),
+				L"Negative control: omitting emittedOverflowGap = true in overflow branch must be rejected");
+
+			// (e) Wrong ordering: overflow Gap emitted AFTER FramePhase::Begin.
+			const std::string badGapAfterBegin =
+				"if (!originalOnDequeue) {\n"
+				"  bool emittedOverflowGap = false;\n"
+				"  RendererExtension::NotifyFrame(RendererExtension::FramePhase::Begin, s);\n"
+				"  if (pendingDropOverflowCount > 0u) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"    emittedOverflowGap = true;\n"
+				"  }\n"
+				"  if (dequeuedMeta.gapBefore && !emittedOverflowGap) {\n"
+				"    RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, s);\n"
+				"  }\n"
+				"}\n";
+			Assert::IsFalse(verifyOverflowGapContract(badGapAfterBegin),
+				L"Negative control: QueueEvent::Gap emitted after FramePhase::Begin must be rejected");
+		}
 	};
 }

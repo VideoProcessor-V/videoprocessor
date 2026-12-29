@@ -8546,5 +8546,173 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(VpMotion::ShouldSkipExtraOnEntranceOnceFallback(false, false, true),
 				L"F142 negative control: TD inactive -> keep legacy non-TD extra fallback path");
 		}
+
+		// Fix 6: QueueEvent::Gap sets resetLaneRingPending (clearing queued drops and ignoring
+		// post-Gap stale QueueEvent::Drop until Begin), forcing RebuildCleanWithoutCarry at the
+		// next Begin(nextSeq) so NextExpectedRetire resets cleanly and post-gap frames publish
+		// with 0 TooEarly wedges across full P1 ring wraparound.
+		// Mandatory in-test negative control: on the exact same wedged ring input without
+		// QueueEvent::Gap, NextExpectedRetire stays stuck, WaitSlotReason::TooEarly fires, and
+		// post-gap P1 publications stall.
+		BEGIN_TEST_METHOD_ATTRIBUTE(QueueEventGapResetsWedgedP1RingAndIgnoresPostGapDrops)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(QueueEventGapResetsWedgedP1RingAndIgnoresPostGapDrops)
+		{
+			struct GapRunResult
+			{
+				uint64_t p1Ring = 0;
+				uint64_t nextSeq = 0;
+				uint64_t genBefore = 0;
+				uint64_t genAfterBegin = 0;
+				uint64_t nextRetireAfterBegin = 0;
+				uint64_t nextRetireAfterLoop = 0;
+				uint64_t postGapTooEarly = 0;
+				uint64_t postGapPublished = 0;
+				bool postGapTargetStillInSourceRing = false;
+				std::string commandAfterBegin;
+			};
+
+			auto runGapScenario = [](bool fireGap) -> GapRunResult {
+				GapRunResult res;
+				Rig rig(Lane("on"));
+				rig.sk.SetWorkerThreadsForTesting(false);
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+
+				// Render frame 1 cleanly to build the lane bundle and set NextExpectedRetire == 2.
+				rig.Ingress(1);
+				Assert::IsTrue(rig.Deliver(1));
+				rig.Begin(1);
+				rig.After(1);
+
+				VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
+				Assert::IsNotNull(lane);
+				Assert::AreEqual<uint64_t>(2ull, lane->NextExpectedRetire());
+
+				const std::shared_ptr<VpSkeleton::LaneState> stBefore = lane->State();
+				Assert::IsTrue(stBefore != nullptr);
+				const int p1IdxBefore = stBefore->IndexOf(VpSkeleton::kP1HalfLuma);
+				Assert::IsTrue(p1IdxBefore >= 0);
+				res.p1Ring = stBefore->table->At(size_t(p1IdxBefore)).Ring();
+				Assert::IsTrue(res.p1Ring >= 2u);
+				res.genBefore = lane->Generation();
+
+				// Wedge the remaining (p1Ring - 1) P1 ring slots with un-notified skipped frames
+				// left in Published state (simulating drop-tracker eviction of older skipped seqs).
+				const uint64_t lastWedgedSeq = res.p1Ring;
+				for (uint64_t s = 2u; s <= lastWedgedSeq; ++s)
+				{
+					rig.Ingress(static_cast<int64_t>(s));
+					Assert::IsTrue(rig.Deliver(s));
+				}
+				for (int step = 0; step < 64 && lane->StepWorker(VpSkeleton::Backend::Cpu, 10000); ++step) {}
+				for (uint64_t s = 2u; s <= lastWedgedSeq; ++s)
+				{
+					Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+						static_cast<int>(stBefore->table->At(size_t(p1IdxBefore)).StateOf(s)),
+						L"Precondition: skipped frames must occupy P1 ring slots in Published state");
+				}
+
+				// Keep ingress sequence contiguous through the skipped frame immediately before nextSeq.
+				rig.Ingress(static_cast<int64_t>(lastWedgedSeq + 1u));
+				res.nextSeq = lastWedgedSeq + 2u;
+
+				if (fireGap)
+				{
+					// Pre-Gap queued drop: must be cleared when QueueEvent::Gap arrives.
+					RE::QueueFacts preDrop;
+					preDrop.host = rig.Host();
+					preDrop.kind = RE::QueueEvent::Drop;
+					preDrop.seq = static_cast<int64_t>(lastWedgedSeq + 1u);
+					preDrop.frames = 1u;
+					preDrop.cause = 0;
+					rig.sk.OnQueue(preDrop);
+
+					// Fire QueueEvent::Gap (sets resetLaneRingPending and clears queued drops).
+					RE::QueueFacts gap;
+					gap.host = rig.Host();
+					gap.kind = RE::QueueEvent::Gap;
+					gap.seq = -1;
+					gap.text = "queue drop tracker overflow";
+					rig.resync.OnQueue(gap);
+					rig.sk.OnQueue(gap);
+
+					// Concurrent / post-Gap stale QueueEvent::Drop targeting nextSeq + 1 (>= nextSeq):
+					// MUST be ignored while resetLaneRingPending is set (neither dropsApplied nor ring drop).
+					RE::QueueFacts postGapDrop;
+					postGapDrop.host = rig.Host();
+					postGapDrop.kind = RE::QueueEvent::Drop;
+					postGapDrop.seq = static_cast<int64_t>(res.nextSeq + 2u);
+					postGapDrop.frames = 1u;
+					postGapDrop.cause = 0;
+					rig.sk.OnQueue(postGapDrop);
+				}
+
+				// Deliver post-gap frame nextSeq and its 1-frame look-ahead nextSeq + 1.
+				rig.Ingress(static_cast<int64_t>(res.nextSeq));
+				Assert::IsTrue(rig.Deliver(res.nextSeq));
+				rig.Ingress(static_cast<int64_t>(res.nextSeq + 1u));
+				Assert::IsTrue(rig.Deliver(res.nextSeq + 1u));
+
+				rig.Begin(static_cast<int64_t>(res.nextSeq));
+				res.genAfterBegin = lane->Generation();
+				res.nextRetireAfterBegin = lane->NextExpectedRetire();
+				res.commandAfterBegin = rig.Command();
+				VpSkeleton::SourceFrameView nextPlusOneView{};
+				res.postGapTargetStillInSourceRing = lane->SourceOf(res.nextSeq + 1u, &nextPlusOneView);
+				rig.After(static_cast<int64_t>(res.nextSeq));
+
+				const std::shared_ptr<VpSkeleton::LaneState> stStart = lane->State();
+				Assert::IsTrue(stStart != nullptr);
+				const uint64_t tooEarlyBefore = stStart->runner->Counters(VpSkeleton::kP1HalfLuma).waitSlotTooEarly.load();
+				const uint64_t pubBefore = stStart->runner->Counters(VpSkeleton::kP1HalfLuma).published.load();
+
+				// Drive a full P1 ring wraparound of post-gap frames.
+				for (uint64_t s = res.nextSeq + 1u; s <= res.nextSeq + res.p1Ring + 2u; ++s)
+				{
+					rig.Ingress(static_cast<int64_t>(s + 1u));
+					Assert::IsTrue(rig.Deliver(s + 1u));
+					for (int step = 0; step < 64 && lane->StepWorker(VpSkeleton::Backend::Cpu, 10000); ++step) {}
+					rig.Begin(static_cast<int64_t>(s));
+					rig.After(static_cast<int64_t>(s));
+				}
+
+				const std::shared_ptr<VpSkeleton::LaneState> stEnd = lane->State();
+				Assert::IsTrue(stEnd != nullptr);
+				res.postGapTooEarly = stEnd->runner->Counters(VpSkeleton::kP1HalfLuma).waitSlotTooEarly.load() - tooEarlyBefore;
+				res.postGapPublished = stEnd->runner->Counters(VpSkeleton::kP1HalfLuma).published.load() - pubBefore;
+				res.nextRetireAfterLoop = lane->NextExpectedRetire();
+				return res;
+			};
+
+			// Protected path: QueueEvent::Gap triggers RebuildCleanWithoutCarry at Begin(nextSeq).
+			const GapRunResult gapRes = runGapScenario(true);
+			Assert::AreEqual(gapRes.nextSeq, gapRes.nextRetireAfterBegin,
+				L"QueueEvent::Gap must reset NextExpectedRetire to nextSeq via RebuildCleanWithoutCarry");
+			Assert::IsTrue(gapRes.genAfterBegin > gapRes.genBefore,
+				L"QueueEvent::Gap must rebuild the lane state cleanly at Begin(nextSeq)");
+			Assert::IsTrue(gapRes.commandAfterBegin.find("0 drops applied") != std::string::npos,
+				L"Pre-Gap drops and post-Gap stale QueueEvent::Drop during resetLaneRingPending must be ignored");
+			Assert::IsTrue(gapRes.postGapTargetStillInSourceRing,
+				L"Post-Gap stale QueueEvent::Drop targeting nextSeq + 1 must not drop it from the source ring");
+			Assert::AreEqual<uint64_t>(0ull, gapRes.postGapTooEarly,
+				L"Post-gap P1 frames across full ring wraparound must publish with 0 TooEarly wedges");
+			Assert::IsTrue(gapRes.postGapPublished >= gapRes.p1Ring + 2u,
+				L"All post-gap P1 frames must publish cleanly after QueueEvent::Gap ring reset");
+			Assert::AreEqual(gapRes.nextSeq + gapRes.p1Ring + 3u, gapRes.nextRetireAfterLoop,
+				L"NextExpectedRetire must advance monotonically across all post-gap frames");
+
+			// Mandatory in-test negative control: exact same wedged ring without QueueEvent::Gap.
+			const GapRunResult noGapRes = runGapScenario(false);
+			Assert::AreEqual<uint64_t>(2ull, noGapRes.nextRetireAfterBegin,
+				L"Negative control: without QueueEvent::Gap, Begin must not reset NextExpectedRetire");
+			Assert::AreEqual(noGapRes.genBefore, noGapRes.genAfterBegin,
+				L"Negative control: without QueueEvent::Gap, lane does not rebuild");
+			Assert::IsTrue(noGapRes.postGapTooEarly > 0ull,
+				L"Negative control: un-notified skipped frames in P1 ring must trigger WaitSlotReason::TooEarly without QueueEvent::Gap");
+			Assert::IsTrue(noGapRes.postGapPublished < gapRes.postGapPublished,
+				L"Negative control: wedged ring without QueueEvent::Gap must stall post-gap P1 publications");
+		}
 	};
 }

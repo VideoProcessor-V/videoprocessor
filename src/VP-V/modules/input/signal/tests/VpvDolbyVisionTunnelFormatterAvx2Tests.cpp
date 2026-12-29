@@ -569,5 +569,231 @@ namespace Tests
 					L"F82: damaged first tunnel frame must NOT be silently passed through as normal SDR RGB");
 			}
 		}
+
+		// F82 safety: unconfirmed progressive non-DV SDR with neutral R and smooth B must NOT be
+		// black-screened (Cue 2 is gated on m_tunnelConfirmed), and interlaced (!m_tunnelCapable)
+		// signals must pass through to SDR even with noisy-B pixels. Negative control: the exact
+		// same noisy-B damaged-tunnel buffer on progressive still blocks SDR fallback via Cue 1.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F82_ProgressiveNonDvSdrWithNeutralRNotBlackScreenedAndInterlacedPassesThrough)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F82_ProgressiveNonDvSdrWithNeutralRNotBlackScreenedAndInterlacedPassesThrough)
+		{
+			constexpr uint32_t kW = 130u, kH = 128u;
+			VideoStateComPtr stProgressive = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			const uint32_t stride = stProgressive->BytesPerRow();
+
+			// 1. Progressive smooth dark non-DV SDR (R=128, G=20, B=20): Cue 1 (noisy B) is false,
+			//    while Cue 2 (neutral R with |R - G| > 32) would have fired pre-fix.
+			std::vector<BYTE> smoothDarkSdr(stProgressive->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+				{
+					BYTE* dst = smoothDarkSdr.data() + y * stride + x * 4u;
+					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, 128u, 20u, 20u);
+				}
+			// Precondition proving the pre-fix Cue 2 hazard is real on this exact raster:
+			// LooksLikeTunnelContent evaluates LooksLikeTunnelWith(..., allowNeutralRHeuristic=true).
+			VpvDolbyVisionTunnelFormatter::RasterView smoothRaster;
+			smoothRaster.data = smoothDarkSdr.data();
+			smoothRaster.width = kW;
+			smoothRaster.height = kH;
+			smoothRaster.stride = stride;
+			smoothRaster.encoding = VideoFrameEncoding::R210;
+			Assert::IsTrue(VpvDolbyVisionTunnelFormatter::LooksLikeTunnelContent(smoothRaster),
+				L"Negative control: Cue 2 (allowNeutralRHeuristic=true) matches R=128,G=20,B=20");
+			{
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(stProgressive);
+				(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(md.valid, L"F82: smooth non-DV SDR frame has no valid DV metadata");
+				Assert::IsFalse(md.requiresBlackFrame, L"F82: unconfirmed progressive SDR must not require black frame");
+				Assert::IsTrue(md.allowSdrFallback,
+					L"F82: unconfirmed progressive non-DV SDR with neutral R and smooth B must NOT be black-screened");
+			}
+
+			// Shared noisy-B damaged-tunnel raster (smooth G + near-neutral R + noisy low-nibble B, no valid CRC).
+			std::vector<BYTE> damagedTunnel(stProgressive->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+				{
+					const uint32_t idx = y * kW + x;
+					const uint16_t intensity = static_cast<uint16_t>((y * 2u) & 4095u);
+					const uint16_t chroma = static_cast<uint16_t>((idx & 1u) ? (2048u + 5u) : (2048u - 5u));
+					const uint8_t r8 = static_cast<uint8_t>(chroma / 16u);
+					const uint8_t g8 = static_cast<uint8_t>(intensity / 16u);
+					const uint8_t b8 = static_cast<uint8_t>(((idx * 73u + 19u) & 0x0Fu) * 16u + ((idx * 37u) & 0x0Fu));
+					BYTE* dst = damagedTunnel.data() + y * stride + x * 4u;
+					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, r8, g8, b8);
+				}
+
+			// 2. Interlaced (!m_tunnelCapable) carrying the exact noisy-B raster must pass through to SDR.
+			VideoStateComPtr stInterlaced = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			stInterlaced->displayMode = std::make_shared<DisplayMode>(kW, kH, true, 30000u, 1001u);
+			{
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(stInterlaced);
+				(void)fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(md.valid, L"F82 interlaced: interlaced raster never locks DV");
+				Assert::IsFalse(md.requiresBlackFrame, L"F82 interlaced: !m_tunnelCapable must not force black frame");
+				Assert::IsTrue(md.allowSdrFallback,
+					L"F82 interlaced: !m_tunnelCapable must disable F82 and allow SDR passthrough");
+			}
+
+			// 3. In-test negative control: exact same noisy-B buffer on progressive (interlaced = false)
+			//    still triggers F82 Cue 1 and blocks SDR fallback.
+			{
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(stProgressive);
+				(void)fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr));
+				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(md.valid, L"F82 negative control: damaged first progressive tunnel frame has no valid DM");
+				Assert::IsFalse(md.allowSdrFallback,
+					L"F82 negative control: progressive noisy-B damaged tunnel frame must still block SDR fallback");
+			}
+		}
+
+		// F82 locked Cue 2 retention: once DV lock is confirmed (m_tunnelConfirmed == true),
+		// Cue 2 (neutral R with |R - G| > 32) remains enabled so header-less dark tunnel black
+		// (R=128, G=0, B=0; smooth B) does NOT falsely exit to SDR past the 2 s SDR-exit window.
+		// Negative control: ordinary smooth grey SDR (R=67, G=67, B=67) on the same locked
+		// formatter exits to SDR once the 2 s window elapses.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F82_LockedTunnelRetainsNeutralRCue2DuringHeaderlessTunnelBlack)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F82_LockedTunnelRetainsNeutralRCue2DuringHeaderlessTunnelBlack)
+		{
+			auto crc32 = [](const uint8_t* bytes, size_t count) -> uint32_t {
+				uint32_t rem = 0xFFFFFFFFu;
+				for (size_t i = 0; i < count; ++i)
+					for (int bit = 7; bit >= 0; --bit)
+					{
+						const bool fb = ((rem >> 31) ^ ((bytes[i] >> bit) & 1u)) != 0;
+						rem <<= 1;
+						if (fb) rem ^= 0x04C11DB7u;
+					}
+				return rem;
+			};
+			auto put16 = [](std::vector<uint8_t>& b, size_t at, uint16_t v) {
+				b[at] = static_cast<uint8_t>(v >> 8);
+				b[at + 1] = static_cast<uint8_t>(v & 0xFFu);
+			};
+			auto put32 = [](uint8_t* p, uint32_t v) {
+				p[0] = static_cast<uint8_t>(v >> 24);
+				p[1] = static_cast<uint8_t>(v >> 16);
+				p[2] = static_cast<uint8_t>(v >> 8);
+				p[3] = static_cast<uint8_t>(v);
+			};
+
+			constexpr uint32_t kW = 130u, kH = 128u;
+			VideoStateComPtr st = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			const uint32_t stride = st->BytesPerRow();
+
+			// Build one CRC-valid single-packet DV header + L1 DM frame to lock m_tunnelConfirmed = true.
+			std::vector<uint8_t> dm(71, 0);
+			dm[1] = 1;
+			const int16_t nl[] = { 8192, -4096, 2048, 0, 8192, -2048, 512, 256, 8192 };
+			const uint16_t lin[] = { 16384, 0, 0, 0, 8192, 0, 0, 0, 4096 };
+			for (size_t i = 0; i < 9; ++i)
+			{
+				put16(dm, 2 + i * 2, static_cast<uint16_t>(nl[i]));
+				put16(dm, 32 + i * 2, lin[i]);
+			}
+			dm[60] = 12; dm[61] = 2; dm[62] = 1; dm[63] = 1;
+			put16(dm, 64, 62); put16(dm, 66, 3696);
+			dm[70] = 1;
+			const size_t extAt = dm.size();
+			dm.resize(extAt + 11, 0);
+			put32(dm.data() + extAt, 6u);
+			dm[extAt + 4] = 1u;
+			put16(dm, extAt + 5, 62u);
+			put16(dm, extAt + 7, 2560u);
+			put16(dm, extAt + 9, 1024u);
+
+			std::array<uint8_t, 128> pkt{};
+			pkt[0] = 0u; // single-packet DM
+			pkt[1] = static_cast<uint8_t>((3u << 4) | 3u);
+			pkt[2] = 0u;
+			pkt[3] = static_cast<uint8_t>(dm.size() >> 8);
+			pkt[4] = static_cast<uint8_t>(dm.size());
+			std::copy_n(dm.data(), dm.size(), pkt.data() + 5u);
+			put32(pkt.data() + 124, crc32(pkt.data(), 124));
+
+			std::vector<uint16_t> yPlane(size_t(kW) * kH), cPlane(size_t(kW) * kH);
+			for (size_t i = 0; i < yPlane.size(); ++i)
+			{
+				yPlane[i] = static_cast<uint16_t>(i & 4095u);
+				cPlane[i] = static_cast<uint16_t>((i * 73u + 31u) & 4095u);
+			}
+			for (size_t copy = 0; copy < 3u; ++copy)
+				for (size_t bit = 0; bit < 1024u; ++bit)
+				{
+					const size_t px = copy * 1024u + bit;
+					const unsigned mbit = (pkt[bit / 8u] >> (7u - bit % 8u)) & 1u;
+					unsigned par = 0u;
+					for (unsigned b = 0; b < 12u; ++b)
+					{
+						par ^= (yPlane[px] >> b) & 1u;
+						if (b != 0u) par ^= (cPlane[px] >> b) & 1u;
+					}
+					cPlane[px] = static_cast<uint16_t>((cPlane[px] / 2u) * 2u + (mbit ^ par));
+				}
+			std::vector<BYTE> validDvBuf(st->BytesPerFrame(), 0);
+			for (size_t i = 0; i < yPlane.size(); ++i)
+			{
+				const uint8_t r8 = static_cast<uint8_t>(cPlane[i] / 16u);
+				const uint8_t g8 = static_cast<uint8_t>(yPlane[i] / 16u);
+				const uint8_t b8 = static_cast<uint8_t>((cPlane[i] % 16u) * 16u + (yPlane[i] % 16u));
+				BYTE* dst = validDvBuf.data() + (i / kW) * stride + (i % kW) * 4u;
+				DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, r8, g8, b8);
+			}
+
+			// Header-less tunnel black (R=128, G=0, B=0): smooth B (Cue 1 false), neutral R far from G (Cue 2 true).
+			std::vector<BYTE> tunnelBlack(st->BytesPerFrame(), 0);
+			// Header-less smooth grey SDR (R=67, G=67, B=67): neither Cue 1 nor Cue 2 matches.
+			std::vector<BYTE> smoothGreySdr(st->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+				{
+					DvAvx2TestNs::PackPixel(tunnelBlack.data() + y * stride + x * 4u,
+						VideoFrameEncoding::R210, true, 128u, 0u, 0u);
+					DvAvx2TestNs::PackPixel(smoothGreySdr.data() + y * stride + x * 4u,
+						VideoFrameEncoding::R210, true, 67u, 67u, 67u);
+				}
+
+			VpvDolbyVisionTunnelFormatter fmt;
+			fmt.OnVideoState(st);
+
+			// 1. Lock the formatter onto the valid DV frame.
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(validDvBuf.data(), 1u, 0, nullptr))));
+			const VpvDolbyVisionMetadata lockedMd = fmt.GetVpvDolbyVisionMetadata();
+			Assert::IsTrue(lockedMd.valid, L"F82 locked Cue 2 precondition: valid header locks DV");
+			Assert::IsFalse(lockedMd.allowSdrFallback, L"F82 locked Cue 2 precondition: locked DV blocks SDR fallback");
+
+			// 2. Feed header-less tunnel black across > 2 s (61 source pictures > 48-frame SDR exit window):
+			//    Cue 2 remains active while m_tunnelConfirmed is true, holding black and preventing SDR exit.
+			(void)fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 2u, 0, nullptr));
+			(void)fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 62u, 0, nullptr));
+			const VpvDolbyVisionMetadata blackMd = fmt.GetVpvDolbyVisionMetadata();
+			Assert::IsFalse(blackMd.valid, L"F82 locked Cue 2: expired DM clears md.valid");
+			Assert::IsTrue(blackMd.requiresBlackFrame,
+				L"F82 locked Cue 2: header-less tunnel black must hold requiresBlackFrame while locked");
+			Assert::IsFalse(blackMd.allowSdrFallback,
+				L"F82 locked Cue 2: locked tunnel must NOT falsely exit to SDR during header-less tunnel black");
+
+			// 3. Negative control on the exact same locked formatter: ordinary smooth grey SDR (Cue 1 & Cue 2 false)
+			//    exits to SDR cleanly once >= 48 source pictures elapse without a header or tunnel cue.
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothGreySdr.data(), 63u, 0, nullptr));
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothGreySdr.data(), 115u, 0, nullptr));
+			const VpvDolbyVisionMetadata exitMd = fmt.GetVpvDolbyVisionMetadata();
+			Assert::IsFalse(exitMd.valid, L"F82 negative control: grey SDR has no DV metadata");
+			Assert::IsFalse(exitMd.requiresBlackFrame,
+				L"F82 negative control: grey SDR past 2 s window must clear requiresBlackFrame");
+			Assert::IsTrue(exitMd.allowSdrFallback,
+				L"F82 negative control: smooth grey SDR past 2 s window must allow SDR fallback");
+		}
 	};
 }

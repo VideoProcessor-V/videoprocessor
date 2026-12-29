@@ -796,6 +796,84 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Contains(edgeManifest->data, "\"config/customcfg\""));
 			Assert::IsTrue(Contains(edgeManifest->data, "\"config/customcfg_2\""));
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RedactionBlocksParentTraversalOutOfKeptRoots)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RedactionBlocksParentTraversalOutOfKeptRoots)
+		{
+			// 1. Raw parent traversal under a kept root must redact completely to <path>.
+			// PUBLIC-HYGIENE-OK synthetic path-traversal redaction test fixture
+			const std::string rawTraversalInput = "C:\\Windows\\..\\..\\Users\\secret\\Film.mkv";
+			const std::string rawTraversal = Redact(rawTraversalInput);
+			Assert::AreEqual("<path>", rawTraversal.c_str(), Widen(rawTraversal).c_str());
+			Assert::IsFalse(Contains(rawTraversal, "<windows>"), Widen(rawTraversal).c_str());
+			Assert::IsFalse(Contains(rawTraversal, "Users"), Widen(rawTraversal).c_str());
+			Assert::IsFalse(Contains(rawTraversal, "Film.mkv"), Widen(rawTraversal).c_str());
+
+			// PUBLIC-HYGIENE-OK synthetic path-traversal redaction test fixture
+			const std::string fwdTraversal = Redact("C:/Windows/../../Users/secret/Film.mkv");
+			Assert::AreEqual("<path>", fwdTraversal.c_str(), Widen(fwdTraversal).c_str());
+			Assert::IsFalse(Contains(fwdTraversal, "<windows>"), Widen(fwdTraversal).c_str());
+			Assert::IsFalse(Contains(fwdTraversal, "Film.mkv"), Widen(fwdTraversal).c_str());
+
+			// PUBLIC-HYGIENE-OK synthetic path-traversal redaction test fixture
+			const std::string vpTraversal = Redact("C:\\Videoprocessor\\vp\\..\\..\\Users\\secret\\Film.mkv");
+			Assert::AreEqual("<path>", vpTraversal.c_str(), Widen(vpTraversal).c_str());
+			Assert::IsFalse(Contains(vpTraversal, "<vp>"), Widen(vpTraversal).c_str());
+			Assert::IsFalse(Contains(vpTraversal, "Film.mkv"), Widen(vpTraversal).c_str());
+
+			// 2. JSON-escaped parent traversal under a kept root must redact to "<path>".
+			// PUBLIC-HYGIENE-OK synthetic path-traversal redaction test fixture
+			const std::string jsonTraversal = Redact(R"("C:\\Windows\\..\\..\\Users\\secret\\Film.mkv")");
+			Assert::AreEqual(R"("<path>")", jsonTraversal.c_str(), Widen(jsonTraversal).c_str());
+			Assert::IsFalse(Contains(jsonTraversal, "<windows>"), Widen(jsonTraversal).c_str());
+			Assert::IsFalse(Contains(jsonTraversal, "Users"), Widen(jsonTraversal).c_str());
+			Assert::IsFalse(Contains(jsonTraversal, "Film.mkv"), Widen(jsonTraversal).c_str());
+
+			// PUBLIC-HYGIENE-OK synthetic path-traversal redaction test fixture
+			const std::string jsonObjTraversal = Redact(R"({"log": "C:\\Windows\\..\\..\\Users\\secret\\Film.mkv"})");
+			Assert::AreEqual(R"({"log": "<path>"})", jsonObjTraversal.c_str(), Widen(jsonObjTraversal).c_str());
+
+			// 3. Bare trailing ".." (with or without trailing punctuation) must redact to <path>
+			//    and must never leave "<windows>\..".
+			const std::string bareTrailing = Redact("C:\\Windows\\..");
+			Assert::AreEqual("<path>", bareTrailing.c_str(), Widen(bareTrailing).c_str());
+			Assert::IsFalse(Contains(bareTrailing, "<windows>"), Widen(bareTrailing).c_str());
+
+			const std::string bareTrailingColon = Redact("See C:\\Windows\\..:");
+			Assert::AreEqual("See <path>:", bareTrailingColon.c_str(), Widen(bareTrailingColon).c_str());
+			Assert::IsFalse(Contains(bareTrailingColon, "<windows>"), Widen(bareTrailingColon).c_str());
+
+			const std::string bareTrailingJson = Redact(R"("C:\\Windows\\..")");
+			Assert::AreEqual(R"("<path>")", bareTrailingJson.c_str(), Widen(bareTrailingJson).c_str());
+
+			// 4. Positive controls: legitimate filename containing ".." inside a component and
+			//    sentence-ending periods remain intact under kept roots.
+			const std::string dottedComponent = Redact("C:\\Windows\\System32\\foo..bar.dll");
+			Assert::AreEqual("<windows>\\System32\\foo..bar.dll", dottedComponent.c_str(),
+				Widen(dottedComponent).c_str());
+
+			const std::string sentencePeriodExt = Redact("See C:\\Windows\\foo.txt.");
+			Assert::AreEqual("See <windows>\\foo.txt.", sentencePeriodExt.c_str(),
+				Widen(sentencePeriodExt).c_str());
+
+			const std::string sentencePeriodNoExt = Redact("See C:\\Windows\\System32.");
+			Assert::AreEqual("See <windows>\\System32.", sentencePeriodNoExt.c_str(),
+				Widen(sentencePeriodNoExt).c_str());
+
+			// 5. Mandatory in-test negative control: naive kept-root prefix matching without
+			//    parent-traversal rejection on the exact same input leaks the escaped path tail.
+			const std::string keptPrefix = "C:\\Windows";
+			const bool naiveKeptRootMatch = rawTraversalInput.size() > keptPrefix.size()
+				&& rawTraversalInput.compare(0, keptPrefix.size(), keptPrefix) == 0
+				&& rawTraversalInput[keptPrefix.size()] == '\\';
+			Assert::IsTrue(naiveKeptRootMatch,
+				L"Negative control: naive prefix check without parent-traversal guard wrongly matches C:\\Windows\\..\\..");
+			const std::string naiveOutput = "<windows>" + rawTraversalInput.substr(keptPrefix.size());
+			Assert::IsTrue(Contains(naiveOutput, "Users") && Contains(naiveOutput, "Film.mkv"),
+				L"Negative control: naive kept-root rewrite leaks escaped path components");
+		}
 	};
 
 	TEST_CLASS(StateReportSettingsTests)

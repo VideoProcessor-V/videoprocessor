@@ -1837,22 +1837,23 @@ namespace HalfLumaUnitTestsNs
 					return v;
 				};
 
-				// Simulate 60p backlog recovery: 2 of every 3 frames are dropped after P1 runs ahead, rendering 1, 4, 7, ..., 37.
+				// Simulate 60p backlog recovery: 2 of every 3 frames are dropped by the host queue before the
+				// next post-skip burst arrives, rendering 1, 4, 7, ..., 37.
 				uint64_t deliveredUpTo = 0;
 				for (uint64_t renderSeq = 1; renderSeq <= 37; renderSeq += 3)
 				{
-					while (deliveredUpTo < renderSeq + 2u)
-					{
-						++deliveredUpTo;
-						lane.OnSourceFrame(makeView(deliveredUpTo));
-					}
-					for (int step = 0; step < 32 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
 					if (discardSkippedGap)
 					{
 						const uint64_t nextExp = lane.NextExpectedRetire();
 						for (uint64_t d = nextExp; d < renderSeq; ++d)
 							lane.OnFrameDropped(d);
 					}
+					while (deliveredUpTo < renderSeq + 2u)
+					{
+						++deliveredUpTo;
+						lane.OnSourceFrame(makeView(deliveredUpTo));
+					}
+					for (int step = 0; step < 32 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
 					(void)lane.OnRenderStart(renderSeq, 4000);
 					lane.OnFrameRetired(renderSeq, 0);
 					Assert::AreEqual(renderSeq + 1u, lane.NextExpectedRetire());
@@ -1863,12 +1864,12 @@ namespace HalfLumaUnitTestsNs
 			uint64_t fixedPublished = 0;
 			runSkippedSequence(true, fixedTooEarly, fixedPublished);
 			Assert::AreEqual(0, fixedTooEarly,
-				L"Discarding un-notified skipped frames [NextExpectedRetire, seq) must prevent P1 ring TooEarly wedges");
+				L"Explicit host OnFrameDropped for skipped frames [NextExpectedRetire, seq) before post-skip arrival must prevent P1 ring TooEarly wedges");
 			Assert::IsTrue(fixedPublished >= 30ull,
-				L"P1 worker must continue publishing across ring wraparound after skipped frames");
+				L"P1 worker must continue publishing across ring wraparound after explicit host OnFrameDropped");
 
-			// Mandatory in-test negative control: without discarding skipped frames before OnRenderStart,
-			// ahead-published P1 slots stay Published past ReleaseThrough and wedge Claim on TooEarly.
+			// Mandatory in-test negative control: omitting explicit host OnFrameDropped leaves
+			// ahead-published P1 slots stuck in Published past ReleaseThrough and wedges Claim on TooEarly.
 			int unguardedTooEarly = 0;
 			uint64_t unguardedPublished = 0;
 			runSkippedSequence(false, unguardedTooEarly, unguardedPublished);
