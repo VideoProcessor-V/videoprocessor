@@ -35,6 +35,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -1710,16 +1711,22 @@ namespace HalfLumaUnitTestsNs
 			// AND real WaitSlotSink reports WaitSlotReason::TooEarly when ring fills ahead of seal.
 			// (Note: A13 lane == no-lane P1CpuFill parity with negative control is tested in P1AcquireSourceTests::PartA13_UnifiedDv12BitP1_LaneMatchesNoLaneFill.)
 			{
-				AnalysisLane lane;
-				CardProfile card;
-				card.vramBytes = 4ull * 1024u * 1024u * 1024u;
-				card.systemRamFreeBytes = 4ull * 1024u * 1024u * 1024u;
-				card.uploadGBps = 10.0;
-				lane.SetCard(card);
-				VpLaneProducts::HalfLumaProducer p1Prod;
-				VpLaneProducts::SourceStatsProducer p4Prod;
+				VpIndicator::Indicator ind(VpIndicator::NextEra(), 256);
+				std::atomic<uint64_t> clk{ 0 };
+				auto nowUs = [&]() { return clk.fetch_add(3) + 3; };
+				AnalysisLane lane(&ind, nowUs);
+				VpLaneProducts::HalfLumaProducer p1Prod(nowUs);
+				VpLaneProducts::SourceStatsProducer p4Prod(Dims{ 64, 48 }, nowUs);
 				lane.RegisterProducer(&p1Prod);
 				lane.RegisterProducer(&p4Prod);
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+					});
+				lane.RegisterCpuLiveCompute(kP4SourceStats,
+					[](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+						return VpLaneProducts::ComputeSourceStats(in[0], Dims{ 64, 48 }, dst, n);
+					});
 
 				std::vector<std::pair<ProductId, uint64_t>> pubOrder;
 				lane.SetPublishedSink([&](ProductId id, uint64_t seq) { pubOrder.emplace_back(id, seq); });
@@ -1731,11 +1738,21 @@ namespace HalfLumaUnitTestsNs
 
 				LaneSettings ls;
 				ls.mode = LaneSettings::Mode::On;
-				ls.dims = Dims{ 64, 48 };
-				ls.laneLead = 1;
-				ls.queueDepth = 8;
+				GraphSettings gs;
+				gs.dims = Dims{ 64, 48 };
+				gs.renderAhead = 0;
+				gs.laneLead = 2;
+				gs.plannedAhead = 0;
+				gs.queueDepth = 4;
+				CardProfile card;
+				card.vramBudgetBytes = 4ull << 30;
+				card.systemRamFreeBytes = 4ull << 30;
+				card.uploadGBps = 10.0;
+				card.computeScale = 1.0;
+				TierInput tier;
+				tier.framePeriodMs = 40.0;
 				ConsumerDecl c; c.id = 1; c.name = "a10"; AddConsume(c, kP4SourceStats);
-				lane.Configure(ls, { c }, nullptr, 1);
+				lane.Configure(ls, reg, { c }, gs, card, tier, 1, false);
 
 				std::vector<uint16_t> pixels(64u * 48u, 512u);
 				auto makeView = [&](uint64_t seq) {
@@ -1744,22 +1761,22 @@ namespace HalfLumaUnitTestsNs
 					return v;
 				};
 				lane.OnSourceFrame(makeView(1));
-				lane.OnRenderStart(1);
-				lane.OnRenderEnd(1);
+				(void)lane.OnRenderStart(1, 4000);
 				lane.OnFrameRetired(1, 0);
+				pubOrder.clear();
 				// Deliver frames 2 and 3 ahead: A10 requires BOTH P1(2) AND P1(3) to publish BEFORE P4(2) on StepWorker
 				// (non-tautological: without A10 preemption, P4(2) would run right after P1(2) before P1(3)).
 				lane.OnSourceFrame(makeView(2));
 				lane.OnSourceFrame(makeView(3));
-				for (int step = 0; step < 32 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
+				for (int step = 0; step < 64 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
 				Assert::IsTrue(pubOrder.size() >= 3u, L"A10: lane published P1(2), P1(3), and P4");
 				Assert::IsTrue(pubOrder[0].first == kP1HalfLuma && pubOrder[0].second == 2u, L"A10: P1(2) runs first");
 				Assert::IsTrue(pubOrder[1].first == kP1HalfLuma && pubOrder[1].second == 3u,
 					L"A10: P1(3) must preempt P4(2) on the CPU lane thread");
-				// Deliver far ahead (seq 4..10) without retiring -> P1 ring fills and WaitSlotSink reports TooEarly (A11).
-				for (uint64_t seq = 4; seq <= 10; ++seq)
+				// Deliver far ahead (seq 4..12) without retiring -> P1 ring fills and WaitSlotSink reports TooEarly (A11).
+				for (uint64_t seq = 4; seq <= 12; ++seq)
 					lane.OnSourceFrame(makeView(seq));
-				for (int step = 0; step < 64 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
+				for (int step = 0; step < 128 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
 				Assert::IsTrue(waitTooEarlyHits > 0, L"A11: WaitSlotSink must report WaitSlotReason::TooEarly when ring fills");
 			}
 		}
