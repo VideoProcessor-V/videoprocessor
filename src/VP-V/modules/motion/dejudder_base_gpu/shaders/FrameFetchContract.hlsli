@@ -181,12 +181,12 @@ float2 SampleFramePlaceChroma(
     SamplerState linearClamp,
     int2 dstHalfXY,
     int2 dxdy4K,
-    float2 pos4KEven,
+    float2 pos4K,
     int2 halfDim,
     bool usePartPixel,
     bool hasPrefilter) {
     return saturate(SamplePrefilterUV(
-        rawUV, preUV, linearClamp, dstHalfXY, dxdy4K, pos4KEven, halfDim, usePartPixel, hasPrefilter));
+        rawUV, preUV, linearClamp, dstHalfXY, dxdy4K, pos4K, halfDim, usePartPixel, hasPrefilter));
 }
 
 // -----------------------------------------------------------------------------
@@ -224,11 +224,15 @@ FramePlaceSample FetchFramePlace(
     sampleOut.wholeXY4 = int2(0, 0);
     sampleOut.frac4K = float2(0.5f, 0.5f);
 
+    // Explicit early return (HLSL && does not short-circuit texture loads).
+    if (!frameAvailable) {
+        return sampleOut;
+    }
+
     float2 ptHalf = float2(0.0f, 0.0f);
-    bool projected = frameAvailable && ProjectPlaceToFrameHalf(
-        frameIdx, anchorFrameIdx, float2(place4K), thingId, moment,
-        anchorMotionTex, nextMotionTex, halfDim, ptHalf);
-    if (!projected) {
+    if (!ProjectPlaceToFrameHalf(
+            frameIdx, anchorFrameIdx, float2(place4K), thingId, moment,
+            anchorMotionTex, nextMotionTex, halfDim, ptHalf)) {
         return sampleOut;
     }
 
