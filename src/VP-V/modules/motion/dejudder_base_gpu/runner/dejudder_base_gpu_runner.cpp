@@ -510,7 +510,7 @@ int main(int argc, char** argv) {
         StationTimingsMs* outTimings,
         FallbackTelemetry* outTel) -> bool {
         const Station1TimeDecision td = ResolveStation1Time(
-            opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step, clockState, gridNum);
+            opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step, clockState, gridNum, opt.display_rate);
 
         const int32_t dirInt = td.mirrored ? 1 : 0;
         const char* dirTag = td.mirrored ? "mir" : "fwd";

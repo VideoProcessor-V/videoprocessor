@@ -47,14 +47,23 @@ void Station1Clock::Reset() {
     state_ = has_grid_ ? "locked" : "no rhythm";
 }
 
-double EffectiveClockToleranceFrames(double tolerance_ms, double film_hz, int32_t grid_num) {
+double EffectiveClockToleranceFrames(
+    double tolerance_ms,
+    double film_hz,
+    int32_t grid_num,
+    double display_hz,
+    bool locked_on_grid) {
     if (tolerance_ms <= 0.0 || film_hz <= 0.0) {
         return 0.0;
     }
     const double tol_frames = (tolerance_ms / 1000.0) * film_hz;
-    if (grid_num > 0) {
+    if (locked_on_grid && grid_num > 0) {
         const double quarter_step = 0.25 / static_cast<double>(grid_num);
         return std::min(tol_frames, quarter_step);
+    }
+    if (display_hz > 0.0) {
+        const double two_pct_advance = 0.02 * (film_hz / display_hz);
+        return std::min(tol_frames, two_pct_advance);
     }
     return tol_frames;
 }
@@ -62,7 +71,6 @@ double EffectiveClockToleranceFrames(double tolerance_ms, double film_hz, int32_
 Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_sec, double motion_px) {
     const double true_pos = static_cast<double>(refresh_n) * ideal_ + offset_sec * film_hz_;
     double p = true_pos;
-    const int32_t active_grid_num = (has_grid_ && tolerance_ms_ > 0.0) ? grid_num_ : 0;
 
     if (!has_grid_ || tolerance_ms_ <= 0.0) {
         p = true_pos;
@@ -71,8 +79,8 @@ Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_s
         const double h = 1.0 / static_cast<double>(grid_num_);
         const double line = std::round(true_pos / h);
         double target = line * h;
-        const double tol_frames = EffectiveClockToleranceFrames(tolerance_ms_, film_hz_, grid_num_);
-        if (std::fabs(true_pos - target) > std::max(tol_frames, 0.5 * h + 1e-12)) {
+        const double raw_tol_frames = (tolerance_ms_ / 1000.0) * film_hz_;
+        if (std::fabs(true_pos - target) > std::max(raw_tol_frames, 0.5 * h + 1e-12)) {
             target = true_pos;
         }
         if (!has_pos_ || refresh_n <= last_n_) {
@@ -104,9 +112,14 @@ Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_s
     const int32_t k = static_cast<int32_t>(std::floor(p + 1e-9));
     const double s = p - static_cast<double>(k);
 
-    // Never snap during "drifting": doing so would bypass the pixel-motion veto (px / motion_px).
-    if (state_ != "drifting" && tolerance_ms_ > 0.0 && film_hz_ > 0.0) {
-        const double tol_frames = EffectiveClockToleranceFrames(tolerance_ms_, film_hz_, active_grid_num);
+    // Final Added 11:10 rule:
+    //   - Rhythm LOCKED on its grid: min(time_tolerance_ms, 0.25 / grid_num)
+    //   - Rhythm DRIFTING, unlocked, or none: min(time_tolerance_ms, 0.02 * ideal)
+    if (tolerance_ms_ > 0.0 && film_hz_ > 0.0) {
+        const bool locked_on_grid = has_grid_ && (state_ == "locked")
+            && (std::fabs(p * static_cast<double>(grid_num_) - std::round(p * static_cast<double>(grid_num_))) < 1e-6);
+        const double tol_frames = EffectiveClockToleranceFrames(
+            tolerance_ms_, film_hz_, locked_on_grid ? grid_num_ : 0, display_hz_, locked_on_grid);
         if (s <= tol_frames) {
             return { k, 0.0, state_ };
         }
@@ -126,7 +139,8 @@ Station1TimeDecision ResolveStation1Time(
     double film_hz,
     int32_t step,
     const std::string& clock_state,
-    int32_t grid_num) {
+    int32_t grid_num,
+    double display_hz) {
     Station1TimeDecision out{};
     out.pair_k = pair_k;
     out.s_requested = s_requested;
@@ -135,7 +149,7 @@ Station1TimeDecision ResolveStation1Time(
     out.clock_state = clock_state;
 
     // Single decision point: when clock_state != "direct", Station1Clock::Show already
-    // applied the locked-rhythm tolerance; never snap a second time here.
+    // applied the Added 11:10 tolerance; never snap a second time here.
     if (s_requested <= 1e-7) {
         out.passthrough = true;
         out.passthrough_frame_idx = pair_k;
@@ -143,7 +157,10 @@ Station1TimeDecision ResolveStation1Time(
         out.passthrough = true;
         out.passthrough_frame_idx = pair_k + 1;
     } else if (clock_state == "direct" && out.tolerance_ms > 0.0 && film_hz > 0.0) {
-        const double tol_frac = EffectiveClockToleranceFrames(out.tolerance_ms, film_hz, grid_num);
+        const bool on_grid = (grid_num > 0)
+            && (std::fabs(s_requested * static_cast<double>(grid_num) - std::round(s_requested * static_cast<double>(grid_num))) < 1e-6);
+        const double tol_frac = EffectiveClockToleranceFrames(
+            out.tolerance_ms, film_hz, on_grid ? grid_num : 0, display_hz, on_grid);
         if (s_requested <= tol_frac) {
             out.passthrough = true;
             out.passthrough_frame_idx = pair_k;

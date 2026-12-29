@@ -97,11 +97,18 @@ private:
     int32_t vetoed_ = 0;
 };
 
-// Effective snap tolerance in source frames (Added 10:55):
-// When locked to a rhythm of grid denominator grid_num > 0 (step h = 1 / grid_num),
-// cap tolerance at min(tolerance_ms * film_hz / 1000, 0.25 / grid_num) so legitimate
-// in-between grid lines are never pulled onto the nearest film frame.
-double EffectiveClockToleranceFrames(double tolerance_ms, double film_hz, int32_t grid_num = 0);
+// Effective snap tolerance in source frames (Added 11:10 — replaces Added 10:55):
+//   - Rhythm LOCKED on its grid (locked_on_grid && grid_num > 0):
+//       min(tolerance_ms * film_hz / 1000, 0.25 / grid_num)
+//   - Rhythm DRIFTING, unlocked, or none (otherwise, when display_hz > 0):
+//       min(tolerance_ms * film_hz / 1000, 0.02 * (film_hz / display_hz))
+// Prevents pulling off-grid/drifting moments onto film frames while preserving untouched hits.
+double EffectiveClockToleranceFrames(
+    double tolerance_ms,
+    double film_hz,
+    int32_t grid_num = 0,
+    double display_hz = 0.0,
+    bool locked_on_grid = true);
 
 // Station 1 resolver matching dj-base/stations/station1_time.py:run_station1_time.
 // Single decision point: when clock_state != "direct", Station1Clock::Show already
@@ -120,6 +127,7 @@ Station1TimeDecision ResolveStation1Time(
     double film_hz,
     int32_t step = 1,
     const std::string& clock_state = "direct",
-    int32_t grid_num = 0);
+    int32_t grid_num = 0,
+    double display_hz = 0.0);
 
 } // namespace VpV::DejudderBaseGpu
