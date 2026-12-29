@@ -470,6 +470,10 @@ namespace MotionAhead
 		// worker at the next pair); off = closed. A false -> true change is a retry point of a failed open (policy below).
 		void SetCameraConsumes(bool on);
 		bool CameraConsumes() const { return cameraConsumes.load(std::memory_order_acquire); }
+		// CAMERA-BUILD-SPEC-2 Step 2: attach the pair's 8-bit half pictures (lumaFrom / lumaTo) directly onto the shared
+		// hinted Flow without opening or running a second NVOF camera session (Flow::camera remains null).
+		void SetSceneCameraLumaWanted(bool on) { sceneCameraLumaWanted.store(on, std::memory_order_release); }
+		bool SceneCameraLumaWanted() const { return sceneCameraLumaWanted.load(std::memory_order_acquire); }
 		// The hints state in force for the SHARED stream (what Ctrl+I shows first; the camera stream's own state is HintsShown).
 		bool HintsInForce() const
 		{
@@ -728,6 +732,7 @@ namespace MotionAhead
 			// P-NVOF-SPLIT: the camera session's readback copies (system RAM, made with the camera session)
 			CComPtr<ID3D11Texture2D> camFlowRead[2], camCostRead[2];
 			bool cameraRan = false, cameraHinted = false;               // the camera session ran this pair (and hinted)
+			bool sharedLumaWanted = false;                              // CAMERA-BUILD-SPEC-2 Step 2: keep lumaFrom/lumaTo on shared Flow
 			bool sharedReady = false;                                   // RA1-M2: shared eventQuery signalled while camEventQuery still runs
 			double sharedEngineMs = 0.0;                                // RA1-M2: shared-only GPU wall ms captured on eventQuery completion
 			std::chrono::steady_clock::time_point sharedSubmitTime{};   // RA1-M2: right before the shared NVOF run was submitted
@@ -889,6 +894,7 @@ namespace MotionAhead
 		// camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
 		std::atomic<bool> hintsOther{ true };
 		std::atomic<bool> cameraConsumes{ false };   // the camera fit consumes the pair stream (VectorEngine, each update)
+		std::atomic<bool> sceneCameraLumaWanted{ false };   // CAMERA-BUILD-SPEC-2 Step 2: keep lumaFrom/lumaTo on shared Flow (no second NVOF session)
 		// P-NVOF-SPLIT camera session state: written by SetCameraConsumes / FailCameraSessionOpenForTest (any thread) and the worker.
 		mutable std::mutex cameraMutex;                                 // guards cameraState / cameraError
 		CameraSessionState cameraState = CameraSessionState::NotWanted;

@@ -666,7 +666,16 @@
         "src/VP-V/modules/motion/estimation/DitherVectorSource.h",
         "src/VP-V/modules/motion/estimation/tests/OutputDomainSearchTests.cpp",
         "src/VP-V/modules/motion/estimation/tests/DitherVectorSourceTests.cpp",
-        "src/VP-V/modules/motion/estimation/tests/CameraTestSeamTests.cpp"
+        "src/VP-V/modules/motion/estimation/tests/CameraTestSeamTests.cpp",
+        "src/VP-V/modules/motion/estimation/scene_camera/.gitattributes",
+        "src/VP-V/modules/motion/estimation/scene_camera/card.hlsl",
+        "src/VP-V/modules/motion/estimation/scene_camera/CardCameraShaderSource.h",
+        "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.h",
+        "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.cpp",
+        "src/VP-V/modules/motion/estimation/scene_camera/SceneCameraInput.h",
+        "src/VP-V/modules/motion/estimation/scene_camera/README.md",
+        "src/VP-V/modules/motion/estimation/scene_camera/tests/CardCameraStep1CpuTests.cpp",
+        "src/VP-V/modules/motion/estimation/scene_camera/tests/CardCameraStep1GpuTests.cpp"
       ],
       "components": {
         "files": {

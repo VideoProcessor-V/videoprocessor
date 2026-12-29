@@ -1736,11 +1736,15 @@ namespace MotionAhead
 			slot->SetGeneration(job.generation);
 			publishGate.SetGeneration(job.generation);
 			havePrevious = false;
+			previousLuma.reset();
 			lumaRing.ClearGenerationsOtherThan(job.generation);   // a new generation: no frame of the old one stays (pins too)
 		}
 		// A break the sequence does not show: no pair across it (MotionValidity step 1 F).
 		if (job.breakBefore)
+		{
 			havePrevious = false;
+			previousLuma.reset();
+		}
 		NoteWalkJob(job);   // W2-C5b
 		// The engine-luma ring (105 s3.5): this frame's slot by key; the pair's first frame is looked up by key, never "the other one".
 		// The chain says (N-1, N) is a pair but the ring lost N-1: counted and named (register 115 #13 / #35), never a silent skip;
@@ -1771,10 +1775,11 @@ namespace MotionAhead
 			return false;
 		}
 		UploadEngineLuma(lumaTex[texIndex], lumaBuffer.data(), halfW, halfH);
-		// R3 / S10J B-4: this frame's P1-derived 8-bit engine luma is kept (one shared plane per frame, declared on kP2VectorPair in
-		// core/Products.h AddTerm(p2, 1, 1)) only while the camera fit consumes the pair stream; the next pair reuses it as `lumaFrom`. No copy otherwise.
+		// R3 / S10J B-4 & CAMERA-BUILD-SPEC-2 Step 2: this frame's P1-derived 8-bit engine luma is kept (one shared plane per frame)
+		// while the scene camera (shared Flow) or legacy camera stream wants it; the next pair reuses it as `lumaFrom`. No copy otherwise.
+		const bool wantSharedLuma = SceneCameraLumaWanted();
 		std::shared_ptr<const std::vector<uint8_t>> currentLuma; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
-		if (cameraOpen)   // P-NVOF-SPLIT: kept for the camera stream's pair only while its own session is open
+		if (cameraOpen || wantSharedLuma)
 			currentLuma = std::make_shared<const std::vector<uint8_t>>(lumaBuffer); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		// Slice 16 D1 (refs/105 s3.4): if this core job is already past its deadline (frame already shown),
 		// skip the NVOF pair run (counted `late`), keep its luma in the ring so (N, N+1) survives, and reset
@@ -1835,7 +1840,8 @@ namespace MotionAhead
 				s.hasComputeStamp = hasComputeStamp;
 				s.computeStamp = computeStamp;
 				s.computeEpoch = computeEpoch;
-				if (s.cameraRan && previousLuma && currentLuma && previousLuma->size() == currentLuma->size() &&
+				s.sharedLumaWanted = wantSharedLuma;
+				if ((s.cameraRan || wantSharedLuma) && previousLuma && currentLuma && previousLuma->size() == currentLuma->size() &&
 					currentLuma->size() == static_cast<size_t>(halfW) * static_cast<size_t>(halfH))
 				{
 					s.lumaFrom = previousLuma;
@@ -1965,6 +1971,7 @@ namespace MotionAhead
 		s.isRequest = s.publishToSlot = s.forceOffChain = false;
 		s.hinted = false;
 		s.cameraRan = s.cameraHinted = false;
+		s.sharedLumaWanted = false;
 		s.sharedReady = false;
 		s.sharedEngineMs = 0.0;
 		s.sharedSubmitTime = std::chrono::steady_clock::time_point{};
@@ -2158,8 +2165,13 @@ namespace MotionAhead
 				static_cast<uint64_t>(engineMs * 1e6 + 0.5));
 
 		BackItem item;
-		// S10J B-4: shared P1-derived engine-luma planes declared on kP2VectorPair (core/Products.h); null while camera is off. P-NVOF-SPLIT:
-		// they belong to the camera stream's pair (the one the camera fit reads), so they ride Flow::camera, never the shared Flow.
+		// CAMERA-BUILD-SPEC-2 Step 2: attach lumaFrom / lumaTo directly on the shared hinted Flow when the scene camera
+		// wants them (zero second NVOF session, Flow::camera stays null). Keep legacy cameraFlow path intact for isolated tests.
+		if (s.sharedLumaWanted)
+		{
+			flow->lumaFrom = s.lumaFrom;
+			flow->lumaTo = s.lumaTo;
+		}
 		if (cameraFlow)
 		{
 			cameraFlow->lumaFrom = std::move(s.lumaFrom);
@@ -2768,7 +2780,9 @@ namespace MotionAhead
 		const size_t expectedLumaBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
 		std::shared_ptr<const Luma8> reqLumaFrom;
 		std::shared_ptr<const Luma8> reqLumaTo;
-		if (cameraOpen && ok && setIdx != Pipeline::StagingRing<kStagingSets>::kNoSlot)
+		const bool wantSharedLuma = SceneCameraLumaWanted();
+		const bool wantLuma = cameraOpen || wantSharedLuma;
+		if (wantLuma && ok && setIdx != Pipeline::StagingRing<kStagingSets>::kNoSlot)
 		{
 			if (lumaBuffer.size() == expectedLumaBytes)
 				reqLumaTo = std::make_shared<const Luma8>(lumaBuffer);
@@ -2786,7 +2800,7 @@ namespace MotionAhead
 				havePrevious = true;
 				previousSequence = rq.to;
 				previousGeneration = rq.generation;
-				if (cameraOpen)
+				if (wantLuma)
 					previousLuma = reqLumaTo;
 				else
 					previousLuma.reset();
@@ -2827,7 +2841,8 @@ namespace MotionAhead
 		s.hasComputeStamp = hasReqStamp;
 		s.computeStamp = reqStamp;
 		s.computeEpoch = reqEpoch;
-		if (s.cameraRan && reqLumaFrom && reqLumaTo && reqLumaFrom->size() == reqLumaTo->size() &&
+		s.sharedLumaWanted = wantSharedLuma;
+		if ((s.cameraRan || wantSharedLuma) && reqLumaFrom && reqLumaTo && reqLumaFrom->size() == reqLumaTo->size() &&
 			reqLumaTo->size() == expectedLumaBytes)
 		{
 			s.lumaFrom = std::move(reqLumaFrom);
@@ -3369,6 +3384,12 @@ namespace MotionAhead
 			flow->backwardCost.resize(cells);
 			const bool sameLumaGrid = haveLuma && curHalfW == testPrevHalfW && curHalfH == testPrevHalfH &&
 				curTestLuma.size() == testPrevLuma.size() && !curTestLuma.empty();
+			if (SceneCameraLumaWanted() && sameLumaGrid &&
+				testPrevLuma.size() == static_cast<size_t>(halfW) * static_cast<size_t>(halfH))
+			{
+				flow->lumaFrom = std::make_shared<const std::vector<uint8_t>>(testPrevLuma); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
+				flow->lumaTo = std::make_shared<const std::vector<uint8_t>>(curTestLuma); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
+			}
 			const int16_t baseVx = static_cast<int16_t>(((job.sequence & 3u) + 1u) << 5);
 			const int16_t baseVy = static_cast<int16_t>(-static_cast<int>((previousSequence & 3u) << 4));
 			for (int cy = 0; cy < flow->gridH; ++cy)

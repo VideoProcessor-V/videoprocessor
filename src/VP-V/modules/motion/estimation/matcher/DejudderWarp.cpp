@@ -4825,6 +4825,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const OfTargets shared{ ofFlow, ofFlowTex, &ofW, &ofH, &ofWeight, &ofWeights, &ofFbWeights, &ofWeighted, true };
 		if (!OpticalFlowBlocks(*ahead, outForward, outBackward, shared))
 			return false;
+		activeExternalFlow = ahead;
 		externalFlowUsed = true;
 		if (outPairRecord != nullptr)
 			*outPairRecord = VpMotion::MakeP2PairRecord(0, 0, 0, ahead->global, ahead->second, true, ahead->globalGeneral);
@@ -5202,6 +5203,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			w->ofWeighted = false;
 			w->lastGrainKnown = false;
 			w->lastGrainStatus = "grain unknown";
+			w->activeExternalFlow.reset();
 		}
 		grainErrorValid = false;
 		fillReady = false;
@@ -5219,6 +5221,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			bool& restarted;
 			~EstimateHistoryRollback()
 			{
+				self.activeExternalFlow.reset();
 				if (!committed)
 				{
 					if (self.base.historyFixes && hadPrior && !restarted)

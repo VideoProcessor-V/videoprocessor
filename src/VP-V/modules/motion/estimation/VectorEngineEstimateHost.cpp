@@ -439,10 +439,10 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			vectorEngine.motionLastSharedTo = bSequence;
 			vectorEngine.motionLastSharedEpoch = motionShadowEpoch;
 		}
-		// P-NVOF-SPLIT: the same pair's camera-stream flow, for the camera seed (only while the camera fit consumes pairs).
-		dejudder->SetCameraSeedWanted(vectorEngine.motionProducer->CameraConsumes());
-		dejudder->SetExternalCameraFlow(flow && vectorEngine.motionProducer->CameraConsumes() ?
-			std::shared_ptr<const MotionAhead::Flow>(flow->camera) : std::shared_ptr<const MotionAhead::Flow>());
+		// CAMERA-BUILD-SPEC-2 Step 2: the scene camera reads the matcher's own shared hinted NVIDIA pair
+		// (no second NVOF request, no Flow::camera, no legacy camera seed).
+		dejudder->SetCameraSeedWanted(false);
+		dejudder->SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
 		dejudder->SetExternalFlow(std::move(flow));
 		if (!ahead)   // GEM VE-P2-LIFE: an ahead estimate's frame is past the render frame: it never prunes (the render path does)
 			vectorEngine.PruneBehindRender(aSequence);

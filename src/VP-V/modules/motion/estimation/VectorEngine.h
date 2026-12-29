@@ -249,6 +249,8 @@ namespace VpMotion
 			bool vectorDemandSetting = false;   // the vector_demand setting
 			bool sigmaDeltaRanLast = false;     // the sigma-delta quantiser ran in the last frame's output pass
 			bool opticalFlow = true;            // W2-C1: the optical_flow setting (the camera fit's gate, this frame)
+			bool sceneCameraModel = false;      // CAMERA-BUILD-SPEC-2 Step 2: keep shared 8-bit lumaFrom/lumaTo on Flow (no Flow::camera)
+			bool disableLegacyCameraStream = false; // CAMERA-BUILD-SPEC-2 Step 2: never start legacy unhinted Flow::camera session in production
 		};
 		// Decides for this source frame (from the renderer's facts, VectorDemand::Input), then keeps the engine's state
 		// visible: fallback entry, status line, Ctrl+Alt+D record and the logs (on change, once per mode, every 5 s
@@ -778,6 +780,7 @@ namespace VpMotion
 		std::shared_ptr<VpLongPair::Service> longPairService_;      // CFA-4: made by the first SubmitLongPairPlanes; after the base state's members
 		std::shared_ptr<MotionAhead::MotionFeed> motionFeed_;       // Part D1: lazily created on VP-V only (null in Original mode); atomic_load/store
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision
+		std::atomic<bool> sceneCameraLumaWanted_{ false };   // CAMERA-BUILD-SPEC-2 Step 2: shared lumaFrom/lumaTo on P2 Flow (no second NVOF session)
 		std::string producerStartFailureForTesting_;   // C1-4 test seam (FailProducerStartsForTesting); empty in the product
 		struct FieldRecord
 		{

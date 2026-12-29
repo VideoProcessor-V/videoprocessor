@@ -1032,6 +1032,13 @@ namespace Dejudder
 		// producer (null = none). Used when it matches the half size; then no engine
 		// work happens at render time. Cleared by each Estimate.
 		void SetExternalFlow(std::shared_ptr<const MotionAhead::Flow> flow) { externalFlow = std::move(flow); }
+		// CAMERA-BUILD-SPEC-2 Step 2: read-only access to the shared hinted pair retained for the active
+		// Estimate (valid only during Estimate; cleared on exit) and its uploaded R16G16_SINT D3D11 textures.
+		const MotionAhead::Flow* ActiveExternalFlow() const { return activeExternalFlow.get(); }
+		ID3D11Texture2D* SharedNvofFlowTexture(int dir) const
+		{
+			return (externalFlowUsed && (dir == 0 || dir == 1)) ? ofFlow[dir].p : nullptr;
+		}
 		// P-NVOF-SPLIT (owner decision 2026-12-05): the same pair's camera-stream flow (null = none / camera off). Estimate converts it
 		// into the camera seed (LastCameraSeed) by the same law as the shared seed; for that Estimate only.
 		void SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow> flow) { externalCameraFlow = std::move(flow); }
@@ -1200,6 +1207,7 @@ namespace Dejudder
 		std::string opticalFlowError;
 		bool opticalFlowUsed = false;
 		std::shared_ptr<const MotionAhead::Flow> externalFlow;
+		std::shared_ptr<const MotionAhead::Flow> activeExternalFlow;   // CAMERA-BUILD-SPEC-2 Step 2: kept alive across active Estimate only
 		std::shared_ptr<const CameraModel::GuidanceFrame> cameraGuidance;
 		CameraGuidanceUse cameraGuidanceUse;
 		float cgInputScale = 1.0f;   // this instance's input px per original source px (a lowRes inner: 0.5)

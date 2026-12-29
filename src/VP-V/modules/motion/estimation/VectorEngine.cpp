@@ -277,6 +277,7 @@ namespace VpMotion
 			// render-time fallback keeps the matcher's preset (medium).
 			const NvOpticalFlow::Preset preset = NvOpticalFlow::Preset::Slow;
 			producer->SetSlot(p2Slot);   // SK-MV: the producer publishes P2 into the engine's slot (it owns no store)
+			producer->SetSceneCameraLumaWanted(sceneCameraLumaWanted_.load(std::memory_order_acquire));
 			// B6 M-2 / HIGH-3: capture the compute-start Indicator stamp BEFORE pair estimation begins.
 			{
 				const void* stampHost = host_;
@@ -567,8 +568,10 @@ namespace VpMotion
 		// W2-C1: the camera fit reads only the optical-flow seed (SeedFieldOf): with optical flow off, or while the producer's
 		// failed start waits for its back-off, the matcher alone would give it nothing, so its want is not registered (its own
 		// "camera fit needs the optical-flow seed" status shows; the "motion engine" entry names it).
-		const bool cameraWanted = cameraFitWanted_.load(std::memory_order_acquire) || input.wants[cameraFit];
+		const bool cameraWanted = !facts.disableLegacyCameraStream &&
+			(cameraFitWanted_.load(std::memory_order_acquire) || input.wants[cameraFit]);
 		motionOpticalFlow = facts.opticalFlow;   // this frame's setting (PlanProducer refreshes it too)
+		sceneCameraLumaWanted_.store(facts.sceneCameraModel, std::memory_order_release);
 		hostLatencyMode_ = input.latencyMode;
 		hostLatencyModeKnown_ = true;
 		motionLatencyMode = input.latencyMode;
@@ -588,7 +591,10 @@ namespace VpMotion
 			// not. The producer keeps consuming while its session is failed (a retry only on a false -> true change, never per frame): the
 			// failure gates the camera fit here, visibly, and the shared stream is untouched.
 			if (producer)
+			{
+				producer->SetSceneCameraLumaWanted(facts.sceneCameraModel);
 				producer->SetCameraConsumes(cameraWanted && !cameraGatedBase);
+			}
 			const MotionAhead::Producer::HintsState hs = producer ? producer->HintsShown() : MotionAhead::Producer::HintsState();
 			const bool sessionUnavailable = producer && cameraWanted && !cameraGatedBase &&
 				(hs.camera == MotionAhead::CameraSessionState::Failed || hs.camera == MotionAhead::CameraSessionState::Shed);
@@ -643,7 +649,11 @@ namespace VpMotion
 			!motionEngineFacts.producerRecovering && !producerSnap.recovering && !producerSnap.dead &&
 			motionAheadSetting != 0;
 		decided.pairsDeliberatelyOff = !facts.opticalFlow || motionAheadSetting == 0;   // a setting, not a fault (M4)
-		if ((cameraWanted && !input.wants[cameraFit]) || (motionCameraGated && input.wants[cameraFit]))
+		if (facts.disableLegacyCameraStream)
+		{
+			decided.wants[cameraFit] = false;
+		}
+		else if ((cameraWanted && !input.wants[cameraFit]) || (motionCameraGated && input.wants[cameraFit]))
 		{
 			decided.wants[cameraFit] = !motionCameraGated;   // the camera fit asked for the field: one more consumer of the same decision
 		}
