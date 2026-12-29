@@ -3728,6 +3728,11 @@ namespace SkeletonModuleTestsNs
 			// duplicates deduped, and un-notified frame 6 was NOT synthetically discarded.
 			Assert::IsTrue(rig.Command().find("2 drops applied") != std::string::npos,
 				L"Begin must sort, dedupe, filter < NextExpectedRetire, and apply exactly 2 explicit drops (4 and 5)");
+			VpSkeleton::SourceFrameView viewDrop{};
+			Assert::IsFalse(rig.sk.LaneOf(rig.Host())->SourceOf(4u, &viewDrop),
+				L"Explicitly dropped frame 4 must be removed from lane ring");
+			Assert::IsFalse(rig.sk.LaneOf(rig.Host())->SourceOf(5u, &viewDrop),
+				L"Explicitly dropped frame 5 must be removed from lane ring");
 			VpSkeleton::SourceFrameView view6{};
 			Assert::IsTrue(rig.sk.LaneOf(rig.Host())->SourceOf(6u, &view6),
 				L"Un-notified skipped frame 6 must NOT be synthetically dropped by Begin(7)");

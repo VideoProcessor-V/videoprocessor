@@ -12655,15 +12655,15 @@ namespace Tests
 								if (shotB)
 								{
 									const uint32_t base = topHalf
-										? (320u + static_cast<uint32_t>((y * 600) / 1080))
-										: (2400u + static_cast<uint32_t>(((y - 1080) * 1200) / 1080));
+										? (2500u + static_cast<uint32_t>((y * 600) / 1080))
+										: (3100u + static_cast<uint32_t>(((y - 1080) * 600) / 1080));
 									v = stripe ? (base + 40u) : base;
 								}
 								else
 								{
 									const uint32_t base = topHalf
-										? (1800u + static_cast<uint32_t>((y * 1200) / 1080))
-										: (500u + static_cast<uint32_t>(((y - 1080) * 600) / 1080));
+										? (1200u + static_cast<uint32_t>((y * 600) / 1080))
+										: (400u + static_cast<uint32_t>(((y - 1080) * 600) / 1080));
 									v = stripe ? (base + 40u) : base;
 								}
 								if (fadeStep > 0 && v > black12)
@@ -12701,15 +12701,15 @@ namespace Tests
 									if (shotB)
 									{
 										const uint32_t base = topHalf
-											? (80u + static_cast<uint32_t>((y * 150) / (h / 2)))
-											: (600u + static_cast<uint32_t>(((y - h / 2) * 300) / (h / 2)));
+											? (620u + static_cast<uint32_t>((y * 150) / (h / 2)))
+											: (770u + static_cast<uint32_t>(((y - h / 2) * 150) / (h / 2)));
 										v = stripe ? (base + 10u) : base;
 									}
 									else
 									{
 										const uint32_t base = topHalf
-											? (450u + static_cast<uint32_t>((y * 300) / (h / 2)))
-											: (125u + static_cast<uint32_t>(((y - h / 2) * 150) / (h / 2)));
+											? (300u + static_cast<uint32_t>((y * 150) / (h / 2)))
+											: (100u + static_cast<uint32_t>(((y - h / 2) * 150) / (h / 2)));
 										v = stripe ? (base + 10u) : base;
 									}
 									if (fadeStep > 0 && v > 64u)
@@ -12749,9 +12749,11 @@ namespace Tests
 				g_harnessDolbyVision = false;
 				g_harnessDvFrames.clear();
 				const AheadPairMetrics m = ParseAheadPairMetrics(r);
-				// Parse REAL cumulative 20s AnalysisLane counters (SkeletonModuleStatus.cpp:259-261):
-				//   "analysis lane on WxH, N frames, ahead X in-render Y declined Z"
+				// Parse REAL cumulative 20s AnalysisLane counters (SkeletonModuleStatus.cpp:259-272):
+				//   "analysis lane on WxH, N frames, ahead X in-render Y declined Z (P1 ahead A late B, P4 ahead C late D, max late-fill M ms)"
 				unsigned long long laneAhead = 0, laneInRender = 0, laneDeclined = 0;
+				unsigned long long p1Ahead = 0, p1Late = 0, p4Ahead = 0, p4Late = 0;
+				double maxLateFillMs = 0.0;
 				const size_t posAhead = r.skeletonStatus.find("frames, ahead ");
 				if (posAhead != std::string::npos)
 				{
@@ -12762,11 +12764,19 @@ namespace Tests
 					const size_t posDec = r.skeletonStatus.find(" declined ", posAhead);
 					if (posDec != std::string::npos)
 						laneDeclined = std::strtoull(r.skeletonStatus.c_str() + posDec + 10, nullptr, 10);
+					const size_t posP1P4 = r.skeletonStatus.find("(P1 ahead ", posAhead);
+					if (posP1P4 != std::string::npos)
+					{
+						(void)sscanf_s(r.skeletonStatus.c_str() + posP1P4,
+							"(P1 ahead %llu late %llu, P4 ahead %llu late %llu, max late-fill %lf ms)",
+							&p1Ahead, &p1Late, &p4Ahead, &p4Late, &maxLateFillMs);
+					}
 				}
 				const unsigned long long laneTotal = laneAhead + laneInRender + laneDeclined;
-				const double aheadPct = laneTotal > 0
-					? (100.0 * static_cast<double>(laneAhead) / static_cast<double>(laneTotal))
-					: 0.0;
+				const unsigned long long p1Total = p1Ahead + p1Late;
+				const unsigned long long p4Total = p4Ahead + p4Late;
+				const double p1AheadPct = p1Total > 0 ? (100.0 * static_cast<double>(p1Ahead) / static_cast<double>(p1Total)) : 0.0;
+				const double p4AheadPct = p4Total > 0 ? (100.0 * static_cast<double>(p4Ahead) / static_cast<double>(p4Total)) : 0.0;
 				// Verify planted cut (n=240 -> 1-based seq=241; confirmed at seq 241..243), 0 false cuts in steady
 				// shot A prefix [40, 235], and planted fade (n=320..343 -> seq 321..344).
 				int cutDetectedCount = 0;
@@ -12803,12 +12813,14 @@ namespace Tests
 				double maxExitMs = 0.0;
 				for (double ms : r.exitLatencyMs)
 					if (ms > maxExitMs) maxExitMs = ms;
-				char summary[768];
+				char summary[896];
 				std::snprintf(summary, sizeof(summary),
-					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | laneAhead=%.1f%% (%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
+					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | P1=%.1f%% (%llu/%llu) P4=%.1f%% (%llu/%llu) maxLateFill=%.2f ms | total=(%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
 					leg.name, r.presented ? 1 : 0, r.maxSourceLatenessMs, m.sawAnalysisSummary ? 1 : 0, m.analysisProcessed, m.analysisDropped, m.renderThreadUnpacks, maxExitMs,
 					cutDetectedCount, cutOnRightFrame ? 1 : 0, falseCutInShotA, fadeDetectedCount, fadeOnRightFrame ? 1 : 0,
-					m.shareUsedPct(), m.taken, m.taken + m.missed, aheadPct, laneAhead, laneInRender, laneDeclined,
+					m.shareUsedPct(), m.taken, m.taken + m.missed,
+					p1AheadPct, p1Ahead, p1Total, p4AheadPct, p4Ahead, p4Total, maxLateFillMs,
+					laneAhead, laneInRender, laneDeclined,
 					r.presentationStatus.c_str(), r.skeletonStatus.c_str());
 				Logger::WriteMessage(summary);
 				const std::wstring wName = HarnessWide(leg.name);
@@ -12819,10 +12831,11 @@ namespace Tests
 				Assert::AreEqual<unsigned long long>(0ull, m.analysisDropped, (wName + L": 0 analysis jobs dropped").c_str());
 				Assert::IsFalse(r.Logged("scene unknown"), (wName + L": P4 scene must be ready before render").c_str());
 				Assert::IsFalse(r.Logged("scene cuts: U7 has no answer"), (wName + L": U7 scene-cut fallback must never engage").c_str());
-				Assert::IsTrue(laneTotal >= 200ull, (wName + L": cumulative AnalysisLane counters must cover >= 200 frames (no single-frame snapshot): " + HarnessWide(summary)).c_str());
+				Assert::IsTrue(laneTotal >= 200ull && p1Total >= 200ull && p4Total >= 200ull,
+					(wName + L": cumulative AnalysisLane P1/P4 counters must cover >= 200 frames (no single-frame snapshot): " + HarnessWide(summary)).c_str());
 				Assert::AreEqual<unsigned long long>(0ull, laneDeclined, (wName + L": 0 analysis lane products declined").c_str());
-				Assert::IsTrue(aheadPct >= 95.0,
-					(wName + L": P4/lane ahead readiness must be >= 95% over 20s: " + HarnessWide(summary)).c_str());
+				Assert::IsTrue(p1AheadPct >= 95.0 && p4AheadPct >= 95.0,
+					(wName + L": P1 and P4 ahead readiness must both be >= 95% over 20s: " + HarnessWide(summary)).c_str());
 				Assert::IsTrue(cutOnRightFrame, (wName + L": planted cut must be detected on frame ~241 (seq 239..245): " + HarnessWide(summary)).c_str());
 				Assert::AreEqual(0, falseCutInShotA, (wName + L": 0 false-positive cuts in steady shot A [40..235]: " + HarnessWide(summary)).c_str());
 				Assert::IsTrue(fadeOnRightFrame, (wName + L": planted fade must be detected on frames 319..346: " + HarnessWide(summary)).c_str());

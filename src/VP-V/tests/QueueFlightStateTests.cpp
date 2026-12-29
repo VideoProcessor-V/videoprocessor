@@ -1117,6 +1117,19 @@ namespace QueueFlightStateTestsNs
 					L"cap overflow must visibly count discarded older drop seqs");
 				Assert::AreEqual(uint64_t(6u), st.pendingDropSeqs.front(), L"overflow cap must retain newest entries");
 				Assert::AreEqual(uint64_t(TestFlightState::kMaxPendingDropSeqs + 5u), st.pendingDropSeqs.back());
+				// Duplicate push while AT cap must not evict oldest or bump overflow counter (dedup before cap).
+				st.RecordPendingDropLocked(TestFlightState::kMaxPendingDropSeqs + 5u);
+				Assert::AreEqual(TestFlightState::kMaxPendingDropSeqs, st.pendingDropSeqs.size());
+				Assert::AreEqual(uint64_t(5u), st.pendingDropSeqsOverflowCount,
+					L"duplicate push while at cap must not evict or increment overflow counter");
+				Assert::AreEqual(uint64_t(6u), st.pendingDropSeqs.front());
+				// Non-GenerationReset modes must also preserve pendingDropSeqsOverflowCount.
+				for (TestFlightState::ResetMode m : preserveModes)
+				{
+					st.ResetLocked(m);
+					Assert::AreEqual(uint64_t(5u), st.pendingDropSeqsOverflowCount,
+						L"non-GenerationReset must preserve pendingDropSeqsOverflowCount");
+				}
 				st.ResetLocked(TestFlightState::ResetMode::GenerationReset);
 				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size(), L"GenerationReset must clear pendingDropSeqs");
 				Assert::AreEqual(uint64_t(0u), st.pendingDropSeqsOverflowCount, L"GenerationReset must clear overflow counter");
@@ -1182,14 +1195,44 @@ namespace QueueFlightStateTestsNs
 					L"OnFrameEnqueued overflow eviction must record evicted seq via RecordPendingDropLocked");
 
 				const std::string fileSrc = ReadRepoFile("src\\VP-V\\modules\\input\\queue_timing\\TimedFileFrames.inl");
-				Assert::IsTrue(fileSrc.find("RecordPendingDropLocked(dropCandidate->sourceSequence)") != std::string::npos,
-					L"TimedFileFrames overflow eviction must record dropCandidate->sourceSequence");
+				Assert::IsTrue(fileSrc.find("RecordPendingDropLocked(droppedSeq)") != std::string::npos,
+					L"TimedFileFrames overflow eviction must record droppedSeq");
 
+				// Brace-balanced enclosing-scope check: BuildPendingDropChunks must live strictly inside an
+				// `if (!originalOnDequeue) { ... }` block (not merely anywhere after an earlier block).
+				auto callInsideOriginalGate = [](const std::string& src, const std::string& callToken) -> bool {
+					const size_t callPos = src.find(callToken);
+					if (callPos == std::string::npos)
+						return false;
+					size_t searchPos = 0u;
+					while (true)
+					{
+						const size_t gatePos = src.find("if (!originalOnDequeue)", searchPos);
+						if (gatePos == std::string::npos || gatePos > callPos)
+							return false;
+						const size_t openBrace = src.find('{', gatePos);
+						if (openBrace == std::string::npos || openBrace > callPos)
+							return false;
+						int depth = 1;
+						size_t closeBrace = openBrace + 1u;
+						for (; closeBrace < src.size() && depth > 0; ++closeBrace)
+						{
+							if (src[closeBrace] == '{') ++depth;
+							else if (src[closeBrace] == '}') --depth;
+						}
+						if (depth == 0 && callPos > openBrace && callPos < closeBrace)
+							return true;
+						searchPos = gatePos + 1u;
+					}
+				};
 				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
-				const size_t origGatePos = dispatchSrc.find("if (!originalOnDequeue)");
-				const size_t chunkCallPos = dispatchSrc.find("BuildPendingDropChunks");
-				Assert::IsTrue(origGatePos != std::string::npos && chunkCallPos != std::string::npos && chunkCallPos > origGatePos,
-					L"OnFrameDequeued must emit BuildPendingDropChunks strictly inside if (!originalOnDequeue)");
+				Assert::IsTrue(callInsideOriginalGate(dispatchSrc, "BuildPendingDropChunks"),
+					L"OnFrameDequeued must emit BuildPendingDropChunks strictly inside a brace-balanced if (!originalOnDequeue) block");
+				// Negative control: call placed after the closing brace of if (!originalOnDequeue) MUST be rejected.
+				const std::string badDispatch =
+					"if (!originalOnDequeue) {\n  int a = 1;\n}\nBuildPendingDropChunks(x, 1, 0);\n";
+				Assert::IsFalse(callInsideOriginalGate(badDispatch, "BuildPendingDropChunks"),
+					L"negative control: call outside if (!originalOnDequeue) closing brace must be rejected");
 			}
 		}
 	};
