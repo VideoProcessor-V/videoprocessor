@@ -543,8 +543,9 @@ namespace ProductCatalogTestsNs
 			Assert::AreEqual(uint64_t(4194304), BytesOf(reg.Get(kP5MonitorTiles).size, d4k));
 			Assert::AreEqual(uint64_t(4194304), BytesOf(reg.Get(kP5MonitorTiles).size, Dims{ 1920, 1080 }));
 			Assert::AreEqual(8388608u, kMonitorRingBytes);
-			// P1: half R16 + quarter R16 (the engine-size u8 view joins with SA4).
-			Assert::AreEqual(uint64_t(4147200 + 1036800), BytesOf(reg.Get(kP1HalfLuma).size, d4k));
+			// P1: half R16 + engine8 half (3 B/half-px) + quarter R16 + engine8 quarter (3 B/quarter-px), system RAM (A4/A5).
+			Assert::AreEqual(uint64_t(6220800 + 1555200), BytesOf(reg.Get(kP1HalfLuma).size, d4k));
+			Assert::IsTrue(reg.Get(kP1HalfLuma).residency == Residency::SystemRam);
 			// P4: 8 KB today (the producer layout) of system RAM.
 			Assert::AreEqual(uint64_t(8192), BytesOf(reg.Get(kP4SourceStats).size, d4k));
 			Assert::IsTrue(reg.Get(kP4SourceStats).residency == Residency::SystemRam);

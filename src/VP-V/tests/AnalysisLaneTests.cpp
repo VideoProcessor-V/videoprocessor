@@ -6986,5 +6986,136 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(std::memcmp(freshP4At2.cpu, oldP4At2.data(), oldP4At2.size()) != 0,
 				L"negative control: recomputed P4(2) must reflect the new bright pixels");
 		}
+
+		// S5: Exceptions thrown inside a worker producer (IProducer::Begin & IProducer::RunChunk — both std::exception
+		// and unknown non-std types) AND inside AnalysisLane::SetPublishedSink on live LaneWorkerThreads must be caught,
+		// counted atomically, surfaced in AnalysisLane::StatusLines(), and MUST allow subsequent frames to publish normally
+		// without terminating the process or wedging the slot ring.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S5_WorkerProducerAndPublishedSinkExceptionsIsolatedAndSurfacedInStatusLines)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S5_WorkerProducerAndPublishedSinkExceptionsIsolatedAndSurfacedInStatusLines)
+		{
+			class FaultingCpuProducer final : public ILaneProducer
+			{
+			public:
+				std::atomic<uint64_t> cancelCalls{ 0u };
+				std::atomic<uint64_t> completedPublishes{ 0u };
+				ProductId Product() const override { return kP1HalfLuma; }
+				bool Begin(const LaneJobContext& job) override
+				{
+					if (job.seq == 2u)
+						throw std::runtime_error("s5 injected producer Begin oom");
+					return true;
+				}
+				ChunkResult RunChunk(const LaneJobContext& job, uint32_t) override
+				{
+					if (job.seq == 3u)
+						throw std::runtime_error("s5 injected producer RunChunk oom");
+					if (job.seq == 4u)
+						throw 777;   // non-std unknown exception
+					if (job.out != nullptr && job.outBytes > 0u)
+						std::memset(job.out, static_cast<int>(job.seq & 0xFFu), job.outBytes);
+					completedPublishes.fetch_add(1u, std::memory_order_release);
+					return ChunkResult::Done;
+				}
+				void Cancel(const LaneJobContext&) override
+				{
+					cancelCalls.fetch_add(1u, std::memory_order_relaxed);
+				}
+			};
+
+			// Mandatory negative control: prove the producer genuinely throws when invoked directly.
+			{
+				FaultingCpuProducer probe;
+				LaneJobContext j2; j2.seq = 2u;
+				Assert::ExpectException<std::runtime_error>([&]() { (void)probe.Begin(j2); },
+					L"S5 negative control: Begin(2) must actually throw");
+				LaneJobContext j3; j3.seq = 3u;
+				Assert::ExpectException<std::runtime_error>([&]() { (void)probe.RunChunk(j3, 1000u); },
+					L"S5 negative control: RunChunk(3) must actually throw");
+			}
+
+			const Registry reg = FirstProducts();
+			Indicator ind(VpIndicator::NextEra(), 256);
+			std::atomic<uint64_t> clk{ 0 };
+			auto nowUs = [&]() { return clk.fetch_add(5) + 5; };
+			AnalysisLane lane(&ind, nowUs);
+			FaultingCpuProducer prod;
+			lane.RegisterProducer(&prod);
+
+			std::atomic<uint64_t> sinkPublishedMask{ 0u };
+			lane.SetPublishedSink([&](ProductId id, uint64_t seq) {
+				if (id != kP1HalfLuma)
+					return;
+				if (seq < 64u)
+					sinkPublishedMask.fetch_or(1ull << seq, std::memory_order_release);
+				if (seq == 5u)
+					throw std::runtime_error("s5 injected published sink throw");
+			});
+
+			LaneSettings ls;
+			ls.mode = LaneSettings::Mode::On;
+			GraphSettings gs;
+			gs.dims = Dims{ kW, kH };
+			gs.renderAhead = 0;
+			gs.laneLead = 4;
+			gs.queueDepth = 8;
+			CardProfile card;
+			card.vramBudgetBytes = 4ull << 30;
+			card.systemRamFreeBytes = 4ull << 30;
+			card.uploadGBps = 10.0;
+			card.computeScale = 1.0;
+			TierInput tier;
+			tier.framePeriodMs = 16.67;
+			const ConsumerDecl c = Consumer(1, { kP1HalfLuma });
+			Assert::AreEqual(uint32_t(kRebuildFirst), lane.Configure(ls, reg, { c }, gs, card, tier, 1, false));
+
+			LaneWorkerThreads workers(lane);
+			struct WorkerStopGuard { LaneWorkerThreads& w; ~WorkerStopGuard() { w.Stop(); } } stopGuard{ workers };
+			Assert::IsTrue(workers.Start());
+
+			std::vector<uint16_t> pixels(size_t(kW) * kH, 512u);
+			auto deliver = [&](uint64_t seq) {
+				SourceFrameView v;
+				v.seq = seq; v.luma = pixels.data(); v.width = kW; v.height = kH; v.strideSamples = kW; v.msbShift = 6;
+				lane.OnSourceFrame(v);
+			};
+
+			// Deliver seq 1 (good), 2 (Begin throw), 3 (RunChunk std::exception), 4 (RunChunk unknown throw),
+			// 5 (publishes, sink throws), 6 & 7 (clean subsequent recovery!).
+			for (uint64_t s = 1u; s <= 7u; ++s)
+				deliver(s);
+
+			const uint64_t wantGoodMask = (1ull << 1u) | (1ull << 5u) | (1ull << 6u) | (1ull << 7u);
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (((sinkPublishedMask.load(std::memory_order_acquire) & wantGoodMask) != wantGoodMask ||
+				lane.PublishedSinkExceptions() < 1u) &&
+				std::chrono::steady_clock::now() < deadline)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+
+			Assert::AreEqual(wantGoodMask, sinkPublishedMask.load(std::memory_order_acquire) & wantGoodMask,
+				L"S5: live worker must survive Begin/RunChunk/sink exceptions and keep publishing seq 5, 6, 7");
+			Assert::AreEqual<uint64_t>(3ull, lane.WorkerLoopExceptions(),
+				L"S5: WorkerLoopExceptions must count Begin(2), RunChunk(3), and RunChunk(4) throws");
+			Assert::AreEqual<uint64_t>(1ull, lane.PublishedSinkExceptions(),
+				L"S5: PublishedSinkExceptions must count sink throw on seq 5");
+			Assert::AreEqual<uint64_t>(4ull, lane.TotalWorkerExceptions(),
+				L"S5: TotalWorkerExceptions must equal loop + publish callback exceptions");
+			Assert::IsTrue(prod.cancelCalls.load(std::memory_order_acquire) >= 2u,
+				L"S5: RunChunk exceptions must invoke producer Cancel() and abandon slot cleanly");
+
+			const std::shared_ptr<LaneState> st = lane.State();
+			Assert::IsTrue(st != nullptr);
+			const auto& ctr = st->runner->Counters(kP1HalfLuma);
+			Assert::AreEqual<uint64_t>(1ull, ctr.beginFailures.load(), L"S5: Begin exception counted in beginFailures");
+			Assert::AreEqual<uint64_t>(2ull, ctr.chunkFailures.load(), L"S5: RunChunk exceptions counted in chunkFailures");
+
+			const std::vector<std::string> lines = lane.StatusLines();
+			Assert::IsTrue(AnyLine(lines, "Analysis: worker exceptions caught 4 (loop 3, publish callbacks 1"),
+				L"S5: AnalysisLane::StatusLines() must surface loop and publish-callback exception counts");
+		}
 	};
 }

@@ -1096,6 +1096,9 @@ namespace Tests
                 AssertPeak(Deliver(formatter, picture, 1), 2048);
             }
             // The same bit wrong in two copies cannot be repaired: no lock.
+            // S1/S2 (F82 refined): an unconfirmed progressive tunnel picture with corrupt header
+            // is held black (allowSdrFallback == false) up to UnconfirmedTunnelHoldFrames() so a
+            // damaged tunnel start never flashes as SDR, then releases cleanly if never confirmed.
             SenderPicture picture(false);
             picture.Embed(Packetize(DmBody()));
             picture.CorruptCopy(0, 0, 40);
@@ -1105,7 +1108,12 @@ namespace Tests
             formatter.OnVideoState(picture.state);
             const auto dm = Deliver(formatter, picture, 1);
             Assert::IsFalse(dm.valid);
-            Assert::IsTrue(dm.allowSdrFallback);
+            Assert::IsFalse(dm.allowSdrFallback);
+            const uint64_t holdFrames = formatter.UnconfirmedTunnelHoldFrames();
+            Assert::IsTrue(holdFrames >= 2ull);
+            const auto dmReleased = Deliver(formatter, picture, holdFrames);
+            Assert::IsFalse(dmReleased.valid);
+            Assert::IsTrue(dmReleased.allowSdrFallback);
         }
 
         TEST_METHOD(UnsupportedSignalsAreRejectedCleanly)
@@ -1148,6 +1156,203 @@ namespace Tests
                 picture.state->videoFrameEncoding = encoding;
                 Formatter formatter;
                 Assert::ExpectException<std::runtime_error>([&]() { formatter.OnVideoState(picture.state); });
+            }
+        }
+
+        // S1 / S2: bounded pre-lock both-cues rule (~1.001 s derived from kPacketLossSeconds).
+        // 1. S1: black/flat tunnel opening with an unreadable first header (all 3 copies corrupt)
+        //    stays black (allowSdrFallback == false, no dark red flash), then locks cleanly on valid header.
+        // 2. S2: progressive SDR with noisy blue over smooth green stays held for 1..holdLimit-1,
+        //    releases cleanly at UnconfirmedTunnelHoldFrames() (~1.001 s), stays released without
+        //    oscillation, and re-arms only after m_sdrFallbackFrames non-tunnel pictures.
+        // 3. Interlaced SDR passes through immediately (allowSdrFallback == true, 0 hold).
+        // 4. Negative controls verify single-cue vs both-cues and unbounded locked behavior.
+        BEGIN_TEST_METHOD_ATTRIBUTE(S1S2_BoundedPreLockBothCues_BlackOpeningNoFlash_NoisyBlueSdrReleasesAndRearms_InterlacedImmediate)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
+        TEST_METHOD(S1S2_BoundedPreLockBothCues_BlackOpeningNoFlash_NoisyBlueSdrReleasesAndRearms_InterlacedImmediate)
+        {
+            constexpr uint32_t kW = 130u, kH = 128u;
+            const auto validPackets = Packetize(DmBody(2048));
+
+            // ---- 1. S1: Black/flat tunnel opening with unreadable first header (all 3 copies corrupt) ----
+            {
+                SenderPicture blackCorrupt(true, kW, kH);
+                blackCorrupt.SetFlat(0u, 2048u);   // tunnel black: R=128, G=0, B=0 (Cue 2 true, Cue 1 smooth-B false!)
+                blackCorrupt.Embed(validPackets);
+                blackCorrupt.CorruptAllCopies(0);
+
+                // Negative control proving S1 hazard is real: outside the 3072-px header region, B is flat 0
+                // (Cue 1 noisy-B alone would miss a black/flat tunnel opening and flash dark red as SDR),
+                // while LooksLikeTunnelContent (both cues) detects it via Cue 2 (R=128, |R-G|>32).
+                uint32_t bodyBTransitions = 0u;
+                for (size_t px = 3072u; px + 1u < blackCorrupt.intensity.size(); ++px)
+                {
+                    const unsigned bCur = (blackCorrupt.chroma[px] % 16u) * 16u + (blackCorrupt.intensity[px] % 16u);
+                    const unsigned bNxt = (blackCorrupt.chroma[px + 1u] % 16u) * 16u + (blackCorrupt.intensity[px + 1u] % 16u);
+                    if (bCur != bNxt)
+                        ++bodyBTransitions;
+                }
+                Assert::AreEqual(0u, bodyBTransitions,
+                    L"S1 negative control: black tunnel body must have 0 B transitions so single-cue (Cue 1 only) cannot save it");
+                Formatter::RasterView blackRaster;
+                blackRaster.data = blackCorrupt.input.data();
+                blackRaster.width = kW;
+                blackRaster.height = kH;
+                blackRaster.stride = blackCorrupt.state->BytesPerRow();
+                blackRaster.encoding = VideoFrameEncoding::R210;
+                Assert::IsTrue(Formatter::LooksLikeTunnelContent(blackRaster),
+                    L"S1 precondition: both-cues heuristic detects black/flat tunnel opening");
+
+                Formatter fmt;
+                fmt.OnVideoState(blackCorrupt.state);
+                std::vector<BYTE> out1;
+                const auto md1 = Deliver(fmt, blackCorrupt, 1u, &out1);
+                Assert::IsFalse(md1.valid, L"S1: unreadable first header cannot lock DV");
+                Assert::IsFalse(md1.allowSdrFallback,
+                    L"S1: black/flat tunnel opening with corrupt first header must stay black (no dark red SDR flash)");
+                Assert::IsTrue(AllZero(out1), L"S1: held pre-lock black opening outputs zero picture");
+
+                // Next picture delivers a valid DV header -> locks cleanly!
+                SenderPicture validLock(true, kW, kH);
+                validLock.SetFlat(0u, 2048u);
+                validLock.Embed(validPackets);
+                const auto md2 = Deliver(fmt, validLock, 2u);
+                AssertPeak(md2, 2048);
+                Assert::IsFalse(md2.allowSdrFallback, L"S1: valid header locks cleanly after held black opening");
+            }
+
+            // Build progressive SDR with noisy low-nibble blue over smooth green (Cue 1 true, no valid DV header).
+            auto buildNoisyBlueSdr = [&](bool interlaced, unsigned ts, unsigned fd) {
+                SenderPicture pic(true, kW, kH, VideoFrameEncoding::R210, ts, fd, interlaced);
+                for (uint32_t y = 0; y < kH; ++y)
+                    for (uint32_t x = 0; x < kW; ++x)
+                    {
+                        const uint32_t idx = y * kW + x;
+                        const unsigned r8 = 40u + ((x + y) & 3u);           // non-neutral R (Cue 2 false)
+                        const unsigned g8 = static_cast<unsigned>((y * 2u) & 0xFFu); // smooth G
+                        const unsigned b8 = static_cast<unsigned>(((idx * 73u + 19u) & 0x0Fu) * 16u + ((idx * 37u) & 0x0Fu));
+                        pic.WriteRgb8(idx, r8, g8, b8);
+                    }
+                return pic;
+            };
+
+            // ---- 2. S2: Progressive noisy-blue SDR held up to UnconfirmedTunnelHoldFrames(), releases, stays released, re-arms ----
+            {
+                SenderPicture noisyBlueSdr = buildNoisyBlueSdr(false, 24000u, 1001u);
+                Formatter::RasterView noisyRaster;
+                noisyRaster.data = noisyBlueSdr.input.data();
+                noisyRaster.width = kW;
+                noisyRaster.height = kH;
+                noisyRaster.stride = noisyBlueSdr.state->BytesPerRow();
+                noisyRaster.encoding = VideoFrameEncoding::R210;
+                Assert::IsTrue(Formatter::LooksLikeTunnelContent(noisyRaster),
+                    L"S2 negative control: noisy-blue-over-smooth-green SDR genuinely triggers tunnel heuristic (unbounded hold would stay black forever)");
+
+                Formatter fmt;
+                fmt.OnVideoState(noisyBlueSdr.state);
+                const uint64_t holdLimit = fmt.UnconfirmedTunnelHoldFrames();
+                Assert::AreEqual<uint64_t>(24ull, holdLimit,
+                    L"S2: at 23.976 Hz, derived UnconfirmedTunnelHoldFrames() must be 24 (~1.001 s)");
+
+                for (uint64_t c = 1u; c < holdLimit; ++c)
+                {
+                    const auto md = Deliver(fmt, noisyBlueSdr, c);
+                    Assert::IsFalse(md.valid, L"S2: unconfirmed SDR never sets md.valid");
+                    Assert::IsFalse(md.allowSdrFallback,
+                        L"S2: noisy-blue progressive raster must stay held before UnconfirmedTunnelHoldFrames()");
+                }
+
+                // Exact release boundary: frame `holdLimit` releases cleanly to SDR.
+                const auto mdRelease = Deliver(fmt, noisyBlueSdr, holdLimit);
+                Assert::IsFalse(mdRelease.valid);
+                Assert::IsFalse(mdRelease.requiresBlackFrame);
+                Assert::IsTrue(mdRelease.allowSdrFallback,
+                    L"S2: unconfirmed noisy-blue SDR must release at UnconfirmedTunnelHoldFrames()");
+
+                // Stays released on subsequent noisy-blue SDR frames (no oscillation back to black).
+                uint64_t ctr = holdLimit;
+                for (uint64_t k = 0; k < 5u; ++k)
+                {
+                    ++ctr;
+                    const auto mdStay = Deliver(fmt, noisyBlueSdr, ctr);
+                    Assert::IsFalse(mdStay.valid);
+                    Assert::IsTrue(mdStay.allowSdrFallback,
+                        L"S2: released unconfirmed SDR must stay released without oscillating back to black");
+                }
+
+                // Re-arm rule: fewer than m_sdrFallbackFrames non-tunnel pictures must NOT prematurely re-arm,
+                // while >= m_sdrFallbackFrames non-tunnel pictures MUST re-arm the pre-lock guard.
+                SenderPicture plainGreySdr(true, kW, kH, VideoFrameEncoding::R210, 24000u, 1001u, false);
+                for (size_t px = 0; px < plainGreySdr.intensity.size(); ++px)
+                    plainGreySdr.WriteRgb8(px, 67u, 67u, 67u);
+                const uint64_t sdrExitFrames = SdrExitPictures(24000u, 1001u);
+                Assert::AreEqual<uint64_t>(48ull, sdrExitFrames);
+
+                for (uint64_t k = 0; k < sdrExitFrames - 1u; ++k)
+                {
+                    ++ctr;
+                    Assert::IsTrue(Deliver(fmt, plainGreySdr, ctr).allowSdrFallback);
+                }
+                ++ctr;
+                Assert::IsTrue(Deliver(fmt, noisyBlueSdr, ctr).allowSdrFallback,
+                    L"S2 re-arm negative control: fewer than m_sdrFallbackFrames non-tunnel frames must not re-arm early");
+
+                for (uint64_t k = 0; k < sdrExitFrames; ++k)
+                {
+                    ++ctr;
+                    Assert::IsTrue(Deliver(fmt, plainGreySdr, ctr).allowSdrFallback);
+                }
+                ++ctr;
+                const auto mdRearmed = Deliver(fmt, noisyBlueSdr, ctr);
+                Assert::IsFalse(mdRearmed.valid);
+                Assert::IsFalse(mdRearmed.allowSdrFallback,
+                    L"S2 re-arm: after m_sdrFallbackFrames non-tunnel frames, pre-lock guard must re-arm");
+            }
+
+            // ---- 3. Negative control: once DV IS locked (m_tunnelConfirmed == true), the pre-lock release limit
+            //         does NOT prematurely release header-less tunnel-like pictures to SDR! ----
+            {
+                SenderPicture validLock(true, kW, kH);
+                validLock.Embed(validPackets);
+                SenderPicture blackHeaderless(true, kW, kH);
+                blackHeaderless.SetFlat(0u, 2048u);
+
+                Formatter lockedFmt;
+                lockedFmt.OnVideoState(validLock.state);
+                AssertPeak(Deliver(lockedFmt, validLock, 1u), 2048);
+                const uint64_t pastBothWindows = lockedFmt.UnconfirmedTunnelHoldFrames() + SdrExitPictures(24000u, 1001u) + 5u;
+                (void)Deliver(lockedFmt, blackHeaderless, 2u);
+                const auto mdLockedHold = Deliver(lockedFmt, blackHeaderless, 2u + pastBothWindows);
+                Assert::IsFalse(mdLockedHold.valid);
+                Assert::IsTrue(mdLockedHold.requiresBlackFrame,
+                    L"S1/S2 locked negative control: locked tunnel retains black hold past pre-lock & SDR-exit windows");
+                Assert::IsFalse(mdLockedHold.allowSdrFallback,
+                    L"S1/S2 locked negative control: locked tunnel must NOT release header-less tunnel black to SDR");
+            }
+
+            // ---- 4. Interlaced SDR passes through immediately (allowSdrFallback == true, 0 hold) ----
+            {
+                SenderPicture interlacedNoisyBlue = buildNoisyBlueSdr(true, 30000u, 1001u);
+                Formatter fmt;
+                fmt.OnVideoState(interlacedNoisyBlue.state);
+                const auto md = Deliver(fmt, interlacedNoisyBlue, 1u);
+                Assert::IsFalse(md.valid);
+                Assert::IsFalse(md.requiresBlackFrame);
+                Assert::IsTrue(md.allowSdrFallback,
+                    L"S1/S2 interlaced: noisy-blue interlaced SDR must pass through immediately with 0 hold");
+            }
+            {
+                SenderPicture interlacedNeutralR(true, kW, kH, VideoFrameEncoding::R210, 30000u, 1001u, true);
+                for (size_t px = 0; px < interlacedNeutralR.intensity.size(); ++px)
+                    interlacedNeutralR.WriteRgb8(px, 128u, 20u, 20u);
+                Formatter fmt;
+                fmt.OnVideoState(interlacedNeutralR.state);
+                const auto md = Deliver(fmt, interlacedNeutralR, 1u);
+                Assert::IsFalse(md.valid);
+                Assert::IsFalse(md.requiresBlackFrame);
+                Assert::IsTrue(md.allowSdrFallback,
+                    L"S1/S2 interlaced: neutral-R interlaced SDR must pass through immediately with 0 hold");
             }
         }
     };

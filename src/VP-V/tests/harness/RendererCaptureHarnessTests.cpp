@@ -5253,6 +5253,7 @@ namespace Tests
 			int failures = 0;
 			struct MatrixLeg { const char* label; int w; int h; bool dv; bool early; bool ahead; };
 			const MatrixLeg legs[] = {
+				{ "4K v210 early=off ahead=off", 3840, 2160, false, false, false },
 				{ "4K v210 early=off ahead=on",  3840, 2160, false, false, true },
 				{ "4K v210 early=on  ahead=on",  3840, 2160, false, true,  true },
 				{ "4K v210 early=on  ahead=off", 3840, 2160, false, true,  false },
@@ -5271,6 +5272,8 @@ namespace Tests
 				std::string extra = "dejudder_strength: 0.25\n";
 				extra += leg.early ? "capture_upload: early\n" : "capture_upload: render\n";
 				extra += leg.ahead ? "motion_ahead_frames: 4\n" : "motion_ahead_frames: 0\n";
+				if (leg.dv)
+					extra += "dv_tunnel_gpu_unpack: on\n";
 				FramePlan plan;
 				plan.rateNumerator = 24000;
 				plan.rateDenominator = 1001;
@@ -5293,7 +5296,7 @@ namespace Tests
 					r.presentationStatus.c_str());
 				Logger::WriteMessage(msg);
 				AssertSourceKeptTime(r, HarnessWide(leg.label).c_str());
-				bool readEarly = !leg.early || leg.dv;
+				bool readEarly = !leg.early;
 				for (const std::string& line : r.log)
 					if (line.find("Early upload: closed") != std::string::npos)
 						readEarly = line.find("(0 frames read early") == std::string::npos;
@@ -12793,8 +12796,8 @@ namespace Tests
 				const unsigned long long p4Total = p4Ahead + p4Late;
 				const double p1AheadPct = p1Total > 0 ? (100.0 * static_cast<double>(p1Ahead) / static_cast<double>(p1Total)) : 0.0;
 				const double p4AheadPct = p4Total > 0 ? (100.0 * static_cast<double>(p4Ahead) / static_cast<double>(p4Total)) : 0.0;
-				// Verify planted cut (n=240 -> 1-based seq=241; confirmed at seq 241..243), 0 false cuts in steady
-				// shot A prefix [40, 235], and planted fade (n=320..343 -> seq 321..344).
+				// Verify planted cut (n=240 -> exact 1-based seq=241), 0 false cuts in steady
+				// shot A prefix [40, 240], and planted fade (n=320..343 -> seq 321..344).
 				int cutDetectedCount = 0;
 				int falseCutInShotA = 0;
 				int fadeDetectedCount = 0;
@@ -12819,9 +12822,9 @@ namespace Tests
 								if (!cutSeqs.empty()) cutSeqs += ",";
 								cutSeqs += std::to_string(sSeq);
 							}
-							if (sSeq >= 239 && sSeq <= 245)
+							if (sSeq == 241 && sCutHere)
 								cutOnRightFrame = true;
-							else if (sSeq >= 40 && sSeq <= 235)
+							else if (sSeq >= 40 && sSeq <= 240)
 								++falseCutInShotA;
 						}
 						if (sFade)
@@ -12858,8 +12861,8 @@ namespace Tests
 				Assert::AreEqual<unsigned long long>(0ull, laneDeclined, (wName + L": 0 analysis lane products declined").c_str());
 				Assert::IsTrue(p1AheadPct >= 95.0 && p4AheadPct >= 95.0,
 					(wName + L": P1 and P4 ahead readiness must both be >= 95% over 20s: " + HarnessWide(summary)).c_str());
-				Assert::IsTrue(cutOnRightFrame, (wName + L": planted cut must be detected on frame ~241 (seq 239..245): " + HarnessWide(summary)).c_str());
-				Assert::AreEqual(0, falseCutInShotA, (wName + L": 0 false-positive cuts in steady shot A [40..235]: " + HarnessWide(summary)).c_str());
+				Assert::IsTrue(cutOnRightFrame, (wName + L": planted cut must be detected on exact right frame (seq == 241, cutHere == 1): " + HarnessWide(summary)).c_str());
+				Assert::AreEqual(0, falseCutInShotA, (wName + L": 0 false-positive cuts in steady shot A [40..240]: " + HarnessWide(summary)).c_str());
 				Assert::IsTrue(fadeOnRightFrame, (wName + L": planted fade must be detected on frames 319..346: " + HarnessWide(summary)).c_str());
 			}
 		}

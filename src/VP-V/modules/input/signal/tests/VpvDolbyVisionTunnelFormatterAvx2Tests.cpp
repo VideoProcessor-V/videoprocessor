@@ -583,8 +583,9 @@ namespace Tests
 			VideoStateComPtr stProgressive = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
 			const uint32_t stride = stProgressive->BytesPerRow();
 
-			// 1. Progressive smooth dark non-DV SDR (R=128, G=20, B=20): Cue 1 (noisy B) is false,
-			//    while Cue 2 (neutral R with |R - G| > 32) would have fired pre-fix.
+			// 1. Progressive smooth dark non-DV SDR (R=128, G=20, B=20): S1/S2 evaluates BOTH cues
+			//    before lock so dark tunnel openings never flash red, bounded by UnconfirmedTunnelHoldFrames()
+			//    (~1.001 s) so rare progressive SDR triggering Cue 2 releases cleanly to SDR and stays released.
 			std::vector<BYTE> smoothDarkSdr(stProgressive->BytesPerFrame(), 0);
 			for (uint32_t y = 0; y < kH; ++y)
 				for (uint32_t x = 0; x < kW; ++x)
@@ -592,8 +593,7 @@ namespace Tests
 					BYTE* dst = smoothDarkSdr.data() + y * stride + x * 4u;
 					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, 128u, 20u, 20u);
 				}
-			// Precondition proving the pre-fix Cue 2 hazard is real on this exact raster:
-			// LooksLikeTunnelContent evaluates LooksLikeTunnelWith(..., allowNeutralRHeuristic=true).
+			// Precondition proving Cue 2 genuinely fires on this raster:
 			VpvDolbyVisionTunnelFormatter::RasterView smoothRaster;
 			smoothRaster.data = smoothDarkSdr.data();
 			smoothRaster.width = kW;
@@ -601,16 +601,23 @@ namespace Tests
 			smoothRaster.stride = stride;
 			smoothRaster.encoding = VideoFrameEncoding::R210;
 			Assert::IsTrue(VpvDolbyVisionTunnelFormatter::LooksLikeTunnelContent(smoothRaster),
-				L"Negative control: Cue 2 (allowNeutralRHeuristic=true) matches R=128,G=20,B=20");
+				L"Negative control: Cue 2 matches R=128,G=20,B=20");
 			{
 				VpvDolbyVisionTunnelFormatter fmt;
 				fmt.OnVideoState(stProgressive);
+				const uint64_t holdLimit = fmt.UnconfirmedTunnelHoldFrames();
+				Assert::IsTrue(holdLimit >= 2ull, L"S1/S2: derived pre-lock hold limit must be >= 2 pictures");
 				(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr));
-				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
-				Assert::IsFalse(md.valid, L"F82: smooth non-DV SDR frame has no valid DV metadata");
-				Assert::IsFalse(md.requiresBlackFrame, L"F82: unconfirmed progressive SDR must not require black frame");
-				Assert::IsTrue(md.allowSdrFallback,
-					L"F82: unconfirmed progressive non-DV SDR with neutral R and smooth B must NOT be black-screened");
+				const VpvDolbyVisionMetadata mdHeld = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(mdHeld.valid, L"S1/S2: smooth non-DV SDR frame has no valid DV metadata");
+				Assert::IsFalse(mdHeld.allowSdrFallback,
+					L"S1/S2: first unconfirmed picture matching Cue 2 is held black within UnconfirmedTunnelHoldFrames()");
+				(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr));
+				const VpvDolbyVisionMetadata mdReleased = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsFalse(mdReleased.valid, L"S1/S2: released non-DV SDR has no valid DV metadata");
+				Assert::IsFalse(mdReleased.requiresBlackFrame, L"S1/S2: released progressive SDR must not require black frame");
+				Assert::IsTrue(mdReleased.allowSdrFallback,
+					L"S1/S2: unconfirmed progressive non-DV SDR with neutral R must release cleanly at UnconfirmedTunnelHoldFrames()");
 			}
 
 			// Shared noisy-B damaged-tunnel raster (smooth G + near-neutral R + noisy low-nibble B, no valid CRC).

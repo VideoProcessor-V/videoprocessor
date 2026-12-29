@@ -26,6 +26,7 @@
 #include "CppUnitTest.h"
 
 #include <ConfigFile.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -42,12 +43,14 @@
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -120,9 +123,12 @@ namespace SceneDemandTestsNs
 	// top-to-bottom ramp the other way, so U7 confirms a cut at kCutFrame at the seal of kCutFrame + 1.
 	struct Rig
 	{
-		explicit Rig(const char* cfgText = kDefaultCfg)
+		explicit Rig(const char* cfgText = kDefaultCfg, bool startWorkers = false)
 			: cfg(cfgText), sk(cfg.Loader(), [this]() { return base.load() + calls.fetch_add(1); }), store(kFrames * kW * kH)
 		{
+			// Deterministic rig timing (matches SkeletonModuleTests): keep the background worker off unless a test
+			// explicitly tests live ahead worker confirmation (WorkerOnConfirmsCutOnTimeAtCutFrame).
+			sk.SetWorkerThreadsForTesting(startWorkers);
 			for (size_t s = 0; s < kFrames; ++s)
 				for (uint32_t y = 0; y < kH; ++y)
 					for (uint32_t x = 0; x < kW; ++x)
@@ -758,6 +764,125 @@ namespace VideoProcessorTest
 				rig.Frame(int64_t(kLastFrame + 1));
 				Assert::IsTrue(rig.sk.RaiseReasonOf(rig.Host()).empty());
 				Assert::IsFalse(frameHost.Enabled());
+			}
+		}
+
+		// With the lane worker ON, P4 for kCutFrame + 1 is published ahead of Begin(kCutFrame), so U7 confirms
+		// the planted cut ON TIME at kCutFrame (cut=true, cutHere=true, confirmed=true, cutLate=false) instead of
+		// delivering it one frame late at kLastFrame.
+		// Mandatory in-test negative control: on the exact same input with worker OFF, kCutFrame is provisional
+		// (confirmed=false, cut=false) and only confirmed late at kLastFrame.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WorkerOnConfirmsCutOnTimeAtCutFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WorkerOnConfirmsCutOnTimeAtCutFrame)
+		{
+			// 1. Protected path: worker threads ON -> P4(kCutFrame + 1) publishes ahead of Begin(kCutFrame).
+			{
+				Rig rig(kDefaultCfg, true);
+				HubScope hub(rig.Demand());
+				VpFrameAnalysis::Host frameHost;
+				frameHost.Owner(rig.Host()).Configure(false);
+				rig.Start();
+				VpMotion::VectorEngine engine;
+				engine.SyncSceneDemand(rig.Host(), true);
+
+				for (int64_t s = 1; s < int64_t(kCutFrame); ++s)
+					rig.Frame(s);
+				for (uint64_t s = kCutFrame; s <= kLastFrame; ++s)
+				{
+					FrameAnalysis::Identity id;
+					id.seq = s;
+					frameHost.Store().Begin(id, FrameAnalysis::kScene);
+				}
+
+				// Deliver kCutFrame + 1 ahead and wait for the real CPU worker thread to publish its P4 slot.
+				RE::IngressContext in;
+				in.host = const_cast<void*>(rig.Host());
+				in.seq = int64_t(kCutFrame);
+				in.queueGeneration = 1;
+				in.stateKey = 0x1000;
+				in.formatKey = 7;
+				in.frameCounter = int64_t(kCutFrame);
+				in.timestamp = int64_t(kCutFrame) * 1000;
+				in.ticksPerSecond = 24000;
+				in.measuredRateHz = 24.0;
+				rig.resync.OnIngress(in);
+				Tap::Deliver(rig.Host(), rig.View(kLastFrame));
+
+				VpSkeleton::AnalysisLane* const lane = rig.sk.LaneOf(rig.Host());
+				Assert::IsNotNull(lane, L"worker-on precondition: raised lane must exist");
+				bool p4AheadPublished = false;
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					if (const std::shared_ptr<VpSkeleton::LaneState> st = lane->State())
+					{
+						const int p4Idx = st->IndexOf(VpSkeleton::kP4SourceStats);
+						if (p4Idx >= 0 && st->table &&
+							st->table->At(size_t(p4Idx)).StateOf(kLastFrame) == VpSkeleton::SlotState::Published)
+						{
+							p4AheadPublished = true;
+							break;
+						}
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsTrue(p4AheadPublished, L"worker-on precondition: CPU worker must publish P4(kCutFrame+1) ahead of Begin(kCutFrame)");
+
+				rig.base += 40000;
+				RE::FrameContext c;
+				c.host = const_cast<void*>(rig.Host());
+				c.phase = RE::FramePhase::Begin;
+				c.seq = int64_t(kCutFrame);
+				rig.resync.OnFrame(c);
+				Assert::IsFalse(rig.sk.OnFrame(c));
+				c.phase = RE::FramePhase::AfterRender;
+				Assert::IsFalse(rig.sk.OnFrame(c));
+
+				FrameAnalysis::Scene cutGroup;
+				Assert::IsTrue(frameHost.Store().PeekScene(kCutFrame, cutGroup), L"worker-on: scene record published at kCutFrame");
+				Assert::IsTrue(cutGroup.confirmed, L"worker-on: cut must be confirmed ON TIME at kCutFrame");
+				Assert::IsTrue(cutGroup.cutHere, L"worker-on: cutHere must be true at kCutFrame");
+				Assert::IsTrue(cutGroup.cut, L"worker-on: cut must be delivered ON TIME at kCutFrame");
+				Assert::IsFalse(cutGroup.cutLate, L"worker-on: on-time confirmed cut must not be flagged cutLate");
+
+				rig.Frame(int64_t(kLastFrame));
+				FrameAnalysis::Scene nextGroup;
+				Assert::IsTrue(frameHost.Store().PeekScene(kLastFrame, nextGroup));
+				Assert::IsFalse(nextGroup.cut, L"worker-on: already-delivered on-time cut must not double-deliver at kLastFrame");
+
+				engine.SyncSceneDemand(rig.Host(), false);
+			}
+
+			// 2. Mandatory in-test negative control: exact same frames with worker OFF -> kCutFrame is provisional (unconfirmed)
+			//    until kLastFrame delivers it late.
+			{
+				Rig rigOff(kDefaultCfg, false);
+				HubScope hub(rigOff.Demand());
+				VpFrameAnalysis::Host frameHost;
+				frameHost.Owner(rigOff.Host()).Configure(false);
+				rigOff.Start();
+				VpMotion::VectorEngine engine;
+				engine.SyncSceneDemand(rigOff.Host(), true);
+
+				for (int64_t s = 1; s < int64_t(kCutFrame); ++s)
+					rigOff.Frame(s);
+				for (uint64_t s = kCutFrame; s <= kLastFrame; ++s)
+				{
+					FrameAnalysis::Identity id;
+					id.seq = s;
+					frameHost.Store().Begin(id, FrameAnalysis::kScene);
+				}
+				rigOff.Frame(int64_t(kCutFrame));
+				FrameAnalysis::Scene cutAtK;
+				Assert::IsTrue(frameHost.Store().PeekScene(kCutFrame, cutAtK));
+				Assert::IsFalse(cutAtK.confirmed, L"negative control (worker off): cut cannot confirm at kCutFrame without ahead P4");
+				Assert::IsFalse(cutAtK.cut, L"negative control (worker off): unconfirmed cut is not delivered yet at kCutFrame");
+
+				rigOff.Frame(int64_t(kLastFrame));
+				AssertCutPublished(frameHost);
+				engine.SyncSceneDemand(rigOff.Host(), false);
 			}
 		}
 

@@ -1030,5 +1030,157 @@ namespace VideoProcessorTest
 				producer->Stop();
 			}
 		}
+
+		// S3: MotionFeed::StatusSegment() must report no-lane offers and p1-late drops (alongside overflow
+		// and p1-cb exceptions) whenever non-zero, and stay empty when idle.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S3_MotionFeedStatusSegmentReportsNoLaneOffersP1LateDropsOverflowAndP1CbExceptions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S3_MotionFeedStatusSegmentReportsNoLaneOffersP1LateDropsOverflowAndP1CbExceptions)
+		{
+			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 64u);
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->job = [](uint64_t, uint64_t) { return true; };
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			struct StopGuard { std::shared_ptr<MotionAhead::Producer> p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer };
+			Assert::IsTrue(producer->StartForTest(seam));
+
+			auto feed = std::make_shared<MotionAhead::MotionFeed>();
+			std::atomic<int> hookMode{ 0 };   // 0=wait P1, -1=no lane, 1=ready, 2=throw
+			feed->SetTestP1Hooks(
+				[&](uint64_t) -> int {
+					const int m = hookMode.load(std::memory_order_acquire);
+					if (m == 2)
+						throw std::runtime_error("s3/s5 injected p1 check throw");
+					return m;
+				},
+				[](uint64_t, const VpvAnalysisLumaSource&) {});
+			feed->Attach(nullptr, producer);
+			MotionAhead::MotionFeed::Config cfg = DefaultFeedConfig(1);
+			cfg.queueCapacity = 4;
+			feed->SyncConfig(cfg);
+
+			// Idle negative control: empty status segment when all counters are zero.
+			Assert::IsTrue(feed->StatusSegment().empty(),
+				L"S3 negative control: idle MotionFeed must return empty StatusSegment()");
+
+			// 1. Trigger no-lane offer -> StatusSegment reports "no-lane offers 1" and P1FallbackState.noLaneActive == true.
+			hookMode.store(-1, std::memory_order_release);
+			feed->OnArrival(MakeFeedEntry(1u, 1u, buf));
+			{
+				const auto fb = feed->GetP1FallbackState();
+				Assert::IsTrue(fb.noLaneActive, L"S3: no-lane offer must set noLaneActive");
+				Assert::AreEqual<uint64_t>(1ull, fb.noLaneOffers);
+				const std::string seg = feed->StatusSegment();
+				Assert::IsTrue(seg.find("no-lane offers 1") != std::string::npos,
+					L"S3: StatusSegment() must show no-lane offers when non-zero");
+				Assert::IsTrue(seg.find("p1-late drops") == std::string::npos,
+					L"S3 negative control: p1-late drops omitted while 0");
+				Assert::IsTrue(seg.find("overflow ") == std::string::npos,
+					L"S3 negative control: overflow omitted while 0");
+				Assert::IsTrue(seg.find("p1-cb exceptions") == std::string::npos,
+					L"S3 negative control: p1-cb exceptions omitted while 0");
+			}
+
+			// 2. Trigger p1-late drop: seq 2 waits for P1 (hookMode=0), then OnTaken(2) drops it late.
+			hookMode.store(0, std::memory_order_release);
+			feed->OnArrival(MakeFeedEntry(2u, 1u, buf));
+			feed->OnTaken(2u, 1u);
+			{
+				const auto fb = feed->GetP1FallbackState();
+				Assert::IsTrue(fb.p1LateActive, L"S3: dropping a P1-waiting entry at OnTaken must set p1LateActive");
+				Assert::AreEqual<uint64_t>(1ull, fb.p1LateDrops);
+				Assert::AreEqual<uint64_t>(2ull, fb.lastP1LateSeq);
+				const std::string seg = feed->StatusSegment();
+				Assert::IsTrue(seg.find("no-lane offers 1") != std::string::npos,
+					L"S3: StatusSegment() keeps cumulative no-lane offers");
+				Assert::IsTrue(seg.find(", p1-late drops 1") != std::string::npos,
+					L"S3: StatusSegment() must show p1-late drops when non-zero");
+			}
+
+			// 3. Trigger overflow (queueCapacity == 4: enqueue 5 waiting frames 3..7 -> oldest overflows).
+			for (uint64_t s = 3u; s <= 7u; ++s)
+				feed->OnArrival(MakeFeedEntry(s, 1u, buf));
+			{
+				const std::string seg = feed->StatusSegment();
+				Assert::IsTrue(seg.find(", overflow 1") != std::string::npos,
+					L"S3: StatusSegment() must show overflow when non-zero");
+			}
+
+			// 4. Trigger OnP1Published exception -> StatusSegment reports ", p1-cb exceptions 1".
+			hookMode.store(2, std::memory_order_release);
+			feed->OnP1Published(4u);
+			{
+				const std::string seg = feed->StatusSegment();
+				Assert::IsTrue(seg.find(", p1-cb exceptions 1") != std::string::npos,
+					L"S3/S5: StatusSegment() must show p1-cb exceptions when non-zero");
+			}
+
+			feed->DetachSignal();
+			feed->Close();
+		}
+
+		// S5: MotionFeed::OnP1Published is noexcept; exceptions inside P1 check / pump (both std::exception
+		// and unknown non-std throws) must be caught, counted atomically in onP1PublishedExceptions, surfaced
+		// in StatusSegment(), and must allow subsequent frames to submit normally.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S5_MotionFeedOnP1PublishedNoexceptIsolatesExceptionsAndContinues)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S5_MotionFeedOnP1PublishedNoexceptIsolatesExceptionsAndContinues)
+		{
+			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 80u);
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->job = [](uint64_t, uint64_t) { return true; };
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			struct StopGuard { std::shared_ptr<MotionAhead::Producer> p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer };
+			Assert::IsTrue(producer->StartForTest(seam));
+
+			auto feed = std::make_shared<MotionAhead::MotionFeed>();
+			std::atomic<int> mode{ 0 };   // 0=not ready, 1=ready, 2=throw std::bad_alloc, 3=throw int
+			auto hook = [&](uint64_t) -> int {
+				const int m = mode.load(std::memory_order_acquire);
+				if (m == 2) throw std::bad_alloc();
+				if (m == 3) throw 42;
+				return m;
+			};
+
+			// Mandatory negative control: prove the hook actually throws when called directly.
+			mode.store(2, std::memory_order_release);
+			Assert::ExpectException<std::bad_alloc>([&]() { (void)hook(1u); },
+				L"S5 negative control: P1 hook must genuinely throw std::bad_alloc");
+
+			mode.store(0, std::memory_order_release);
+			feed->SetTestP1Hooks(hook, nullptr);
+			feed->Attach(nullptr, producer);
+			feed->SyncConfig(DefaultFeedConfig(1));
+
+			feed->OnArrival(MakeFeedEntry(1u, 1u, buf));
+			feed->OnArrival(MakeFeedEntry(2u, 1u, buf));
+			feed->OnArrival(MakeFeedEntry(3u, 1u, buf));
+			Assert::AreEqual(0ull, feed->SnapshotStats().submits);
+
+			// Fire throwing OnP1Published (noexcept — uncaught throw would std::terminate the process!).
+			mode.store(2, std::memory_order_release);
+			feed->OnP1Published(1u);
+			mode.store(3, std::memory_order_release);
+			feed->OnP1Published(2u);
+
+			const auto sAfterThrow = feed->SnapshotStats();
+			Assert::AreEqual(2ull, sAfterThrow.onP1PublishedExceptions,
+				L"S5: OnP1Published must catch and count both std::exception and unknown exceptions");
+			Assert::IsTrue(feed->StatusSegment().find(", p1-cb exceptions 2") != std::string::npos,
+				L"S5: StatusSegment must expose p1-cb exceptions count");
+
+			// Subsequent clean P1 publish submits all queued frames normally.
+			mode.store(1, std::memory_order_release);
+			feed->OnP1Published(1u);
+			const auto sRecovered = feed->SnapshotStats();
+			Assert::AreEqual(3ull, sRecovered.submits,
+				L"S5: MotionFeed must recover and submit frames 1..3 normally after OnP1Published exceptions");
+			Assert::AreEqual(2ull, sRecovered.onP1PublishedExceptions);
+
+			feed->DetachSignal();
+			feed->Close();
+		}
 	};
 }

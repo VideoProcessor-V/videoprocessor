@@ -55,6 +55,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -8629,12 +8630,13 @@ namespace SkeletonModuleTestsNs
 					preDrop.cause = 0;
 					rig.sk.OnQueue(preDrop);
 
-					// Fire QueueEvent::Gap (sets resetLaneRingPending and clears queued drops).
+					// Fire QueueEvent::Gap with explicit dropListOverflow=true (M1: sets resetLaneRingPending and clears queued drops).
 					RE::QueueFacts gap;
 					gap.host = rig.Host();
 					gap.kind = RE::QueueEvent::Gap;
 					gap.seq = -1;
 					gap.text = "queue drop tracker overflow";
+					gap.dropListOverflow = true;
 					rig.resync.OnQueue(gap);
 					rig.sk.OnQueue(gap);
 
@@ -8713,6 +8715,394 @@ namespace SkeletonModuleTestsNs
 				L"Negative control: un-notified skipped frames in P1 ring must trigger WaitSlotReason::TooEarly without QueueEvent::Gap");
 			Assert::IsTrue(noGapRes.postGapPublished < gapRes.postGapPublished,
 				L"Negative control: wedged ring without QueueEvent::Gap must stall post-gap P1 publications");
+		}
+
+		// M1: Ordinary QueueEvent::Gap (dropListOverflow == false) MUST keep laneGeneration unchanged and
+		// preserve already-published ahead P1 / P4 slots — even when gap.text happens to say "queue drop tracker overflow"
+		// (structured flag, never text). Steady 6 fps and 12 fps film updates inside a 24p signal over 20 s (480 frames)
+		// cause 0 lane rebuilds. QueueEvent::Gap with dropListOverflow == true (even with text == nullptr) DOES rebuild
+		// and increment laneGeneration. Measures longest 4K live-worker Begin() duration at a gap BEFORE (dropListOverflow=true
+		// negative control executing the exact pre-M1 worker-join + 4K ring realloc path) vs AFTER (dropListOverflow=false).
+		BEGIN_TEST_METHOD_ATTRIBUTE(M1_OrdinaryGapKeepsLaneGenAndAheadP1P4_SubRate6And12FpsZeroRebuilds_AndMeasuresRenderStep)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M1_OrdinaryGapKeepsLaneGenAndAheadP1P4_SubRate6And12FpsZeroRebuilds_AndMeasuresRenderStep)
+		{
+			// ---- Part A: Ordinary Gap keeps laneGeneration, LaneState identity, and finished ahead P1 / P4 ----
+			{
+				Rig rig(Lane("on"));
+				rig.sk.SetWorkerThreadsForTesting(false);
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+
+				// Warm frames 1..3 so lane is built cleanly.
+				for (int64_t s = 1; s <= 3; ++s)
+				{
+					rig.Ingress(s);
+					Assert::IsTrue(rig.Deliver(static_cast<uint64_t>(s)));
+					rig.Begin(s);
+					rig.After(s);
+				}
+
+				VpSkeleton::AnalysisLane* const lane = rig.sk.LaneOf(rig.Host());
+				Assert::IsNotNull(lane);
+				const uint64_t genBefore = lane->Generation();
+				const std::shared_ptr<VpSkeleton::LaneState> stBefore = lane->State();
+				Assert::IsTrue(stBefore != nullptr);
+				const int p1Idx = stBefore->IndexOf(VpSkeleton::kP1HalfLuma);
+				const int p4Idx = stBefore->IndexOf(VpSkeleton::kP4SourceStats);
+				Assert::IsTrue(p1Idx >= 0 && p4Idx >= 0);
+
+				// Deliver ahead frames 4 & 5 and let worker publish BOTH P1 and P4 ahead.
+				rig.Ingress(4);
+				Assert::IsTrue(rig.Deliver(4));
+				rig.Ingress(5);
+				Assert::IsTrue(rig.Deliver(5));
+				for (int step = 0; step < 64 && lane->StepWorker(VpSkeleton::Backend::Cpu, 10000); ++step) {}
+				Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+					static_cast<int>(stBefore->table->At(size_t(p1Idx)).StateOf(4u)),
+					L"M1 precondition: P1(4) must be published ahead before ordinary gap");
+				Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+					static_cast<int>(stBefore->table->At(size_t(p4Idx)).StateOf(4u)),
+					L"M1 precondition: P4(4) must be published ahead before ordinary gap");
+				Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+					static_cast<int>(stBefore->table->At(size_t(p1Idx)).StateOf(5u)),
+					L"M1 precondition: P1(5) must be published ahead before ordinary gap");
+				Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+					static_cast<int>(stBefore->table->At(size_t(p4Idx)).StateOf(5u)),
+					L"M1 precondition: P4(5) must be published ahead before ordinary gap");
+
+				const uint64_t p1AheadBefore = lane->P1Ahead();
+				const uint64_t p4AheadBefore = lane->P4Ahead();
+				const uint64_t p1InRenderBefore = lane->P1InRender();
+				const uint64_t p4InRenderBefore = lane->P4InRender();
+
+				// Fire ordinary Gap (dropListOverflow == false) with adversarial text matching overflow prose:
+				// M1 requires checking the structured dropListOverflow flag, NEVER the text string!
+				RE::QueueFacts ordGap;
+				ordGap.host = rig.Host();
+				ordGap.kind = RE::QueueEvent::Gap;
+				ordGap.seq = -1;
+				ordGap.text = "queue drop tracker overflow";
+				ordGap.dropListOverflow = false;
+				rig.resync.OnQueue(ordGap);
+				rig.sk.OnQueue(ordGap);
+
+				rig.Begin(4);
+				Assert::AreEqual(genBefore, lane->Generation(),
+					L"M1: ordinary Gap (dropListOverflow=false) must keep laneGeneration unchanged even if text mentions overflow");
+				Assert::IsTrue(stBefore.get() == lane->State().get(),
+					L"M1: ordinary Gap must not reallocate LaneState rings");
+				Assert::AreEqual(p1AheadBefore + 1u, lane->P1Ahead(),
+					L"M1: ordinary Gap must serve finished ahead P1(4) without discarding it");
+				Assert::AreEqual(p4AheadBefore + 1u, lane->P4Ahead(),
+					L"M1: ordinary Gap must serve finished ahead P4(4) without discarding it");
+				Assert::AreEqual(p1InRenderBefore, lane->P1InRender(),
+					L"M1: ordinary Gap must not fall back to in-render P1 compute");
+				Assert::AreEqual(p4InRenderBefore, lane->P4InRender(),
+					L"M1: ordinary Gap must not fall back to in-render P4 compute");
+				Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+					static_cast<int>(stBefore->table->At(size_t(p1Idx)).StateOf(5u)),
+					L"M1: ahead P1(5) slot must remain Published across ordinary Gap");
+				Assert::AreEqual(static_cast<int>(VpSkeleton::SlotState::Published),
+					static_cast<int>(stBefore->table->At(size_t(p4Idx)).StateOf(5u)),
+					L"M1: ahead P4(5) slot must remain Published across ordinary Gap");
+				rig.After(4);
+
+				// Negative control on same lane: explicit dropListOverflow=true with text=nullptr DOES rebuild!
+				RE::QueueFacts ovfGap;
+				ovfGap.host = rig.Host();
+				ovfGap.kind = RE::QueueEvent::Gap;
+				ovfGap.seq = -1;
+				ovfGap.text = nullptr;
+				ovfGap.dropListOverflow = true;
+				rig.resync.OnQueue(ovfGap);
+				rig.sk.OnQueue(ovfGap);
+				rig.Begin(5);
+				Assert::IsTrue(lane->Generation() > genBefore,
+					L"M1 negative control: dropListOverflow=true must increment laneGeneration even when text is null");
+				rig.After(5);
+			}
+
+			// ---- Part B: Steady 6 fps and 12 fps film updates inside a 24p signal over 20 s (480 frames) -> 0 rebuilds ----
+			for (const uint32_t cadenceDiv : { 4u, 2u }) // 24/4 = 6 fps (120 updates), 24/2 = 12 fps (240 updates)
+			{
+				Rig rig(Lane("on"));
+				rig.sk.SetWorkerThreadsForTesting(false);
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+
+				// Frame 1 establishes the lane bundle.
+				rig.Ingress(1);
+				Assert::IsTrue(rig.Deliver(1));
+				rig.Begin(1);
+				rig.After(1);
+
+				VpSkeleton::AnalysisLane* const lane = rig.sk.LaneOf(rig.Host());
+				Assert::IsNotNull(lane);
+				const uint64_t genStart = lane->Generation();
+				uint64_t gapsSent = 0;
+
+				// 480 frames = 20 s at 24p. In a steady 6/12 fps stream inside 24p, every film update carries
+				// gapBefore -> ordinary QueueEvent::Gap (dropListOverflow = false) before Begin.
+				for (uint64_t f = 2u; f <= 480u; ++f)
+				{
+					rig.Ingress(static_cast<int64_t>(f));
+					Assert::IsTrue(rig.Deliver(f));
+					for (int step = 0; step < 32 && lane->StepWorker(VpSkeleton::Backend::Cpu, 10000); ++step) {}
+					if ((f % cadenceDiv) == 0u)
+					{
+						RE::QueueFacts gap;
+						gap.host = rig.Host();
+						gap.kind = RE::QueueEvent::Gap;
+						gap.seq = -1;
+						gap.text = "frame gap";
+						gap.dropListOverflow = false;
+						rig.resync.OnQueue(gap);
+						rig.sk.OnQueue(gap);
+						++gapsSent;
+					}
+					rig.Begin(static_cast<int64_t>(f));
+					rig.After(static_cast<int64_t>(f));
+				}
+
+				const uint64_t genEnd = lane->Generation();
+				Assert::AreEqual(static_cast<uint64_t>(480u / cadenceDiv), gapsSent,
+					L"M1 sub-rate precondition: expected number of ordinary gap events across 480 frames");
+				Assert::AreEqual(genStart, genEnd,
+					(cadenceDiv == 4u)
+						? L"M1: 6 fps film in 24p over 20 s (480 frames) must cause 0 lane rebuilds"
+						: L"M1: 12 fps film in 24p over 20 s (480 frames) must cause 0 lane rebuilds");
+				const std::shared_ptr<VpSkeleton::LaneState> stEnd = lane->State();
+				Assert::IsTrue(stEnd != nullptr);
+				Assert::AreEqual<uint64_t>(0ull, stEnd->runner->Counters(VpSkeleton::kP1HalfLuma).waitSlotTooEarly.load(),
+					L"M1: steady 6/12 fps stream must incur 0 P1 TooEarly wedges");
+			}
+
+			// ---- Part C: Mandatory BEFORE vs AFTER 4K measurement with live worker threads ON ----
+			// Measures longest Begin() duration (ms) at an ordinary gap on 4K (3840x2160):
+			//   - AFTER M1: dropListOverflow = false (ordinary gap keeps lane & ahead P1/P4)
+			//   - BEFORE M1 (in-test negative control): dropListOverflow = true on the EXACT same 4K frames
+			//     and gap cadence (executes the exact pre-M1 worker-join + 4K ring realloc/zero + live fill path)
+			struct GapTimingStats
+			{
+				double maxBeginAtGapMs = 0.0;
+				double meanBeginAtGapMs = 0.0;
+				uint64_t rebuilds = 0;
+				uint64_t gapCount = 0;
+			};
+			constexpr uint32_t k4kW = 3840u;
+			constexpr uint32_t k4kH = 2160u;
+			std::vector<uint16_t> frame4k(size_t(k4kW) * k4kH, 0u);
+			for (uint32_t y = 0; y < k4kH; ++y)
+				for (uint32_t x = 0; x < k4kW; ++x)
+					frame4k[size_t(y) * k4kW + x] = static_cast<uint16_t>(((x + y) & 511u) + 128u);
+
+			auto measure4kGapBegin = [&](bool simulatePreM1OverflowReset) -> GapTimingStats {
+				GapTimingStats out;
+				Rig rig(Lane("on"), 4);
+				rig.sk.SetWorkerThreadsForTesting(true);   // REAL background CPU worker running!
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+
+				auto deliver4k = [&](uint64_t seq) {
+					SourceFrameView v;
+					v.seq = seq;
+					v.luma = frame4k.data();
+					v.width = k4kW;
+					v.height = k4kH;
+					v.strideSamples = k4kW;
+					v.msbShift = 6;
+					Assert::IsTrue(Tap::Deliver(rig.Host(), v));
+				};
+
+				// Warm up 4K lane bundle on frames 1..3.
+				for (uint64_t s = 1u; s <= 3u; ++s)
+				{
+					rig.Ingress(static_cast<int64_t>(s));
+					deliver4k(s);
+					rig.Begin(static_cast<int64_t>(s));
+					rig.After(static_cast<int64_t>(s));
+				}
+
+				VpSkeleton::AnalysisLane* const lane = rig.sk.LaneOf(rig.Host());
+				Assert::IsNotNull(lane);
+				const uint64_t genStart = lane->Generation();
+				double sumGapMs = 0.0;
+
+				// Run 24 frames (seq 4..27) with an ordinary gap every 4th frame (6 gap events).
+				for (uint64_t s = 4u; s <= 27u; ++s)
+				{
+					rig.Ingress(static_cast<int64_t>(s));
+					deliver4k(s);
+					// Wait deterministically for the real CPU worker to finish ahead P1+P4 for `s`
+					// (matching steady 24p playback where ahead frames finish before Begin).
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (std::chrono::steady_clock::now() < deadline)
+					{
+						if (const std::shared_ptr<VpSkeleton::LaneState> st = lane->State())
+						{
+							const int i1 = st->IndexOf(VpSkeleton::kP1HalfLuma);
+							const int i4 = st->IndexOf(VpSkeleton::kP4SourceStats);
+							if (i1 >= 0 && i4 >= 0 && st->table &&
+								st->table->At(size_t(i1)).StateOf(s) == VpSkeleton::SlotState::Published &&
+								st->table->At(size_t(i4)).StateOf(s) == VpSkeleton::SlotState::Published)
+								break;
+						}
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
+
+					const bool isGap = (s % 4u) == 0u;
+					if (isGap)
+					{
+						RE::QueueFacts gap;
+						gap.host = rig.Host();
+						gap.kind = RE::QueueEvent::Gap;
+						gap.seq = -1;
+						gap.text = "frame gap";
+						gap.dropListOverflow = simulatePreM1OverflowReset;
+						rig.resync.OnQueue(gap);
+						rig.sk.OnQueue(gap);
+					}
+					const auto t0 = std::chrono::steady_clock::now();
+					rig.Begin(static_cast<int64_t>(s));
+					const auto t1 = std::chrono::steady_clock::now();
+					const double beginMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+					if (isGap)
+					{
+						if (beginMs > out.maxBeginAtGapMs)
+							out.maxBeginAtGapMs = beginMs;
+						sumGapMs += beginMs;
+						++out.gapCount;
+					}
+					rig.After(static_cast<int64_t>(s));
+				}
+
+				out.rebuilds = lane->Generation() - genStart;
+				out.meanBeginAtGapMs = out.gapCount > 0 ? (sumGapMs / static_cast<double>(out.gapCount)) : 0.0;
+				return out;
+			};
+
+			const GapTimingStats beforeStats = measure4kGapBegin(true);
+			const GapTimingStats afterStats = measure4kGapBegin(false);
+			char msg[384];
+			std::snprintf(msg, sizeof(msg),
+				"M1 4K Begin() at gap (%llu gaps, live CPU worker): BEFORE (pre-M1 reset path) max=%.3f ms mean=%.3f ms rebuilds=%llu | AFTER (M1 ordinary gap) max=%.3f ms mean=%.3f ms rebuilds=%llu\n",
+				static_cast<unsigned long long>(afterStats.gapCount),
+				beforeStats.maxBeginAtGapMs, beforeStats.meanBeginAtGapMs, static_cast<unsigned long long>(beforeStats.rebuilds),
+				afterStats.maxBeginAtGapMs, afterStats.meanBeginAtGapMs, static_cast<unsigned long long>(afterStats.rebuilds));
+			Logger::WriteMessage(msg);
+
+			Assert::AreEqual<uint64_t>(6ull, afterStats.gapCount);
+			Assert::AreEqual<uint64_t>(0ull, afterStats.rebuilds, L"M1 AFTER: 0 lane rebuilds across ordinary gaps at 4K");
+			Assert::AreEqual<uint64_t>(6ull, beforeStats.rebuilds, L"M1 BEFORE negative control: every gap rebuilt the 4K lane");
+			Assert::IsTrue(afterStats.maxBeginAtGapMs < beforeStats.maxBeginAtGapMs,
+				L"M1: longest 4K render Begin() at an ordinary gap must be strictly lower AFTER M1 than pre-M1 rebuild path");
+		}
+
+		// S5: Exception thrown inside a PublishedSignalBroker subscriber (registered via SkeletonModule::SubscribePublished)
+		// must NOT terminate the worker thread or player, must increment PublishedSinkExceptions atomically, must allow
+		// sibling subscribers to run, must surface ", worker exceptions N" in SkeletonModuleStatus and AnalysisLane::StatusLines(),
+		// and subsequent frames must continue publishing normally.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S5_PublishedSignalBrokerAndSkeletonStatusIsolateCallbackExceptions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S5_PublishedSignalBrokerAndSkeletonStatusIsolateCallbackExceptions)
+		{
+			// Negative control proving the fault stimulus genuinely throws when invoked directly.
+			auto throwingAction = [](uint64_t seq) {
+				if (seq == 2u)
+					throw std::runtime_error("s5 injected p1 subscriber oom");
+				if (seq == 3u)
+					throw 12345;
+			};
+			Assert::ExpectException<std::runtime_error>([&]() { throwingAction(2u); },
+				L"S5 negative control: subscriber fault stimulus must actually throw std::runtime_error");
+
+			Rig rig(Lane("on"));
+			rig.sk.SetWorkerThreadsForTesting(true);
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+
+			std::atomic<uint64_t> siblingSeenMask{ 0u };
+			std::atomic<uint64_t> throwCalls{ 0u };
+			const uint64_t tokThrow = rig.sk.SubscribePublished(rig.Host(), VpSkeleton::kP1HalfLuma,
+				[&](VpSkeleton::ProductId, uint64_t seq) {
+					throwCalls.fetch_add(1u, std::memory_order_relaxed);
+					throwingAction(seq);
+				});
+			const uint64_t tokSibling = rig.sk.SubscribePublished(rig.Host(), VpSkeleton::kP1HalfLuma,
+				[&](VpSkeleton::ProductId, uint64_t seq) {
+					if (seq < 64u)
+						siblingSeenMask.fetch_or(1ull << seq, std::memory_order_release);
+				});
+			struct UnsubGuard
+			{
+				SkeletonModule& sk;
+				uint64_t a, b;
+				~UnsubGuard() { sk.UnsubscribePublished(a); sk.UnsubscribePublished(b); }
+			} unsubGuard{ rig.sk, tokThrow, tokSibling };
+
+			// Frame 1 builds the lane bundle; frames 2..5 run on the live CPU worker thread.
+			rig.Ingress(1);
+			Assert::IsTrue(rig.Deliver(1));
+			rig.Begin(1);
+			rig.After(1);
+
+			VpSkeleton::AnalysisLane* const lane = rig.sk.LaneOf(rig.Host());
+			Assert::IsNotNull(lane);
+
+			for (uint64_t s = 2u; s <= 5u; ++s)
+			{
+				rig.Ingress(static_cast<int64_t>(s));
+				Assert::IsTrue(rig.Deliver(s));
+			}
+
+			// Wait for seq 2, 3, 4 to publish ahead on the live CPU worker (seq 2 & 3 throw inside subscriber),
+			// then render frame 2 to free a ring slot so seq 5 also publishes ahead on the same live worker.
+			const auto waitMask = [&](uint64_t targetMask) {
+				const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while ((siblingSeenMask.load(std::memory_order_acquire) & targetMask) != targetMask &&
+					std::chrono::steady_clock::now() < dl)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				return (siblingSeenMask.load(std::memory_order_acquire) & targetMask) == targetMask;
+			};
+			const uint64_t mask234 = (1ull << 2u) | (1ull << 3u) | (1ull << 4u);
+			Assert::IsTrue(waitMask(mask234),
+				L"S5: sibling subscriber must receive seq 2, 3, 4 even when another subscriber throws on seq 2 & 3");
+			rig.Begin(2);
+			rig.After(2);
+
+			const uint64_t wantMask = mask234 | (1ull << 5u);
+			Assert::IsTrue(waitMask(wantMask),
+				L"S5: sibling subscriber must also receive seq 5 after freeing a ring slot on the same live worker");
+			Assert::AreEqual<uint64_t>(2ull, lane->PublishedSinkExceptions(),
+				L"S5: PublishedSinkExceptions must atomically count both std::exception and unknown throws");
+			Assert::AreEqual<uint64_t>(2ull, lane->TotalWorkerExceptions());
+			Assert::IsFalse(lane->LastWorkerException().empty());
+
+			const std::vector<std::string> laneLines = lane->StatusLines();
+			Assert::IsTrue(Has(laneLines, "Analysis: worker exceptions caught 2 (loop 0, publish callbacks 2"),
+				L"S5: AnalysisLane::StatusLines() must report caught publish-callback exceptions");
+
+			const std::vector<std::string> statusLines = rig.Lines(RE::StatusKind::Lines);
+			Assert::IsTrue(Has(statusLines, ", worker exceptions 2"),
+				L"S5: SkeletonModuleStatus (StatusKind::Lines) must surface ', worker exceptions N' when non-zero");
+
+			const std::string skCmd = rig.Command();
+			Assert::IsTrue(skCmd.find("Analysis: worker exceptions caught 2 (loop 0, publish callbacks 2") != std::string::npos,
+				L"S5: SkeletonModule status command must include AnalysisLane exception summary");
+
+			// Continue rendering frames 3..5 cleanly after exceptions.
+			for (uint64_t s = 3u; s <= 5u; ++s)
+			{
+				rig.Begin(static_cast<int64_t>(s));
+				rig.After(static_cast<int64_t>(s));
+			}
+			Assert::AreEqual<uint64_t>(6ull, lane->NextExpectedRetire(),
+				L"S5: subsequent frames must continue processing and retiring normally after caught exceptions");
 		}
 	};
 }

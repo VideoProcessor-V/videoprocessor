@@ -165,20 +165,21 @@ namespace CardProfileTestsNs
 		{
 			const Registry reg = R4bProducts();
 			const Graph g = Graph4k();
-			const Node* p1 = g.Find(kP1HalfLuma);
-			const uint64_t extraP1 = p1->ringBytes;
+			// A4 moved P1 to system RAM; starve P2 (T0, still in card memory) so P2 and its T0 reader P3 shed.
+			const Node* p2 = g.Find(kP2VectorPair);
+			const uint64_t extraP2 = p2->ringBytes;
 			CardProfile card = Laptop();
 			TierInput in;
 			in.headroom = kHeadroomMin;   // budget = free / 2 exactly
-			const uint64_t budget = LiveVram(reg, g) + extraP1 - 1;
+			const uint64_t budget = LiveVram(reg, g) + extraP2 - 1;
 			card.vramUsageBytes = 0;
 			card.vramBudgetBytes = budget * 2;
 			const TierPlan p = PlanTiers(reg, g, card, in);
 			Assert::AreEqual(budget, p.budgetBytes);
-			// One shed order: T1 first, then T0 readers before their inputs (P3, P2, then P1).
-			Assert::IsTrue(p.Find(kP1HalfLuma)->why == GrantWhy::OverBudget);
+			// One shed order: T1 first, then T0 VRAM readers before their inputs (P3, then P2).
 			Assert::IsTrue(p.Find(kP2VectorPair)->why == GrantWhy::OverBudget);
 			Assert::IsTrue(p.Find(kP3AnalysisField)->why == GrantWhy::OverBudget);
+			Assert::IsTrue(p.Laned(kP1HalfLuma), L"P1 lives in system RAM and keeps its lane");
 			Assert::IsTrue(p.Laned(kP0RebaseDecision), L"the smallest T0 input keeps its lane");
 			Assert::IsTrue(p.t0OverBudget);
 			Assert::IsFalse(p.notice.empty());

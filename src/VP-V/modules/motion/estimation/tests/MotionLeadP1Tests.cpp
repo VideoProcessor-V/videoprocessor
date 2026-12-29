@@ -363,9 +363,9 @@ namespace MotionLeadP1Test
 				Assert::IsTrue(how == P1ReadKind::Unread, L"MOA-1: a lane-bound miss is reported as P1ReadKind::Unread");
 				Assert::AreEqual(1ull, static_cast<unsigned long long>(src->Unread()), L"counted on the Unread path");
 			}
-			// Negative control: a refused tap depth (a 12-bit lane's tap keeps two more bits) stays None and makes no Acquire.
+			// Negative control: a refused tap depth (e.g. 8-bit shift != 6 and != 4) stays None and makes no Acquire.
 			auto calls = std::make_shared<std::atomic<int>>(0);
-			const uint8_t otherTap = static_cast<uint8_t>(VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift - 2);
+			const uint8_t otherTap = static_cast<uint8_t>(VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift + 2);
 			auto refused = MissingSource(causes, calls, otherTap);
 			std::vector<uint8_t> out;
 			int hw = 0;
@@ -415,7 +415,7 @@ namespace MotionLeadP1Test
 		// Negative control: tap-depth refusal -> own decode as today, p1OwnReads +1 per frame, nothing skipped.
 		TEST_METHOD(TapDepthRefusalKeepsOwnDecode)
 		{
-			const uint8_t otherTap = static_cast<uint8_t>(VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift - 2);
+			const uint8_t otherTap = static_cast<uint8_t>(VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift + 2);
 			auto src = MissingSource(LaneBoundMissCauses(), nullptr, otherTap);
 			const RunOutcome o = RunFrames(src);
 			const unsigned long long frames = static_cast<unsigned long long>(kFramesPerRun);

@@ -15,7 +15,11 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/input/source_analysis/SourceAheadWalk.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionAheadWalk.h>
+#include <VP-V/modules/motion/estimation/MotionFeed.h>
+#include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/motion/estimation/VectorEngineFallbackSync.h>
 #include <VP-V/modules/motion/estimation/VectorEngineState.h>
 
@@ -1936,6 +1940,475 @@ namespace LookAheadWalkTest
 				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferredEpoch.load(), L"LaneWait must not increment Epoch counter");
 				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferredLaneWait.load(), L"LaneWait must increment LaneWait counter");
 			}
+		}
+
+		// S3: MotionAheadWalk keeps "motion ahead P1" engaged when MotionFeed reports noLaneActive or
+		// p1LateActive (NOT wiped unconditionally at end of RunQueueWalk), clears on clean shared-lane recovery,
+		// and resets cleanly on vector_demand=off, Original/producer-inactive switch, and DecodedInPlace transition.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S3_MotionAheadWalkFallbackLifecycle_NoLaneP1LateRecoveryAndResets)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S3_MotionAheadWalkFallbackLifecycle_NoLaneP1LateRecoveryAndResets)
+		{
+			struct FeedWalkImpl
+			{
+				FallbackStatus::Registry fallbacks;
+				void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+				FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+				FakeValidity motionValidity;
+				std::atomic<size_t> queuedFutureFrames{ 2 };
+				struct { bool vectorDemand = true, timingContinuityFixes = false, motionHistoryFixes = false; } activeSettings;
+				std::atomic<int> queueAheadCapacity{ 4 };
+				VectorDemand::Decision vectorDemand;
+				VpMotion::VectorEngine vectorEngine;
+				static Prepared PrepareFrameAnalysis(const FakeNativeFrame&, const FakeNativeState&,
+					const std::shared_ptr<const FakeConverted>&, const std::shared_ptr<int>&,
+					AnalysisSourceProfile, int, bool, bool)
+				{
+					Prepared p;
+					p.source = ValidLuma();
+					return p;
+				}
+			};
+			struct FakeEngineHost final : public VpMotion::IVectorEngineHost
+			{
+				FallbackStatus::Registry& fb;
+				explicit FakeEngineHost(FallbackStatus::Registry& r) : fb(r) {}
+				void SyncFallback(const FallbackCatalog::Decision& d) override { FallbackCatalog::Sync(fb, d); }
+				void PublishStatus(bool) override {}
+				bool DitherVectorsSupported() const override { return false; }
+				void NoteSourceMonitorMotion(double, uint64_t) override {}
+				bool IntentActive() const override { return false; }
+				void NoteIntentVectors(const IntentInterpreter::VectorSample&) override {}
+			};
+
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->job = [](uint64_t, uint64_t) { return true; };
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			struct StopGuard { std::shared_ptr<MotionAhead::Producer> p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer };
+			Assert::IsTrue(producer->StartForTest(seam));
+
+			FeedWalkImpl impl;
+			impl.vectorEngine.motionAheadConfigured.store(2);
+			impl.vectorEngine.motionAheadDepth.store(2);
+			impl.vectorEngine.PublishProducer(producer);
+
+			auto feed = impl.vectorEngine.EnsureMotionFeed();
+			std::atomic<int> p1Mode{ -1 };   // -1 = no lane, 0 = lane not ready, 1 = clean lane ready
+			feed->SetTestP1Hooks(
+				[&](uint64_t) { return p1Mode.load(std::memory_order_acquire); },
+				[](uint64_t, const VpvAnalysisLumaSource&) {});
+			feed->Attach(nullptr, producer);
+			struct FeedCleanup
+			{
+				VpMotion::VectorEngine& e;
+				std::shared_ptr<MotionAhead::MotionFeed> f;
+				~FeedCleanup()
+				{
+					if (f) { f->DetachSignal(); f->Close(); }
+					e.PublishProducer(nullptr);
+				}
+			} feedCleanup{ impl.vectorEngine, feed };
+
+			const std::atomic<double> rate{ 24.0 };
+			const FakeClock clock;
+			auto makeQ = [](uint64_t seq) {
+				FakeNativeQueued q;
+				q.state = std::make_shared<FakeNativeState>();
+				q.state->displayMode = std::make_shared<FakeMode>();
+				q.state->videoFrameEncoding = VideoFrameEncoding::V210;
+				q.sourceSequence = seq;
+				return q;
+			};
+
+			// 1. noLaneActive: "motion ahead P1" stays engaged after RunQueueWalk (NOT wiped at walk end).
+			{
+				p1Mode.store(-1, std::memory_order_release);
+				std::vector<FakeNativeQueued> batch{ makeQ(1u), makeQ(2u) };
+				MotionAhead::AheadView<FeedWalkImpl, FakeNativeQueued, FakeClock> view{ impl, batch, &clock, rate };
+				MotionAhead::RunQueueWalk(view);
+				Assert::IsTrue(feed->GetP1FallbackState().noLaneActive, L"S3 precondition: noLaneActive must be true");
+				Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"),
+					L"S3: 'motion ahead P1' must stay engaged on noLaneActive after RunQueueWalk returns");
+				Assert::IsTrue(impl.vectorEngine.motionAheadP1NoLaneShown,
+					L"S3: motionAheadP1NoLaneShown must stay true on noLaneActive");
+				Assert::IsTrue(impl.fallbacks.Heading().find("shared P1 lane unavailable") != std::string::npos,
+					L"S3: engaged fallback reason must name shared P1 lane unavailable");
+			}
+
+			// 2. DecodedInPlace transition clears motionAheadP1NoLaneShown and updates reason cleanly.
+			MotionAhead::detail::SyncP1DecodedInPlaceFallback(impl);
+			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"S3: DecodedInPlace keeps 'motion ahead P1' engaged");
+			Assert::IsTrue(impl.vectorEngine.motionAheadP1DecodedInPlaceShown, L"S3: DecodedInPlace flag set");
+			Assert::IsFalse(impl.vectorEngine.motionAheadP1NoLaneShown, L"S3: DecodedInPlace clears motionAheadP1NoLaneShown");
+			Assert::IsTrue(impl.fallbacks.Heading().find("P1 decoded in place") != std::string::npos);
+
+			// 3. p1LateActive: frame 3 waits for P1 (mode 0), OnTaken(3) drops it late -> RunQueueWalk engages deferral reason.
+			{
+				p1Mode.store(0, std::memory_order_release);
+				std::vector<FakeNativeQueued> b3{ makeQ(3u) };
+				MotionAhead::AheadView<FeedWalkImpl, FakeNativeQueued, FakeClock> v3{ impl, b3, &clock, rate };
+				MotionAhead::RunQueueWalk(v3);
+				feed->OnTaken(3u, 1u);
+				Assert::IsTrue(feed->GetP1FallbackState().p1LateActive, L"S3 precondition: p1LateActive must be true");
+				std::vector<FakeNativeQueued> b4{ makeQ(4u) };
+				MotionAhead::AheadView<FeedWalkImpl, FakeNativeQueued, FakeClock> v4{ impl, b4, &clock, rate };
+				MotionAhead::RunQueueWalk(v4);
+				Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"),
+					L"S3: 'motion ahead P1' must stay engaged on p1LateActive after RunQueueWalk returns");
+				Assert::IsTrue(impl.vectorEngine.motionAheadP1BypassShown, L"S3: bypass/deferral flag active on p1LateActive");
+				Assert::IsFalse(impl.vectorEngine.motionAheadP1DecodedInPlaceShown);
+				Assert::IsFalse(impl.vectorEngine.motionAheadP1NoLaneShown);
+			}
+
+			// 4. Clean shared-lane recovery (mode 1): submitting through lane clears "motion ahead P1".
+			{
+				p1Mode.store(1, std::memory_order_release);
+				std::vector<FakeNativeQueued> b5{ makeQ(5u) };
+				MotionAhead::AheadView<FeedWalkImpl, FakeNativeQueued, FakeClock> v5{ impl, b5, &clock, rate };
+				MotionAhead::RunQueueWalk(v5);
+				Assert::IsTrue(feed->GetP1FallbackState().cleanLaneActive, L"S3 precondition: cleanLaneActive must be true");
+				Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"),
+					L"S3: clean shared-lane recovery must release 'motion ahead P1'");
+				Assert::IsFalse(impl.vectorEngine.motionAheadP1BypassShown);
+				Assert::IsFalse(impl.vectorEngine.motionAheadP1NoLaneShown);
+			}
+
+			// 5. vector_demand=off reset via real VectorEngine::UpdateVectorEngine releases motionAheadP1NoLaneShown.
+			{
+				p1Mode.store(-1, std::memory_order_release);
+				std::vector<FakeNativeQueued> b6{ makeQ(6u) };
+				MotionAhead::AheadView<FeedWalkImpl, FakeNativeQueued, FakeClock> v6{ impl, b6, &clock, rate };
+				MotionAhead::RunQueueWalk(v6);
+				Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1") && impl.vectorEngine.motionAheadP1NoLaneShown,
+					L"S3 precondition: no-lane fallback engaged before vector_demand=off");
+
+				FakeEngineHost engHost(impl.fallbacks);
+				VectorDemand::Input vdi;
+				VpMotion::VectorEngine::UpdateFacts facts;
+				facts.vectorDemandSetting = false;
+				facts.opticalFlow = true;
+				impl.vectorEngine.UpdateVectorEngine(vdi, facts, engHost);
+				Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"),
+					L"S3: vector_demand=off must clear 'motion ahead P1'");
+				Assert::IsFalse(impl.vectorEngine.motionAheadP1NoLaneShown,
+					L"S3: vector_demand=off must clear motionAheadP1NoLaneShown");
+			}
+
+			// 6. Original / inactive-producer reset via real VectorEngine::UpdateVectorEngine clears motionAheadP1NoLaneShown.
+			{
+				p1Mode.store(-1, std::memory_order_release);
+				std::vector<FakeNativeQueued> b7{ makeQ(7u) };
+				MotionAhead::AheadView<FeedWalkImpl, FakeNativeQueued, FakeClock> v7{ impl, b7, &clock, rate };
+				MotionAhead::RunQueueWalk(v7);
+				Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1") && impl.vectorEngine.motionAheadP1NoLaneShown,
+					L"S3 precondition: no-lane fallback engaged before producer-inactive / Original reset");
+
+				impl.vectorEngine.PublishProducer(nullptr);   // Original / producer stopped
+				FakeEngineHost engHost(impl.fallbacks);
+				VectorDemand::Input vdi;
+				VpMotion::VectorEngine::UpdateFacts facts;
+				facts.vectorDemandSetting = true;
+				facts.opticalFlow = true;
+				impl.vectorEngine.UpdateVectorEngine(vdi, facts, engHost);
+				Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"),
+					L"S3: Original / inactive producer must clear 'motion ahead P1'");
+				Assert::IsFalse(impl.vectorEngine.motionAheadP1NoLaneShown,
+					L"S3: Original / inactive producer must clear motionAheadP1NoLaneShown");
+			}
+		}
+
+		// S4: Games mode (queueAheadCapacity == 1) post-Begin retry.
+		// On a 1-frame-ahead shallow queue, pre-Begin(N) RunQueueWalk sees N+1 outside the prior seal window
+		// (lastSeal_ == N-1 -> CheckAheadAdmitted(N+1) == false -> EnsureShallowAheadP1Ready returns false).
+		// S4 keeps motionAheadP1DeferStreak > 0 (and MotionFeed::HasWaitingAfter(N, gen) == true) so after
+		// Begin(N) advances the seal to N, the post-Begin retry executes, EnsureShallowAheadP1Ready publishes P1(N+1)
+		// into the real AnalysisLane SlotSet, MotionFeed submits N+1, and Producer builds pair (N, N+1)!
+		// Mandatory BEFORE vs AFTER measurement on the exact same 120-frame 1-ahead sequence:
+		//   - AFTER S4 (post-Begin retry runs): measures real Producer::Take(N, N+1) pairs used.
+		//   - BEFORE S4 (negative control simulating pre-S4 dead retry where streak was wiped before retry): measures pairs used.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S4_GamesModeOneAheadPostBeginRetry_RunsAndIncreasesPairsUsedBeforeVsAfter)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S4_GamesModeOneAheadPostBeginRetry_RunsAndIncreasesPairsUsedBeforeVsAfter)
+		{
+			struct S4StubDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::AnalysisLane* lane = nullptr;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				const char* Name() const override { return "test.s4_games_one_ahead_retry"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				bool LaneExpected(const void* h) const override { return h == host; }
+				bool HasSourceFrame(const void* h, uint64_t seq) const override
+				{
+					return h == host && lane != nullptr && lane->SourceOf(seq, nullptr);
+				}
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && lane != nullptr) ? lane->Lease(id) : VpSkeleton::LaneLease();
+				}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					if (h != host || !memo)
+						return Vpv::Skeleton::FrameMemo();
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = h;
+					fm.seq = seq;
+					return fm;
+				}
+			};
+			struct S4WalkImpl
+			{
+				FallbackStatus::Registry fallbacks;
+				void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+				FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+				FakeValidity motionValidity;
+				std::atomic<size_t> queuedFutureFrames{ 1 };
+				struct { bool vectorDemand = true, timingContinuityFixes = false, motionHistoryFixes = false; } activeSettings;
+				std::atomic<int> queueAheadCapacity{ 1 };
+				VectorDemand::Decision vectorDemand;
+				VpMotion::VectorEngine vectorEngine;
+				VpSkeleton::Admission::LatencyMode EffectiveLatencyMode() const { return VpSkeleton::Admission::LatencyMode::Games; }
+				static Prepared PrepareFrameAnalysis(const FakeNativeFrame&, const FakeNativeState&,
+					const std::shared_ptr<const FakeConverted>&, const std::shared_ptr<int>&,
+					AnalysisSourceProfile, int, bool, bool)
+				{
+					Prepared p;
+					p.source = ValidLuma();
+					return p;
+				}
+			};
+			struct S4Result
+			{
+				uint64_t totalExpectedPairs = 0;
+				uint64_t pairsUsed = 0;
+				uint64_t pairsMissed = 0;
+				uint64_t postBeginRetries = 0;
+				uint64_t feedSubmits = 0;
+				uint64_t p1LateDrops = 0;
+			};
+
+			constexpr uint32_t kW = 64u, kH = 48u;
+			constexpr uint64_t kFrames = 120u;
+			std::vector<uint16_t> luma(size_t(kW) * kH, 512u);
+
+			auto runOneAheadSequence = [&](bool enableS4PostBeginRetry) -> S4Result {
+				S4Result out;
+				VpIndicator::Indicator ind(VpIndicator::NextEra(), 256);
+				std::atomic<uint64_t> clk{ 0 };
+				auto nowUs = [&]() { return clk.fetch_add(10) + 10; };
+				VpSkeleton::AnalysisLane lane(&ind, nowUs);
+				VpLaneProducts::HalfLumaProducer p1Prod(nowUs);
+				lane.RegisterProducer(&p1Prod);
+				lane.SetWorkersRunning(false);
+				lane.RegisterCpuLiveCompute(VpSkeleton::kP1HalfLuma,
+					[](const VpSkeleton::Node&, const VpSkeleton::SourceFrameView* v, const std::array<const uint8_t*, VpSkeleton::kMaxInputs>&, uint8_t* dst, size_t n) {
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+					});
+
+				VpSkeleton::LaneSettings ls;
+				ls.mode = VpSkeleton::LaneSettings::Mode::On;
+				VpSkeleton::GraphSettings gs;
+				gs.dims = VpSkeleton::Dims{ kW, kH };
+				gs.renderAhead = 0;
+				gs.laneLead = 1;
+				gs.plannedAhead = 1;
+				gs.queueDepth = 4;
+				VpSkeleton::CardProfile card;
+				card.vramBudgetBytes = 4ull << 30;
+				card.systemRamFreeBytes = 4ull << 30;
+				card.uploadGBps = 10.0;
+				card.computeScale = 1.0;
+				VpSkeleton::TierInput tier;
+				tier.framePeriodMs = 16.67;
+				VpSkeleton::ConsumerDecl cons;
+				cons.id = 1; cons.name = "s4_games";
+				VpSkeleton::AddConsume(cons, VpSkeleton::kP1HalfLuma);
+				Assert::AreEqual(uint32_t(VpSkeleton::kRebuildFirst),
+					lane.Configure(ls, VpSkeleton::FirstProducts(), { cons }, gs, card, tier, 1, false));
+
+				auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+				memo->SetRenderThread(std::this_thread::get_id());
+				VpSkeleton::BindLaneToMemo(lane, *memo, VpSkeleton::LaneGpuHandleOf(),
+					[&lane](VpSkeleton::ProductId id) { return lane.Lease(id); }, { cons });
+				VpSkeleton::QueueWindow win;
+				win.ahead = 1;
+				win.aheadCompute = 1;
+				memo->SetWindow(win);
+
+				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+				seam->job = [](uint64_t, uint64_t) { return true; };
+				auto producer = std::make_shared<MotionAhead::Producer>();
+				struct StopGuard { std::shared_ptr<MotionAhead::Producer> p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer };
+				Assert::IsTrue(producer->StartForTest(seam));
+				producer->SetDepth(1);
+				producer->SetLead(1);
+
+				S4WalkImpl impl;
+				impl.queueAheadCapacity.store(1);
+				impl.queuedFutureFrames.store(1);
+				impl.vectorEngine.motionAheadConfigured.store(1);
+				impl.vectorEngine.motionAheadDepth.store(1);
+				impl.vectorEngine.PublishProducer(producer);
+
+				S4StubDemand* mod = new S4StubDemand();
+				mod->host = &impl;
+				mod->lane = &lane;
+				mod->memo = memo;
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+				struct HubGuard { ~HubGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+				auto feed = impl.vectorEngine.EnsureMotionFeed();
+				feed->Attach(&impl, producer);
+				struct FeedGuard
+				{
+					VpMotion::VectorEngine& e;
+					std::shared_ptr<MotionAhead::MotionFeed> f;
+					~FeedGuard()
+					{
+						if (f) { f->DetachSignal(); f->Close(); }
+						e.PublishProducer(nullptr);
+					}
+				} feedGuard{ impl.vectorEngine, feed };
+
+				auto makeView = [&](uint64_t seq) {
+					VpSkeleton::SourceFrameView v;
+					v.seq = seq; v.luma = luma.data(); v.width = kW; v.height = kH; v.strideSamples = kW; v.msbShift = 6;
+					return v;
+				};
+				auto makeQueued = [](uint64_t seq) {
+					FakeNativeQueued q;
+					q.state = std::make_shared<FakeNativeState>();
+					q.state->displayMode = std::make_shared<FakeMode>();
+					q.state->videoFrameEncoding = VideoFrameEncoding::V210;
+					q.sourceSequence = seq;
+					return q;
+				};
+				const std::atomic<double> rate{ 24.0 };
+				const FakeClock clock;
+
+				// Prime frame 1 (sealed) and frame 2 (immediately ahead of seal 1 -> anchor frame).
+				lane.OnSourceFrame(makeView(1u));
+				(void)lane.OnRenderStart(1u, 4000);
+				memo->OnSeal(1u);
+				lane.OnSourceFrame(makeView(2u));
+				{
+					std::vector<FakeNativeQueued> b2{ makeQueued(2u) };
+					MotionAhead::AheadView<S4WalkImpl, FakeNativeQueued, FakeClock> v2{ impl, b2, &clock, rate };
+					MotionAhead::RunQueueWalk(v2);
+				}
+				lane.OnFrameRetired(1u, 0);
+
+				// Steady 1-ahead Games loop for N = 2 .. kFrames:
+				// Before Begin(N), lastSeal_ == N-1 and N+1 is in the 1-ahead queue (outside lastSeal_ + 1 == N).
+				for (uint64_t n = 2u; n <= kFrames; ++n)
+				{
+					const uint64_t nextSeq = n + 1u;
+					lane.OnSourceFrame(makeView(nextSeq));
+
+					// 1. Pre-Begin(N) look-ahead walk: N+1 cannot run EnsureShallowAheadP1Ready yet because lastSeal_ == N-1!
+					{
+						std::vector<FakeNativeQueued> preBatch{ makeQueued(nextSeq) };
+						MotionAhead::AheadView<S4WalkImpl, FakeNativeQueued, FakeClock> preView{ impl, preBatch, &clock, rate };
+						MotionAhead::RunQueueWalk(preView);
+					}
+					if (!enableS4PostBeginRetry)
+					{
+						// Negative control: exact pre-S4 bug where MotionAheadWalk.h:424 unconditionally cleared
+						// motionAheadP1DeferStreak to 0, leaving LvrHostQueueDispatch.cpp:693's retry dead.
+						impl.vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
+					}
+					else
+					{
+						Assert::IsTrue(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0,
+							L"S4: pre-Begin walk in 1-ahead mode must preserve non-zero defer streak when N+1 waits for P1");
+						Assert::IsTrue(feed->HasWaitingAfter(n, 1u),
+							L"S4: MotionFeed::HasWaitingAfter(N, gen) must report waiting N+1");
+					}
+
+					// 2. FramePhase::Begin(N): advances lastSeal_ from N-1 to N, followed by OnMotionFeedTaken(N).
+					(void)lane.OnRenderStart(n, 4000);
+					memo->OnSeal(n);
+					feed->OnTaken(n, 1u);
+
+					// 3. Post-Begin(N) retry gate (exact LvrHostQueueDispatch.cpp:696-809 logic):
+					const bool shouldRetry = enableS4PostBeginRetry
+						? (impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
+							(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0 ||
+							 feed->HasWaitingAfter(n, 1u)))
+						: (impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
+							impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0);
+					if (shouldRetry)
+					{
+						++out.postBeginRetries;
+						std::vector<FakeNativeQueued> retryBatch{ makeQueued(nextSeq) };
+						MotionAhead::AheadView<S4WalkImpl, FakeNativeQueued, FakeClock> retryView{ impl, retryBatch, &clock, rate };
+						MotionAhead::RunQueueWalk(retryView);
+					}
+
+					// 4. Producer builds pair (n -> n+1) after post-Begin retry submits n+1; verify Take(n -> n+1) for render of n!
+					if (n >= 2u)
+					{
+						++out.totalExpectedPairs;
+						if (enableS4PostBeginRetry)
+						{
+							const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+							while (producer->GetStats().pairs < out.pairsUsed + 1u &&
+								std::chrono::steady_clock::now() < waitDeadline)
+							{
+								std::this_thread::sleep_for(std::chrono::milliseconds(1));
+							}
+						}
+						if (producer->Take(n, nextSeq) != nullptr)
+							++out.pairsUsed;
+						else
+							++out.pairsMissed;
+					}
+
+					lane.OnFrameRetired(n, 0);
+				}
+
+				const auto st = feed->SnapshotStats();
+				out.feedSubmits = st.submits;
+				out.p1LateDrops = st.p1LateDrops;
+				return out;
+			};
+
+			const S4Result beforeS4 = runOneAheadSequence(false);
+			const S4Result afterS4 = runOneAheadSequence(true);
+
+			char summary[384];
+			std::snprintf(summary, sizeof(summary),
+				"S4 Games 1-ahead (%llu expected pairs): BEFORE (dead pre-S4 retry) pairsUsed=%llu/%llu retries=%llu p1Late=%llu | AFTER (S4 retry) pairsUsed=%llu/%llu retries=%llu p1Late=%llu\n",
+				static_cast<unsigned long long>(afterS4.totalExpectedPairs),
+				static_cast<unsigned long long>(beforeS4.pairsUsed), static_cast<unsigned long long>(beforeS4.totalExpectedPairs),
+				static_cast<unsigned long long>(beforeS4.postBeginRetries), static_cast<unsigned long long>(beforeS4.p1LateDrops),
+				static_cast<unsigned long long>(afterS4.pairsUsed), static_cast<unsigned long long>(afterS4.totalExpectedPairs),
+				static_cast<unsigned long long>(afterS4.postBeginRetries), static_cast<unsigned long long>(afterS4.p1LateDrops));
+			Logger::WriteMessage(summary);
+
+			Assert::AreEqual<uint64_t>(0ull, beforeS4.postBeginRetries,
+				L"S4 negative control: pre-S4 dead retry executes 0 times");
+			Assert::AreEqual<uint64_t>(0ull, beforeS4.pairsUsed,
+				L"S4 negative control: without post-Begin retry in 1-ahead mode, 0 ahead pairs are ready");
+			Assert::IsTrue(beforeS4.p1LateDrops >= 100ull,
+				L"S4 negative control: unretried 1-ahead frames drop P1-late");
+
+			Assert::IsTrue(afterS4.postBeginRetries >= 100ull,
+				L"S4: post-Begin retry must actually execute in 1-ahead Games mode");
+			Assert::AreEqual(afterS4.totalExpectedPairs, afterS4.pairsUsed,
+				L"S4: post-Begin retry must deliver every 1-ahead pair (N -> N+1) in Games mode");
+			Assert::AreEqual<uint64_t>(0ull, afterS4.p1LateDrops,
+				L"S4: 0 P1-late drops with post-Begin retry active");
 		}
 	};
 }

@@ -1290,9 +1290,15 @@ namespace P3SlotWiringTest
 			driveHost(invalidToken);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"invalid spare token must not register P3 slot");
 
-			// Standalone matched-rate TD with dejudderWarpRendered=false -> registers and fires!
+			// 5 Dec decision (AUDIT-3-8-A s5): "auto" does not register P3 ahead; explicit "on" registers and fires
+			// for standalone matched-rate TD even when dejudderWarpRendered=false.
+			Dejudder::LaneAheadHostGateInput tdAuto = invalidToken;
+			tdAuto.keyText = "auto";
+			driveHost(tdAuto);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"5 Dec decision: auto must not register P3 ahead");
+
 			Dejudder::LaneAheadHostGateInput tdActive = invalidToken;
-			tdActive.keyText = "auto";
+			tdActive.keyText = "on";
 			driveHost(tdActive);
 			Assert::IsTrue(engine.LaneAheadRegistered(), L"standalone TD with dejudderWarpRendered=false must register");
 			Assert::IsTrue(Present(spare, seq).outcome == VpSkeleton::SpareOutcome::Ran);
