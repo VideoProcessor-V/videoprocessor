@@ -620,6 +620,8 @@ namespace VideoProcessorTest
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 				Assert::IsTrue(hasPair(24u, 25u), L"T4 precondition: producer must complete (24->25) before Gap(seq=-1)");
 				Assert::AreEqual<size_t>(0u, feed->SnapshotStats().waiting, L"T4 precondition: entries_ must be empty");
+				// Advance shown frame to 24 so 26 & 27 sit inside DefaultFeedConfig's 4-frame lead window.
+				feed->OnTaken(24u, 1u);
 
 				RendererExtension::QueueFacts gapUnknownF;
 				gapUnknownF.kind = RendererExtension::QueueEvent::Gap;
@@ -641,6 +643,7 @@ namespace VideoProcessorTest
 				// Pass 3 MF-2: BacklogFlush(seq=survivor) preserves survivor & dedup state; BacklogFlush(seq=-1)
 				// wipes queued entries, latches pendingForceBreak_, and STILL preserves lastSubmittedSeq_ (no dup submits).
 				{
+					feed->OnTaken(39u, 1u);   // keep 40..43 within the 4-frame lead window
 					readyState.store(0, std::memory_order_release);
 					auto ka42 = std::make_shared<int>(42);
 					std::weak_ptr<int> w42 = ka42;
@@ -673,6 +676,7 @@ namespace VideoProcessorTest
 					while (!hasPair(42u, 43u) && std::chrono::steady_clock::now() < wait42_43)
 						std::this_thread::sleep_for(std::chrono::milliseconds(1));
 					Assert::IsTrue(hasPair(42u, 43u), L"Pass 3 MF-2 precondition: (42->43) ran");
+					feed->OnTaken(42u, 1u);   // keep 44..45 within the 4-frame lead window
 					readyState.store(0, std::memory_order_release);
 					auto ka44 = std::make_shared<int>(44);
 					std::weak_ptr<int> w44 = ka44;
@@ -899,7 +903,7 @@ namespace VideoProcessorTest
 						L"Pass 4 MF-1: Producer::Submit must detect non-adjacent duplicate after dequeue");
 
 					// Ring wrap check across exact capacity (2 * kRingMaxLead): 200..225 fill the ring, 226 evicts 200
-					// while keeping 201 in the ring.
+					// (verified not flagged as dup, overwriting 201), while 202 remains in the ring and is caught.
 					const uint64_t ringCap = static_cast<uint64_t>(MotionAhead::kRingMaxLead) * 2u;
 					for (uint64_t s = 200u; s < 200u + ringCap; ++s)
 						producer->Submit(s, 10u, empty);

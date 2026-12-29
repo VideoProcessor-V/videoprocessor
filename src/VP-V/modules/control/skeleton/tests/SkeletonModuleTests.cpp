@@ -2168,6 +2168,7 @@ namespace SkeletonModuleTestsNs
 		// QueueTwoAheadOfTheSeal with the queue window fed (see above): the same frames, the same arrivals.
 		static void QueueTwoAheadOfTheSealFed(Rig& rig)
 		{
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: P1+P4 are SystemRam (granted even at 0 VRAM); callers assert synchronous From::Live without background worker LanePending race
 			rig.ResyncApply("on");
 			FeedQueueTerms(rig);
 			DeclareAheadConsumer(rig, 6);
@@ -2292,6 +2293,7 @@ namespace SkeletonModuleTestsNs
 		// with) so the lane publishes nothing ahead by itself: only a reader's ask makes an ahead record.
 		static void FeedAheadWindow(Rig& rig, uint16_t walk)
 		{
+			rig.sk.SetWorkerThreadsForTesting(false);   // A4: P1+P4 are SystemRam (granted even at 0 VRAM); keep ahead records reader-driven as documented above
 			SkeletonModule::QueueShape q;
 			q.renderAhead = 1;
 			q.laneLead = 1;
