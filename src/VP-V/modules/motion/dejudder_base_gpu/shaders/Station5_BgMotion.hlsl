@@ -152,7 +152,7 @@ void CSPyramidInit(uint3 id : SV_DispatchThreadID) {
     int3 p = int3(int2(id.xy), 0);
     if (gHasRepaired != 0u) {
         float2 wVec = LoadCameraMotionHalf(tWaWb, gSide != 0u, int2(id.xy));
-        float2 repV = tRepV.Load(p).xy;
+        float2 repV = LoadRepairedMotionHalf(tRepV, int2(id.xy));
         uint rf = tRepFlags.Load(p);
         uint m = tFgZoneUn.Load(p);
         uint onBit = (gSide == 0u) ? kBitRepOnA : kBitRepOnB;
@@ -233,10 +233,10 @@ void CSBgComposeFinal(uint3 id : SV_DispatchThreadID) {
         uint m = tFgZoneUn.Load(p);
         bool baseOk = ((rf & kBitRepThingIs0) != 0u) && ((rf & kBitRepUnScene) == 0u) && ((m & kBitZone) == 0u);
         if (((gHasRepaired & 1u) != 0u) && baseOk && ((rf & kBitRepOnA) != 0u)) {
-            ba = tRepV.Load(p).xy;
+            ba = LoadRepairedMotionHalf(tRepV, p2);
         }
         if (((gHasRepaired & 2u) != 0u) && baseOk && ((rf & kBitRepOnB) != 0u)) {
-            bb = tRepVB.Load(p).xy;
+            bb = LoadRepairedMotionHalf(tRepVB, p2);
         }
     }
     uOutFinal[id.xy] = float4(ba, bb);

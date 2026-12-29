@@ -102,6 +102,14 @@ float2 LoadOwnerMotionHalf(Texture2D<float4> vaVbTex, bool useBwd, int2 halfXY) 
 #endif
 }
 
+float2 LoadRepairedMotionHalf(Texture2D<float2> repVTex, int2 halfXY) {
+#if DJ_MOTION_STORAGE_REFERENCE
+    return repVTex.Load(int3(halfXY, 0)).xy;
+#else
+    return repVTex.Load(int3(halfXY, 0)).xy;
+#endif
+}
+
 // 5-iteration fixed-point lookback routed strictly through SampleBgMotion / SampleThingMotion.
 float2 BackLookbackBg5(Texture2D<float4> baBbTex, bool useBwd, float2 xyh, float t, int2 halfDim) {
     float2 p = xyh;
