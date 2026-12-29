@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{E9A3F148-6C52-4B79-9D14-3A8E2F6B5C17}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>dejudder_base_gpu_tests</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <VPRoot Condition="'$(VPRoot)'==''">$(MSBuildProjectDirectory)\..\..\..\..\..\..</VPRoot>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <TargetName>dejudder_base_gpu_tests</TargetName>
+    <OutDir>$(VPRoot)\x64\Release\dejudder_base_gpu\</OutDir>
+    <IntDir>$(VPRoot)\x64\Release\obj\dejudder_base_gpu_tests\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <Optimization>MaxSpeed</Optimization>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\include;$(VPRoot)\src\VP-V;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <SDLCheck>true</SDLCheck>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="..\include\DjBaseConfig.h" />
+    <ClInclude Include="..\include\DjPackFormat.h" />
+    <ClInclude Include="..\include\DjPackLoader.h" />
+    <ClInclude Include="..\include\Station1Clock.h" />
+    <ClInclude Include="..\include\DjBaseGpuPipeline.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\DjBaseConfig.cpp" />
+    <ClCompile Include="..\src\DjPackLoader.cpp" />
+    <ClCompile Include="..\src\Station1Clock.cpp" />
+    <ClCompile Include="..\src\DjBaseGpuPipeline.cpp" />
+    <ClCompile Include="dejudder_base_gpu_tests.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
