@@ -1090,6 +1090,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             pair_k = int(case["pair_k"])
             s_req = float(case["s"])
             film_hz = float(case["film_hz"])
+            raw_display_hz = case.get("display_hz", spec.get("display_hz"))
+            if raw_display_hz is not None and float(raw_display_hz) > 0.0:
+                display_hz = float(raw_display_hz)
+            else:
+                scaled_ntsc = film_hz * (1001.0 / 1000.0)
+                is_ntsc_frac = (
+                    abs(scaled_ntsc - round(scaled_ntsc)) < 1e-3
+                    and abs(film_hz - round(film_hz)) > 1e-3
+                )
+                # GENERAL-REF: Quick-Set parity default display rate matching NTSC 1000/1001 vs integer source
+                display_hz = (60000.0 / 1001.0) if is_ntsc_frac else 60.0
 
             if grp == "races":
                 src = RaceCutoutSource(spec, manifest, dev)
@@ -1179,6 +1190,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "--pair-k", str(pair_k),
                     "--s", f"{s_req:.8f}",
                     "--source-hz", f"{film_hz:.9f}",
+                    "--display-hz", f"{display_hz:.9f}",
                     "--repeats", str(max(1, int(args.repeats))),
                     "--out-dir", out_dir,
                 ]

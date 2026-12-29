@@ -5,7 +5,7 @@
 // Design C: Step 2 Common-Base De-Judder on D3D11 Compute.
 //
 // Suites:
-//   A — Station 1 Arbitrary-Rate Clock Proofs (Added 10:25 + Added 10:55 + Dual Neg Controls)
+//   A — Station 1 Arbitrary-Rate Clock Proofs (Added 10:25 + Added 11:10 + Negative Controls)
 //   B — TestZeroPixelOffsetContract (Design C Section 7 + soft.hlsl PROD 4-px & int2 Neg Controls)
 //   C — Station 6 B-Spline Prefilter Range & 0-ULP Whole-Shift Proof (+ g.hlsl +/-2.0 Neg Control)
 //   D — Station 7 Bar Clamping, Unsure-Share Telemetry, CornerLabel Invariance & Governance
@@ -721,10 +721,10 @@ bool ReadbackSimpleTex(const TestGpuCtx& g, const SimpleTex& t, uint32_t elems_p
 }
 
 // =============================================================================
-// SUITE A — Station 1 Arbitrary-Rate Clock Proofs (Added 10:25 + Added 10:55)
+// SUITE A — Station 1 Arbitrary-Rate Clock Proofs (Added 10:25 + Added 11:10)
 // =============================================================================
-// Local legacy pre-fix clock simulator reproducing the exact uncapped fixed-4ms
-// fault from Claude's 10:55 audit (mandatory negative control).
+// Local legacy pre-10:55 clock simulator reproducing the exact uncapped fixed-4ms
+// fault from the 10:55 audit (mandatory negative control for A4).
 struct LegacyUncappedClock {
     double film_hz = 0.0;
     double display_hz = 0.0;
@@ -770,8 +770,115 @@ struct LegacyUncappedClock {
     }
 };
 
+// Local pre-11:10 (Added 10:55 / clockchk.py fix=True) clock simulator:
+// applies quarter-step cap min(tol_ms, 0.25 / grid_num) whenever a grid exists — EVEN while
+// drifting — and leaves no-rhythm (!has_grid) uncapped at raw tol_ms.
+// Mandatory in-test negative control proving Added 10:55 pulls drifting/no-rhythm moments
+// onto film frames on the exact same inputs where Added 11:10 stays smooth.
+struct LegacyAdded1055Clock {
+    double film_hz = 0.0;
+    double display_hz = 0.0;
+    double quick = 0.01;
+    double px = 0.5;
+    double ideal = 0.0;
+    bool has_grid = false;
+    int32_t grid_num = 0;
+    double tol_ms = 4.0;
+    bool has_pos = false;
+    double pos = 0.0;
+    int64_t last_n = 0;
+
+    LegacyAdded1055Clock(
+        double f_hz,
+        double d_hz,
+        double quick_in = 0.01,
+        double px_in = 0.5,
+        int32_t most = 12,
+        double near = 2.5e-3,
+        double tolerance_ms = 4.0)
+        : film_hz(f_hz), display_hz(d_hz), quick(quick_in), px(px_in), tol_ms(tolerance_ms) {
+        if (film_hz > 0.0 && display_hz > 0.0) {
+            ideal = film_hz / display_hz;
+            const double r = 1.0 / ideal;
+            for (int32_t q = 1; q <= most; ++q) {
+                const int32_t num = static_cast<int32_t>(std::llround(r * static_cast<double>(q)));
+                if (num > 0 && std::fabs((static_cast<double>(num) / static_cast<double>(q)) / r - 1.0) < near) {
+                    has_grid = true;
+                    grid_num = num;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::pair<int32_t, double> Show(int64_t refresh_n, double offset_sec = 0.0, double motion_px = 0.0) {
+        const double true_pos = static_cast<double>(refresh_n) * ideal + offset_sec * film_hz;
+        double p = true_pos;
+        const double raw_tol_frames = (tol_ms / 1000.0) * film_hz;
+        if (has_grid && tol_ms > 0.0) {
+            const double h = 1.0 / static_cast<double>(grid_num);
+            double target = std::round(true_pos / h) * h;
+            if (std::fabs(true_pos - target) > std::max(raw_tol_frames, 0.5 * h + 1e-12)) {
+                target = true_pos;
+            }
+            if (!has_pos || refresh_n <= last_n) {
+                p = target;
+            } else {
+                const double a = pos + static_cast<double>(refresh_n - last_n) * ideal;
+                const double soft = quick * ideal;
+                const double hard = px / std::max(motion_px, 1e-9);
+                const double lim = std::min(soft, hard);
+                const double d = target - a;
+                p = (std::fabs(d) <= lim) ? target : (a + std::copysign(lim, d));
+            }
+        }
+        has_pos = true;
+        pos = p;
+        last_n = refresh_n;
+
+        const int32_t k = static_cast<int32_t>(std::floor(p + 1e-9));
+        const double s = p - static_cast<double>(k);
+        if (tol_ms > 0.0 && film_hz > 0.0) {
+            const double tol_1055 = has_grid
+                ? std::min(raw_tol_frames, 0.25 / static_cast<double>(grid_num))
+                : raw_tol_frames;
+            if (s <= tol_1055) return { k, 0.0 };
+            if ((1.0 - s) <= tol_1055) return { k + 1, 0.0 };
+        }
+        return { k, (s < 1e-7 ? 0.0 : s) };
+    }
+};
+
+// Explicit legacy uncapped fixed-4ms direct-mode snap helper (negative control for A2).
+bool LegacyUncappedDirectSnap(double s_requested, double tol_ms, double film_hz) {
+    if (s_requested <= 1e-7 || s_requested >= 1.0 - 1e-7) return true;
+    if (tol_ms <= 0.0 || film_hz <= 0.0) return false;
+    const double tol_frames = (tol_ms / 1000.0) * film_hz;
+    return (s_requested <= tol_frames) || ((1.0 - s_requested) <= tol_frames);
+}
+
+// Deterministic SplitMix64 PRNG for Suite A8 36,000-refresh jitter injection.
+struct DeterministicRng {
+    uint64_t state = 1u;
+    explicit DeterministicRng(uint64_t seed) : state(seed) {}
+
+    double UniformUnit() {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+    }
+
+    double UniformSymmetric(double half_range) {
+        return (half_range > 0.0) ? ((2.0 * UniformUnit() - 1.0) * half_range) : 0.0;
+    }
+};
+
 void RunSuiteA(TestCounters* tc) {
-    std::cout << "\n=== Suite A: Station 1 Arbitrary-Rate Clock Proofs (Added 10:25 + 10:55) ===\n";
+    // GENERAL-REF: Design C section timestamps 10:25 + 11:10 in test suite banner
+    std::cout << "\n=== Suite A: Station 1 Arbitrary-Rate Clock Proofs (Added 10:25 + 11:10) ===\n";
 
     struct RateCase {
         const char* name;
@@ -843,7 +950,7 @@ void RunSuiteA(TestCounters* tc) {
                     ++untouched_600;
                 }
                 const auto td = ResolveStation1Time(
-                    0, 2000, tk.film_frame_k, tk.shift_s, 4.0, rc.src_hz, 1, tk.state);
+                    0, 2000, tk.film_frame_k, tk.shift_s, 4.0, rc.src_hz, 1, tk.state, clk.GridNum(), rc.disp_hz);
                 if (td.passthrough != is_zero) {
                     ++double_snap_bugs;
                 }
@@ -933,17 +1040,89 @@ void RunSuiteA(TestCounters* tc) {
         tc->Check(exact_half_cadence, "A1 O10 29.97->59.94 strict {0.0, 0.5} cadence");
     }
 
-    // Negative control on ResolveStation1Time single-decision-point:
-    // On 25->60 locked shift s = 1/12 (0.08333), clock_state="locked" MUST NOT snap,
-    // while naive clock_state="direct" with uncapped grid_num=0 WOULD wrongly snap!
+    // A2 (Added 11:10): EffectiveClockToleranceFrames & ResolveStation1Time direct-mode,
+    // single-decision-point, and fail-closed display_hz == 0 checks + legacy negative controls.
     {
-        // GENERAL-REF: Design C Added 10:55 single-decision-point negative control on 25 Hz
-        const double src_25 = 25.0;
-        const double s_grid = 1.0 / 12.0;
-        const auto td_locked = ResolveStation1Time(0, 100, 10, s_grid, 4.0, src_25, 1, "locked");
-        const auto td_naive_direct = ResolveStation1Time(0, 100, 10, s_grid, 4.0, src_25, 1, "direct", 0);
-        tc->Check(!td_locked.passthrough, "A2 Single-decision-point: clock_state='locked' does NOT re-snap 1/12");
-        tc->Check(td_naive_direct.passthrough, "A2 NegControl: uncapped direct mode wrongly snaps 1/12 at 4 ms");
+        // GENERAL-REF: Design C Added 11:10 tolerance contract checks on 24/25/50 -> 60 Hz
+        const double hz_24 = 24.0;
+        // GENERAL-REF: Design C Added 11:10 tolerance contract checks on 25 Hz
+        const double hz_25 = 25.0;
+        // GENERAL-REF: Design C Added 11:10 tolerance contract checks on 50 Hz
+        const double hz_50 = 50.0;
+        // GENERAL-REF: Design C Added 11:10 tolerance contract checks on 60 Hz display
+        const double hz_60 = 60.0;
+
+        // Locked on grid: min(tol_ms * film_hz / 1000, 0.25 / grid_num)
+        const double tol_locked_24_4ms = EffectiveClockToleranceFrames(4.0, hz_24, 5, hz_60, true);
+        const double tol_locked_24_1ms = EffectiveClockToleranceFrames(1.0, hz_24, 5, hz_60, true);
+        const double tol_locked_25_4ms = EffectiveClockToleranceFrames(4.0, hz_25, 12, hz_60, true);
+        tc->Check(
+            std::fabs(tol_locked_24_4ms - 0.05) < 1e-12
+            && std::fabs(tol_locked_24_1ms - 0.024) < 1e-12
+            && std::fabs(tol_locked_25_4ms - (0.25 / 12.0)) < 1e-12,
+            "A2 EffectiveClockToleranceFrames locked-on-grid uses min(tol_ms, 0.25 / grid_num)");
+
+        // Drifting / off-grid / no-rhythm: min(tol_ms * film_hz / 1000, 0.02 * ideal)
+        const double tol_drift_24_4ms = EffectiveClockToleranceFrames(4.0, hz_24, 5, hz_60, false);
+        const double tol_drift_24_01ms = EffectiveClockToleranceFrames(0.1, hz_24, 0, hz_60, false);
+        const double tol_drift_50_4ms = EffectiveClockToleranceFrames(4.0, hz_50, 6, hz_60, false);
+        tc->Check(
+            std::fabs(tol_drift_24_4ms - (0.02 * (hz_24 / hz_60))) < 1e-12
+            && std::fabs(tol_drift_24_01ms - (0.0001 * hz_24)) < 1e-12
+            && std::fabs(tol_drift_50_4ms - (0.02 * (hz_50 / hz_60))) < 1e-12,
+            "A2 EffectiveClockToleranceFrames drifting/off-grid uses min(tol_ms, 0.02 * ideal)");
+
+        // Fail-closed when display_hz <= 0 (not locked on grid) or tolerance_ms <= 0
+        tc->Check(
+            EffectiveClockToleranceFrames(4.0, hz_25, 0, 0.0, false) == 0.0
+            && EffectiveClockToleranceFrames(4.0, hz_24, 5, 0.0, false) == 0.0
+            && EffectiveClockToleranceFrames(0.0, hz_24, 5, hz_60, true) == 0.0,
+            "A2 EffectiveClockToleranceFrames fails closed (0.0) when display_hz <= 0 or tol_ms <= 0");
+
+        // Single-decision-point: clock-driven states NEVER snap a second time in ResolveStation1Time
+        const double s_grid_25 = 1.0 / 12.0;
+        const auto td_locked = ResolveStation1Time(0, 100, 10, s_grid_25, 4.0, hz_25, 1, "locked", 12, hz_60);
+        const auto td_drifting = ResolveStation1Time(0, 100, 10, 0.005, 4.0, hz_24, 1, "drifting", 5, hz_60);
+        const auto td_unlocked = ResolveStation1Time(0, 100, 10, 0.005, 4.0, hz_24, 1, "unlocked", 5, hz_60);
+        const auto td_norhythm = ResolveStation1Time(0, 100, 10, 0.005, 4.0, hz_24, 1, "no rhythm", 0, 53.0);
+        tc->Check(
+            !td_locked.passthrough && !td_drifting.passthrough && !td_unlocked.passthrough && !td_norhythm.passthrough,
+            "A2 Single-decision-point: non-direct clock states NEVER re-snap in ResolveStation1Time");
+
+        // Direct mode on-grid: uses min(tol_ms, 0.25 / grid_num) so s = 1/12 on 25->60 does NOT snap
+        const auto td_direct_ongrid = ResolveStation1Time(0, 100, 10, s_grid_25, 4.0, hz_25, 1, "direct", 12, hz_60);
+        tc->Check(!td_direct_ongrid.passthrough, "A2 Direct mode on-grid (1/12) respects 0.25/grid_num (no snap)");
+
+        // Direct mode off-grid with display_hz: uses min(tol_ms, 0.02 * ideal) = 0.008 on 24->60
+        // s = 0.02 sits inside 0.25/5 (0.05) and 4 ms (0.096) but OUTSIDE 0.02*ideal (0.008) -> NO snap!
+        const double s_offgrid_mid = 0.02;
+        const double s_offgrid_tiny = 0.005;
+        const auto td_direct_off_mid = ResolveStation1Time(0, 100, 10, s_offgrid_mid, 4.0, hz_24, 1, "direct", 5, hz_60);
+        const auto td_direct_off_lo = ResolveStation1Time(0, 100, 10, s_offgrid_tiny, 4.0, hz_24, 1, "direct", 5, hz_60);
+        const auto td_direct_off_hi = ResolveStation1Time(0, 100, 10, 1.0 - s_offgrid_tiny, 4.0, hz_24, 1, "direct", 5, hz_60);
+        tc->Check(
+            !td_direct_off_mid.passthrough
+            && td_direct_off_lo.passthrough && td_direct_off_lo.passthrough_frame_idx == 10
+            && td_direct_off_hi.passthrough && td_direct_off_hi.passthrough_frame_idx == 11,
+            "A2 Direct mode off-grid uses min(tol_ms, 0.02 * ideal): keeps 0.02, snaps 0.005 & 0.995");
+
+        // Direct mode fail-closed when display_hz == 0 and not locked on grid (never falls back to uncapped 4 ms)
+        const auto td_direct_failclosed_25 = ResolveStation1Time(0, 100, 10, s_grid_25, 4.0, hz_25, 1, "direct", 0, 0.0);
+        const auto td_direct_failclosed_tiny = ResolveStation1Time(0, 100, 10, s_offgrid_tiny, 4.0, hz_24, 1, "direct", 0, 0.0);
+        const auto td_direct_exact_zero = ResolveStation1Time(0, 100, 10, 0.0, 4.0, hz_24, 1, "direct", 0, 0.0);
+        tc->Check(
+            !td_direct_failclosed_25.passthrough
+            && !td_direct_failclosed_tiny.passthrough
+            && td_direct_exact_zero.passthrough && td_direct_exact_zero.passthrough_frame_idx == 10,
+            "A2 Direct mode with display_hz=0 fails closed (zero pulling; exact 0 still passes through)");
+
+        // Negative control: legacy uncapped 4 ms helper WOULD wrongly snap 1/12 on 25 Hz and 0.02 on 24 Hz,
+        // and Added 10:55 quarter-step (0.05) WOULD wrongly snap off-grid 0.02 on 24->60!
+        tc->Check(
+            LegacyUncappedDirectSnap(s_grid_25, 4.0, hz_25)
+            && LegacyUncappedDirectSnap(s_offgrid_mid, 4.0, hz_24)
+            && (s_offgrid_mid <= tol_locked_24_4ms),
+            "A2 NegControl: legacy uncapped 4 ms & 10:55 quarter-step wrongly snap 1/12 and off-grid 0.02");
     }
 
     // Mandatory In-Test Negative Control #2: broken 0 ms tolerance vs 4 ms tolerance changes passthrough count!
@@ -1001,10 +1180,11 @@ void RunSuiteA(TestCounters* tc) {
         }
     }
 
-    // A7 (Rule-2 Drifting Pixel-Motion Veto): Offset jump at motion_px=100 (and 200) on
-    // 24->60 and 25->60 MUST NOT snap while state == "drifting"; every step error MUST
-    // obey |adv - ideal| <= px / motion_px, whereas pre-fix snapping during "drifting"
-    // jumps by several pixels (> 1.5 px, up to ~4.8 px on 24->60)!
+    // A7 (Added 11:10 + Drifting Pixel-Motion Veto Headroom):
+    // Under the final Added 11:10 rule, drifting snaps ONLY within min(tol_ms, 0.02 * ideal)
+    // AND when motion_px > 0 is additionally capped by max(0, hard - lim) so lim + snap <= px / motion_px.
+    // Every step MUST stay <= 0.02 frame (and <= px / motion_px when motion_px > 0), with VetoedCount() > 0
+    // when hard < soft, while pre-fix Added 10:55 quarter-step-while-drifting FAILS on the exact same inputs!
     {
         struct DriftCase {
             const char* name;
@@ -1014,47 +1194,57 @@ void RunSuiteA(TestCounters* tc) {
             double motion_px;
         };
         const std::vector<DriftCase> drift_cases = {
-            // GENERAL-REF: Rule-2 drifting pixel-motion veto test on 24->60 at motion=100
+            // GENERAL-REF: Added 11:10 drifting pixel-motion veto test on 24->60 at motion=100
             { "24->60_m100", 24.0, 60.0, 0.015, 100.0 },
-            // GENERAL-REF: Rule-2 drifting pixel-motion veto test on 25->60 at motion=100
+            // GENERAL-REF: Added 11:10 drifting pixel-motion veto test on 25->60 at motion=100
             { "25->60_m100", 25.0, 60.0, 0.015, 100.0 },
-            // GENERAL-REF: Rule-2 drifting pixel-motion veto hard-cap test on 24->60 at motion=200
+            // GENERAL-REF: Added 11:10 drifting pixel-motion veto hard-cap test on 24->60 at motion=200
             { "24->60_m200", 24.0, 60.0, 0.015, 200.0 },
+            // GENERAL-REF: Added 11:10 drifting pixel-motion veto hard-cap test on 25->60 at motion=200
+            { "25->60_m200", 25.0, 60.0, 0.015, 200.0 },
+            // GENERAL-REF: Added 11:10 drifting moderate-motion 0.02*ideal cap test on 24->60 at motion=20
+            { "24->60_m20",  24.0, 60.0, 0.015, 20.0 },
+            // GENERAL-REF: Added 11:10 drifting zero-motion 0.02*ideal cap test on 24->60 at motion=0
+            { "24->60_m0",   24.0, 60.0, 0.015, 0.0 },
         };
 
         for (const auto& dc : drift_cases) {
             constexpr double kQuick = 0.01;
             constexpr double kPxLimit = 0.5;
             Station1Clock clk(dc.src_hz, dc.disp_hz, kQuick, kPxLimit, 12, 2.5e-3, 4.0);
+            LegacyAdded1055Clock legacy_1055(dc.src_hz, dc.disp_hz, kQuick, kPxLimit, 12, 2.5e-3, 4.0);
             const double ideal_adv = dc.src_hz / dc.disp_hz;
-            const double max_allowed_delta_frames = kPxLimit / dc.motion_px; // px / motion_px
-            const double tol_frames = EffectiveClockToleranceFrames(4.0, dc.src_hz, clk.GridNum());
+            const double soft_lim = kQuick * ideal_adv;
+            const double hard_lim = (dc.motion_px > 0.0) ? (kPxLimit / dc.motion_px) : 1e9;
+            const double tol_1055 = EffectiveClockToleranceFrames(4.0, dc.src_hz, clk.GridNum(), dc.disp_hz, true);
+            const double tol_drift_base = EffectiveClockToleranceFrames(4.0, dc.src_hz, 0, dc.disp_hz, false);
+            const double max_allowed_err_fr = (dc.motion_px > 0.0)
+                ? std::min(0.02, std::min(hard_lim, soft_lim + tol_drift_base))
+                : std::min(0.02, soft_lim + tol_drift_base);
 
             double max_step_err_frames = 0.0;
             double max_step_err_px = 0.0;
-            double neg_snap_max_err_px = 0.0;
+            double neg_max_step_err_frames = 0.0;
+            double neg_max_step_err_px = 0.0;
             double prev_pos = 0.0;
             double prev_neg_pos = 0.0;
             int drifting_ticks = 0;
-            int drifting_in_tol_band_kept = 0;
+            int drifting_in_1055_band_kept = 0;
 
             for (int64_t n = 0; n < 120; ++n) {
                 const double off_sec = (n >= 5) ? dc.jump_offset_sec : 0.0;
                 const auto tk = clk.Show(n, off_sec, dc.motion_px);
                 const double cur_pos = static_cast<double>(tk.film_frame_k) + tk.shift_s;
 
-                // Simulate pre-fix bug on the exact same internal drifting trajectory:
-                // snapping s <= tol_frames or (1-s) <= tol_frames even while state == "drifting"!
-                double neg_pos = cur_pos;
+                // Honest in-test negative control: run pre-fix Added 10:55 clock (quarter-step cap
+                // even while drifting) on the EXACT same (n, off_sec, motion_px) stream.
+                const auto neg_tk = legacy_1055.Show(n, off_sec, dc.motion_px);
+                const double neg_pos = static_cast<double>(neg_tk.first) + neg_tk.second;
+
                 if (tk.state == "drifting") {
                     ++drifting_ticks;
-                    if (tk.shift_s > 1e-7 && (tk.shift_s <= tol_frames || (1.0 - tk.shift_s) <= tol_frames)) {
-                        ++drifting_in_tol_band_kept;
-                    }
-                    if (tk.shift_s <= tol_frames) {
-                        neg_pos = static_cast<double>(tk.film_frame_k);
-                    } else if ((1.0 - tk.shift_s) <= tol_frames) {
-                        neg_pos = static_cast<double>(tk.film_frame_k + 1);
+                    if (tk.shift_s > 1e-7 && (tk.shift_s <= tol_1055 || (1.0 - tk.shift_s) <= tol_1055)) {
+                        ++drifting_in_1055_band_kept;
                     }
                 }
 
@@ -1064,32 +1254,409 @@ void RunSuiteA(TestCounters* tc) {
                     max_step_err_px = std::max(max_step_err_px, err_fr * dc.motion_px);
 
                     const double neg_err_fr = std::fabs((neg_pos - prev_neg_pos) - ideal_adv);
-                    neg_snap_max_err_px = std::max(neg_snap_max_err_px, neg_err_fr * dc.motion_px);
+                    neg_max_step_err_frames = std::max(neg_max_step_err_frames, neg_err_fr);
+                    neg_max_step_err_px = std::max(neg_max_step_err_px, neg_err_fr * dc.motion_px);
                 }
                 prev_pos = cur_pos;
                 prev_neg_pos = neg_pos;
             }
 
+            const bool expect_veto = (dc.motion_px > 0.0) && (hard_lim < soft_lim);
             std::ostringstream dinfo;
-            dinfo << std::fixed << std::setprecision(4)
-                  << "drifting_ticks=" << drifting_ticks
-                  << " kept_in_tol_band=" << drifting_in_tol_band_kept
-                  << " max_step_err_fr=" << max_step_err_frames
-                  << " (lim=" << max_allowed_delta_frames << ")"
+            dinfo << std::fixed << std::setprecision(5)
+                  << "drifting=" << drifting_ticks
+                  << " kept_in_1055_band=" << drifting_in_1055_band_kept
+                  << " max_err_fr=" << max_step_err_frames
+                  << " (bound=" << max_allowed_err_fr << ")"
                   << " max_err_px=" << max_step_err_px
-                  << " neg_prefixed_snap_err_px=" << neg_snap_max_err_px
-                  << " vetoed=" << clk.VetoedCount();
+                  << " vetoed=" << clk.VetoedCount()
+                  << " | neg_1055_err_fr=" << neg_max_step_err_frames
+                  << " neg_1055_err_px=" << neg_max_step_err_px;
             tc->Check(
                 drifting_ticks > 20
-                && drifting_in_tol_band_kept > 0
-                && max_step_err_frames <= max_allowed_delta_frames + 1e-9
-                && (dc.motion_px < 150.0 || clk.VetoedCount() > 0),
-                std::string("A7 Drifting pixel-motion veto holds without snapping ") + dc.name,
+                && drifting_in_1055_band_kept > 0
+                && max_step_err_frames <= 0.02
+                && max_step_err_frames <= max_allowed_err_fr + 1e-9
+                && (!expect_veto || clk.VetoedCount() > 0),
+                std::string("A7 Added 11:10 drifting cap & motion veto hold ") + dc.name,
                 dinfo.str());
             tc->Check(
-                neg_snap_max_err_px > 1.5,
-                std::string("A7 NegControl pre-fix drifting snap violates px limit (>1.5 px) ") + dc.name,
+                neg_max_step_err_frames > 0.02
+                && (dc.motion_px <= 0.0 || neg_max_step_err_px > kPxLimit * 2.0),
+                std::string("A7 NegControl Added 10:55 quarter-step-while-drifting FAILS ") + dc.name,
                 dinfo.str());
+        }
+    }
+
+    // A8 (Added 11:10 — Mandatory 10-Minute / 36,000-Refresh Drifting, Jitter, Unlocked & No-Rhythm Proofs):
+    // Exact drift/jitter driver matching clockchk2.py:
+    //   off = n / rd * (rs / sf) - n / sd + uniform(-jit, jit) / 1000.0
+    // over N = 36,000 refreshes (10 minutes at 60 Hz), tol_ms = 4.0, motion = 0.0.
+    {
+        constexpr int64_t kRefreshes36k = 36000;
+        constexpr double kQuick = 0.01;
+
+        struct SoakStats {
+            double ideal = 0.0;
+            double min_step = 1e9;
+            double max_step = -1e9;
+            double max_dev = 0.0;
+            int32_t bad_gt_002 = 0;
+            double untouched_pct = 0.0;
+            int32_t drifting_ticks = 0;
+            int32_t double_snap_bugs = 0;
+            bool has_grid = false;
+            bool all_expected_state = true;
+        };
+
+        auto runSoak36k = [&](
+            double sf,
+            double sd,
+            double rs,
+            double rd,
+            double jit_ms,
+            double tol_ms,
+            uint64_t seed,
+            const std::string& expect_only_state = "") -> SoakStats {
+            Station1Clock clk(sf, sd, kQuick, 0.5, 12, 2.5e-3, tol_ms);
+            DeterministicRng rng(seed);
+            SoakStats st{};
+            st.ideal = sf / sd;
+            st.has_grid = clk.HasGrid();
+            double prev_pos = 0.0;
+            int32_t untouched = 0;
+
+            for (int64_t n = 0; n < kRefreshes36k; ++n) {
+                const double jitter_ms = rng.UniformSymmetric(jit_ms);
+                const double off_sec = (static_cast<double>(n) / rd) * (rs / sf)
+                    - (static_cast<double>(n) / sd)
+                    + jitter_ms / 1000.0;
+                const auto tk = clk.Show(n, off_sec, 0.0);
+                const double cur_pos = static_cast<double>(tk.film_frame_k) + tk.shift_s;
+                const bool is_zero = (tk.shift_s <= 1e-7);
+                if (is_zero) {
+                    ++untouched;
+                }
+                if (tk.state == "drifting") {
+                    ++st.drifting_ticks;
+                }
+                if (!expect_only_state.empty() && tk.state != expect_only_state) {
+                    st.all_expected_state = false;
+                }
+
+                // Single-decision-point verification on every tick of the 10-minute run.
+                const auto td = ResolveStation1Time(
+                    0, 100000, tk.film_frame_k, tk.shift_s, tol_ms, sf, 1, tk.state, clk.GridNum(), sd);
+                if (td.passthrough != is_zero) {
+                    ++st.double_snap_bugs;
+                }
+
+                if (n > 0) {
+                    const double step = cur_pos - prev_pos;
+                    st.min_step = std::min(st.min_step, step);
+                    st.max_step = std::max(st.max_step, step);
+                    const double dev = std::fabs(step - st.ideal);
+                    st.max_dev = std::max(st.max_dev, dev);
+                    if (dev > 0.02) {
+                        ++st.bad_gt_002;
+                    }
+                }
+                prev_pos = cur_pos;
+            }
+            st.untouched_pct = 100.0 * static_cast<double>(untouched) / static_cast<double>(kRefreshes36k);
+            return st;
+        };
+
+        auto runLegacy1055Soak36k = [&](
+            double sf,
+            double sd,
+            double rs,
+            double rd,
+            double jit_ms,
+            double tol_ms,
+            uint64_t seed) -> SoakStats {
+            LegacyAdded1055Clock legacy(sf, sd, kQuick, 0.5, 12, 2.5e-3, tol_ms);
+            DeterministicRng rng(seed);
+            SoakStats st{};
+            st.ideal = sf / sd;
+            st.has_grid = legacy.has_grid;
+            double prev_pos = 0.0;
+            int32_t untouched = 0;
+
+            for (int64_t n = 0; n < kRefreshes36k; ++n) {
+                const double jitter_ms = rng.UniformSymmetric(jit_ms);
+                const double off_sec = (static_cast<double>(n) / rd) * (rs / sf)
+                    - (static_cast<double>(n) / sd)
+                    + jitter_ms / 1000.0;
+                const auto tk = legacy.Show(n, off_sec, 0.0);
+                const double cur_pos = static_cast<double>(tk.first) + tk.second;
+                if (tk.second <= 1e-7) {
+                    ++untouched;
+                }
+                if (n > 0) {
+                    const double step = cur_pos - prev_pos;
+                    st.min_step = std::min(st.min_step, step);
+                    st.max_step = std::max(st.max_step, step);
+                    const double dev = std::fabs(step - st.ideal);
+                    st.max_dev = std::max(st.max_dev, dev);
+                    if (dev > 0.02) {
+                        ++st.bad_gt_002;
+                    }
+                }
+                prev_pos = cur_pos;
+            }
+            st.untouched_pct = 100.0 * static_cast<double>(untouched) / static_cast<double>(kRefreshes36k);
+            return st;
+        };
+
+        auto fmtSoak = [](const SoakStats& s) -> std::string {
+            std::ostringstream ss;
+            ss << std::fixed << std::setprecision(4)
+               << "ideal=" << s.ideal
+               << " step=[" << s.min_step << ".." << s.max_step << "]"
+               << " max_dev=" << s.max_dev
+               << " bad>.02=" << s.bad_gt_002
+               << " un=" << std::setprecision(2) << s.untouched_pct << "%"
+               << " drift=" << s.drifting_ticks
+               << " dsnap=" << s.double_snap_bugs;
+            return ss.str();
+        };
+
+        // --- A8a: 10-minute drifting cases (tol = 4.0 ms, motion = 0.0) ---
+        // 1. 23.976 on 60 (clockchk2.py literal + exact 24000/1001)
+        {
+            // GENERAL-REF: Design C Added 11:10 10-min drifting test (23.976 on 60)
+            const double sf = 23.976;
+            // GENERAL-REF: Design C Added 11:10 10-min drifting test (60 Hz nominal display)
+            const double sd = 60.0;
+            const auto st = runSoak36k(sf, sd, sf, sd, 0.0, 4.0, 1u);
+            tc->Check(
+                st.drifting_ticks > 0
+                && st.double_snap_bugs == 0
+                && st.max_dev <= 0.02
+                && st.bad_gt_002 == 0
+                && st.untouched_pct >= 17.5 && st.untouched_pct <= 19.5,
+                // GENERAL-REF: Design C Added 11:10 10-min drifting test label (23.976 on 60)
+                "A8a Drifting 36k 23.976 on 60: <=0.02 frame, 0 bad, ~18.3% untouched",
+                fmtSoak(st));
+
+            // Exact NTSC rational 24000/1001 on 60
+            // GENERAL-REF: Design C Added 11:10 exact 24000/1001 on 60 drifting check
+            const double sf_exact = 24000.0 / 1001.0;
+            const auto st_exact = runSoak36k(sf_exact, sd, sf_exact, sd, 0.0, 4.0, 1u);
+            tc->Check(
+                st_exact.drifting_ticks > 0
+                && st_exact.double_snap_bugs == 0
+                && st_exact.max_dev <= 0.02
+                && st_exact.bad_gt_002 == 0
+                && st_exact.untouched_pct >= 17.5 && st_exact.untouched_pct <= 19.5,
+                // GENERAL-REF: Design C Added 11:10 exact 24000/1001 on 60 label
+                "A8a Drifting 36k 24000/1001 on 60: <=0.02 frame, 0 bad, ~18.3% untouched",
+                fmtSoak(st_exact));
+
+            // Mandatory In-Test Negative Control (Added 10:55 vs Added 11:10 on 23.976 on 60):
+            // Pre-fix quarter-step cap even while drifting pulls steps to ~0.347..0.444 (dev > 0.04)!
+            const auto neg = runLegacy1055Soak36k(sf, sd, sf, sd, 0.0, 4.0, 1u);
+            tc->Check(
+                neg.min_step <= 0.355
+                && neg.max_step >= 0.435
+                && neg.max_dev > 0.04
+                && neg.bad_gt_002 > 300,
+                // GENERAL-REF: Design C Added 11:10 negative control (Added 10:55 on 23.976 on 60)
+                "A8d NegControl Added 10:55 FAILS on 23.976 on 60 (0.347..0.444, dev > 0.04)",
+                fmtSoak(neg));
+        }
+
+        // 2. 24 on 60.003 (real display 60.003 Hz)
+        {
+            // GENERAL-REF: Design C Added 11:10 10-min drifting test (24 on 60.003)
+            const double sf = 24.0;
+            // GENERAL-REF: Design C Added 11:10 nominal 60 Hz / real 60.003 Hz display
+            const double sd = 60.0;
+            const double rd = 60.003;
+            const auto st = runSoak36k(sf, sd, sf, rd, 0.0, 4.0, 1u);
+            tc->Check(
+                st.drifting_ticks > 0
+                && st.double_snap_bugs == 0
+                && st.max_dev <= 0.02
+                && st.max_dev <= (kQuick + 0.02) * st.ideal + 1e-9
+                && st.bad_gt_002 == 0,
+                // GENERAL-REF: Design C Added 11:10 24 on 60.003 test label
+                "A8a Drifting 36k 24 on 60.003: <=0.02 frame (.388..404), 0 bad",
+                fmtSoak(st));
+
+            const auto neg = runLegacy1055Soak36k(sf, sd, sf, rd, 0.0, 4.0, 1u);
+            tc->Check(
+                neg.max_dev > 0.04 && neg.bad_gt_002 >= 20,
+                // GENERAL-REF: Design C Added 11:10 negative control on 24 on 60.003
+                "A8d NegControl Added 10:55 FAILS on 24 on 60.003 (dev > 0.04)",
+                fmtSoak(neg));
+        }
+
+        // 3. 50 on 60.003 (real display 60.003 Hz):
+        // Exact analytical single-step drift+snap ceiling under Added 11:10 is:
+        //   (quick + 0.02) * ideal = 0.03 * (50 / 60) = 0.025 frame (clockchk2.py: .808..842,
+        //   with 1/35,999 = 0.0028% step at 0.8083 = ideal - 0.025, rounding to 0.0% in clockchk2.py),
+        // whereas Added 10:55 degrades 2x to .783..867 (max_dev = 0.050, 17 steps > 0.02).
+        {
+            // GENERAL-REF: Design C Added 11:10 10-min drifting test (50 on 60.003)
+            const double sf = 50.0;
+            // GENERAL-REF: Design C Added 11:10 nominal 60 Hz / real 60.003 Hz display
+            const double sd = 60.0;
+            const double rd = 60.003;
+            const auto st = runSoak36k(sf, sd, sf, rd, 0.0, 4.0, 1u);
+            const double analytical_max_dev = (kQuick + 0.02) * st.ideal; // 0.03 * (50/60) = 0.025
+            tc->Check(
+                st.drifting_ticks > 0
+                && st.double_snap_bugs == 0
+                && st.max_dev <= analytical_max_dev + 1e-9
+                && st.min_step >= 0.808 && st.max_step <= 0.842
+                && st.bad_gt_002 <= 1
+                && st.untouched_pct >= 16.0 && st.untouched_pct <= 17.5,
+                // GENERAL-REF: Design C Added 11:10 50 on 60.003 test label
+                "A8a Drifting 36k 50 on 60.003: matches clockchk2 (.808..842, <= 0.03*ideal)",
+                fmtSoak(st));
+
+            const auto neg = runLegacy1055Soak36k(sf, sd, sf, rd, 0.0, 4.0, 1u);
+            tc->Check(
+                neg.max_dev > 0.045 && neg.bad_gt_002 >= 15,
+                // GENERAL-REF: Design C Added 11:10 negative control on 50 on 60.003
+                "A8d NegControl Added 10:55 FAILS on 50 on 60.003 (.783..867, dev=0.050)",
+                fmtSoak(neg));
+        }
+
+        // 4. 50 on 59.94 (clockchk2.py: .832..853, max_dev = 0.01902 <= 0.02, 0 bad steps)
+        {
+            // GENERAL-REF: Design C Added 11:10 10-min drifting test (50 on 59.94)
+            const double sf = 50.0;
+            // GENERAL-REF: Design C Added 11:10 10-min drifting test (59.94 Hz display)
+            const double sd = 59.94;
+            const auto st = runSoak36k(sf, sd, sf, sd, 0.0, 4.0, 1u);
+            tc->Check(
+                st.drifting_ticks > 0
+                && st.double_snap_bugs == 0
+                && st.max_dev <= 0.02
+                && st.bad_gt_002 == 0
+                && st.min_step >= 0.830 && st.max_step <= 0.855,
+                // GENERAL-REF: Design C Added 11:10 50 on 59.94 test label
+                "A8a Drifting 36k 50 on 59.94: <=0.02 frame (.832..853), 0 bad",
+                fmtSoak(st));
+
+            const auto neg = runLegacy1055Soak36k(sf, sd, sf, sd, 0.0, 4.0, 1u);
+            tc->Check(
+                neg.max_dev > 0.04 && neg.bad_gt_002 > 200,
+                // GENERAL-REF: Design C Added 11:10 negative control on 50 on 59.94
+                "A8d NegControl Added 10:55 FAILS on 50 on 59.94 (dev > 0.04)",
+                fmtSoak(neg));
+        }
+
+        // --- A8b: 10-minute jitter cases (36,000 refreshes, tol = 4.0 ms) ---
+        {
+            // GENERAL-REF: Design C Added 11:10 jitter test on 24 on 60
+            const double sf24 = 24.0, sf25 = 25.0, sf50 = 50.0, sd60 = 60.0;
+
+            const auto j24_05 = runSoak36k(sf24, sd60, sf24, sd60, 0.5, 4.0, 1u);
+            tc->Check(
+                j24_05.drifting_ticks == 0
+                && j24_05.double_snap_bugs == 0
+                && j24_05.max_dev <= 0.001
+                && std::fabs(j24_05.min_step - 0.4) <= 0.001
+                && std::fabs(j24_05.max_step - 0.4) <= 0.001
+                && std::fabs(j24_05.untouched_pct - 20.0) < 0.05,
+                // GENERAL-REF: Design C Added 11:10 24 on 60 jitter 0.5 ms label
+                "A8b Jitter 36k 24 on 60 +/-0.5 ms: locked rhythm unmoved (0.400, 20.0% untouched)",
+                fmtSoak(j24_05));
+
+            const auto j24_30 = runSoak36k(sf24, sd60, sf24, sd60, 3.0, 4.0, 1u);
+            tc->Check(
+                j24_30.drifting_ticks == 0
+                && j24_30.double_snap_bugs == 0
+                && j24_30.max_dev <= 0.001
+                && std::fabs(j24_30.min_step - 0.4) <= 0.001
+                && std::fabs(j24_30.max_step - 0.4) <= 0.001
+                && std::fabs(j24_30.untouched_pct - 20.0) < 0.05,
+                // GENERAL-REF: Design C Added 11:10 24 on 60 jitter 3.0 ms label
+                "A8b Jitter 36k 24 on 60 +/-3.0 ms: locked rhythm unmoved (0.400, 20.0% untouched)",
+                fmtSoak(j24_30));
+
+            const auto j25_05 = runSoak36k(sf25, sd60, sf25, sd60, 0.5, 4.0, 1u);
+            tc->Check(
+                j25_05.double_snap_bugs == 0 && j25_05.max_dev <= 0.02 && j25_05.bad_gt_002 == 0,
+                // GENERAL-REF: Design C Added 11:10 25 on 60 jitter 0.5 ms label
+                "A8b Jitter 36k 25 on 60 +/-0.5 ms: advance within <=0.02 frame (0 bad)",
+                fmtSoak(j25_05));
+
+            const auto j50_05 = runSoak36k(sf50, sd60, sf50, sd60, 0.5, 4.0, 1u);
+            tc->Check(
+                j50_05.double_snap_bugs == 0 && j50_05.max_dev <= 0.02 && j50_05.bad_gt_002 == 0,
+                // GENERAL-REF: Design C Added 11:10 50 on 60 jitter 0.5 ms label
+                "A8b Jitter 36k 50 on 60 +/-0.5 ms: advance within <=0.02 frame (0 bad)",
+                fmtSoak(j50_05));
+        }
+
+        // --- A8c: Unlocked (tolerance_ms == 0) & True No-Rhythm (!HasGrid()) (36,000 refreshes) ---
+        {
+            // Unlocked (tolerance_ms == 0.0): exact ideal advance, zero pulling
+            // GENERAL-REF: Design C Added 11:10 unlocked clock check (23.976 on 60)
+            const auto unl_ntsc = runSoak36k(23.976, 60.0, 23.976, 60.0, 0.0, 0.0, 1u, "unlocked");
+            tc->Check(
+                unl_ntsc.has_grid
+                && unl_ntsc.all_expected_state
+                && unl_ntsc.double_snap_bugs == 0
+                && unl_ntsc.max_dev <= 1e-6
+                && unl_ntsc.bad_gt_002 == 0,
+                // GENERAL-REF: Design C Added 11:10 unlocked clock label (23.976 on 60)
+                "A8c Unlocked (tol=0ms) 36k 23.976 on 60: state='unlocked', zero pulling",
+                fmtSoak(unl_ntsc));
+
+            // GENERAL-REF: Design C Added 11:10 unlocked clock check (24 on 60)
+            const auto unl_24 = runSoak36k(24.0, 60.0, 24.0, 60.0, 0.0, 0.0, 1u, "unlocked");
+            tc->Check(
+                unl_24.has_grid
+                && unl_24.all_expected_state
+                && unl_24.double_snap_bugs == 0
+                && unl_24.max_dev <= 1e-6
+                && std::fabs(unl_24.untouched_pct - 20.0) < 0.05,
+                // GENERAL-REF: Design C Added 11:10 unlocked clock label (24 on 60)
+                "A8c Unlocked (tol=0ms) 36k 24 on 60: state='unlocked', exact 20% natural hits",
+                fmtSoak(unl_24));
+
+            // True No-Rhythm (!HasGrid() under most=12, near=2.5e-3):
+            // Note: 29.97/75 matches 5/2 and 24/61 matches 28/11 within 2.5e-3, so we use
+            // genuinely gridless pairs (29.97/73, 24/53, 50/73) and assert !HasGrid().
+            struct NoRhythmCase {
+                const char* name;
+                double sf;
+                double sd;
+            };
+            const std::vector<NoRhythmCase> nr_cases = {
+                // GENERAL-REF: Design C Added 11:10 true no-rhythm test pair (29.97 on 73)
+                { "29.97->73", 29.97, 73.0 },
+                // GENERAL-REF: Design C Added 11:10 true no-rhythm test pair (24 on 53)
+                { "24->53",    24.0,  53.0 },
+                // GENERAL-REF: Design C Added 11:10 true no-rhythm test pair (50 on 73)
+                { "50->73",    50.0,  73.0 },
+            };
+            for (const auto& nr : nr_cases) {
+                const auto st = runSoak36k(nr.sf, nr.sd, nr.sf, nr.sd, 0.0, 4.0, 1u, "no rhythm");
+                const double tol_nr = EffectiveClockToleranceFrames(4.0, nr.sf, 0, nr.sd, false);
+                tc->Check(
+                    !st.has_grid
+                    && st.all_expected_state
+                    && st.double_snap_bugs == 0
+                    && std::fabs(tol_nr - std::min((4.0 / 1000.0) * nr.sf, 0.02 * st.ideal)) < 1e-12
+                    && st.max_dev <= tol_nr + 1e-9
+                    && st.max_dev <= 0.02
+                    && st.bad_gt_002 == 0,
+                    std::string("A8c No-rhythm 36k ") + nr.name + ": uses min(tol_ms, 0.02*ideal), <=0.02 frame",
+                    fmtSoak(st));
+
+                const auto neg = runLegacy1055Soak36k(nr.sf, nr.sd, nr.sf, nr.sd, 0.0, 4.0, 1u);
+                tc->Check(
+                    !neg.has_grid && neg.max_dev > 0.08 && neg.bad_gt_002 > 10000,
+                    std::string("A8c NegControl uncapped 4 ms no-rhythm FAILS ") + nr.name,
+                    fmtSoak(neg));
+            }
         }
     }
 
