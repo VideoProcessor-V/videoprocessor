@@ -142,9 +142,12 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				return;
 			}
 
-			const auto dropMetaIt = m_queueFlight.frameMeta.find(dropCandidate->sourceSequence);
+			const uint64_t droppedSeq = dropCandidate->sourceSequence;
+			const auto dropMetaIt = m_queueFlight.frameMeta.find(droppedSeq);
 			const bool droppedHadGap =
 				dropMetaIt != m_queueFlight.frameMeta.end() && dropMetaIt->second.gapBefore;
+			const bool droppedWasUndequeued =
+				dropMetaIt != m_queueFlight.frameMeta.end() && !dropMetaIt->second.dequeuedOnce;
 			const char* const droppedGapCause =
 				droppedHadGap ? dropMetaIt->second.gapCause : nullptr;
 			const auto nextIt = std::next(dropCandidate);
@@ -171,12 +174,14 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 					droppedBeforeNewCause = droppedGapCause;
 				}
 			}
-			if (dropMetaIt != m_queueFlight.frameMeta.end())
+			// Re-lookup after frameMeta[nextIt->sourceSequence] above in case insertion rehashed the map.
+			const auto dropMetaEraseIt = m_queueFlight.frameMeta.find(droppedSeq);
+			if (dropMetaEraseIt != m_queueFlight.frameMeta.end())
 			{
 				bool sameSeqRemaining = false;
 				for (auto qIt = m_frameQueue.begin(); qIt != m_frameQueue.end(); ++qIt)
 				{
-					if (qIt != dropCandidate && qIt->sourceSequence == dropCandidate->sourceSequence)
+					if (qIt != dropCandidate && qIt->sourceSequence == droppedSeq)
 					{
 						sameSeqRemaining = true;
 						break;
@@ -184,9 +189,9 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				}
 				if (!sameSeqRemaining)
 				{
-					if (!dropMetaIt->second.dequeuedOnce)
-						m_queueFlight.RecordPendingDropLocked(dropCandidate->sourceSequence);
-					m_queueFlight.frameMeta.erase(dropMetaIt);
+					if (droppedWasUndequeued)
+						m_queueFlight.RecordPendingDropLocked(droppedSeq);
+					m_queueFlight.frameMeta.erase(dropMetaEraseIt);
 				}
 			}
 
@@ -464,8 +469,8 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				m_frameQueue.pop_back();
 			if (insertedMetaSequence != 0)
 			{
-				m_queueFlight.RecordPendingDropLocked(insertedMetaSequence);
 				m_queueFlight.frameMeta.erase(insertedMetaSequence);
+				try { m_queueFlight.RecordPendingDropLocked(insertedMetaSequence); } catch (...) {}
 			}
 			videoFrame.SourceBufferRelease();
 			m_droppedFrames.fetch_add(1, std::memory_order_relaxed);

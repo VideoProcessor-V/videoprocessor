@@ -67,7 +67,15 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
                 carried_->Erase(n.id, s);
             return false;   // dropped by the regulator or FillOff: declined, visible
         }
-        return LiveFillOf(*sp, n, s, live, hdr, missing);
+        const bool timeP1P4 = (n.id == kP1HalfLuma || n.id == kP4SourceStats) && static_cast<bool>(nowUs_);
+        const uint64_t t0 = timeP1P4 ? nowUs_() : 0u;
+        const bool ok = LiveFillOf(*sp, n, s, live, hdr, missing);
+        if (timeP1P4 && ok) {
+            const uint64_t t1 = nowUs_();
+            if (t1 >= t0 && (t1 - t0) > p1p4LiveFillMaxUs_)
+                p1p4LiveFillMaxUs_ = t1 - t0;
+        }
+        return ok;
     };
     st->table->SetDeterministicSeal(det_);   // B3 X1: a deterministic run seals lagged-seal products at the final seal only
     auto onCpuWriting = [sp](ProductId id, uint64_t s) -> bool {
@@ -80,14 +88,23 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
             carried_->Erase(r.id, r.seq);
         if (r.seal.outcome == SealOutcome::Sealed && r.seal.reason == SealReason::Accepted) {
             ++lastAhead_;
+            if (r.id == kP1HalfLuma)
+                ++p1Ahead_;
+            else if (r.id == kP4SourceStats)
+                ++p4Ahead_;
             const int ri = st->IndexOf(r.id);
             if (ri >= 0 && st->table->At(size_t(ri)).RenderMade(seq)) {
                 ++aheadSealReused_;   // design s9.4 b: the seal of a frame RunAheadNow made accepts it, computes nothing
                 ++sealReusedPublished_;   // s9.4 b "counted sealReused": the Acquire's (ahead) publication reused by the seal; AheadSealReused is its share
             }
         }
-        if (r.liveFilled)
+        if (r.liveFilled) {
             ++lastInRender_;
+            if (r.id == kP1HalfLuma)
+                ++p1InRender_;
+            else if (r.id == kP4SourceStats)
+                ++p4InRender_;
+        }
         if (r.final == SealOutcome::Unavailable && r.finalReason == SealReason::FillDeclined)
             ++lastDeclined_;
     }
@@ -909,6 +926,9 @@ void AnalysisLane::Clear()
     missedBounds_ = 0;
     lastAhead_ = lastInRender_ = lastDeclined_ = 0;
     totalAhead_ = totalInRender_ = totalDeclined_ = 0;
+    p1Ahead_ = p1InRender_ = 0;
+    p4Ahead_ = p4InRender_ = 0;
+    p1p4LiveFillMaxUs_ = 0;
     lateRing_.clear();
     lateRingSize_ = 0;
     lateRingPos_ = 0;

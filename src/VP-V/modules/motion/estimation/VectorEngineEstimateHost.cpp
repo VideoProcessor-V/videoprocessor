@@ -13,6 +13,7 @@
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/motion/consumers/DejudderHistory.h>
+#include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceTimers.h>
 
 #include <limits>
@@ -415,6 +416,19 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			auto statisticsHost = VpMotion::MakeVectorEngineHost(*this);
 			VpMotion::MotionRecord::EstimatePair(vectorEngine, vectorDemand, aSequence, bSequence, (flow && !isGapPair && bSequence == aSequence + 1) ? flow->global[0] : nullptr,
 				searchHalvings, pictureHeight, statisticsHost);
+			if (flow && !isGapPair && bSequence == aSequence + 1 && OpticalFlowTrust::GlobalUsable(flow->global[0]))
+			{
+				char pairLogBuf[8] = {};
+				if (GetEnvironmentVariableA("VP_TEST_LOG_PAIR_MOTION", pairLogBuf, sizeof(pairLogBuf)) > 0 && pairLogBuf[0] == '1')
+				{
+					const double cellPx = DejudderPolicy::EngineCellSourcePixels(searchHalvings);
+					DebugLog::Log("VP_TEST_PAIR seq=%llu->%llu gx=%.2f gy=%.2f",
+						static_cast<unsigned long long>(aSequence),
+						static_cast<unsigned long long>(bSequence),
+						cellPx * static_cast<double>(flow->global[0][0]),
+						cellPx * static_cast<double>(flow->global[0][1]));
+				}
+			}
 		}
 		if (flow)
 		{

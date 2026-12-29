@@ -624,6 +624,11 @@ public:
     uint64_t TotalAhead() const { return totalAhead_; }
     uint64_t TotalInRender() const { return totalInRender_; }
     uint64_t TotalDeclined() const { return totalDeclined_; }
+    uint64_t P1Ahead() const { return p1Ahead_; }
+    uint64_t P1InRender() const { return p1InRender_; }
+    uint64_t P4Ahead() const { return p4Ahead_; }
+    uint64_t P4InRender() const { return p4InRender_; }
+    uint64_t P1P4LiveFillMaxUs() const { return p1p4LiveFillMaxUs_; }
     size_t RegulatorTraces(RegTrace* out, size_t max) const { return regulator_.Traces(out, max); }
 
     // The active-picture walk to use: Bill's original unless the lane was requested AND P4 is available.
@@ -828,6 +833,9 @@ private:
     // statistics (render thread)
     uint32_t lastAhead_ = 0, lastInRender_ = 0, lastDeclined_ = 0;
     uint64_t totalAhead_ = 0, totalInRender_ = 0, totalDeclined_ = 0;
+    uint64_t p1Ahead_ = 0, p1InRender_ = 0;
+    uint64_t p4Ahead_ = 0, p4InRender_ = 0;
+    uint64_t p1p4LiveFillMaxUs_ = 0;
     std::vector<uint32_t> lateRing_;
     size_t lateRingSize_ = 0;
     size_t lateRingPos_ = 0;

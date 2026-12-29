@@ -259,6 +259,18 @@ namespace Vpv
 				line = std::string("analysis lane ") + mode + " " + Dimensions(b->dims) + ", " + std::to_string(st.frames) +
 					" frames, ahead " + std::to_string(lane.TotalAhead()) + " in-render " + std::to_string(lane.TotalInRender()) +
 					" declined " + std::to_string(lane.TotalDeclined());
+				if (lane.P1Ahead() + lane.P1InRender() + lane.P4Ahead() + lane.P4InRender() > 0u)
+				{
+					char p1p4Buf[128] = {};
+					std::snprintf(p1p4Buf, sizeof(p1p4Buf),
+						" (P1 ahead %llu late %llu, P4 ahead %llu late %llu, max late-fill %.2f ms)",
+						static_cast<unsigned long long>(lane.P1Ahead()),
+						static_cast<unsigned long long>(lane.P1InRender()),
+						static_cast<unsigned long long>(lane.P4Ahead()),
+						static_cast<unsigned long long>(lane.P4InRender()),
+						static_cast<double>(lane.P1P4LiveFillMaxUs()) / 1000.0);
+					line += p1p4Buf;
+				}
 				if (!lane.Active())
 					line += " (lane unavailable)";
 				if (st.periodMs > 0.0)
