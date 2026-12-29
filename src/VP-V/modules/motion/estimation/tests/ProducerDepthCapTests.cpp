@@ -511,6 +511,57 @@ namespace VideoProcessorTest
 			Assert::AreEqual(kTotal, producer->GetStats().submits, L"T3: real Producer::Submit count == 1 per frame");
 			Assert::AreEqual(0ull, producer->GetStats().duplicateSubmits, L"T3: real Producer::Submit duplicate count == 0");
 
+			// Stale cfg_.queuedAhead regression (200 ms & 30 ms render-stall): even when cfg_.queuedAhead is stale (3),
+			// newly arrived frames up to lastTaken + kMaxLead (6) MUST submit immediately on P1-done without waiting
+			// for OnTaken; frames above kMaxLead (7) wait until OnTaken; Games 1-ahead holds above +1; activeDepth=0 holds.
+			{
+				MotionAhead::MotionFeed::Config staleCfg = DefaultFeedConfig(1);
+				staleCfg.queuedAhead = 3;
+				staleCfg.queueAheadCapacity = 6;
+				staleCfg.activeDepth = 2;
+				feed->SyncConfig(staleCfg);
+				feed->OnTaken(100u, 1u);
+				for (uint64_t seq = 104u; seq <= 110u; ++seq)
+				{
+					std::lock_guard<std::mutex> lk(readyMutex);
+					p1Ready[seq] = true;
+				}
+				const uint64_t subsBase = feed->SnapshotStats().submits;
+				feed->OnArrival(MakeFeedEntry(104u, 1u, buf));   // +4 > stale queuedAhead(3), <= kMaxLead(6)
+				Assert::AreEqual(subsBase + 1u, feed->SnapshotStats().submits,
+					L"Stale queuedAhead(3) must NOT block frame +4 from submitting immediately at P1 done");
+				feed->OnArrival(MakeFeedEntry(105u, 1u, buf));
+				feed->OnArrival(MakeFeedEntry(106u, 1u, buf));   // +6 == kMaxLead
+				Assert::AreEqual(subsBase + 3u, feed->SnapshotStats().submits,
+					L"Frames up to lastTaken + kMaxLead (6) submit immediately");
+				feed->OnArrival(MakeFeedEntry(107u, 1u, buf));   // +7 > kMaxLead -> waits
+				Assert::AreEqual(subsBase + 3u, feed->SnapshotStats().submits,
+					L"Frame +7 above kMaxLead (6) must wait in feed until OnTaken");
+				feed->OnTaken(101u, 1u);
+				Assert::AreEqual(subsBase + 4u, feed->SnapshotStats().submits,
+					L"OnTaken(101) advances window and immediately submits waiting frame 107");
+
+				// Games 1-ahead shallow queue (queueAheadCapacity == 1): allows +1, holds +2.
+				staleCfg.queueAheadCapacity = 1;
+				feed->SyncConfig(staleCfg);
+				feed->OnTaken(107u, 1u);
+				const uint64_t subsGames = feed->SnapshotStats().submits;
+				feed->OnArrival(MakeFeedEntry(108u, 1u, buf));
+				Assert::AreEqual(subsGames + 1u, feed->SnapshotStats().submits, L"Games 1-ahead submits +1");
+				feed->OnArrival(MakeFeedEntry(109u, 1u, buf));
+				Assert::AreEqual(subsGames + 1u, feed->SnapshotStats().submits, L"Games 1-ahead holds +2 until OnTaken");
+				feed->OnTaken(108u, 1u);
+				Assert::AreEqual(subsGames + 2u, feed->SnapshotStats().submits, L"Games 1-ahead submits +2 after OnTaken");
+
+				// activeDepth == 0: submits nothing even when engaged.
+				staleCfg.queueAheadCapacity = 6;
+				staleCfg.activeDepth = 0;
+				feed->SyncConfig(staleCfg);
+				const uint64_t subsOff = feed->SnapshotStats().submits;
+				feed->OnArrival(MakeFeedEntry(110u, 1u, buf));
+				Assert::AreEqual(subsOff, feed->SnapshotStats().submits, L"activeDepth == 0 must not submit");
+			}
+
 			feed->DetachSignal();
 			feed->Close();
 			producer->Stop();
