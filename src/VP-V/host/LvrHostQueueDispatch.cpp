@@ -108,6 +108,7 @@ void VpvHostAccess::OnFrameDequeued(
 	bool hiccupUnavailableNow = false;
 	uint64_t driftDropDelta = 0;
 	std::vector<uint64_t> pendingDrops;
+	uint64_t pendingDropOverflowCount = 0u;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
 		// L15: observe any Bill cadence drift drops that completed before this dequeue so Resync/Skeleton
@@ -148,6 +149,8 @@ void VpvHostAccess::OnFrameDequeued(
 		}
 		s->publishedDrawFileNominalRange.store(s->drawFileNominalRange, std::memory_order_release);
 		pendingDrops = rs.m_queueFlight.TakePendingDropsBeforeLocked(sourceSequence);
+		pendingDropOverflowCount = rs.m_queueFlight.pendingDropSeqsOverflowCount;
+		rs.m_queueFlight.pendingDropSeqsOverflowCount = 0u;
 		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_queueFlight.frameMeta, sourceSequence, &pendingDrops);
 		// Inspect next/ahead queued frames for de-judder B and C pairs.
 		s->repeatNextQueued = !r.m_frameQueue.empty() &&
@@ -578,39 +581,26 @@ void VpvHostAccess::OnFrameDequeued(
 		// resize purge, display-refresh drop) that are outside the cadence drift-drop suffix [driftStart, sourceSequence).
 		// Chunk contiguous runs at <= 16 frames (SkeletonModule::kMaxDropsPerEvent) so dropsLost stays 0 and
 		// SkeletonModule / AnalysisLane / SkeletonMemo / MotionFeed never wedge P1/P4 slots.
+		if (pendingDropOverflowCount > 0u)
+		{
+			DebugLog::Log(
+				"VP queue drop tracker overflow: %llu older drop seq(s) evicted before dequeue source=%llu (cap=%zu)",
+				static_cast<unsigned long long>(pendingDropOverflowCount),
+				static_cast<unsigned long long>(sourceSequence),
+				VpvHostAccess::RendererState::QueueFlightState::kMaxPendingDropSeqs);
+		}
 		if (!pendingDrops.empty())
 		{
-			const uint64_t driftStart = (driftDropDelta == 0u)
-				? sourceSequence
-				: (sourceSequence > driftDropDelta ? (sourceSequence - driftDropDelta) : 0u);
-			pendingDrops.erase(
-				std::remove_if(pendingDrops.begin(), pendingDrops.end(),
-					[driftStart](uint64_t seq) { return seq == 0u || seq >= driftStart; }),
-				pendingDrops.end());
-			if (pendingDrops.size() > 1u)
+			const std::vector<Vpv::QueueFlight::PendingDropChunk> chunks =
+				Vpv::QueueFlight::BuildPendingDropChunks(std::move(pendingDrops), sourceSequence, driftDropDelta);
+			for (const Vpv::QueueFlight::PendingDropChunk& chunk : chunks)
 			{
-				std::sort(pendingDrops.begin(), pendingDrops.end());
-				pendingDrops.erase(std::unique(pendingDrops.begin(), pendingDrops.end()), pendingDrops.end());
-			}
-			constexpr uint64_t kMaxDropChunk = 16u;
-			size_t idx = 0u;
-			while (idx < pendingDrops.size())
-			{
-				const uint64_t runStart = pendingDrops[idx];
-				uint64_t runEnd = runStart;
-				++idx;
-				while (idx < pendingDrops.size() && pendingDrops[idx] == runEnd + 1u && (runEnd - runStart + 1u) < kMaxDropChunk)
-				{
-					runEnd = pendingDrops[idx];
-					++idx;
-				}
-				const uint64_t count = runEnd - runStart + 1u;
 				RendererExtension::NotifyQueue(
 					RendererExtension::QueueEvent::Drop,
 					s,
-					static_cast<int64_t>(runEnd + 1u),
+					static_cast<int64_t>(chunk.survivorSeq),
 					0,
-					static_cast<uint32_t>(count),
+					chunk.count,
 					0u);
 			}
 		}

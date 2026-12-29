@@ -801,6 +801,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				2u,
 				totalDropped,
 				0u);
+			rs.m_queueFlight.RecordPendingDropLocked(dropped.sourceSequence);
 			rs.m_hasPendingIngressMeta = false;
 			Hdr10PlusMetadata discardedHdr;
 			(void)rs.ConsumePendingHdr10Plus(discardedHdr);

@@ -16,6 +16,7 @@
 
 #include <VP-V/core/vprenderer/QueueTimingPolicy.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <unordered_map>
@@ -79,6 +80,7 @@ struct QueueFlightStateT
     // Cap matches SkeletonModule's kDropQueue (128).
     static constexpr size_t kMaxPendingDropSeqs = 128u;
     std::vector<uint64_t> pendingDropSeqs;
+    uint64_t pendingDropSeqsOverflowCount = 0u;
     QueueTimingPolicy::BacklogRunState backlogRun;
     // Half-2 cadence-repeat excursion guard (guarded by r.m_queueMutex).
     bool dequeuedCadenceRepeatInFlight = false;
@@ -146,8 +148,13 @@ struct QueueFlightStateT
     {
         if (seq == 0u)
             return;
+        if (std::find(pendingDropSeqs.begin(), pendingDropSeqs.end(), seq) != pendingDropSeqs.end())
+            return;
         if (pendingDropSeqs.size() >= kMaxPendingDropSeqs)
+        {
             pendingDropSeqs.erase(pendingDropSeqs.begin());
+            ++pendingDropSeqsOverflowCount;
+        }
         pendingDropSeqs.push_back(seq);
     }
 
@@ -185,6 +192,7 @@ struct QueueFlightStateT
         {
         case ResetMode::GenerationReset:
             pendingDropSeqs.clear();
+            pendingDropSeqsOverflowCount = 0u;
             pendingLowLatencyDrop.store(false, std::memory_order_release);
             pendingDequeuedStateTransition.store(false, std::memory_order_release);
             ClearInFlightLocked();
@@ -294,6 +302,8 @@ BacklogDropPruneResult BacklogDropPruneAndCountLocked(
     if (queue.empty())
     {
         out.queueEmptyAfterDrop = true;
+        std::vector<uint64_t> droppedSeqs;
+        droppedSeqs.reserve(flight.frameMeta.size());
         for (const auto& kv : flight.frameMeta)
         {
             if (kv.second.stateTransitionBefore)
@@ -301,9 +311,14 @@ BacklogDropPruneResult BacklogDropPruneAndCountLocked(
             if (!kv.second.dequeuedOnce)
             {
                 ++out.realDroppedFrames;
-                flight.RecordPendingDropLocked(kv.first);
+                droppedSeqs.push_back(kv.first);
             }
         }
+        // Sort ascending before recording so any cap eviction discards the oldest sequences deterministically
+        // instead of hash-table iteration order.
+        std::sort(droppedSeqs.begin(), droppedSeqs.end());
+        for (uint64_t seq : droppedSeqs)
+            flight.RecordPendingDropLocked(seq);
         flight.frameMeta.clear();
         if (out.droppedTransition)
             flight.pendingDequeuedStateTransition.store(true, std::memory_order_release);
@@ -329,6 +344,59 @@ BacklogDropPruneResult BacklogDropPruneAndCountLocked(
     if (out.droppedTransition)
         flight.frameMeta[out.nextSeq].stateTransitionBefore = true;
     return out;
+}
+
+struct PendingDropChunk
+{
+    uint64_t survivorSeq = 0u;
+    uint32_t count = 0u;
+};
+
+// Pure-CPU helper shared by LvrHostQueueDispatch::OnFrameDequeued and CPU unit tests.
+// Excludes seq == 0 and any sequences in the cadence drift-drop suffix [driftStart, sourceSequence),
+// sorts and deduplicates, then coalesces contiguous runs into chunks <= maxChunk (matching
+// SkeletonModuleInternal.h::kMaxDropsPerEvent = 16) so SkeletonModule / SkeletonMemo / MotionFeed
+// receive exact [survivorSeq - count, survivorSeq) Drop notifications with zero dropsLost.
+inline std::vector<PendingDropChunk> BuildPendingDropChunks(
+    std::vector<uint64_t> pendingDrops,
+    uint64_t sourceSequence,
+    uint64_t driftDropDelta,
+    uint64_t maxChunk = 16u)
+{
+    std::vector<PendingDropChunk> chunks;
+    if (pendingDrops.empty() || sourceSequence == 0u || maxChunk == 0u)
+        return chunks;
+    const uint64_t driftStart = (driftDropDelta == 0u)
+        ? sourceSequence
+        : (sourceSequence > driftDropDelta ? (sourceSequence - driftDropDelta) : 0u);
+    pendingDrops.erase(
+        std::remove_if(pendingDrops.begin(), pendingDrops.end(),
+            [driftStart](uint64_t seq) { return seq == 0u || seq >= driftStart; }),
+        pendingDrops.end());
+    if (pendingDrops.size() > 1u)
+    {
+        std::sort(pendingDrops.begin(), pendingDrops.end());
+        pendingDrops.erase(std::unique(pendingDrops.begin(), pendingDrops.end()), pendingDrops.end());
+    }
+    size_t idx = 0u;
+    while (idx < pendingDrops.size())
+    {
+        const uint64_t runStart = pendingDrops[idx];
+        uint64_t runEnd = runStart;
+        ++idx;
+        while (idx < pendingDrops.size() &&
+            pendingDrops[idx] == runEnd + 1u &&
+            (runEnd - runStart + 1u) < maxChunk)
+        {
+            runEnd = pendingDrops[idx];
+            ++idx;
+        }
+        PendingDropChunk chunk;
+        chunk.survivorSeq = runEnd + 1u;
+        chunk.count = static_cast<uint32_t>(runEnd - runStart + 1u);
+        chunks.push_back(chunk);
+    }
+    return chunks;
 }
 
 }  // namespace QueueFlight

@@ -173,9 +173,21 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			}
 			if (dropMetaIt != m_queueFlight.frameMeta.end())
 			{
-				if (!dropMetaIt->second.dequeuedOnce)
-					m_queueFlight.RecordPendingDropLocked(dropCandidate->sourceSequence);
-				m_queueFlight.frameMeta.erase(dropMetaIt);
+				bool sameSeqRemaining = false;
+				for (auto qIt = m_frameQueue.begin(); qIt != m_frameQueue.end(); ++qIt)
+				{
+					if (qIt != dropCandidate && qIt->sourceSequence == dropCandidate->sourceSequence)
+					{
+						sameSeqRemaining = true;
+						break;
+					}
+				}
+				if (!sameSeqRemaining)
+				{
+					if (!dropMetaIt->second.dequeuedOnce)
+						m_queueFlight.RecordPendingDropLocked(dropCandidate->sourceSequence);
+					m_queueFlight.frameMeta.erase(dropMetaIt);
+				}
 			}
 
 			const uint64_t capacityDrops =
@@ -233,6 +245,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				bill.m_activePictureTimeline.BreakContinuity(videoFrame.GetCounter());
 			if (!bill.m_activePictureTimeline.TrackAcceptedFrame(activePictureIdentity))
 			{
+				m_queueFlight.RecordPendingDropLocked(sourceSequence);
 				videoFrame.SourceBufferRelease();
 				m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
 				DebugLog::Log(
@@ -450,7 +463,10 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			if (pushed && !m_frameQueue.empty())
 				m_frameQueue.pop_back();
 			if (insertedMetaSequence != 0)
+			{
+				m_queueFlight.RecordPendingDropLocked(insertedMetaSequence);
 				m_queueFlight.frameMeta.erase(insertedMetaSequence);
+			}
 			videoFrame.SourceBufferRelease();
 			m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
 			DebugLog::Log("libplacebo file frame enqueue failed: %s", e.what());
