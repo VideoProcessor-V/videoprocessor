@@ -103,7 +103,8 @@ namespace Tests
 				Assert::AreEqual(35, int(kP10gGrainLevel), L"P10g T3 claimed id 35 (grain.level)");
 				Assert::AreEqual(36, int(kCameraFitField), L"CP-A1-D4-CAMLABEL-FIELDCOPY: the camera fit field is id 36");
 				Assert::AreEqual(39, int(kP10dSingleSplitD), L"F34 M3: grain.split.d is id 39");
-				Assert::AreEqual(40, int(kSkeletonProductEnd), L"End 40: id 39 grain.split.d (F34 M3) is the last appended id");
+				Assert::AreEqual(40, int(kSceneCamera), L"Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s6): scene_camera is id 40");
+				Assert::AreEqual(41, int(kSkeletonProductEnd), L"End 41: id 40 scene_camera (owner 28 Dec 2026) is the last appended id");
 				Assert::AreEqual(size_t(kSkeletonProductEnd), reg.Size());
 				// The v1 names are aliases of the v2 ids.
 				Assert::AreEqual(int(kTdBlocks), int(kTdAnalysis));

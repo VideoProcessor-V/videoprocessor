@@ -65,9 +65,10 @@ namespace CameraOverlayOffTestsNs
 
 		TEST_METHOD(EveryOverlayModeIsOffUnderTheOriginalPathwayAndWhileTheModelIsOff)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): camera_model defaults ON, so explicitly test model=false, model=true, and Original.
 			for (OverlayMode m : { OverlayMode::Labels, OverlayMode::Residual, OverlayMode::Vectors })
 			{
-				CameraSettings s;
+				CameraSettings s = CameraSettings::AllOff();
 				s.overlay = m;
 				Assert::IsTrue(s.Overlay() == OverlayMode::Off, L"the model is off");
 				s.model = true;
@@ -83,29 +84,37 @@ namespace CameraOverlayOffTestsNs
 
 		TEST_METHOD(ARequestThatCannotDrawIsShownNeverSilent)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): camera_model_overlay is retired ("no longer used")
+			// and kept inert in the file; setting it is shown visibly on both status lines and fallbacks.
 			for (OverlayMode m : { OverlayMode::Labels, OverlayMode::Residual, OverlayMode::Vectors })
 			{
 				StatusInput in = Running();
+				in.linkReport = false;
 				in.cam.overlay = m;
 				const StatusText t = BuildStatus(in);
 				const std::string mode = OverlayModeText(m);
+				const std::string want = "camera_model_overlay=" + mode + ": no longer used (kept in file; has no effect)";
 				bool line = false, fallback = false;
 				for (const std::string& l : t.lines)
-					line = line || l.find("camera overlay: " + mode + " requested, but it cannot draw yet") != std::string::npos;
+					line = line || l.find("camera: " + want) != std::string::npos;
 				for (const std::string& l : t.fallbacks)
-					fallback = fallback || l.find("camera_model_overlay: " + mode + " requested") != std::string::npos;
-				Assert::IsTrue(line, L"the status line says so");
+					fallback = fallback || l.find("camera_settings: " + want) != std::string::npos;
+				Assert::IsTrue(t.state == CameraState::InertSwitches);
+				Assert::IsTrue(line, L"the status line says camera_model_overlay is no longer used");
 				Assert::IsTrue(fallback, L"and so does Fallbacks engaged");
 			}
 		}
 
 		TEST_METHOD(AnOverlayWhileTheModelIsOffIsShownAsInert)
 		{
+			// Owner 28 Dec 2026 camera spec: camera_model_overlay is retired even when camera_model is off, shown visibly.
 			StatusInput in;
+			in.cam = CameraSettings::AllOff();
 			in.cam.overlay = OverlayMode::Labels;
 			const StatusText t = BuildStatus(in);
+			Assert::IsTrue(t.state == CameraState::InertSwitches);
 			Assert::IsTrue(AnyMentions(t, "camera_model_overlay=labels"));
-			Assert::IsTrue(AnyMentions(t, "camera_model is off"));
+			Assert::IsTrue(AnyMentions(t, "no longer used"));
 		}
 
 		TEST_METHOD(OnlyTheFourValuesParse)

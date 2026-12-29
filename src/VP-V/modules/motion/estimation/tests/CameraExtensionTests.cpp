@@ -211,77 +211,82 @@ namespace CameraExtensionTestsNs
 
 		TEST_METHOD(ReportShowsOneLineAndAllocatesNothing)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired camera_link never starts the old camera
+			// (Active == false, CoreOf == nullptr, zero FrameSeal providers added), and reports "no longer used" visibly.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
-			CameraLink::CameraLinkCore* core = rig.ext.CoreOf(rig.Host());
-			Assert::IsNotNull(core);
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"retired legacy camera never activates");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"retired legacy camera never builds a core");
 			for (int64_t s = 1; s <= 20; ++s)
 				rig.Frame(s);
-			Assert::IsFalse(core->Active(), L"the fit is not wanted: no vector engine yet");
-			Assert::IsFalse(core->Allocated(), L"no producer, pool or ring");
-			Assert::IsFalse(core->HasThread(), L"no thread");
-			const std::vector<std::string> lines = rig.Lines(RE::StatusKind::Lines);
-			Assert::IsTrue(Has(lines, "camera=report mode; fit idle (no vector engine yet, P5a pending); guided matching (K4) off"));
-			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty(), L"report mode with a store is not a downgrade");
-			Assert::AreEqual<size_t>(4, ResyncExtension::SealFor(rig.Host())->ProviderCount(), L"the camera reader provider");
-			Assert::IsTrue(ResyncExtension::SealFor(rig.Host())->HasProvider("motion"), L"motion is among the four (WAIVER-C2A-01)");
-			Assert::IsNull(rig.ext.Query("vpv.camera.v1"), L"no consumer is fed");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty(), L"no legacy report-mode lines");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link: no longer used (kept in file; has no effect)"),
+				L"retired camera_link is reported visibly in Fallbacks");
+			Assert::AreEqual<size_t>(3, ResyncExtension::SealFor(rig.Host())->ProviderCount(), L"no legacy camera provider added to FrameSeal");
+			Assert::IsTrue(ResyncExtension::SealFor(rig.Host())->HasProvider("motion"), L"motion provider stays registered");
+			Assert::IsNull(rig.ext.Query("vpv.camera.v1"), L"no legacy consumer is fed");
 			RE::Context c; c.host = rig.Host();
 			std::string reply;
 			Assert::IsTrue(rig.ext.OnCommand(c, "camera", "status", reply));
-			Assert::IsTrue(reply.find("report mode") != std::string::npos);
+			Assert::IsTrue(reply.find("camera: off") != std::string::npos);
 			Assert::IsFalse(rig.ext.OnCommand(c, "skeleton", "status", reply));
 		}
 
 		TEST_METHOD(AMissingStoreIsAVisibleFallback)
 		{
+			// Owner 28 Dec 2026 camera spec: legacy camera_link never starts even without a store, and still reports retired key visibly.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n", false);
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
 			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no frame analysis store for this renderer"));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), "camera=report mode unavailable"));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link: no longer used"));
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
 		}
 
 		TEST_METHOD(WithoutTheSharedSealItSaysSo)
 		{
-			// resync_event off: the seal is there but never driven; the provider still registers, nothing starts.
+			// Owner 28 Dec 2026 camera spec: legacy camera never starts regardless of resync_event; retired camera_link is reported visibly.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("off");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 3; ++s)
 				rig.Frame(s);
-			CameraLink::CameraLinkCore* core = rig.ext.CoreOf(rig.Host());
-			Assert::IsNotNull(core);
-			Assert::IsFalse(core->Allocated());
-			// The same seal-less setup with the fit wanted (camera_model on) must SAY so: a Fallbacks entry with the real wording
-			// (CameraExtension.cpp, DriveFrame), never a silent idle.
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link: no longer used"));
+
 			Rig wanted("[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model=on\n");
 			wanted.ResyncApply("off");
 			wanted.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 3; ++s)
 				wanted.Frame(s);
-			Assert::IsTrue(wanted.ext.FitWanted(wanted.Host()), L"camera_model on wants the fit");
-			Assert::IsTrue(Has(wanted.Lines(RE::StatusKind::Fallbacks), "camera_fit: camera fit waits for resync_event: turn resync_event on"),
-				L"the missing seal is a named fallback, not silence");
+			Assert::IsFalse(wanted.ext.FitWanted(wanted.Host()), L"old camera fit never starts");
+			Assert::IsTrue(wanted.ext.CameraSettingsOf(wanted.Host()).ModelWanted(), L"scene camera setting still resolves on");
+			Assert::IsTrue(Has(wanted.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link: no longer used"));
 		}
 
 		TEST_METHOD(OriginalPathwayForcesOff)
 		{
+			// Owner 28 Dec 2026 camera spec: Original forces camera_model off and suppresses retired-key fallbacks;
+			// VP-V resolves camera_model on (default) and surfaces retired camera_link visibly while old camera stays off.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.Life(RE::Lifecycle::SettingsApplied, 1);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
 			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"Original forces camera_model off");
 			Assert::AreEqual<size_t>(0, rig.ext.HostStates());
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty());
 			rig.Life(RE::Lifecycle::SettingsApplied, 0);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"old camera never activates");
+			Assert::IsTrue(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"VP-V resolves camera_model on");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 			rig.Life(RE::Lifecycle::SettingsApplied, 1);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"torn down");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"Original forces camera_model off again");
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty());
 		}
 
 		TEST_METHOD(AnInvalidValueIsShownWhileOff)
@@ -290,44 +295,41 @@ namespace CameraExtensionTestsNs
 			rig.Life(RE::Lifecycle::GpuCreated);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
 			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: camera_link 'sideways'"));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link 'sideways'"));
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
 		}
 
 		TEST_METHOD(AReusedRendererAddressRebuildsTheCore)
 		{
+			// Owner 28 Dec 2026 camera spec: retired legacy camera never builds a core over any store;
+			// address reuse still clears stale state cleanly and keeps retired camera_link fallback visible.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.StoreOf(rig.Host()) == &rig.r.store);
-			// The old Host died without GpuReleased; a new one at the same address has another store.
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsNull(rig.ext.StoreOf(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 			FrameAnalysis::Store other(FrameAnalysis::RingDepth(4, 4));
 			Tap::SetStore(rig.Host(), nullptr);
 			Tap::SetStore(rig.Host(), &other);
-			rig.Frame(1);   // the frame path notices
-			Assert::IsTrue(rig.ext.StoreOf(rig.Host()) == &other, L"rebuilt over the current store");
-			Tap::SetStore(rig.Host(), nullptr);
-			Tap::SetStore(rig.Host(), &rig.r.store);
-			rig.Life(RE::Lifecycle::SettingsApplied);   // and through the settings path
-			Assert::IsTrue(rig.ext.StoreOf(rig.Host()) == &rig.r.store);
-			// The store is gone and not replaced: no core, a visible fallback.
+			rig.Life(RE::Lifecycle::SettingsApplied);
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 			Tap::SetStore(rig.Host(), nullptr);
 			rig.Life(RE::Lifecycle::SettingsApplied);
 			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no frame analysis store"));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 		}
 
-		// W1-C7: a STORE-CONTRACT pin only. The camera and the skeleton hold ONE store (Tap::StoreFor), and the scene group a record gets
-		// through PublishScene is visible through the identity read the camera's ReadScene starts with (Present without facts before, cut /
-		// fade after). This test publishes the group itself: it does NOT show the skeleton's seal writing it or the camera consuming it (the
-		// seal's end-to-end behaviour is SkeletonModuleTests; the camera switching to SceneOf is a lane C3 follow-up). The camera_scene counter has
-		// no test: it is only driven by a pair description from the engine (DescribePair / DescribeAhead / hooks.p4), which the live wiring owns.
+		// W1-C7: a STORE-CONTRACT pin only. The store's identity/scene publication contract stays intact
+		// while retired legacy CameraExtension never attaches to the store (owner 28 Dec 2026 camera spec).
 		TEST_METHOD(TheCameraAndTheSkeletonShareOneStoreForTheSceneGroup)
 		{
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.StoreOf(rig.Host()) == Tap::StoreFor(rig.Host()), L"one store for the camera and the skeleton");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"retired legacy camera does not attach a core");
+			Assert::IsTrue(Tap::StoreFor(rig.Host()) == &rig.r.store, L"renderer store remains registered on SourceFrameTap");
 			FrameAnalysis::Identity id;
 			id.seq = 9;
 			rig.r.store.Begin(id, FrameAnalysis::kScene);
@@ -346,6 +348,7 @@ namespace CameraExtensionTestsNs
 
 		TEST_METHOD(TeardownIsPerHost)
 		{
+			// Owner 28 Dec 2026 camera spec: retired-key reporting states are tracked and torn down per host without starting any core.
 			Rig a("[vpv.skeleton]\ncamera_link=report\n");
 			struct ScopedTapStore
 			{
@@ -361,15 +364,14 @@ namespace CameraExtensionTestsNs
 			RE::LifecycleFacts f;
 			f.host = bh; f.kind = RE::Lifecycle::GpuCreated;
 			a.ext.OnLifecycle(f);
-			Assert::IsTrue(a.ext.Active(a.Host()) && a.ext.Active(bh));
-			Assert::IsTrue(a.ext.CoreOf(a.Host()) != a.ext.CoreOf(bh), L"one core per renderer");
+			Assert::IsFalse(a.ext.Active(a.Host()) || a.ext.Active(bh));
+			Assert::IsNull(a.ext.CoreOf(a.Host()));
+			Assert::IsNull(a.ext.CoreOf(bh));
 			Assert::AreEqual<size_t>(2, a.ext.HostStates());
 
 			a.Life(RE::Lifecycle::GpuReleased);
-			Assert::IsFalse(a.ext.Active(a.Host()));
-			Assert::IsNull(a.ext.CoreOf(a.Host()));
-			Assert::IsTrue(a.ext.Active(bh));
-			Assert::IsNotNull(a.ext.CoreOf(bh));
+			Assert::IsFalse(a.ext.CameraSettingsOf(a.Host()).ModelWanted(), L"released/unknown host explicitly returns off");
+			Assert::IsTrue(a.ext.CameraSettingsOf(bh).ModelWanted(), L"surviving host retains its cached settings");
 			Assert::AreEqual<size_t>(1, a.ext.HostStates());
 
 			f.kind = RE::Lifecycle::GpuReleased;
@@ -377,8 +379,8 @@ namespace CameraExtensionTestsNs
 			Assert::AreEqual<size_t>(0, a.ext.HostStates());
 		}
 
-		// GAP-06 (Batch 3): Multi-host teardown keeps surviving host's active state and core intact until the
-		// last host releases, and re-creating a torn-down host cleanly restores independent state.
+		// GAP-06 (Batch 3): Multi-host teardown keeps surviving host's reporting state and settings intact until the
+		// last host releases, and re-creating a torn-down host cleanly restores independent state (owner 28 Dec 2026 camera spec).
 		BEGIN_TEST_METHOD_ATTRIBUTE(MultiHostTeardownPreservesSurvivingHostAndAllowsCleanRecreate)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -400,18 +402,19 @@ namespace CameraExtensionTestsNs
 			fb.host = bh; fb.kind = RE::Lifecycle::GpuCreated;
 			a.ext.OnLifecycle(fb);
 			Assert::AreEqual<size_t>(2u, a.ext.HostStates());
-			Assert::IsTrue(a.ext.FitWanted(a.Host()) && a.ext.FitWanted(bh));
+			Assert::IsFalse(a.ext.FitWanted(a.Host()) || a.ext.FitWanted(bh), L"old camera fit never starts");
+			Assert::IsTrue(a.ext.CameraSettingsOf(a.Host()).ModelWanted() && a.ext.CameraSettingsOf(bh).ModelWanted());
 
-			// Release host A: host B stays active with its own core intact.
+			// Release host A: host B keeps its reporting state intact while host A returns AllOff().
 			a.Life(RE::Lifecycle::GpuReleased);
-			Assert::IsFalse(a.ext.Active(a.Host()));
-			Assert::IsTrue(a.ext.Active(bh) && a.ext.CoreOf(bh) != nullptr);
+			Assert::IsFalse(a.ext.CameraSettingsOf(a.Host()).ModelWanted());
+			Assert::IsTrue(a.ext.CameraSettingsOf(bh).ModelWanted());
 			Assert::AreEqual<size_t>(1u, a.ext.HostStates());
 
-			// Re-create host A: both hosts are active again with distinct cores.
+			// Re-create host A: both hosts hold independent reporting states again.
 			a.Life(RE::Lifecycle::GpuCreated);
 			Assert::AreEqual<size_t>(2u, a.ext.HostStates());
-			Assert::IsTrue(a.ext.Active(a.Host()) && a.ext.CoreOf(a.Host()) != a.ext.CoreOf(bh));
+			Assert::IsTrue(a.ext.CameraSettingsOf(a.Host()).ModelWanted() && a.ext.CameraSettingsOf(bh).ModelWanted());
 
 			// Release both hosts cleanly.
 			fb.kind = RE::Lifecycle::GpuReleased;
@@ -469,22 +472,22 @@ namespace CameraExtensionTestsNs
 				Assert::AreEqual(0u, ind.RejectedReaders());
 			}
 
-			// 3. Full CameraExtension + ResyncExtension FrameSeal live toggle: report -> off -> report -> GpuReleased.
+			// 3. CameraExtension + ResyncExtension live toggle: retired camera_link never starts CoreOf or hooks FrameSeal
+			//    (owner 28 Dec 2026 camera spec s2), and toggling report -> off -> report cleanly shows/clears the fallback.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
-			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 
-			// Frame 1 seals the Indicator and registers the camera-fit reader via FrameSeal::AddProvider.
 			rig.Frame(1);
 			VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
 			Assert::IsNotNull(seal, L"ResyncExtension must own a FrameSeal");
-			Assert::IsTrue(seal->HasProvider(CameraExtension::kName), L"camera provider must be registered on FrameSeal");
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName), L"retired legacy camera must not hook FrameSeal");
 			const std::shared_ptr<VpIndicator::Indicator> ind = seal->Current();
 			Assert::IsNotNull(ind.get(), L"FrameSeal must have a live Indicator after frame 1");
 
-			// Live toggle camera_link: report -> off (destroys st->core while ind remains alive!).
 			std::map<std::string, std::string> offSkel;
 			offSkel["camera_link"] = "off";
 			RE::AppliedVpvSections offSec;
@@ -495,14 +498,13 @@ namespace CameraExtensionTestsNs
 			applyOff.appliedSections = &offSec;
 			rig.ext.OnLifecycle(applyOff);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"camera_link=off must destroy CameraLinkCore");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty(), L"camera_link=off clears retired fallback");
 
-			// Advance kFull + kTiming and seal frame 2 on the SAME Indicator: pre-fix code crashes 0xC0000005 here!
 			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
 			ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
 			rig.Frame(2);
 
-			// Live toggle camera_link: off -> report in the SAME Indicator era: zero late providers, zero rejected readers.
 			std::map<std::string, std::string> onSkel;
 			onSkel["camera_link"] = "report";
 			RE::AppliedVpvSections onSec;
@@ -512,18 +514,17 @@ namespace CameraExtensionTestsNs
 			applyOn.kind = RE::Lifecycle::SettingsApplied;
 			applyOn.appliedSections = &onSec;
 			rig.ext.OnLifecycle(applyOn);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
-			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()), L"camera_link=report must rebuild CameraLinkCore");
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 
 			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 3);
 			rig.Frame(3);
 			Assert::AreEqual(0u, seal->LateProviders(), L"live report -> off -> report must not add late providers");
 			Assert::AreEqual(0u, ind->RejectedReaders(), L"live report -> off -> report must not reject readers");
 
-			// GpuReleased must remove the camera provider from FrameSeal (CB-C-3 parity with SkeletonModule).
 			rig.Life(RE::Lifecycle::GpuReleased);
-			Assert::IsFalse(seal->HasProvider(CameraExtension::kName),
-				L"GpuReleased must remove the camera provider from FrameSeal so GPU cycles do not accumulate hooks");
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName));
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(OffRenderThreadSettingsAppliedDefersFromInitialOffAndDrainsLiveOriginalSwitch)
@@ -531,7 +532,9 @@ namespace CameraExtensionTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OffRenderThreadSettingsAppliedDefersFromInitialOffAndDrainsLiveOriginalSwitch)
 		{
-			VideoProcessorTest::CameraLinkTest::Rig p7Rig;
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired legacy camera never starts CoreOf or hooks FrameSeal;
+			// off-render-thread SettingsApplied still defers state publication until render-thread OnFrame, and live Original
+			// switch still marks pending render-thread Original drain and forces CameraSettingsOf(host) off after drain.
 			Rig rig("[vpv.skeleton]\ncamera_link=off\n");
 			struct HubOriginalCleanup
 			{
@@ -549,13 +552,12 @@ namespace CameraExtensionTestsNs
 
 			VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
 			Assert::IsNotNull(seal, L"ResyncExtension must create FrameSeal on frame 1");
-			Assert::IsFalse(rig.ext.Active(rig.Host()), L"initial camera_link=off must be inactive");
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"initial camera_link=off must allocate no CameraLinkCore");
-			Assert::AreEqual<size_t>(0u, rig.ext.HostStates(), L"initial camera_link=off must have 0 active host states");
-			Assert::IsFalse(seal->HasProvider(CameraExtension::kName), L"initial camera_link=off must register no provider");
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::AreEqual<size_t>(0u, rig.ext.HostStates());
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName));
 
-			// 1. BLKR-2: Real off-render-thread SettingsApplied transitioning camera_link: off -> report.
-			// Must NOT synchronously allocate CameraHostState/CameraLinkCore or touch FrameSeal on the caller thread!
+			// 1. Off-render-thread SettingsApplied with retired camera_link=report defers publication until render-thread OnFrame.
 			std::thread offThreadEnable([&rig]() {
 				std::map<std::string, std::string> onSkel;
 				onSkel["camera_link"] = "report";
@@ -569,21 +571,16 @@ namespace CameraExtensionTestsNs
 			});
 			offThreadEnable.join();
 
-			Assert::IsFalse(rig.ext.Active(rig.Host()),
-				L"off-render-thread off -> report must defer activation until render-thread OnFrame");
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()),
-				L"off-render-thread off -> report must not construct CameraLinkCore off the render thread");
-			Assert::IsFalse(seal->HasProvider(CameraExtension::kName),
-				L"off-render-thread off -> report must not mutate FrameSeal off the render thread");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty(),
+				L"off-render-thread off -> report must defer fallback publication until render-thread OnFrame");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
 
-			// Render thread drains pending reconcile cleanly on Frame(2).
 			rig.Frame(2);
-			Assert::IsTrue(rig.ext.Active(rig.Host()), L"render-thread OnFrame must drain deferred off -> report activation");
-			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()), L"render-thread OnFrame must build CameraLinkCore");
-			Assert::AreEqual<size_t>(1u, rig.ext.HostStates());
-			Assert::IsTrue(seal->HasProvider(CameraExtension::kName), L"render-thread OnFrame must hook FrameSeal provider");
-			Assert::AreEqual(1u, seal->LateProviders(),
-				L"deferred off -> report after Frame(1) seal must record 1 visible late provider");
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"retired legacy camera never activates");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"retired legacy camera never builds a core");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"),
+				L"render-thread OnFrame drains deferred retired-key report");
+			Assert::AreEqual(0u, seal->LateProviders());
 
 			// 2. Concurrent multi-threaded off-render-thread SettingsApplied toggles while render thread drives frames.
 			const std::shared_ptr<VpIndicator::Indicator> ind = seal->Current();
@@ -614,7 +611,6 @@ namespace CameraExtensionTestsNs
 			stopWriter.store(true, std::memory_order_relaxed);
 			writer.join();
 
-			// Converge deterministically back to report via off-render-thread SettingsApplied + render-thread Frame(27).
 			std::thread settleOn([&rig]() {
 				std::map<std::string, std::string> onSkel;
 				onSkel["camera_link"] = "report";
@@ -628,24 +624,11 @@ namespace CameraExtensionTestsNs
 			});
 			settleOn.join();
 			rig.Frame(27);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
-			CameraLink::CameraLinkCore* activeCore = rig.ext.CoreOf(rig.Host());
-			Assert::IsNotNull(activeCore);
-			Assert::AreEqual(1u, seal->LateProviders(),
-				L"24 concurrent off <-> report toggles must not re-add or grow late providers");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
+			Assert::AreEqual(0u, seal->LateProviders());
 			Assert::AreEqual(0u, ind->RejectedReaders());
 
-			// 3. Pass-A HIGH-1: Live VP-V -> Original switch (SettingsApplied with code = 1) from an off-render thread
-			// while CameraFitWorker thread is actively running: must immediately stop & join worker thread off-thread
-			// (zero pl_gpu calls) and schedule pending Original render-thread drain!
-			CameraLink::CameraLinkSettings workerCfg;
-			workerCfg.p7Wanted = true;
-			workerCfg.deterministic = false;
-			activeCore->OnSettings(workerCfg);
-			activeCore->SetFieldSources(p7Rig.FieldSource(), VpSkeleton::LaneLeaseSource());
-			activeCore->AttachGraph(p7Rig.table.get(), p7Rig.bytes.get(), p7Rig.indicator.get());
-			Assert::IsTrue(activeCore->HasThread(), L"CameraFitWorker must be running before live Original pathway switch");
-
+			// 3. Live VP-V -> Original switch (code = 1) off the render thread marks pending render-thread drain.
 			std::thread offThreadOriginal([&rig]() {
 				RE::LifecycleFacts toOrig;
 				toOrig.host = rig.Host();
@@ -655,27 +638,20 @@ namespace CameraExtensionTestsNs
 			});
 			offThreadOriginal.join();
 
-			Assert::IsFalse(activeCore->HasThread(),
-				L"off-render-thread Original pathway switch must immediately stop and join CameraFitWorker");
 			Assert::IsTrue(Vpv::Hub::ExtensionHub::Instance().HasPendingOriginalDrain(rig.Host()),
 				L"off-render-thread Original pathway switch must mark pending render-thread Original drain");
 
-			// Render thread runs OnOriginalPathwayRenderDrain: tears down live worker/core while keeping the inert
-			// per-GPU-cycle CameraHostState shell (sealHooked=true) so returning Original -> VP-V adds 0 late providers;
-			// GpuReleased then releases the host slot and unhooks FrameSeal completely.
 			rig.ext.OnOriginalPathwayRenderDrain(rig.Host());
-			Assert::IsFalse(rig.ext.Active(rig.Host()), L"Original render drain must deactivate CameraHostState");
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"Original render drain must release CameraLinkCore");
-			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()), L"Original render drain must release live camera state");
-			Assert::AreEqual<size_t>(1u, rig.ext.HostStates(),
-				L"Original render drain must preserve inert per-GPU-cycle shell for zero-late-provider Original -> VP-V return");
-			Assert::IsTrue(seal->HasProvider(CameraExtension::kName),
-				L"Original render drain must keep FrameSeal provider slot within active GPU cycle");
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()));
+			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(),
+				L"Original render drain must force CameraSettingsOf(host) camera_model off");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty(),
+				L"Original render drain must clear retired-key fallbacks");
 
 			rig.Life(RE::Lifecycle::GpuReleased);
-			Assert::AreEqual<size_t>(0u, rig.ext.HostStates(), L"GpuReleased must release CameraHostState slot completely");
-			Assert::IsFalse(seal->HasProvider(CameraExtension::kName),
-				L"GpuReleased must remove camera provider from FrameSeal");
+			Assert::AreEqual<size_t>(0u, rig.ext.HostStates());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(PostRebuildCameraLinkCoreReceivesSameEraIndicatorResetAndTimingHooks)
@@ -683,50 +659,28 @@ namespace CameraExtensionTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PostRebuildCameraLinkCoreReceivesSameEraIndicatorResetAndTimingHooks)
 		{
+			// Standalone CameraLinkCore::RegisterReader contract in the same Indicator era (negative control + positive delivery),
+			// while verifying retired CameraExtension never builds a legacy core (owner 28 Dec 2026 camera spec s2).
 			VideoProcessorTest::CameraLinkTest::Rig p7Rig;
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			rig.Frame(1);
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"retired CameraExtension never starts a legacy core");
 
-			VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
-			Assert::IsNotNull(seal);
-			const std::shared_ptr<VpIndicator::Indicator> ind = seal->Current();
-			Assert::IsNotNull(ind.get());
-			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()));
-
-			// Tear down CameraLinkCore via camera_link=off while keeping the same Indicator era alive.
+			VpIndicator::Indicator ind(7, 64);
+			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
 			{
-				std::map<std::string, std::string> offSkel;
-				offSkel["camera_link"] = "off";
-				RE::AppliedVpvSections offSec;
-				offSec.skeleton = &offSkel;
-				RE::LifecycleFacts applyOff;
-				applyOff.host = rig.Host();
-				applyOff.kind = RE::Lifecycle::SettingsApplied;
-				applyOff.appliedSections = &offSec;
-				rig.ext.OnLifecycle(applyOff);
+				std::unique_ptr<CameraLink::CameraLinkCore> first(new CameraLink::CameraLinkCore(store));
+				Assert::IsTrue(first->RegisterReader(ind) >= 0);
+				ind.SealAndObserve(1);
 			}
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
-			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
-			ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
-			rig.Frame(2);
+			ind.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
+			ind.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
+			ind.SealAndObserve(2);
 
-			// Re-enable camera_link=report in the SAME Indicator era -> builds a brand-new CameraLinkCore.
-			{
-				std::map<std::string, std::string> onSkel;
-				onSkel["camera_link"] = "report";
-				RE::AppliedVpvSections onSec;
-				onSec.skeleton = &onSkel;
-				RE::LifecycleFacts applyOn;
-				applyOn.host = rig.Host();
-				applyOn.kind = RE::Lifecycle::SettingsApplied;
-				applyOn.appliedSections = &onSec;
-				rig.ext.OnLifecycle(applyOn);
-			}
-			rig.Frame(3);
-			CameraLink::CameraLinkCore* rebuiltCore = rig.ext.CoreOf(rig.Host());
-			Assert::IsNotNull(rebuiltCore, L"re-enabled camera_link=report must build a fresh CameraLinkCore");
+			std::unique_ptr<CameraLink::CameraLinkCore> rebuiltCore(new CameraLink::CameraLinkCore(store));
+			Assert::IsTrue(rebuiltCore->RegisterReader(ind) >= 0);
 			CameraLink::CameraLinkSettings detCfg;
 			detCfg.p7Wanted = true;
 			detCfg.deterministic = true;
@@ -735,21 +689,22 @@ namespace CameraExtensionTestsNs
 			rebuiltCore->AttachGraph(p7Rig.table.get(), p7Rig.bytes.get(), p7Rig.indicator.get());
 			Assert::IsNotNull(rebuiltCore->Producer(), L"rebuilt CameraLinkCore with attached P7 graph must own a CameraFitProducer");
 
+			ind.SealAndObserve(3);
 			const uint64_t baseResetGen = rebuiltCore->Producer()->ResetGen();
 			const uint64_t baseTimingGen = rebuiltCore->Producer()->TimingGen();
 
 			// Negative control (Rule 3): sealing Frame(4) without Indicator advances leaves ResetGen/TimingGen unchanged.
-			rig.Frame(4);
+			ind.SealAndObserve(4);
 			Assert::AreEqual(baseResetGen, rebuiltCore->Producer()->ResetGen(),
 				L"negative control: Frame(4) without kFull advance must not bump ResetGen");
 			Assert::AreEqual(baseTimingGen, rebuiltCore->Producer()->TimingGen(),
 				L"negative control: Frame(4) without kTiming advance must not bump TimingGen");
 
-			// Positive delivery proof (LOW-1): advancing kFull + kTiming on Frame(5) in the same Indicator era
-			// MUST deliver OnIndicatorReset and OnIndicatorRelatchTiming to the newly rebuilt CameraLinkCore!
-			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 5);
-			ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 5);
-			rig.Frame(5);
+			// Positive delivery proof: advancing kFull + kTiming on Frame(5) in the same Indicator era
+			// MUST deliver OnIndicatorReset and OnIndicatorRelatchTiming to the rebuilt CameraLinkCore.
+			ind.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 5);
+			ind.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 5);
+			ind.SealAndObserve(5);
 			Assert::AreEqual(baseResetGen + 1u, rebuiltCore->Producer()->ResetGen(),
 				L"rebuilt CameraLinkCore must receive kFull OnIndicatorReset hook in same Indicator era");
 			Assert::AreEqual(baseTimingGen + 1u, rebuiltCore->Producer()->TimingGen(),

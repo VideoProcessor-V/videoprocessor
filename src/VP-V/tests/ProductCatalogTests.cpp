@@ -19,6 +19,7 @@
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/scaling/rebase/RebaseDecision.h>
+#include <VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetail.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductContracts.h>
@@ -216,10 +217,14 @@ namespace ProductCatalogTestsNs
 				{ kP10dSingleSplitD, "grain separation" },
 			};
 			const Registry reg = SkeletonProducts();
-			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s6): kSceneCamera (id 40) is produced inside
+			// MotionWarp::Estimate and served read-only by SceneCameraFill.h with no catalog consumer rows yet (8 exemptions).
+			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 8u, sizeof(expected) / sizeof(expected[0]),
 				L"every product but the matcher pair, the three held-state records (source identity, source geometry, room light), "
-				L"the causal quality pattern, the camera fit field (read only by P8, as P8's declared input) and the re-based planes "
-				L"(read only as the DECLARED input of P10, P10c, P11 and kBandMemo, asserted below) has an expectation");
+				L"the causal quality pattern, the camera fit field (read only by P8, as P8's declared input), the re-based planes "
+				L"(read only as the DECLARED input of P10, P10c, P11 and kBandMemo, asserted below) and kSceneCamera (read-only fill, no consumer rows yet) has an expectation");
+			Assert::IsNull(LiveFillOwner(kSceneCamera), L"kSceneCamera has no live-fill owner (read-only fill of MotionWarp::Estimate output)");
+			Assert::IsTrue(ConsumersOf(kSceneCamera).empty(), L"no catalog consumer row reads kSceneCamera yet (CAMERA-BUILD-SPEC-2 s6)");
 			// CF-D D1/D2: rebased_planes (id 38) is in the camera fit field's category: no consumer row reads it, its readers are the grain
 			// owners whose fills acquire it for a stage > 0 key. The exemption above holds ONLY with those reads declared on the graph
 			// (AddInput(kRebasedPlanes, 0)); an undeclared read is a catalog gap and fails here.
@@ -276,10 +281,11 @@ namespace ProductCatalogTestsNs
 					++unread;
 			// WAIVER-S18-F0-TESTS: kEdgeMap now has a reader row (row 30 "focus map (screen pass)"), so unread drops from 5 + kReservedProductCount to 4 + kReservedProductCount.
 			// P6-CATALOG (SCO-S-2): the P10g grain level is read by row 3, so unread drops from 4 + kReservedProductCount to 3 + kReservedProductCount.
-			Assert::AreEqual(size_t(3) + kReservedProductCount, unread,
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s6): kSceneCamera (id 40, Backend::Cpu) has no consumer rows yet, so unread is 4 + kReservedProductCount.
+			Assert::AreEqual(size_t(4) + kReservedProductCount, unread,
 				L"the matcher pair, the causal quality pattern (substitutes read by the declared id), the camera fit field (read only by P8 "
-				L"as its declared input, CP-A1-D4) and the reserved absent slots of the fixed id table (kEdgeMap is read by focus map row 30; "
-				L"room light is read by the appearance row, CF-1 FIX1 SHOULD 6; the P10g grain level is read by row 3, P6-CATALOG)");
+				L"as its declared input, CP-A1-D4), kSceneCamera (read-only fill with no consumer rows yet, owner 28 Dec 2026 camera spec) "
+				L"and the reserved absent slots of the fixed id table");
 
 			// Over the ACTIVE consumers: with the temporal-detail camera row off, P7's owner is the next lag-0 reader.
 			std::vector<uint16_t> active;
@@ -486,6 +492,7 @@ namespace ProductCatalogTestsNs
 				{ kSourceGeometry, SourceGeometry::kUnitVersion },
 				{ kFocusMap, FocusMap::kUnitVersion },
 				{ kP10GrainSplit, GrainSplit::kUnitVersion }, { kP10cGrainSplitChroma, GrainSplit::kUnitVersion },
+				{ kSceneCamera, VpSceneCamera::kUnitVersion },   // Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s6)
 			};
 			for (const Pair& p : pairs) {
 				const ProductRow* row = RowOf(p.id);

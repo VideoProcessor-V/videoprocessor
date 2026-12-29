@@ -813,27 +813,24 @@ namespace Tests
 		TEST_METHOD(MotionRecordAbsentSeekOff) { RecordRun(Kind::Seek, false); }   // C2a-F S2
 		TEST_METHOD(MotionRecordAbsentGapOff) { RecordRun(Kind::Gap, false); }    // C2a-F S2
 
-		// MUST 1 (e): A3, the guidance adapter's OnDiscontinuity at every FieldEra change (FULL at the seal, gap at once); resync on
-		// only (S4): DriveFrame does not run the camera lane while resync is not Driving.
+		// MUST 1 (e): A3, FieldEra changes (FULL at the seal, gap at once) and CameraGuidanceAdapter::OnDiscontinuity.
+		// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): CameraExtension no longer starts the retired legacy
+		// CameraGuidanceAdapter (AdapterOf == nullptr), while FieldEra still advances on FULL/Gap and stays flat on steady frames.
 		TEST_METHOD(GuidanceAdapterForgetsAtEveryEraChange)
 		{
 			CamRig rig;
 			for (int64_t s = 1; s <= 6; ++s)
 				rig.Frame(s);
 			Assert::IsTrue(VpMotion::VectorEngine::ResyncBoundFor(&rig.r), L"the host's engine is bound");
-			CameraLink::CameraGuidanceAdapter* adapter = rig.ext.AdapterOf(&rig.r);
-			Assert::IsNotNull(adapter, L"camera_link + camera_meas_model_global: the adapter exists");
-			const uint64_t d0 = adapter->Discontinuities();
+			Assert::IsNull(rig.ext.AdapterOf(&rig.r), L"owner 28 Dec 2026 camera spec: retired legacy camera never starts an adapter");
 			const uint64_t era = rig.real.FieldEra();
 			rig.Frame(7, true, Kind::Full);
-			Assert::AreEqual(era + 1, rig.real.FieldEra());
-			Assert::IsTrue(adapter == rig.ext.AdapterOf(&rig.r), L"the same adapter (a FULL is no new Indicator era)");
-			Assert::AreEqual(d0 + 1, adapter->Discontinuities(), L"the FULL: OnDiscontinuity once");
+			Assert::AreEqual(era + 1, rig.real.FieldEra(), L"FULL advances FieldEra once");
 			rig.Frame(8);
-			Assert::AreEqual(d0 + 1, adapter->Discontinuities(), L"no epoch move: nothing");
+			Assert::AreEqual(era + 1, rig.real.FieldEra(), L"no epoch move: FieldEra unchanged");
 			Assert::IsTrue(VpMotion::VectorEngine::RequestInvalidationFor(&rig.r, MVCause::Gap, "missed frames"));
 			rig.Frame(9);
-			Assert::AreEqual(d0 + 2, adapter->Discontinuities(), L"a gap moves FieldEra too: OnDiscontinuity again");
+			Assert::AreEqual(era + 2, rig.real.FieldEra(), L"a gap moves FieldEra too");
 		}
 
 		// MUST 2: an era with no vector engine is shown in the Lines events and the Fallbacks ("resync_motion: ").

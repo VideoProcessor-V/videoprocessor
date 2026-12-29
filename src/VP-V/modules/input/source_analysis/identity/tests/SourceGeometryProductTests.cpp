@@ -57,8 +57,9 @@ namespace Tests
 				Assert::AreEqual(29, int(kSourceGeometry), L"the new id follows it");
 				Assert::AreEqual(35, int(kP10gGrainLevel), L"P10g T3 claimed id 35 (grain.level)");
 				Assert::AreEqual(36, int(kCameraFitField), L"CP-A1-D4-CAMLABEL-FIELDCOPY camera fit field is id 36");
-				Assert::AreEqual(40, int(kSkeletonProductEnd),
-					L"id 35 is grain.level, id 36 is camera fit field, id 37 is face.mask, id 38 is rebased_planes (CF-D D1), id 39 is grain.split.d (F34 M3), End 40");
+				Assert::AreEqual(40, int(kSceneCamera), L"Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s6): scene_camera is id 40");
+				Assert::AreEqual(41, int(kSkeletonProductEnd),
+					L"id 35 is grain.level, id 36 is camera fit field, id 37 is face.mask, id 38 is rebased_planes (CF-D D1), id 39 is grain.split.d (F34 M3), id 40 is scene_camera (owner 28 Dec 2026), End 41");
 				Assert::AreEqual(size_t(kSkeletonProductEnd), reg.Size());
 				Assert::AreEqual(std::string("source_geometry"), std::string(reg.Get(kSourceGeometry).token));
 			}

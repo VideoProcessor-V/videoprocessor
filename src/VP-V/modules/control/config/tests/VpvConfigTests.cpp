@@ -748,126 +748,122 @@ namespace
 		}
 	}
 
-	// Camera K3 (docs 61 section 3.1): the "Camera model" group of the Motion unit writes the [vpv.camera] keys VP reads (every key
-	// of CameraSettings.h, same names and values), an off box removes the key (off is the default), the switches are greyed while
-	// the model is off, and everything is greyed in the Original pathway.
+	// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2/s9): camera_model defaults ON when missing (untouched
+	// save writes nothing, unticking writes explicit "off"), Original pathway forces it off, and all retired legacy
+	// [vpv.camera] switches stay disabled ("no longer used") while preserving any stored file values untouched.
 	void testCameraModelControlsReachVp()
 	{
 		static const char* const kBoolKeys[] = { "camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
 			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
-			"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };   // P-MOTION port of r2 1de0715c2: the fit keys
+			"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
 		const QString vpv = VpvPath(path);
+		// 1. Default ON, untouched save writes nothing, all retired switches disabled "no longer used".
 		{
 			ConfigEditorWindow window(path, 0, true);
 			(void)openVpv(window);
 			auto* model = control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"));
 			auto* overlay = control<QComboBox>(window, Vpv::ObjectName("camera.camera_model_overlay"));
-			require(!model->isChecked() && overlay->currentIndex() == 0, "the camera model and its overlay are off by default");
+			require(model->isChecked() && model->isEnabled(), "camera_model is ON and enabled by default (owner 28 Dec 2026)");
+			require(overlay->currentIndex() == 0 && !overlay->isEnabled() &&
+				overlay->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+				"retired camera_model_overlay is off and disabled as no longer used");
 			require(control<QWidget>(window, Vpv::ObjectName("motion.card.camera.body"))->isAncestorOf(model),
-				"the controls sit in the Camera model group of the Motion unit");
+				"the controls sit in the Scene Camera Model group of the Motion unit");
 			require(control<QLabel>(window, Vpv::ObjectName("camera.status")) != nullptr, "the group has a status row");
-			auto isDefaultOnCameraFit = [](const char* key) {
-				const std::string k(key);
-				return k == "camera_fit_water_exclude" || k == "camera_fit_dyn_texture";
-			};
 			for (const char* key : kBoolKeys)
 			{
 				auto* box = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
-				if (isDefaultOnCameraFit(key))
-					require(box->isChecked(), (std::string("on by default: ") + key).c_str());
-				else
-					require(!box->isChecked(), (std::string("off by default: ") + key).c_str());
-				require(!box->isEnabled(), (std::string("greyed while the camera model is off: ") + key).c_str());
+				require(!box->isChecked(), (std::string("retired key unchecked when absent: ") + key).c_str());
+				require(!box->isEnabled() && box->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+					(std::string("retired key disabled as no longer used: ") + key).c_str());
 			}
-			require(!overlay->isEnabled(), "the overlay is greyed while the camera model is off");
-			model->setChecked(true);
+			// Untouched save writes nothing for camera_model.
+			save(window);
+			if (QFile::exists(vpv))
+			{
+				ConfigFile untouched;
+				std::string v;
+				require(untouched.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload untouched vpv.cfg");
+				require(!untouched.TryGetString("vpv.camera", "camera_model", v), "untouched camera_model writes nothing");
+			}
+			// Unticking camera_model writes explicit "off".
+			model->setChecked(false);
 			QCoreApplication::processEvents();
-			auto isUnwiredCameraUse = [](const char* key) {
-				const std::string k(key);
-				return k == "camera_use_grain" || k == "camera_use_detail" || k == "camera_use_dither" ||
-					k == "camera_use_deband" || k == "camera_use_filler";
-			};
-			for (const char* key : kBoolKeys)
-			{
-				auto* box = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
-				if (isUnwiredCameraUse(key))
-					require(!box->isEnabled(), (std::string("SLICE7-H-01: unwired camera consumer stays disabled: ") + key).c_str());
-				else
-					require(box->isEnabled(), (std::string("usable once the camera model is on: ") + key).c_str());
-			}
-			require(overlay->isEnabled() && overlay->count() == 4 && overlay->itemData(3).toString() == QStringLiteral("vectors"),
-				"the overlay offers off, labels, residual and vectors");
-			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder",
-				"camera_fit_static_camera" })
-				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(true);
-			// Unticking the default-on fit boxes writes explicit "off".
-			for (const char* key : { "camera_fit_water_exclude", "camera_fit_dyn_texture" })
-				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(false);
-			overlay->setCurrentIndex(2);
 			save(window);
 		}
-		ConfigFile config;
-		std::string v;
-		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload vpv.cfg");
-		const char* const kSet[] = { "camera_model", "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate",
-			"camera_use_dejudder", "camera_fit_static_camera" };
-		for (const char* key : kSet)
-			require(config.TryGetString("vpv.camera", key, v) && v == "on", (std::string("stored in [vpv.camera]: ") + key).c_str());
-		for (const char* key : { "camera_fit_water_exclude", "camera_fit_dyn_texture" })
-			require(config.TryGetString("vpv.camera", key, v) && v == "off", (std::string("unticked default-on writes off: ") + key).c_str());
-		require(config.TryGetString("vpv.camera", "camera_model_overlay", v) && v == "residual", "the overlay is stored as residual");
-		for (const char* key : kBoolKeys)
 		{
-			bool set = false;
-			for (const char* s : kSet) set = set || std::string(s) == key;
-			const bool untickedDefaultOn = std::string(key) == "camera_fit_water_exclude" || std::string(key) == "camera_fit_dyn_texture";
-			require(set || untickedDefaultOn || !config.TryGetString("vpv.camera", key, v), (std::string("an off box writes nothing: ") + key).c_str());
+			ConfigFile config;
+			std::string v;
+			require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload vpv.cfg after untick");
+			require(config.TryGetString("vpv.camera", "camera_model", v) && v == "off",
+				"unticking camera_model writes explicit 'off'");
+			const Vpv::Camera::CameraSettings parsed = Vpv::Camera::Parse(config);
+			require(!parsed.model && parsed.problems.empty() && parsed.unknownKeys.empty(),
+				"parser reads explicit camera_model = off cleanly");
+			requireVpReads(path);
 		}
-		requireVpReads(path);
-		// The real parser reads what the page saved (same names, same values, nothing invalid or unknown), and the card offers
-		// exactly the keys the parser knows: camera_model, the overlay and the boolean keys above.
+		// 2. Stored retired legacy keys are preserved untouched in the file and displayed disabled; card keys match CameraSettings.
 		{
+			QFile vf(vpv);
+			require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "write retired camera keys fixture");
+			vf.write("[vpv.camera]\n"
+				"camera_model: off\n"
+				"camera_model_overlay: residual\n"
+				"camera_labels_gpu: on\n"
+				"camera_meas_guided_candidate: on\n"
+				"camera_meas_static_gate: on\n"
+				"camera_use_dejudder: on\n"
+				"camera_fit_static_camera: on\n");
+		}
+		{
+			ConfigEditorWindow window(path, 0, true);
+			(void)openVpv(window);
+			auto* model = control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"));
+			auto* overlay = control<QComboBox>(window, Vpv::ObjectName("camera.camera_model_overlay"));
+			auto* dejudder = control<QCheckBox>(window, Vpv::ObjectName("camera.camera_use_dejudder"));
+			require(!model->isChecked(), "explicit camera_model=off reads back unchecked");
+			require(dejudder->isChecked() && !dejudder->isEnabled(), "stored retired switch reads back checked while disabled");
+			require(overlay->currentIndex() == 2 && !overlay->isEnabled(), "stored retired overlay reads back while disabled");
+			// Re-tick camera_model -> writes "on" while preserving stored retired keys untouched.
+			model->setChecked(true);
+			QCoreApplication::processEvents();
+			require(!dejudder->isEnabled() && !overlay->isEnabled(), "retired switches stay disabled even when camera_model is on");
+			save(window);
+		}
+		{
+			ConfigFile config;
+			std::string v;
+			require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload vpv.cfg after re-tick");
+			require(config.TryGetString("vpv.camera", "camera_model", v) && v == "on", "re-ticking camera_model writes 'on'");
+			require(config.TryGetString("vpv.camera", "camera_model_overlay", v) && v == "residual", "stored retired overlay preserved");
+			require(config.TryGetString("vpv.camera", "camera_use_dejudder", v) && v == "on", "stored retired use key preserved");
+			require(config.TryGetString("vpv.camera", "camera_fit_static_camera", v) && v == "on", "stored retired fit key preserved");
 			const Vpv::Camera::CameraSettings read = Vpv::Camera::Parse(config);
-			require(read.model && read.overlay == Vpv::Camera::OverlayMode::Residual && read.labelsGpu, "the parser reads the model, overlay and labels");
-			require(read.meas.guidedCandidate && read.meas.staticGate && !read.meas.modelGlobal && !read.meas.narrowWindow &&
-				!read.meas.e1Skip && !read.meas.cutSkip && !read.meas.fadeNormalised && !read.meas.flashBridge &&
-				!read.meas.temporalSeed && !read.meas.tinyMoverRoi, "the parser reads exactly the two measurement switches the page set");
-			require(read.use.dejudder && !read.use.grain && !read.use.detail && !read.use.dither && !read.use.deband && !read.use.filler,
-				"the parser reads exactly the wired consumer the page set (unwired consumers stay off)");
-			require(read.fit.staticCamera && !read.fit.waterExclude && !read.fit.dynTexture,
-				"P-MOTION (r2 1de0715c2): the parser reads exactly the one fit key the page set");
-			require(read.problems.empty() && read.unknownKeys.empty(), "the parser finds nothing invalid or unknown in the saved section");
+			require(read.model && read.overlay == Vpv::Camera::OverlayMode::Residual && read.labelsGpu &&
+				read.meas.guidedCandidate && read.meas.staticGate && read.use.dejudder && read.fit.staticCamera &&
+				read.problems.empty() && read.unknownKeys.empty(), "parser reads preserved keys cleanly");
 			std::set<std::string> cardKeys = { "camera_model", "camera_model_overlay" };
 			for (const char* key : kBoolKeys) cardKeys.insert(key);
 			std::set<std::string> parserKeys;
 			for (size_t i = 0; i < Vpv::Camera::kCameraKeyCount; ++i) parserKeys.insert(Vpv::Camera::kCameraKeys[i]);
 			for (size_t i = 0; i < Vpv::Camera::kCameraFitKeyCount; ++i) parserKeys.insert(Vpv::Camera::kCameraFitKeys[i]);
 			require(cardKeys == parserKeys, "the card's keys equal CameraSettings kCameraKeys + kCameraFitKeys");
-			require(Vpv::Camera::Validate("camera_model_overlay", "residual") == Vpv::Camera::Verdict::Valid, "the validator accepts the page's overlay value");
+			requireVpReads(path);
 		}
 		{
 			ConfigEditorWindow window(path, 0, true);
 			(void)openVpv(window);
-			require(control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"))->isChecked() &&
-				control<QCheckBox>(window, Vpv::ObjectName("camera.camera_use_dejudder"))->isChecked() &&
-				control<QComboBox>(window, Vpv::ObjectName("camera.camera_model_overlay"))->currentIndex() == 2,
-				"the camera settings read back after reopening");
-			control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"))->setChecked(false);
-			QCoreApplication::processEvents();
-			require(!control<QCheckBox>(window, Vpv::ObjectName("camera.camera_use_dejudder"))->isEnabled() &&
-				control<QCheckBox>(window, Vpv::ObjectName("camera.camera_use_dejudder"))->isChecked(),
-				"model off greys the switch and keeps its stored value");
-			control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"))->setChecked(true);
 			control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 			QCoreApplication::processEvents();
 			require(!control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"))->isEnabled() &&
+				!control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"))->isChecked() &&
 				!control<QCheckBox>(window, Vpv::ObjectName("camera.camera_use_grain"))->isEnabled() &&
 				!control<QComboBox>(window, Vpv::ObjectName("camera.camera_model_overlay"))->isEnabled(),
-				"the Original pathway greys the whole group");
+				"the Original pathway greys the whole group and forces camera_model unchecked");
 		}
 	}
 }
@@ -2893,12 +2889,15 @@ namespace
 		Vpv::Skeleton::Settings origSkel{};
 		origSkel.originalPathway = true;
 		const Vpv::Camera::CameraSettings camDefaults{};
+		const Vpv::Camera::CameraSettings camAllOff = Vpv::Camera::CameraSettings::AllOff();
 		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::Off && !skelDefaults.LaneWanted() &&
 			!origSkel.LaneWanted() &&
 			skelDefaults.camera == Vpv::Skeleton::CameraLinkMode::Off && !skelDefaults.CameraWanted(),
 			"Vpv::Skeleton::Settings defaults must keep analysis_lane OFF (OD 11-29 (1); off on Original pathway) and camera_link OFF");
-		require(!camDefaults.model && !camDefaults.aheadFit && !camDefaults.AnySet(),
-			"Vpv::Camera::CameraSettings defaults must keep camera_model and camera_ahead_fit OFF");
+		// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): camera_model defaults ON, retired switches stay OFF, AllOff() is all-false.
+		require(camDefaults.model && !camDefaults.aheadFit && !camDefaults.AnyLegacySet() &&
+			!camAllOff.model && !camAllOff.AnySet(),
+			"Vpv::Camera::CameraSettings defaults must keep camera_model ON (owner 28 Dec 2026), retired switches OFF, and AllOff() all-false");
 		const std::vector<std::pair<const char*, std::string>> expected = {
 			{ "adaptive_motion", fields.adaptive.motionStrength > 0.0f ? "on" : "off" },
 			{ "chroma_upscale_vp", "off" },
@@ -5983,19 +5982,19 @@ namespace
 				std::abs(stormCeiling->value() - 4.0) < 1e-6,
 				"T-B1: fast_objects defaults to off and fast_object_storm_ceiling defaults to 4");
 			auto* camModel = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
-			require(!camModel->isChecked() && !fastObjects->isEnabled(),
-				"T-B1 F23 negative control: fast_objects must be locked while camera_model is off");
-			require(!stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must be locked while fast_objects is off");
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): camera_model defaults ON, and Fast objects
+			// stays unconditionally locked because the old P7/P8 camera record is no longer produced.
+			require(camModel->isChecked() && !fastObjects->isEnabled(),
+				"T-B1 (owner 28 Dec 2026): fast_objects must stay locked even while camera_model defaults ON");
+			require(!stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must stay locked while fast_objects is locked");
+			camModel->setChecked(false);
+			QCoreApplication::processEvents();
+			require(!fastObjects->isEnabled() && !stormCeiling->isEnabled(),
+				"T-B1: fast_objects stays locked when camera_model is unticked");
 			camModel->setChecked(true);
 			QCoreApplication::processEvents();
-			require(fastObjects->isEnabled(), "T-B1 F23: camera_model=on must unlock fast_objects");
-			pickData(fastObjects, "on");
-			require(stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must unlock when fast_objects is on");
-			pickData(fastObjects, "off");
-			require(!stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must re-lock when fast_objects is off");
-			pickData(fastObjects, "on");
-			stormCeiling->setValue(7.0);
-			QCoreApplication::processEvents();
+			require(!fastObjects->isEnabled() && !stormCeiling->isEnabled(),
+				"T-B1: fast_objects stays locked when camera_model is ticked back on");
 
 			saveVpv(dlg);
 		}
@@ -6016,8 +6015,6 @@ namespace
 			{ "hdr10_plus", "auto" },
 			{ "temporal_detail", "shadow" },
 			{ "td_lookahead_frames", "6" },
-			{ "fast_objects", "on" },
-			{ "fast_object_storm_ceiling", "7" },
 		})
 		{
 			std::string got;
@@ -6045,10 +6042,9 @@ namespace
 			require(control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.td_lookahead_frames"))->isEnabled() &&
 				effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.td_lookahead_frames"))) == QStringLiteral("6"),
 				"T-B1 reload: td_lookahead_frames=6 unlocked and restored");
-			require(effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("motion.fast_objects"))) == QStringLiteral("on") &&
-				control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("motion.fast_object_storm_ceiling"))->isEnabled() &&
-				std::abs(control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("motion.fast_object_storm_ceiling"))->value() - 7.0) < 1e-6,
-				"T-B1 reload: fast_objects=on + storm_ceiling=7 unlocked and restored");
+			require(!control<QComboBox>(reopenedDlg, Vpv::ObjectName("motion.fast_objects"))->isEnabled() &&
+				!control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("motion.fast_object_storm_ceiling"))->isEnabled(),
+				"T-B1 reload (owner 28 Dec 2026): fast_objects and storm_ceiling remain locked");
 		}
 	}
 
@@ -6332,48 +6328,26 @@ namespace
 		require(!units->isTabVisible(devIdx), "Unit 3: unchecking vpv.developer.toggle must hide the Developer tab");
 		require(units->currentIndex() == 0, "Unit 3: hiding active Developer tab must fall back cleanly to Overview (index 0)");
 
-		// Cross-tab master/derived lock: vpv.camera.camera_model on Motion > Main enables/disables all 18 debug controls in Developer.
-		require(!cameraModel->isChecked() && !cameraOverlay->isEnabled(),
-			"Unit 3 negative control: camera_model starts off and camera_model_overlay starts disabled");
-		for (const char* key : kCameraBoolDebugKeys)
-			require(!control<QCheckBox>(dlg, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->isEnabled(),
-				(std::string("Unit 3: camera debug switch must start disabled when camera_model is off: ") + key).c_str());
-
-		cameraModel->setChecked(true);
-		QCoreApplication::processEvents();
-		require(cameraOverlay->isEnabled(), "Unit 3: turning camera_model ON must enable camera_model_overlay in Developer");
-		auto isUnwiredCameraUse = [](const char* key) {
-			const std::string k(key);
-			return k == "camera_use_grain" || k == "camera_use_detail" || k == "camera_use_dither" ||
-				   k == "camera_use_deband" || k == "camera_use_filler";
-		};
-		int wiredEnabledCount = 0;
-		int unwiredDisabledCount = 0;
+		// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): camera_model starts ON, while all 21 retired legacy
+		// switches + camera_model_overlay in Developer stay unconditionally disabled ("No longer used") on both ON and OFF.
+		require(cameraModel->isChecked() && !cameraOverlay->isEnabled(),
+			"Unit 3 (owner 28 Dec 2026): camera_model starts ON while retired camera_model_overlay stays disabled");
 		for (const char* key : kCameraBoolDebugKeys)
 		{
 			auto* box = control<QCheckBox>(dlg, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
-			if (isUnwiredCameraUse(key))
-			{
-				require(!box->isEnabled() && box->toolTip().contains(QStringLiteral("not yet wired"), Qt::CaseInsensitive),
-					(std::string("SLICE7-H-01: unwired camera consumer must remain disabled in Developer with honest tooltip: ") + key).c_str());
-				++unwiredDisabledCount;
-			}
-			else
-			{
-				require(box->isEnabled(),
-					(std::string("Unit 3: turning camera_model ON must enable wired camera debug switch in Developer: ") + key).c_str());
-				++wiredEnabledCount;
-			}
+			require(!box->isEnabled() && box->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+				(std::string("Unit 3: retired camera switch must stay disabled with 'No longer used': ") + key).c_str());
 		}
-		require(wiredEnabledCount == 16 && unwiredDisabledCount == 5,
-			"Unit 3: exact partition of 16 wired + 5 unwired camera debug switches");
 
 		cameraModel->setChecked(false);
 		QCoreApplication::processEvents();
-		require(!cameraOverlay->isEnabled(), "Unit 3: turning camera_model OFF must disable camera_model_overlay in Developer");
+		require(!cameraOverlay->isEnabled(), "Unit 3: turning camera_model OFF keeps retired camera_model_overlay disabled");
 		for (const char* key : kCameraBoolDebugKeys)
 			require(!control<QCheckBox>(dlg, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->isEnabled(),
-				(std::string("Unit 3: turning camera_model OFF must disable camera debug switch in Developer: ") + key).c_str());
+				(std::string("Unit 3: turning camera_model OFF keeps retired camera switch disabled: ") + key).c_str());
+		cameraModel->setChecked(true);
+		QCoreApplication::processEvents();
+		require(!cameraOverlay->isEnabled(), "Unit 3: turning camera_model back ON keeps retired camera_model_overlay disabled");
 	}
 
 	// Unit 3 (Phase 2) Red-Team adversarial test 2: Clean Overview dashboard — vpv.overview.more removed, status card
@@ -7394,7 +7368,9 @@ namespace
 	{
 		Vpv::RegisterConfigProviders();
 
-		// 1. Default OFF + untouched save writes nothing + camera_link_warning live toggle + round-trip save/reopen.
+		// 1. Default ON for camera_model (owner 28 Dec 2026 camera spec s2/s9) + untouched save writes nothing +
+		//    retired camera_link / camera_ahead_fit stay disabled "No longer used" + camera_link_warning stays hidden
+		//    for valid camera_model (even when camera_link is off) and reveals for invalid/empty stored values.
 		{
 			QTemporaryDir dir;
 			const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\nvector_demand: on\n");
@@ -7412,14 +7388,18 @@ namespace
 
 				require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
 					"W23-CFG-H3: expert.analysis_lane must start at unset default index 0");
-				require(cameraLink->currentIndex() == 0 && cameraLink->currentData().toString().isEmpty(),
-					"W23-CFG-H3: expert.camera_link must default to Off");
-				require(!cameraAheadFit->isChecked(),
-					"W23-CFG-H3: expert.camera_ahead_fit must default to Off");
+				require(camModel->isChecked() && camModel->isEnabled(),
+					"W23-CFG-H3 (owner 28 Dec 2026): camera.camera_model defaults ON and enabled");
+				require(cameraLink->currentIndex() == 0 && !cameraLink->isEnabled() &&
+					cameraLink->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+					"W23-CFG-H3 (owner 28 Dec 2026): expert.camera_link is disabled as no longer used");
+				require(!cameraAheadFit->isChecked() && !cameraAheadFit->isEnabled() &&
+					cameraAheadFit->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+					"W23-CFG-H3 (owner 28 Dec 2026): expert.camera_ahead_fit is disabled as no longer used");
 				require(linkWarn->isHidden(),
-					"W23-CFG-H3 negative control: camera_link_warning stays hidden while camera_model is off");
+					"W23-CFG-H3 (owner 28 Dec 2026): camera_link_warning stays hidden when camera_model is valid even without camera_link");
 
-				// Untouched save writes none of the three keys.
+				// Untouched save writes none of the four keys.
 				saveVpv(dlg);
 				if (QFile::exists(vpv))
 				{
@@ -7429,25 +7409,15 @@ namespace
 					require(!untouched.TryGetString("vpv.skeleton", "analysis_lane", v), "untouched analysis_lane writes nothing");
 					require(!untouched.TryGetString("vpv.skeleton", "camera_link", v), "untouched camera_link writes nothing");
 					require(!untouched.TryGetString("vpv.camera", "camera_ahead_fit", v), "untouched camera_ahead_fit writes nothing");
+					require(!untouched.TryGetString("vpv.camera", "camera_model", v), "untouched camera_model writes nothing");
 				}
 
-				// Enabling camera_model while camera_link == off reveals camera_link_warning; setting camera_link = report hides it.
-				camModel->setChecked(true);
-				QCoreApplication::processEvents();
-				require(!linkWarn->isHidden(),
-					"W23-CFG-H3: camera_link_warning must become visible when camera_model=on and camera_link!=report");
-
-				const int reportIdx = cameraLink->findData(QStringLiteral("report"));
 				const int shadowIdx = analysisLane->findData(QStringLiteral("shadow"));
-				require(reportIdx > 0 && shadowIdx > 0, "W23-CFG-H3: report and shadow choices must exist");
-				cameraLink->setCurrentIndex(reportIdx);
-				QCoreApplication::processEvents();
-				require(linkWarn->isHidden(),
-					"W23-CFG-H3: camera_link_warning must hide once expert.camera_link is set to report");
-
+				require(shadowIdx > 0, "W23-CFG-H3: shadow choice must exist");
 				analysisLane->setCurrentIndex(shadowIdx);
-				cameraAheadFit->setChecked(true);
+				camModel->setChecked(false);
 				QCoreApplication::processEvents();
+				require(linkWarn->isHidden(), "camera_link_warning stays hidden when camera_model is unticked");
 				saveVpv(dlg);
 			}
 
@@ -7456,10 +7426,8 @@ namespace
 			require(saved.Load(vpv.toStdString()), "reload saved camera/skeleton vpv.cfg");
 			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "shadow",
 				"W23-CFG-H3: expert.analysis_lane saves to [vpv.skeleton] analysis_lane");
-			require(saved.TryGetString("vpv.skeleton", "camera_link", v) && v == "report",
-				"W23-CFG-H3: expert.camera_link saves to [vpv.skeleton] camera_link");
-			require(saved.TryGetString("vpv.camera", "camera_ahead_fit", v) && v == "on",
-				"W23-CFG-H3: expert.camera_ahead_fit saves to [vpv.camera] camera_ahead_fit");
+			require(saved.TryGetString("vpv.camera", "camera_model", v) && v == "off",
+				"W23-CFG-H3 (owner 28 Dec 2026): unticked camera_model writes explicit 'off'");
 			requireVpReads(path);
 
 			ConfigEditorWindow reopened(path, 0, true);
@@ -7467,35 +7435,41 @@ namespace
 			QCoreApplication::processEvents();
 			require(control<QComboBox>(reopenedDlg, Vpv::ObjectName("expert.analysis_lane"))->currentData().toString() == QStringLiteral("shadow"),
 				"W23-CFG-H3: expert.analysis_lane reads back on reopen");
-			require(control<QComboBox>(reopenedDlg, Vpv::ObjectName("expert.camera_link"))->currentData().toString() == QStringLiteral("report"),
-				"W23-CFG-H3: expert.camera_link reads back on reopen");
-			require(control<QCheckBox>(reopenedDlg, Vpv::ObjectName("expert.camera_ahead_fit"))->isChecked(),
-				"W23-CFG-H3: expert.camera_ahead_fit reads back on reopen");
+			require(!control<QCheckBox>(reopenedDlg, Vpv::ObjectName("camera.camera_model"))->isChecked(),
+				"W23-CFG-H3: camera_model=off reads back unchecked on reopen");
 			require(control<QWidget>(reopenedDlg, Vpv::ObjectName("camera.camera_link_warning"))->isHidden(),
-				"W23-CFG-H3: camera_link_warning stays hidden on reopen when camera_link=report");
+				"W23-CFG-H3: camera_link_warning stays hidden on reopen for valid camera_model=off");
 		}
 
-		// 2. W23-CFG-L2: legacy [vprenderer] pipeline_original_pathway: on greys expert & camera controls and suppresses link warning.
+		// 2. W23-CFG-L2: legacy [vprenderer] pipeline_original_pathway: on greys expert & camera controls and suppresses warning.
 		{
 			QTemporaryDir dir;
 			const QString path = WriteFixture(dir,
 				"[general]\nfullscreen: false\n"
 				"[vprenderer]\npipeline_original_pathway: on\nvector_demand: on\n"
-				"[vpv.camera]\ncamera_model: on\n");
+				"[vpv.camera]\ncamera_model: maybe\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			QCoreApplication::processEvents();
 
 			for (QWidget* w : {
 				static_cast<QWidget*>(control<QComboBox>(dlg, Vpv::ObjectName("expert.analysis_lane"))),
-				static_cast<QWidget*>(control<QComboBox>(dlg, Vpv::ObjectName("expert.camera_link"))),
-				static_cast<QWidget*>(control<QCheckBox>(dlg, Vpv::ObjectName("expert.camera_ahead_fit"))),
 				static_cast<QWidget*>(control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"))) })
 			{
 				require(!w->isEnabled() && w->toolTip().startsWith(QStringLiteral("Greyed: the Original pathway is on")),
 					(std::string("W23-CFG-L2: legacy [vprenderer] pipeline_original_pathway=on must grey ") +
 						w->objectName().toStdString()).c_str());
 			}
+			for (QWidget* w : {
+				static_cast<QWidget*>(control<QComboBox>(dlg, Vpv::ObjectName("expert.camera_link"))),
+				static_cast<QWidget*>(control<QCheckBox>(dlg, Vpv::ObjectName("expert.camera_ahead_fit"))) })
+			{
+				require(!w->isEnabled() && w->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+					(std::string("W23-CFG-L2 (owner 28 Dec 2026): retired control stays disabled as no longer used: ") +
+						w->objectName().toStdString()).c_str());
+			}
+			require(!control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"))->isChecked(),
+				"W23-CFG-L2: Original pathway forces camera_model unchecked even if stored invalid/on");
 			require(control<QWidget>(dlg, Vpv::ObjectName("camera.camera_link_warning"))->isHidden(),
 				"W23-CFG-L2: camera_link_warning must remain hidden on legacy Original pathway");
 		}
@@ -7757,22 +7731,18 @@ namespace
 				require(!hasUnmergedTdOrSidSegment(name),
 					("W6-4a Q-1: dead TD/SID widget exposed in VP-V UI: " + S(name)).c_str());
 			}
-			// SLICE7-H-01: generalize Rule Q-1 check to unwired camera_use_* checkboxes (must stay disabled
-			// even when camera_model is turned on, while wired camera_use_dejudder enables cleanly).
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): all retired camera_use_* switches stay disabled
+			// with "No longer used" tooltip even when camera_model is ON.
 			{
 				auto* camModel = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
-				camModel->setChecked(true);
-				QCoreApplication::processEvents();
-				for (const char* unwiredKey : { "camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler" })
+				require(camModel->isChecked(), "camera_model defaults ON (owner 28 Dec 2026)");
+				for (const char* retiredKey : { "camera_use_grain", "camera_use_detail", "camera_use_dither",
+					"camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive" })
 				{
-					auto* cb = control<QCheckBox>(dlg, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(unwiredKey)));
-					require(!cb->isEnabled() && cb->toolTip().contains(QStringLiteral("not yet wired"), Qt::CaseInsensitive),
-						(std::string("SLICE7-H-01: unwired camera consumer must remain disabled with honest tooltip: ") + unwiredKey).c_str());
+					auto* cb = control<QCheckBox>(dlg, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(retiredKey)));
+					require(!cb->isEnabled() && cb->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+						(std::string("owner 28 Dec 2026: retired camera_use_* must stay disabled as no longer used: ") + retiredKey).c_str());
 				}
-				require(control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_use_dejudder"))->isEnabled(),
-					"SLICE7-H-01 positive control: wired camera_use_dejudder must be enabled when camera_model is on");
-				camModel->setChecked(false);
-				QCoreApplication::processEvents();
 			}
 
 			// 3. analysis_lane default OFF (OD 11-29 (1)) + explicit 'on' (unified OverloadArbiter) round-trip.
@@ -7817,26 +7787,29 @@ namespace
 				!cutSoftReset->toolTip().contains(QStringLiteral("provisional until the D8 truth run")),
 				("W6-4a: cut_soft_reset tooltip must reflect 12-bit scene detection, got: " + S(cutSoftReset->toolTip())).c_str());
 
-			// 6. Camera controls clearly labelled experimental / default OFF (no stale cfg-only wording).
+			// 6. Scene Camera Model default ON (owner 28 Dec 2026 camera spec s2: no "Experimental — Default Off");
+			//    retired legacy developer controls explicitly labelled "no longer used".
 			auto* camTitle = control<QLabel>(dlg, Vpv::ObjectName("motion.card.camera.title"));
 			auto* camModel = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
 			auto* camDebugToggle = control<QToolButton>(dlg, Vpv::ObjectName("developer.card.camera_debug.toggle"));
 			auto* camLink = control<QComboBox>(dlg, Vpv::ObjectName("expert.camera_link"));
 			auto* camAhead = control<QCheckBox>(dlg, Vpv::ObjectName("expert.camera_ahead_fit"));
-			require(camTitle->text().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive) &&
-				camTitle->text().contains(QStringLiteral("Default Off"), Qt::CaseInsensitive),
-				("W6-4a: camera card title must label Experimental + Default Off, got: " + S(camTitle->text())).c_str());
-			require(camModel->toolTip().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive) &&
+			require(camTitle->text() == QStringLiteral("Scene Camera Model") &&
+				!camTitle->text().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive) &&
+				!camTitle->text().contains(QStringLiteral("Default Off"), Qt::CaseInsensitive),
+				("W6-4a (owner 28 Dec 2026): camera card title must be 'Scene Camera Model' without Experimental/Default Off, got: " + S(camTitle->text())).c_str());
+			require(camModel->toolTip().contains(QStringLiteral("default on"), Qt::CaseInsensitive) &&
+				!camModel->toolTip().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive) &&
 				!camModel->toolTip().contains(QStringLiteral("cfg only"), Qt::CaseInsensitive),
-				("W6-4a: camera_model tooltip must label Experimental without stale cfg-only note, got: " + S(camModel->toolTip())).c_str());
-			require(camDebugToggle->text().contains(QStringLiteral("experimental"), Qt::CaseInsensitive),
-				("W6-4a: camera debug card must label experimental, got: " + S(camDebugToggle->text())).c_str());
-			require(camLink->itemText(0).contains(QStringLiteral("experimental"), Qt::CaseInsensitive) &&
-				camLink->toolTip().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive),
-				"W6-4a: camera_link must label experimental and default off");
-			require(camAhead->text().contains(QStringLiteral("experimental"), Qt::CaseInsensitive) &&
-				camAhead->text().contains(QStringLiteral("default off"), Qt::CaseInsensitive),
-				"W6-4a: camera_ahead_fit must label experimental and default off");
+				("W6-4a (owner 28 Dec 2026): camera_model tooltip must state default on without Experimental/cfg-only, got: " + S(camModel->toolTip())).c_str());
+			require(camDebugToggle->text().contains(QStringLiteral("no longer used"), Qt::CaseInsensitive),
+				("W6-4a (owner 28 Dec 2026): camera debug card must label no longer used, got: " + S(camDebugToggle->text())).c_str());
+			require(camLink->itemText(0).contains(QStringLiteral("no longer used"), Qt::CaseInsensitive) &&
+				camLink->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+				"W6-4a (owner 28 Dec 2026): camera_link must label no longer used");
+			require(camAhead->text().contains(QStringLiteral("no longer used"), Qt::CaseInsensitive) &&
+				camAhead->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+				"W6-4a (owner 28 Dec 2026): camera_ahead_fit must label no longer used");
 
 			// 7. render_ahead clearly labelled default OFF.
 			auto* renderAhead = control<QComboBox>(dlg, Vpv::ObjectName("motion.render_ahead"));
@@ -9107,27 +9080,27 @@ namespace
 				}
 				require(moved, "CT-30: at least one movable slot must exist and move down");
 
-				// F143 / F176: camera_fit_water_exclude & camera_fit_dyn_texture default checked (F22 unchanged true),
-				// and unticking writes explicit "off" to [vpv.camera].
+				// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired camera_fit_water_exclude &
+				// camera_fit_dyn_texture stay disabled ("No longer used") and unchecked when absent, while
+				// unticking camera_model writes explicit "off" to [vpv.camera].
 				auto* camModel = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
-				camModel->setChecked(true);
-				QCoreApplication::processEvents();
 				auto* waterBox = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_fit_water_exclude"));
 				auto* dynTexBox = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_fit_dyn_texture"));
-				require(waterBox->isChecked() && dynTexBox->isChecked(),
-					"F143/F176: water_exclude and dyn_texture must default checked matching unchanged F22=true");
-				waterBox->setChecked(false);
-				dynTexBox->setChecked(false);
+				require(camModel->isChecked() && !waterBox->isEnabled() && !dynTexBox->isEnabled() &&
+					!waterBox->isChecked() && !dynTexBox->isChecked(),
+					"F143/F176 (owner 28 Dec 2026): camera_model defaults on while retired camera_fit_* stay disabled/unchecked");
+				camModel->setChecked(false);
 				QCoreApplication::processEvents();
 				saveVpv(dlg);
 			}
 			ConfigFile savedVpv;
 			require(savedVpv.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "F143/F176: reload vpv.cfg");
 			std::string val;
-			require(savedVpv.TryGetString("vpv.camera", "camera_fit_water_exclude", val) && val == "off",
-				"F143/F176: unticking camera_fit_water_exclude must write explicit 'off'");
-			require(savedVpv.TryGetString("vpv.camera", "camera_fit_dyn_texture", val) && val == "off",
-				"F143/F176: unticking camera_fit_dyn_texture must write explicit 'off'");
+			require(savedVpv.TryGetString("vpv.camera", "camera_model", val) && val == "off",
+				"F143/F176 (owner 28 Dec 2026): unticking camera_model must write explicit 'off'");
+			require(!savedVpv.TryGetString("vpv.camera", "camera_fit_water_exclude", val) &&
+				!savedVpv.TryGetString("vpv.camera", "camera_fit_dyn_texture", val),
+				"F143/F176 (owner 28 Dec 2026): untouched retired camera_fit_* keys must not be written");
 		}
 
 		// --- F111 audit fix: named profile with empty/inherited de-judder strength keeps dependent controls visible. ---
@@ -10298,6 +10271,51 @@ namespace
 				"Mixed unsplit bad Save: rejected Save must leave on-disk VideoProcessor.cfg untouched");
 		}
 	}
+
+	// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2/s9) Step 5 UI verification:
+	//   - missing camera_model -> checked (default ON), warning hidden
+	//   - present-but-empty `camera_model =` -> checked (default ON), warning VISIBLE mentioning "(empty)"
+	//   - invalid `camera_model = sideways` -> checked (default ON), warning VISIBLE mentioning "sideways"
+	//   - explicit `camera_model = off` -> unchecked, warning hidden
+	//   - Original pathway -> unchecked & greyed, warning hidden even when stored value is empty/invalid
+	void testSceneCameraModelPresentEmptyAndInvalidWarning()
+	{
+		Vpv::RegisterConfigProviders();
+		struct Case { const char* name; const char* vpvText; bool expectChecked; bool expectWarn; const char* warnNeedle; };
+		const Case cases[] = {
+			{ "missing", "[vpv]\npipeline_original_pathway: off\n", true, false, "" },
+			{ "present-empty", "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model =\n", true, true, "(empty)" },
+			{ "invalid-token", "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model = sideways\n", true, true, "sideways" },
+			{ "explicit-off", "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model = off\n", false, false, "" },
+			{ "explicit-on", "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model = on\n", true, false, "" },
+			{ "original-empty", "[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_model =\n", false, false, "" },
+		};
+		for (const Case& c : cases)
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\nvector_demand: on\n");
+			{
+				QFile vf(VpvPath(path));
+				require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "write camera_model case vpv.cfg");
+				vf.write(c.vpvText);
+			}
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+			auto* model = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
+			auto* warn = control<QLabel>(dlg, Vpv::ObjectName("camera.camera_link_warning"));
+			require(model->isChecked() == c.expectChecked,
+				(std::string("camera_model checked mismatch for case: ") + c.name).c_str());
+			require(!warn->isHidden() == c.expectWarn,
+				(std::string("camera_link_warning visibility mismatch for case: ") + c.name).c_str());
+			if (c.expectWarn)
+			{
+				require(warn->text().contains(QString::fromLatin1(c.warnNeedle)) &&
+					warn->text().contains(QStringLiteral("default on"), Qt::CaseInsensitive),
+					(std::string("camera_link_warning text mismatch for case ") + c.name + ": " + S(warn->text())).c_str());
+			}
+		}
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -10386,5 +10404,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Batch 2A audit 2A.10 greyed Bill pointer and 5 VP-V shortcuts (CT-02/CT-26)", testBatch2aAuditGreyedBillPointerAndVpvShortcuts);
 	failures += run("VP-V: Batch 2A audit F47 failed backup abort and S9 F46 rename error", testBatch2aAuditFailedBackupAndRenameError);
 	failures += run("VP-V: mixed unsplit VideoProcessor.cfg Save keeps VP-V keys and refuses bad value", testMixedUnsplitHostConfigSavePreservesVpvKeysAndRefusesBadValue);
+	failures += run("VP-V: Scene Camera Model present-but-empty vs missing vs invalid warning (Step 5)", testSceneCameraModelPresentEmptyAndInvalidWarning);
 	return failures;
 }

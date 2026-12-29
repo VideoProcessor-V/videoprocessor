@@ -633,6 +633,7 @@ namespace VideoProcessorTest
 			checkLiveField("opticalFlowCostTrust", [](VpvRenderer::Fields& f) { f.opticalFlowCostTrust = !f.opticalFlowCostTrust; });
 			checkLiveField("opticalFlowFbCheck", [](VpvRenderer::Fields& f) { f.opticalFlowFbCheck = !f.opticalFlowFbCheck; });
 			checkLiveField("opticalFlowOnDemand", [](VpvRenderer::Fields& f) { f.opticalFlowOnDemand = (f.opticalFlowOnDemand == "on" ? "off" : "on"); });
+			checkLiveField("sceneCameraModel", [](VpvRenderer::Fields& f) { f.sceneCameraModel = !f.sceneCameraModel; });
 			checkLiveField("interpolationGrain", [](VpvRenderer::Fields& f) {
 				f.interpolationGrain = (f.interpolationGrain == InterpolationPolicy::Grain::Blend
 					? InterpolationPolicy::Grain::Preserve : InterpolationPolicy::Grain::Blend);
@@ -718,8 +719,8 @@ namespace VideoProcessorTest
 			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
 			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
 
-			// CF-C AMBIENT: 169 - 3 retired fields (ambientAdapt, ambientAdaptStrength, ambientAdaptReplaced removed from Fields).
-			Assert::AreEqual(166, liveFieldsChecked, L"Every single one of the 166 CopyLive fields must be checked individually");
+			// CF-C AMBIENT: 169 - 3 retired fields + 1 sceneCameraModel (owner 28 Dec 2026 camera spec) = 167 live fields.
+			Assert::AreEqual(167, liveFieldsChecked, L"Every single one of the 167 CopyLive fields must be checked individually");
 
 			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
 			{

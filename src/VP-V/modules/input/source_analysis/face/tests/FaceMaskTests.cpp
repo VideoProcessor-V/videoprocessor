@@ -291,7 +291,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(37, int(kFaceMask));
 			Assert::AreEqual(38, int(kRebasedPlanes), L"CF-D D1 appended rebased_planes after it (append-only)");
 			Assert::AreEqual(39, int(kP10dSingleSplitD), L"F34 M3 appended grain.split.d after rebased_planes (append-only)");
-			Assert::AreEqual(40, int(kSkeletonProductEnd));
+			Assert::AreEqual(40, int(kSceneCamera), L"Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s6) appended scene_camera (append-only)");
+			Assert::AreEqual(41, int(kSkeletonProductEnd));
 			Assert::AreEqual(36, int(kCameraFitField), L"the id before it is unchanged");
 			Assert::AreEqual(35, int(kP10gGrainLevel));
 			Assert::AreEqual(29, int(kSourceGeometry));

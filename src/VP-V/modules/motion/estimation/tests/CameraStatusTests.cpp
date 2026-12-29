@@ -189,85 +189,76 @@ namespace CameraStatusTestsNs
 
 		TEST_METHOD(ASwitchWhileTheModelIsOffIsShownAsInert)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired legacy switches are shown as
+			// "no longer used (kept in file; has no effect)" regardless of camera_model.
 			StatusInput in;
+			in.cam = CameraSettings::AllOff();
 			in.cam.use.grain = true;
 			in.cam.meas.staticGate = true;
 			const StatusText t = BuildStatus(in);
 			Assert::IsTrue(t.state == CameraState::InertSwitches);
-			Assert::IsTrue(Has(t.lines, "camera: model off; camera_model is off, so camera_meas_static_gate, camera_use_grain have no effect"));
-			Assert::IsTrue(Has(t.fallbacks, "camera_model: camera_model is off, so"));
+			Assert::IsTrue(Has(t.lines, "camera: camera_meas_static_gate, camera_use_grain: no longer used (kept in file; has no effect)"));
+			Assert::IsTrue(Has(t.fallbacks, "camera_settings: camera_meas_static_gate, camera_use_grain: no longer used (kept in file; has no effect)"));
 			Assert::IsTrue(t.detail.empty());
 		}
 
 		TEST_METHOD(EachStateHasItsText)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): camera_model alone (no legacy switches)
+			// emits no legacy camera status/fallback; retired camera_link / legacy keys surface as "no longer used".
 			StatusInput in;
 			in.cam.model = true;
 			StatusText t = BuildStatus(in);
-			Assert::IsTrue(t.state == CameraState::LinkOff);
-			Assert::IsTrue(Has(t.lines, "camera: model on; the camera link is not attached (camera_link is off)"));
-			Assert::IsTrue(Has(t.fallbacks, "camera_model: camera_link is off"));
+			Assert::IsTrue(t.state == CameraState::Off);
+			Assert::IsTrue(t.lines.empty() && t.fallbacks.empty(), L"camera_model alone produces no legacy camera noise");
 
 			in.linkReport = true;
-			in.linkProblem = "no frame analysis store for this renderer";
 			t = BuildStatus(in);
-			Assert::IsTrue(t.state == CameraState::LinkUnavailable);
-			Assert::IsTrue(Has(t.lines, "the camera link is unavailable (no frame analysis store for this renderer)"));
+			Assert::IsTrue(t.state == CameraState::InertSwitches);
+			Assert::IsTrue(Has(t.lines, "camera: camera_link: no longer used (kept in file; has no effect)"));
+			Assert::IsTrue(Has(t.fallbacks, "camera_settings: camera_link: no longer used (kept in file; has no effect)"));
 
-			in.coreAlive = true;
+			in.cam.aheadFit = true;
+			in.cam.use.dejudder = true;
 			t = BuildStatus(in);
-			Assert::IsTrue(t.state == CameraState::WaitingForEngine);
-			Assert::IsTrue(Has(t.lines, "camera: model on; waiting for the vector engine (P5a pending): no fit runs"));
-			Assert::IsTrue(Has(t.fallbacks, "camera_model: waiting for the vector engine (P5a pending)"));
-
-			in.engineAvailable = true;
-			t = BuildStatus(in);
-			Assert::IsTrue(t.state == CameraState::NoFitYet);
-			Assert::IsTrue(Has(t.lines, "camera: model on; no fit published yet; users none; reason none yet"));
-			Assert::IsTrue(t.fallbacks.empty(), L"waiting for the first fit is not a downgrade");
-
-			t = BuildStatus(Running());
-			Assert::IsTrue(t.state == CameraState::Fitting);
-			Assert::AreEqual<size_t>(1, t.lines.size());
-			Assert::AreEqual(std::string("camera: similarity 0.92, fit 0.3 ms; users none; reason ok"), t.lines[0]);
-			Assert::IsTrue(t.fallbacks.empty());
+			Assert::IsTrue(t.state == CameraState::InertSwitches);
+			Assert::IsTrue(Has(t.lines, "camera_link, camera_use_dejudder, camera_ahead_fit: no longer used (kept in file; has no effect)"));
+			Assert::IsTrue(Has(t.fallbacks, "camera_settings: camera_link, camera_use_dejudder, camera_ahead_fit: no longer used (kept in file; has no effect)"));
 		}
 
 		TEST_METHOD(EveryFitReasonHasText)
 		{
+			// Legacy fit reason strings remain non-empty while legacy code stays until acceptance (CAMERA-BUILD-SPEC-2 s2).
 			for (int r = 0; r <= static_cast<int>(CameraModel::Reason::Disabled); ++r)
 			{
-				StatusInput in = Running();
-				in.fit.reason = static_cast<CameraModel::Reason>(r);
-				const StatusText t = BuildStatus(in);
-				const std::string want = std::string("reason ") + CameraModel::ReasonTextOf(in.fit.reason, 0);
-				Assert::IsTrue(Has(t.lines, want.c_str()), W(want).c_str());
+				const char* text = CameraModel::ReasonTextOf(static_cast<CameraModel::Reason>(r), 0);
+				Assert::IsNotNull(text);
+				Assert::IsTrue(text[0] != '\0');
 			}
-			StatusInput dyn = Running();
-			dyn.fit.reason = CameraModel::Reason::Ambiguous;
-			dyn.fit.verdictFlags = CameraModel::kVerdictDynamicTexture;
-			Assert::IsTrue(Has(BuildStatus(dyn).lines, "reason ambiguous (dynamic texture, water-like)"));
-			dyn.fit.verdictFlags = CameraModel::kVerdictStaticCamera;
-			Assert::IsTrue(Has(BuildStatus(dyn).lines, "reason ambiguous (static background explains the motion better"));
-			StatusInput late = Running();
-			late.fit.published = false;
-			Assert::IsTrue(Has(BuildStatus(late).lines, "(late: not published before the frame)"));
+			Assert::IsTrue(std::string(CameraModel::ReasonTextOf(CameraModel::Reason::Ambiguous, CameraModel::kVerdictDynamicTexture))
+				.find("dynamic texture") != std::string::npos);
+			Assert::IsTrue(std::string(CameraModel::ReasonTextOf(CameraModel::Reason::Ambiguous, CameraModel::kVerdictStaticCamera))
+				.find("static background") != std::string::npos);
+			Assert::AreEqual(std::string("similarity"), std::string(ModelTypeText(CameraModel::ModelType::Similarity)));
+			Assert::AreEqual(std::string("homography"), std::string(ModelTypeText(CameraModel::ModelType::Homography)));
 		}
 
 		TEST_METHOD(TheUsersAreListed)
 		{
-			StatusInput in = Running();
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired camera_use_* keys are listed in
+			// file order under "no longer used (kept in file; has no effect)".
+			StatusInput in;
 			in.cam.use.grain = true;
 			in.cam.use.dejudder = true;
-			Assert::IsTrue(Has(BuildStatus(in).lines, "users grain+dejudder;"));
+			Assert::IsTrue(Has(BuildStatus(in).lines, "camera: camera_use_grain, camera_use_dejudder: no longer used"));
 			in.cam.use.deband = true;
-			Assert::IsTrue(Has(BuildStatus(in).lines, "users grain+deband+dejudder;"));
+			Assert::IsTrue(Has(BuildStatus(in).lines, "camera: camera_use_grain, camera_use_deband, camera_use_dejudder: no longer used"));
 		}
 
 		TEST_METHOD(InvalidAndUnknownKeysAreShownEvenWhenNothingElseIsSet)
 		{
 			StatusInput in;
-			in.cam.problems.push_back("camera_model 'maybe' is not valid (on|off); kept off");
+			in.cam.problems.push_back("camera_model 'maybe' is not valid (on|off); kept on");
 			in.cam.unknownKeys.push_back("camera_future");
 			const StatusText t = BuildStatus(in);
 			Assert::IsTrue(t.state == CameraState::Off);
@@ -279,28 +270,23 @@ namespace CameraStatusTestsNs
 
 		TEST_METHOD(TheDetailSectionHasWeightsDeadlinesAndGuidance)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): legacy camera_use_* and camera_meas_* keys
+			// are reported as retired in lines + fallbacks with no legacy guidance/deadline detail lines.
 			StatusInput in = Running();
+			in.linkReport = false;
 			in.cam.use.grain = true;
 			in.cam.use.dejudder = true;
 			in.cam.meas.guidedCandidate = true;
-			in.consumers.push_back(ConsumerFact{ "dejudder", true, 0.75 });
-			StatusText t = BuildStatus(in);
-			Assert::IsTrue(Has(t.detail, "camera deadline misses: 2 late (fitted 120, published 118)"));
-			Assert::IsTrue(Has(t.detail, "camera guidance: no pair guided yet"));
-			Assert::IsTrue(Has(t.detail, "camera use dejudder: on, weight 0.75"));
-			Assert::IsTrue(Has(t.detail, "camera use grain: on, weight n/a (no fit)"));
-			Assert::IsTrue(Has(t.detail, "camera use filler: off, weight n/a (no fit)"));
-			in.measurementLine = "camera guidance: narrow 71% (escalated 0.4%)";
-			t = BuildStatus(in);
-			Assert::IsTrue(Has(t.detail, "camera guidance: narrow 71% (escalated 0.4%)"));
-			in.cam.meas = CameraModel::MeasurementSwitches();
-			in.measurementLine.clear();
-			Assert::IsTrue(Has(BuildStatus(in).detail, "camera guidance: off (no measurement switch is on)"));
+			const StatusText t = BuildStatus(in);
+			Assert::IsTrue(t.state == CameraState::InertSwitches);
+			Assert::IsTrue(Has(t.lines, "camera_meas_guided_candidate, camera_use_grain, camera_use_dejudder: no longer used"));
+			Assert::IsTrue(Has(t.fallbacks, "camera_settings: camera_meas_guided_candidate, camera_use_grain, camera_use_dejudder: no longer used"));
+			Assert::IsTrue(t.detail.empty(), L"no legacy deadline/guidance detail lines when retired");
 		}
 
 		TEST_METHOD(DumpDropsAreVisible)
 		{
-			StatusInput in = Running();
+			StatusInput in;
 			in.dumpOn = true;
 			in.dumpDirectory = "D:\\dump\\clip";
 			in.dump.written = 5;
@@ -315,9 +301,7 @@ namespace CameraStatusTestsNs
 
 		TEST_METHOD(ADumpWithNoCameraKeyStillShowsItsDrops)
 		{
-			StatusInput in;   // nothing set in [vpv.camera]
-			in.linkReport = true;
-			in.coreAlive = true;
+			StatusInput in;   // nothing retired set in [vpv.camera]
 			in.dumpOn = true;
 			in.dumpDirectory = "D:\\dump\\clip";
 			in.dump.written = 2;
@@ -327,7 +311,7 @@ namespace CameraStatusTestsNs
 			Assert::IsTrue(t.lines.empty());
 			Assert::IsTrue(Has(t.detail, "camera dump: written 2, dropped 4, failed 0, queued 0"));
 			Assert::IsTrue(Has(t.fallbacks, "camera_dump: 4 item(s) dropped (the writer is behind), 0 failed to write"));
-			// A switch set while the model is off does not hide it either.
+			// A retired switch set does not hide the dump drops either.
 			in.cam.use.grain = true;
 			const StatusText inert = BuildStatus(in);
 			Assert::IsTrue(inert.state == CameraState::InertSwitches);
@@ -344,6 +328,7 @@ namespace CameraStatusTestsNs
 
 		TEST_METHOD(ALinkWithADumpAndNoKeyShowsTheDumpSection)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired camera_link never starts the old core or dump writer.
 			char dir[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, dir);
 			const std::string target = std::string(dir) + "vp-camera-status-dump2-" + std::to_string(GetCurrentProcessId());
@@ -351,8 +336,10 @@ namespace CameraStatusTestsNs
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsNotNull(rig.ext.DumpOf(rig.Host()));
-			Assert::IsTrue(rig.Command().find("camera dump: written 0, dropped 0, failed 0, queued 0") != std::string::npos);
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"old camera never starts");
+			Assert::IsNull(rig.ext.DumpOf(rig.Host()), L"old dump writer never starts");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link: no longer used"));
 		}
 
 		// ---- the extension ----
@@ -370,43 +357,43 @@ namespace CameraStatusTestsNs
 
 		TEST_METHOD(ModelOnWithTheLinkOffShowsWhyNothingRuns)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): scene camera runs inside MotionWarp without camera_link;
+			// legacy camera_use_grain in [vpv.camera] never starts the old core and is shown visibly as "no longer used".
 			Rig rig("[vpv.camera]\ncamera_model: on\ncamera_use_grain: on\n");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"camera_link is off: no core");
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"old camera extension never activates");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"no old camera core");
 			Assert::IsTrue(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted());
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), "camera=model on; the camera link is not attached (camera_link is off)"));
-			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), "report mode"), L"no report-mode line without camera_link");
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_model: camera_link is off"));
-			Assert::IsNull(rig.ext.Query("vpv.camera.v1"), L"no consumer is fed");
-			Assert::IsTrue(rig.Command().find("camera use grain: on, weight n/a (no fit)") != std::string::npos, L"Ctrl+Alt+D section");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty(), L"no old camera report-mode lines");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_use_grain: no longer used (kept in file; has no effect)"));
+			Assert::IsNull(rig.ext.Query("vpv.camera.v1"), L"no legacy consumer is fed");
 		}
 
 		TEST_METHOD(ModelOnWithTheLinkReportingWaitsForTheVectorEngine)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): even with camera_link=report + camera_use_dejudder=on,
+			// the old camera NEVER starts (CoreOf == nullptr) and both retired keys surface visibly as "no longer used".
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model: on\ncamera_use_dejudder: on\n");
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 6; ++s)
 				rig.Frame(s);
-			CameraLink::CameraLinkCore* core = rig.ext.CoreOf(rig.Host());
-			Assert::IsNotNull(core);
-			Assert::IsFalse(core->Allocated(), L"K3 allocates nothing: no vector engine");
-			Assert::IsFalse(core->HasThread());
-			const std::vector<std::string> lines = rig.Lines(RE::StatusKind::Lines);
-			Assert::IsTrue(Has(lines, "camera=report mode; fit idle (no vector engine yet, P5a pending)"), L"the K1 line is unchanged");
-			Assert::IsTrue(Has(lines, "camera=model on; waiting for the vector engine (P5a pending)"));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_model: waiting for the vector engine (P5a pending)"));
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"old camera never starts");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link, camera_use_dejudder: no longer used"));
 			Assert::IsNull(rig.ext.Query("vpv.camera.v1"));
 		}
 
 		TEST_METHOD(ASwitchSetWhileTheModelIsOffIsAFallback)
 		{
-			Rig rig("[vpv.camera]\ncamera_meas_static_gate: on\n");
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): retired legacy switches surface as "no longer used"
+			// even when camera_model: off (and remain inert).
+			Rig rig("[vpv.camera]\ncamera_model: off\ncamera_meas_static_gate: on\n");
 			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_model: camera_model is off, so camera_meas_static_gate have no effect"));
-			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).Measurement().Any(), L"inert until the model is on");
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_meas_static_gate: no longer used"));
+			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).Measurement().Any(), L"inert while camera_model is off");
 		}
 
 		TEST_METHOD(AnInvalidKeyIsShownWhileEverythingIsOff)
@@ -414,7 +401,8 @@ namespace CameraStatusTestsNs
 			Rig rig("[vpv.camera]\ncamera_model: maybe\n");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_model 'maybe' is not valid"));
+			Assert::IsTrue(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"invalid camera_model acts as default on (owner 28 Dec 2026)");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_model 'maybe' is not valid (on|off); kept on"));
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
 		}
 
@@ -424,51 +412,39 @@ namespace CameraStatusTestsNs
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::SettingsApplied, 1);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"Original forces camera_model off");
 			Assert::AreEqual<size_t>(0, rig.ext.HostStates());
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty());
 			rig.Life(RE::Lifecycle::SettingsApplied, 0);
-			Assert::IsTrue(rig.ext.Active(rig.Host()));
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"old camera never activates on VP-V");
+			Assert::IsTrue(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"VP-V pathway resolves camera_model on");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "no longer used"), L"VP-V shows retired keys");
 			rig.Life(RE::Lifecycle::SettingsApplied, 1);
 			Assert::IsFalse(rig.ext.Active(rig.Host()));
-			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"torn down");
+			Assert::IsFalse(rig.ext.CameraSettingsOf(rig.Host()).ModelWanted(), L"Original forces camera_model off again");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"no legacy core");
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty(), L"Original suppresses retired-key fallbacks");
 		}
 
 		TEST_METHOD(TheDumpWriterExistsOnlyWhenTheVariableNamesADirectory)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): legacy CameraExtension never starts the old core
+			// or dump writer thread even when VP_CAMERA_DUMP is set.
 			char dir[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, dir);
 			const std::string target = std::string(dir) + "vp-camera-status-dump-" + std::to_string(GetCurrentProcessId());
 			const std::string text = "[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model: on\n";
+			for (const char* envVal : { "", "1", target.c_str() })
 			{
-				EnvGuard unset("VP_CAMERA_DUMP", "");
+				EnvGuard guard("VP_CAMERA_DUMP", envVal);
 				Rig rig(text);
 				rig.ResyncApply("on");
 				rig.Life(RE::Lifecycle::GpuCreated);
-				Assert::IsNotNull(rig.ext.CoreOf(rig.Host()));
-				Assert::IsNull(rig.ext.DumpOf(rig.Host()), L"variable unset: no writer, no thread");
-			}
-			{
-				EnvGuard status("VP_CAMERA_DUMP", "1");
-				Rig rig(text);
-				rig.ResyncApply("on");
-				rig.Life(RE::Lifecycle::GpuCreated);
-				Assert::IsNull(rig.ext.DumpOf(rig.Host()), L"=1 keeps its older meaning (status log): no writer");
-			}
-			{
-				EnvGuard set("VP_CAMERA_DUMP", target.c_str());
-				Rig rig(text);
-				rig.ResyncApply("on");
-				rig.Life(RE::Lifecycle::GpuCreated);
-				const CameraLink::CameraDump* dump = rig.ext.DumpOf(rig.Host());
-				Assert::IsNotNull(dump);
-				Assert::IsTrue(dump->HasThread());
-				Assert::AreEqual(std::string("engine"), dump->Config().mode);
-				Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), "camera=model on"));
-				Assert::IsTrue(rig.Command().find("camera dump: written 0, dropped 0, failed 0, queued 0") != std::string::npos);
-				rig.Life(RE::Lifecycle::GpuReleased);
-				Assert::IsNull(rig.ext.DumpOf(rig.Host()), L"released with the host: the thread is joined");
+				Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"old camera core never starts");
+				Assert::IsNull(rig.ext.DumpOf(rig.Host()), L"old dump writer never starts");
+				Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_settings: camera_link: no longer used"));
 			}
 		}
 	};

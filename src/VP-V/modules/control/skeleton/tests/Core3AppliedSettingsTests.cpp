@@ -162,21 +162,30 @@ namespace Core3AppliedSettingsTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Core3_T3_CameraKeepsTheAppliedLinkAcrossAGpuCreatedReconcile)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): legacy camera_link never starts the old camera
+			// (Active == false, CoreOf == nullptr); GpuCreated (-1 reconcile) still keeps the cached applied settings
+			// and retired-key fallbacks without re-reading disk until the next SettingsApplied.
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_ahead_fit=on\n");
 			rig.ResyncApply("on");
 			rig.CamLife(RE::Lifecycle::SettingsApplied, 0);
 			Assert::AreEqual(1, rig.camLoads.load(), L"SettingsApplied reads the file once (the loader is wired)");
-			Assert::IsTrue(rig.cam.Active(rig.Host()), L"applied: camera_link report");
+			Assert::IsFalse(rig.cam.Active(rig.Host()), L"retired legacy camera never starts");
+			Assert::IsNull(rig.cam.CoreOf(rig.Host()), L"retired legacy camera never builds a core");
 			Assert::IsTrue(rig.cam.CameraSettingsOf(rig.Host()).aheadFit, L"applied: camera_ahead_fit on");
+			Assert::IsTrue(Has(rig.CamLines(RE::StatusKind::Fallbacks), "camera_link, camera_ahead_fit: no longer used"),
+				L"applied retired keys surface visibly");
 			rig.cfg.WriteHost("[vpv.skeleton]\ncamera_link=off\n");   // saved, not applied
 			rig.CamLife(RE::Lifecycle::GpuCreated);
 			Assert::AreEqual(1, rig.camLoads.load(), L"the GpuCreated reconcile must not read the file");
-			Assert::IsTrue(rig.cam.Active(rig.Host()), L"the APPLIED camera_link report stays");
-			Assert::IsNotNull(rig.cam.CoreOf(rig.Host()), L"and its core");
-			Assert::IsTrue(rig.cam.CameraSettingsOf(rig.Host()).aheadFit, L"the APPLIED camera_ahead_fit stays");
+			Assert::IsFalse(rig.cam.Active(rig.Host()), L"retired legacy camera stays inactive");
+			Assert::IsNull(rig.cam.CoreOf(rig.Host()), L"no legacy core");
+			Assert::IsTrue(rig.cam.CameraSettingsOf(rig.Host()).aheadFit, L"the APPLIED camera_ahead_fit stays cached across GpuCreated");
+			Assert::IsTrue(Has(rig.CamLines(RE::StatusKind::Fallbacks), "camera_link, camera_ahead_fit: no longer used"),
+				L"cached retired-key report stays across GpuCreated");
 			rig.CamLife(RE::Lifecycle::SettingsApplied, 0);
 			Assert::AreEqual(2, rig.camLoads.load(), L"negative control: SettingsApplied without sections reads the file");
-			Assert::IsFalse(rig.cam.Active(rig.Host()), L"negative control: and follows it (the file really says off)");
+			Assert::IsFalse(rig.cam.CameraSettingsOf(rig.Host()).aheadFit, L"negative control: file now omits camera_ahead_fit");
+			Assert::IsTrue(rig.CamLines(RE::StatusKind::Fallbacks).empty(), L"negative control: file says camera_link=off so retired fallback clears");
 		}
 
 		// FC (regression, green on c9a7): the camera's fallback read still fails closed on a rejected vpv.cfg and shows the error.

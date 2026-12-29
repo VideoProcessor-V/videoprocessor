@@ -68,19 +68,32 @@ namespace CameraSettingsTestsNs
 	public:
 		TEST_METHOD(EveryDefaultIsOff)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2/s9): camera_model defaults ON when missing;
+			// every retired legacy switch stays OFF, CameraSettings::AllOff() is all-false, and an unreadable
+			// file explicitly forces camera_model OFF with a visible problem.
 			const CameraSettings s;
-			Assert::IsFalse(s.model);
+			Assert::IsTrue(s.model, L"camera_model defaults ON when missing (owner 28 Dec 2026)");
 			Assert::IsTrue(s.overlay == OverlayMode::Off);
 			Assert::IsFalse(s.labelsGpu);
 			Assert::IsFalse(s.meas.Any());
 			Assert::IsFalse(s.use.Any());
-			Assert::IsFalse(s.AnySet());
-			Assert::IsFalse(s.Wanted());
+			Assert::IsFalse(s.AnyLegacySet());
+			Assert::IsTrue(s.AnySet() && s.ModelWanted() && s.Wanted());
 			for (const auto& kv : KeyValues(s))
+			{
+				const std::string want = (kv.first == "camera_model") ? "on" : "off";
+				Assert::AreEqual(want, kv.second, std::wstring(kv.first.begin(), kv.first.end()).c_str());
+			}
+			const CameraSettings allOff = CameraSettings::AllOff();
+			Assert::IsFalse(allOff.model || allOff.AnySet() || allOff.ModelWanted() || allOff.Wanted());
+			for (const auto& kv : KeyValues(allOff))
 				Assert::AreEqual(std::string("off"), kv.second, std::wstring(kv.first.begin(), kv.first.end()).c_str());
-			// A file without the section, and an unreadable file, both give the defaults.
+			// A file without the section gives default ON; an unreadable file explicitly forces OFF and records a problem.
 			Assert::IsTrue(TempCfg("[general]\nx=1\n").Load() == s);
-			Assert::IsTrue(Vpv::Camera::Load([](ConfigFile&) { return false; }) == s);
+			const CameraSettings unreadable = Vpv::Camera::Load([](ConfigFile&) { return false; });
+			Assert::IsTrue(unreadable == allOff, L"unreadable file must force camera_model OFF");
+			Assert::IsFalse(unreadable.problems.empty(), L"unreadable file must record a visible problem");
+			Assert::IsTrue(unreadable.problems[0].find("unreadable") != std::string::npos);
 		}
 
 		// Restored from r2/fix-camera 94d4b2846 + 1757b900c. NEEDS PRODUCTION ABSENT AT c9a7 (the P-MOTION PORT2 port of r2 b2369ee70's
@@ -116,7 +129,11 @@ namespace CameraSettingsTestsNs
 					(L"listed as unknown: " + std::wstring(k.begin(), k.end())).c_str());
 			Assert::IsTrue(s.problems.empty(), L"an unknown key is not an invalid value");
 			Assert::IsTrue(s.AnySet(), L"a set fit key counts as set");
-			Assert::IsFalse(s.Fit().Any(), L"camera_model off: the fit keys are inert");
+			// Owner 28 Dec 2026 camera spec: missing camera_model defaults ON, so explicit camera_model: off gates Fit().
+			Assert::IsTrue(s.model && s.Fit() == s.fit, L"missing camera_model defaults on so Fit() sees parsed fit keys");
+			CameraSettings off = s;
+			off.model = false;
+			Assert::IsFalse(off.Fit().Any(), L"camera_model off: the fit keys are inert");
 			CameraSettings m = s;
 			m.model = true;
 			Assert::IsTrue(m.Fit() == s.fit, L"camera_model on: the fit keys apply");
@@ -193,9 +210,14 @@ namespace CameraSettingsTestsNs
 			Assert::IsTrue(m.modelGlobal && m.guidedCandidate && m.narrowWindow && m.e1Skip && m.staticGate);
 			Assert::IsTrue(m.cutSkip && m.fadeNormalised && m.flashBridge && m.temporalSeed && m.tinyMoverRoi);
 			Assert::IsFalse(m.objects, L"objects has no key and stays off");
-			Assert::IsFalse(s.model);
+			Assert::IsTrue(s.model, L"owner 28 Dec 2026 camera spec: missing camera_model defaults on");
 			Assert::IsFalse(s.use.Any());
 			Assert::IsTrue(s.problems.empty());
+			// Negative control: explicit camera_model: off keeps measurement switches inert.
+			const CameraSettings sOff = TempCfg("[vpv.camera]\ncamera_model: off\ncamera_meas_static_gate: on\n").Load();
+			Assert::IsFalse(sOff.model);
+			Assert::IsTrue(sOff.meas.staticGate);
+			Assert::IsFalse(sOff.Measurement().Any());
 			// Each key alone sets exactly its own member.
 			int alone = 0;
 			for (size_t i = 0; i < kCameraKeyCount; ++i)
@@ -268,8 +290,9 @@ namespace CameraSettingsTestsNs
 			Assert::IsFalse(back.use.detail);
 			Assert::AreEqual(ToConfigText(mixed), ToConfigText(back));
 			Assert::IsTrue(back.problems.empty() && back.unknownKeys.empty());
-			// The defaults serialise to all off and read back as defaults.
+			// The defaults serialise with camera_model=on (owner 28 Dec 2026) and read back as defaults; AllOff() round-trips too.
 			Assert::IsTrue(TempCfg(ToConfigText(CameraSettings())).Load() == CameraSettings());
+			Assert::IsTrue(TempCfg(ToConfigText(CameraSettings::AllOff())).Load() == CameraSettings::AllOff());
 		}
 
 		TEST_METHOD(CaseAndBlanksAreTolerated)
@@ -282,13 +305,20 @@ namespace CameraSettingsTestsNs
 
 		TEST_METHOD(AnInvalidValueKeepsTheDefaultAndIsListed)
 		{
+			// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): invalid camera_model acts as missing (ON) and is listed.
 			const CameraSettings s = TempCfg("[vpv.camera]\ncamera_model: maybe\ncamera_model_overlay: sideways\ncamera_use_grain: on\n").Load();
-			Assert::IsFalse(s.model, L"kept off");
+			Assert::IsTrue(s.model, L"invalid camera_model acts as missing (default on)");
 			Assert::IsTrue(s.overlay == OverlayMode::Off, L"kept off");
 			Assert::IsTrue(s.use.grain, L"a valid key beside an invalid one still applies");
 			Assert::AreEqual<size_t>(2, s.problems.size());
-			Assert::IsTrue(s.problems[0].find("camera_model 'maybe' is not valid (on|off)") != std::string::npos);
+			Assert::IsTrue(s.problems[0].find("camera_model 'maybe' is not valid (on|off); kept on") != std::string::npos);
 			Assert::IsTrue(s.problems[1].find("camera_model_overlay 'sideways' is not valid (off|labels|residual|vectors)") != std::string::npos);
+
+			// Present-but-empty camera_model = is also invalid (unlike missing key) and kept on visibly.
+			const CameraSettings emptyVal = TempCfg("[vpv.camera]\ncamera_model =\n").Load();
+			Assert::IsTrue(emptyVal.model, L"present-but-empty camera_model resolves default on");
+			Assert::AreEqual<size_t>(1, emptyVal.problems.size(), L"present-but-empty camera_model must record a visible problem");
+			Assert::IsTrue(emptyVal.problems[0].find("camera_model '' is not valid (on|off); kept on") != std::string::npos);
 		}
 
 		TEST_METHOD(UnknownKeysAreListedAndLeftAlone)

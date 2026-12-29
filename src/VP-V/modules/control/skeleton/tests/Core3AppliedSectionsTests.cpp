@@ -160,6 +160,8 @@ namespace Core3AppliedSectionsTestsNs
 
 		// T4, camera link: camera_link comes from the applied [vpv.skeleton] map and camera_ahead_fit from the applied [vpv.camera]
 		// map, never from the file (which says report and has no camera section).
+		// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): legacy camera_link never starts the old camera
+		// (Active == false, CoreOf == nullptr), while applied maps still drive cached settings and retired-key fallbacks without disk reads.
 		TEST_METHOD(Core3_T4_AppliedSectionsBeatTheFileForTheCameraLink)
 		{
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
@@ -168,19 +170,27 @@ namespace Core3AppliedSectionsTestsNs
 			const Section none;
 			const Section ahead{ { "camera_ahead_fit", "on" } };
 			Applied(rig, 0, &linkOff, &none);
-			Assert::IsFalse(rig.cam.Active(rig.Host()), L"the applied camera_link off wins over the file's report");
+			Assert::IsFalse(rig.cam.Active(rig.Host()), L"retired legacy camera never activates");
+			Assert::IsNull(rig.cam.CoreOf(rig.Host()), L"retired legacy camera never constructs a core");
+			Assert::IsTrue(rig.CamLines(RE::StatusKind::Fallbacks).empty(), L"applied camera_link=off beats file's report (no retired-key fallback)");
 			Assert::AreEqual(0, rig.camLoads.load(), L"no file read when the applied sections are delivered");
 			Applied(rig, 0, &linkOn, &ahead);
-			Assert::IsTrue(rig.cam.Active(rig.Host()), L"the applied report builds the link");
+			Assert::IsFalse(rig.cam.Active(rig.Host()), L"retired legacy camera stays inactive even with camera_link=report");
+			Assert::IsNull(rig.cam.CoreOf(rig.Host()), L"no legacy core constructed");
 			Assert::IsTrue(rig.cam.CameraSettingsOf(rig.Host()).aheadFit, L"camera_ahead_fit from the applied map (the file has none)");
+			Assert::IsTrue(Has(rig.CamLines(RE::StatusKind::Fallbacks), "camera_link, camera_ahead_fit: no longer used"),
+				L"applied retired keys surface visibly without reading disk");
 			Assert::AreEqual(0, rig.camLoads.load(), L"still no file read");
 			rig.CamLife(RE::Lifecycle::SettingsApplied, 0);
 			Assert::AreEqual(1, rig.camLoads.load(), L"negative control: without sections the fallback reads the file once");
 			Assert::IsFalse(rig.cam.CameraSettingsOf(rig.Host()).aheadFit, L"negative control: the file's camera section is absent");
+			Assert::IsTrue(Has(rig.CamLines(RE::StatusKind::Fallbacks), "camera_link: no longer used"),
+				L"negative control: file's camera_link=report surfaces after fallback read");
 		}
 
 		// T6: Original (code 1) with applied sections asking for the lane and the camera link: neither is built and no file is read.
-		// Same objects: code 0 with the same sections builds both (the sections are effective), code 1 tears both down again.
+		// Same objects: code 0 with the same sections builds the lane and enables scene camera settings (while legacy camera_link
+		// never starts, owner 28 Dec 2026 camera spec s2); code 1 tears the lane down and forces camera settings off again.
 		TEST_METHOD(Core3_T6_OriginalWithAppliedSectionsBuildsNothingAndReadsNoFile)
 		{
 			Rig rig("[vpv.skeleton]\nanalysis_lane=on\ncamera_link=report\n");
@@ -193,15 +203,23 @@ namespace Core3AppliedSectionsTestsNs
 			Assert::AreEqual<size_t>(0, rig.sk.HostStates(), L"Original: no lane state");
 			Assert::IsFalse(rig.cam.Active(rig.Host()), L"Original: no camera link");
 			Assert::IsNull(rig.cam.CoreOf(rig.Host()));
+			Assert::IsFalse(rig.cam.CameraSettingsOf(rig.Host()).ModelWanted(), L"Original: camera_model explicitly forced off");
+			Assert::IsTrue(rig.CamLines(RE::StatusKind::Fallbacks).empty(), L"Original: no retired-key fallback shown");
 			Applied(rig, 0, &skeleton, &none);
 			Assert::IsTrue(rig.sk.Active(rig.Host()), L"control: the same sections on the VP-V pathway build the lane");
-			Assert::IsTrue(rig.cam.Active(rig.Host()), L"control: and the camera link");
+			Assert::IsFalse(rig.cam.Active(rig.Host()), L"retired legacy camera never starts on VP-V either");
+			Assert::IsNull(rig.cam.CoreOf(rig.Host()));
+			Assert::IsTrue(rig.cam.CameraSettingsOf(rig.Host()).ModelWanted(), L"control: VP-V pathway resolves default camera_model=on");
+			Assert::IsTrue(Has(rig.CamLines(RE::StatusKind::Fallbacks), "camera_link: no longer used"), L"control: retired camera_link shown on VP-V");
 			Applied(rig, 1, &skeleton, &none);
 			Assert::IsFalse(rig.sk.Active(rig.Host()) || rig.sk.TapRegistered(rig.Host()), L"Original again: lane and tap torn down");
-			Assert::IsFalse(rig.cam.Active(rig.Host()), L"Original again: camera link torn down");
+			Assert::IsFalse(rig.cam.Active(rig.Host()), L"Original again: legacy camera stays off");
+			Assert::IsFalse(rig.cam.CameraSettingsOf(rig.Host()).ModelWanted(), L"Original again: camera_model forced off");
+			Assert::IsTrue(rig.CamLines(RE::StatusKind::Fallbacks).empty(), L"Original again: fallbacks cleared");
 			rig.SkLife(RE::Lifecycle::GpuCreated);
 			rig.CamLife(RE::Lifecycle::GpuCreated);
 			Assert::IsFalse(rig.sk.Active(rig.Host()) || rig.cam.Active(rig.Host()), L"a -1 reconcile keeps the cached Original flag");
+			Assert::IsFalse(rig.cam.CameraSettingsOf(rig.Host()).ModelWanted(), L"a -1 reconcile keeps cached Original camera_model=off");
 			Assert::AreEqual(0, rig.skLoads.load(), L"no file read by the skeleton");
 			Assert::AreEqual(0, rig.camLoads.load(), L"no file read by the camera link");
 		}

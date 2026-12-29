@@ -901,9 +901,17 @@ namespace VideoProcessorTest
 
 			// 4. Vpv::Camera::CameraSettings::ActiveProfileFit():
 			{
+				// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): default CameraSettings{} has model == true
+				// (legacy switches false), while CameraSettings::AllOff() preserves the all-false invariant.
+				const Vpv::Camera::CameraSettings allOff = Vpv::Camera::CameraSettings::AllOff();
+				Assert::IsFalse(allOff.model || allOff.AnySet() || allOff.Fit().Any() || allOff.ActiveProfileFit().Any(),
+					L"CameraSettings::AllOff() must preserve all-false invariant");
+
 				const Vpv::Camera::CameraSettings def;
-				Assert::IsFalse(def.model || def.AnySet() || def.Fit().Any() || def.ActiveProfileFit().Any(),
-					L"Default CameraSettings{} must preserve all-false invariant");
+				Assert::IsTrue(def.model && !def.AnyLegacySet() && !def.Fit().Any(),
+					L"Default CameraSettings{} has camera_model default on (owner 28 Dec 2026) and legacy switches off");
+				Assert::IsTrue(def.ActiveProfileFit().waterExclude && def.ActiveProfileFit().dynTexture,
+					L"Default CameraSettings{} with model=true enables profile-default fit switches");
 
 				std::map<std::string, std::string> secOn;
 				secOn["camera_model"] = "on";

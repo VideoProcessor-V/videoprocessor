@@ -348,7 +348,6 @@ namespace
 			{ "vpv.motion.vector_demand", "on" },
 			{ "vpv.motion.render_ahead", "on" },
 			{ "vpv.motion.intent_motion", "on" },
-			{ "vpv.motion.fast_objects", "on" },
 			{ "vpv.repair.temporal_detail", "on" },
 			{ "vpv.repair.grain_separation", "auto" },
 			{ "config.vprenderer.deband_vp", "on" },
@@ -361,7 +360,6 @@ namespace
 			{ "vpv.colour.sdr_tone_shape", "knee" },
 			{ "vpv.colour.appearance", "on" },
 			{ "config.vprenderer.temporal_dither", "sigma_delta" },
-			{ "vpv.expert.camera_link", "report" },
 			{ "vpv.expert.analysis_lane", "on" },
 			{ "config.projector.default.protocol", "barco_ascii" },
 		};
@@ -885,32 +883,29 @@ namespace
 		require(dejudderFps.size() == 5, "5 dejudder_strength steps must produce 5 distinct SettingsFingerprints");
 
 		// 2B. Motion preset slider, motion_engine, optical_flow, motion_ahead_frames (0..4), interpolation,
-		//     render_ahead, intent_motion, fast_objects + fast_object_storm_ceiling (1 -> 16 -> 32), and Camera model.
+		//     render_ahead, intent_motion, fast_objects (locked per owner 28 Dec 2026 camera spec s2) +
+		//     fast_object_storm_ceiling parser monotonicity (1 -> 16 -> 32), and Camera model (default ON).
+		{
+			ConfigEditorWindow win(hostPath, 0, true);
+			QDialog& dlg = openVpv(win);
+			auto* camModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
+			auto* fo = requireControl<QComboBox>(dlg, QStringLiteral("vpv.motion.fast_objects"));
+			auto* storm = requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.motion.fast_object_storm_ceiling"));
+			rtRecordSwept(swept, fo->objectName());
+			rtRecordSwept(swept, storm->objectName());
+			require(camModel->isChecked(), "owner 28 Dec 2026: camera_model defaults ON");
+			require(!fo->isEnabled() && !storm->isEnabled(),
+				"owner 28 Dec 2026: fast_objects and fast_object_storm_ceiling stay locked even while camera_model is ON");
+		}
 		const int kStormSteps[3] = { 1, 16, 32 };
 		int prevStorm = 0;
 		for (int i = 0; i < 3; ++i)
 		{
-			{
-				ConfigEditorWindow win(hostPath, 0, true);
-				QDialog& dlg = openVpv(win);
-				auto* camModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
-				auto* fo = requireControl<QComboBox>(dlg, QStringLiteral("vpv.motion.fast_objects"));
-				auto* storm = requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.motion.fast_object_storm_ceiling"));
-				rtRecordSwept(swept, fo->objectName());
-				rtRecordSwept(swept, storm->objectName());
-				if (i == 0)
-				{
-					require(!camModel->isChecked() && !fo->isEnabled(),
-						"F23 negative control: fast_objects must be locked while camera_model is off");
-				}
-				rtDriveCheck(camModel, true);
-				require(fo->isEnabled(), "F23: camera_model=on must unlock fast_objects");
-				rtSelectComboChoice(fo, QStringLiteral("on"));
-				require(storm->isEnabled(), "fast_objects=on must enable fast_object_storm_ceiling");
-				rtDriveDoubleSpin(storm, static_cast<double>(kStormSteps[i]));
-				saveVpv(dlg);
-			}
-			const RtParsedSnapshot snap = rtLoadParsedSnapshot(hostPath);
+			QTemporaryDir stormDir;
+			const std::string stormVpv = "[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\n"
+				"fast_objects: on\nfast_object_storm_ceiling: " + std::to_string(kStormSteps[i]) + "\n";
+			const QString stormHost = writePair(stormDir, kRtBaseHostIni, stormVpv.c_str());
+			const RtParsedSnapshot snap = rtLoadParsedSnapshot(stormHost);
 			require(snap.fields.fastObjects && snap.fields.fastObjectStormCeiling == kStormSteps[i],
 				"fast_object_storm_ceiling parsed mismatch");
 			require(snap.fields.fastObjectStormCeiling > prevStorm, "fast_object_storm_ceiling must be strictly monotonic");
@@ -979,7 +974,7 @@ namespace
 			rtDriveLineEdit(intentShot, QStringLiteral("4.0"));
 			rtDriveLineEdit(intentEase, QStringLiteral("2.25"));
 
-			// Camera model + Developer camera switches (CT-09/A13: single expert.camera_ahead_fit control)
+			// Camera model (default ON, owner 28 Dec 2026 camera spec s2) + retired Developer camera switches (disabled "No longer used")
 			auto* camLink = requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.camera_link"));
 			auto* camModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
 			auto* camOverlay = requireControl<QComboBox>(dlg, QStringLiteral("vpv.camera.camera_model_overlay"));
@@ -1002,15 +997,18 @@ namespace
 			rtRecordSwept(swept, camDyn->objectName());
 			rtRecordSwept(swept, camStatic->objectName());
 
-			rtSelectComboChoice(camLink, QStringLiteral("report"));
-			rtDriveCheck(camModel, true);
-			rtSelectComboChoice(camOverlay, QStringLiteral("vectors"));
-			rtDriveCheck(expAhead, true);
-			rtDriveCheck(camDj, true);
-			rtDriveCheck(camDrive, true);
-			rtDriveCheck(camWater, true);
-			rtDriveCheck(camDyn, true);
-			rtDriveCheck(camStatic, true);
+			require(camModel->isChecked(), "owner 28 Dec 2026: camera_model defaults ON");
+			for (QWidget* retired : {
+				static_cast<QWidget*>(camLink), static_cast<QWidget*>(camOverlay), static_cast<QWidget*>(expAhead),
+				static_cast<QWidget*>(camDj), static_cast<QWidget*>(camDrive), static_cast<QWidget*>(camWater),
+				static_cast<QWidget*>(camDyn), static_cast<QWidget*>(camStatic) })
+			{
+				require(!retired->isEnabled() && retired->toolTip().contains(QStringLiteral("No longer used"), Qt::CaseInsensitive),
+					(std::string("owner 28 Dec 2026: retired camera control must be disabled as no longer used: ") +
+						retired->objectName().toStdString()).c_str());
+			}
+			// Drive camera_model OFF -> save -> verify explicit "off" and sceneCameraModel == false.
+			rtDriveCheck(camModel, false);
 
 			saveVpv(dlg);
 		}
@@ -1018,8 +1016,6 @@ namespace
 			const RtParsedSnapshot snap = rtLoadParsedSnapshot(hostPath);
 			require(snap.fields.motionEngine == "vp", "motion_engine=vp parse mismatch");
 			require(snap.fields.motionAheadFrames == 0, "motion_ahead_frames=0 parse mismatch");
-			require(snap.fields.vpvSkeletonValues.count("camera_link") == 1 &&
-				snap.fields.vpvSkeletonValues.at("camera_link") == "report", "camera_link=report parse mismatch");
 			require(snap.fields.interpolation == InterpolationPolicy::Mode::Always, "interpolation=always parse mismatch");
 			require(snap.fields.interpolationFallback == InterpolationPolicy::Fallback::Blend, "interpolation_fallback=blend parse mismatch");
 			require(!snap.fields.interpolationFillGaps, "interpolation_fill_gaps=off parse mismatch");
@@ -1031,24 +1027,24 @@ namespace
 			require(snap.fields.intentMotion && snap.fields.intentMotionPolicy == MotionIntentPolicy::Visibility &&
 				std::abs(snap.fields.intentMotionMin - 0.35) < 1e-6, "intent_motion tuning parse mismatch");
 			require(snap.fields.vpvCameraValues.count("camera_model") == 1 &&
-				snap.fields.vpvCameraValues.at("camera_model_overlay") == "vectors" &&
-				snap.fields.vpvCameraValues.at("camera_ahead_fit") == "on" &&
-				snap.fields.vpvCameraValues.at("camera_fit_water_exclude") == "on",
-				"[vpv.camera] controls must populate vpvCameraValues and vpvCameraSnapshot");
+				snap.fields.vpvCameraValues.at("camera_model") == "off" &&
+				!snap.fields.sceneCameraModel,
+				"owner 28 Dec 2026: unticking camera_model must write 'off' and set sceneCameraModel=false");
 		}
 
-		// 2C. [RT-12]: Unchecking vpv.expert.camera_ahead_fit serializes explicit "off".
+		// 2C. Re-checking vpv.camera.camera_model serializes explicit "on" and sets sceneCameraModel=true.
 		{
 			const QString vpvPath = vpvPathFor(hostPath);
 			ConfigEditorWindow win(hostPath, 0, true);
 			QDialog& dlg = openVpv(win);
-			rtDriveCheck(requireControl<QCheckBox>(dlg, QStringLiteral("vpv.developer.toggle")), true);
-			auto* expAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
-			require(expAhead->isChecked(), "expert.camera_ahead_fit starts checked from 2B");
-			rtDriveCheck(expAhead, false);
+			auto* camModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
+			require(!camModel->isChecked(), "camera_model starts unchecked from 2B");
+			rtDriveCheck(camModel, true);
 			saveVpv(dlg);
-			require(configValue(vpvPath, "vpv.camera", "camera_ahead_fit") == "off",
-				"[RT-12]: unchecking vpv.expert.camera_ahead_fit must write explicit 'off' to [vpv.camera]");
+			require(configValue(vpvPath, "vpv.camera", "camera_model") == "on",
+				"owner 28 Dec 2026: re-checking vpv.camera.camera_model must write explicit 'on' to [vpv.camera]");
+			const RtParsedSnapshot snap = rtLoadParsedSnapshot(hostPath);
+			require(snap.fields.sceneCameraModel, "re-checking camera_model must resolve sceneCameraModel=true");
 		}
 	}
 

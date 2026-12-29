@@ -245,7 +245,7 @@ namespace SchedulerS2Test
 				case kRefinedField:
 					want = JobClass::Derived;
 					break;
-				case kP12LightLevel: case kP10gGrainLevel: case kFaceMask: case kP10dSingleSplitD:
+				case kP12LightLevel: case kP10gGrainLevel: case kFaceMask: case kP10dSingleSplitD: case kSceneCamera:   // Owner 28 Dec 2026 camera spec: Derived-live read-only fill
 					want = JobClass::Derived;
 					jobbed = false;
 					break;
