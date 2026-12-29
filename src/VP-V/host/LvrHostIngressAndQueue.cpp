@@ -862,6 +862,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 			if (!stillQueued)
 			{
 				evicted.emplace_back(seq, it->second);
+				rs.m_queueFlight.RecordPendingDropLocked(seq);
 				it = rs.m_queueFlight.frameMeta.erase(it);
 			}
 			else

@@ -415,15 +415,14 @@ namespace VpvLvrHelpers
 	inline void PruneFrameMetaBeforeLocked(
 		std::unordered_map<uint64_t, VpvQueuedFrameMeta>& frameMeta,
 		uint64_t minKeepSequence,
-		uint64_t* outUndequeuedDropped = nullptr)
+		std::vector<uint64_t>* outUndequeuedDroppedSeqs = nullptr)
 	{
-		uint64_t undequeuedDropped = 0;
 		for (auto it = frameMeta.begin(); it != frameMeta.end();)
 		{
 			if (it->first < minKeepSequence)
 			{
-				if (!it->second.dequeuedOnce)
-					++undequeuedDropped;
+				if (!it->second.dequeuedOnce && outUndequeuedDroppedSeqs != nullptr)
+					outUndequeuedDroppedSeqs->push_back(it->first);
 				it = frameMeta.erase(it);
 			}
 			else
@@ -431,8 +430,6 @@ namespace VpvLvrHelpers
 				++it;
 			}
 		}
-		if (outUndequeuedDropped)
-			*outUndequeuedDropped = undequeuedDropped;
 	}
 
 	// Out-of-line host helpers defined once in LvrHostSettingsAndPathway.cpp / LvrHostSubsystemBridges.cpp.

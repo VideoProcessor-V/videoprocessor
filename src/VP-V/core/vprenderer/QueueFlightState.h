@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace Vpv
 {
@@ -73,6 +74,11 @@ struct QueueFlightStateT
 
     // Bounded map of per-sequence metadata (under m_queueMutex; pruned on dequeue/flush/drop).
     std::unordered_map<uint64_t, MetaT> frameMeta;
+    // Exact un-dequeued sequences evicted/popped from the queue while frameMeta was erased (under m_queueMutex);
+    // drained on dequeue to emit QueueEvent::Drop outside m_queueMutex before FramePhase::Begin.
+    // Cap matches SkeletonModule's kDropQueue (128).
+    static constexpr size_t kMaxPendingDropSeqs = 128u;
+    std::vector<uint64_t> pendingDropSeqs;
     QueueTimingPolicy::BacklogRunState backlogRun;
     // Half-2 cadence-repeat excursion guard (guarded by r.m_queueMutex).
     bool dequeuedCadenceRepeatInFlight = false;
@@ -136,6 +142,34 @@ struct QueueFlightStateT
         return out;
     }
 
+    void RecordPendingDropLocked(uint64_t seq)
+    {
+        if (seq == 0u)
+            return;
+        if (pendingDropSeqs.size() >= kMaxPendingDropSeqs)
+            pendingDropSeqs.erase(pendingDropSeqs.begin());
+        pendingDropSeqs.push_back(seq);
+    }
+
+    std::vector<uint64_t> TakePendingDropsBeforeLocked(uint64_t beforeSeq)
+    {
+        std::vector<uint64_t> out;
+        if (pendingDropSeqs.empty() || beforeSeq == 0u)
+            return out;
+        out.reserve(pendingDropSeqs.size());
+        size_t keep = 0u;
+        for (size_t i = 0u; i < pendingDropSeqs.size(); ++i)
+        {
+            const uint64_t seq = pendingDropSeqs[i];
+            if (seq < beforeSeq)
+                out.push_back(seq);
+            else
+                pendingDropSeqs[keep++] = seq;
+        }
+        pendingDropSeqs.resize(keep);
+        return out;
+    }
+
     void ClearInFlightLocked() noexcept
     {
         dequeuedCadenceRepeatInFlight = false;
@@ -150,6 +184,7 @@ struct QueueFlightStateT
         switch (mode)
         {
         case ResetMode::GenerationReset:
+            pendingDropSeqs.clear();
             pendingLowLatencyDrop.store(false, std::memory_order_release);
             pendingDequeuedStateTransition.store(false, std::memory_order_release);
             ClearInFlightLocked();
@@ -221,7 +256,10 @@ bool PopFrontQueueWithMetaAndTransitionLocked(
         if (dropMetaIt != flight.frameMeta.end())
         {
             const bool hadTransition = dropMetaIt->second.stateTransitionBefore;
+            const bool wasUndequeued = !dropMetaIt->second.dequeuedOnce;
             flight.frameMeta.erase(dropMetaIt);
+            if (wasUndequeued)
+                flight.RecordPendingDropLocked(dropped.sourceSequence);
             if (hadTransition)
             {
                 if (!queue.empty())
@@ -261,7 +299,10 @@ BacklogDropPruneResult BacklogDropPruneAndCountLocked(
             if (kv.second.stateTransitionBefore)
                 out.droppedTransition = true;
             if (!kv.second.dequeuedOnce)
+            {
                 ++out.realDroppedFrames;
+                flight.RecordPendingDropLocked(kv.first);
+            }
         }
         flight.frameMeta.clear();
         if (out.droppedTransition)

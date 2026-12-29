@@ -172,7 +172,11 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				}
 			}
 			if (dropMetaIt != m_queueFlight.frameMeta.end())
+			{
+				if (!dropMetaIt->second.dequeuedOnce)
+					m_queueFlight.RecordPendingDropLocked(dropCandidate->sourceSequence);
 				m_queueFlight.frameMeta.erase(dropMetaIt);
+			}
 
 			const uint64_t capacityDrops =
 				bill.m_queueCapacityDrops.fetch_add(1, std::memory_order_relaxed) + 1;
