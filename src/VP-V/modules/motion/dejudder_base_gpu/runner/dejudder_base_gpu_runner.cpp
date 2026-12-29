@@ -658,6 +658,10 @@ int main(int argc, char** argv) {
     };
 
     if (opt.mode == "parity") {
+        if (opt.film_rate <= 0.0 || opt.display_rate <= 0.0) {
+            std::cerr << "Parity mode requires positive --source-hz (or --film-hz) and --display-hz.\n";
+            return 2;
+        }
         // Parity mode: corner label is strictly disabled (empty string)!
         Station1Clock parityClock(opt.film_rate, opt.display_rate, 0.01, 0.5, 12, 2.5e-3, sw.time_tolerance_ms);
         const int32_t parityGridNum = parityClock.HasGrid() ? parityClock.GridNum() : 0;

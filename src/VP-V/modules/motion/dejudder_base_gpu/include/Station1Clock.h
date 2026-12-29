@@ -100,9 +100,10 @@ private:
 // Effective snap tolerance in source frames (Added 11:10 — replaces Added 10:55):
 //   - Rhythm LOCKED on its grid (locked_on_grid && grid_num > 0):
 //       min(tolerance_ms * film_hz / 1000, 0.25 / grid_num)
-//   - Rhythm DRIFTING, unlocked, or none (otherwise, when display_hz > 0):
+//   - Rhythm DRIFTING, unlocked, or none (when display_hz > 0):
 //       min(tolerance_ms * film_hz / 1000, 0.02 * (film_hz / display_hz))
-// Prevents pulling off-grid/drifting moments onto film frames while preserving untouched hits.
+//   - Otherwise (missing display_hz and not locked on grid): returns 0.0 (fails closed;
+//     never silently falls back to legacy uncapped tolerance_ms pulling).
 double EffectiveClockToleranceFrames(
     double tolerance_ms,
     double film_hz,

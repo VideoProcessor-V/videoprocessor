@@ -65,12 +65,16 @@ double EffectiveClockToleranceFrames(
         const double two_pct_advance = 0.02 * (film_hz / display_hz);
         return std::min(tol_frames, two_pct_advance);
     }
-    return tol_frames;
+    // Fail closed when display_hz <= 0 and not locked on a grid: never silently fall back
+    // to uncapped fixed tolerance_ms pulling.
+    return 0.0;
 }
 
 Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_sec, double motion_px) {
     const double true_pos = static_cast<double>(refresh_n) * ideal_ + offset_sec * film_hz_;
     double p = true_pos;
+    double drift_hard = 0.0;
+    double drift_lim = 0.0;
 
     if (!has_grid_ || tolerance_ms_ <= 0.0) {
         p = true_pos;
@@ -98,6 +102,8 @@ Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_s
             } else {
                 p = a + std::copysign(lim, d);
                 state_ = "drifting";
+                drift_hard = hard;
+                drift_lim = lim;
                 if (hard < soft) {
                     ++vetoed_;
                 }
@@ -115,11 +121,17 @@ Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_s
     // Final Added 11:10 rule:
     //   - Rhythm LOCKED on its grid: min(time_tolerance_ms, 0.25 / grid_num)
     //   - Rhythm DRIFTING, unlocked, or none: min(time_tolerance_ms, 0.02 * ideal)
-    if (tolerance_ms_ > 0.0 && film_hz_ > 0.0) {
+    // While drifting under high motion (motion_px > 0), also respect the hard pixel-motion veto
+    // (lim + snap <= hard = px_ / motion_px); bit-identical to clockchk2.py when motion_px == 0
+    // or on moderate pans where hard - lim >= 0.02 * ideal.
+    if (tolerance_ms_ > 0.0 && film_hz_ > 0.0 && display_hz_ > 0.0) {
         const bool locked_on_grid = has_grid_ && (state_ == "locked")
             && (std::fabs(p * static_cast<double>(grid_num_) - std::round(p * static_cast<double>(grid_num_))) < 1e-6);
-        const double tol_frames = EffectiveClockToleranceFrames(
+        double tol_frames = EffectiveClockToleranceFrames(
             tolerance_ms_, film_hz_, locked_on_grid ? grid_num_ : 0, display_hz_, locked_on_grid);
+        if (state_ == "drifting" && motion_px > 0.0) {
+            tol_frames = std::min(tol_frames, std::max(0.0, drift_hard - drift_lim));
+        }
         if (s <= tol_frames) {
             return { k, 0.0, state_ };
         }
