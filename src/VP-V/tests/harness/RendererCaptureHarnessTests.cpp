@@ -12877,24 +12877,59 @@ namespace Tests
 			// Cumulative pan offsets with distinct per-frame velocities across EVERY adjacent pair (incl. wrap-around):
 			// deltas: (-16), +8, +16, -12, +20, -16, +12, -20, +12, -16, +20, -8 (every adjacent pair differs by >= 8 px).
 			static constexpr int kPanDx[12] = { 0, 8, 24, 12, 32, 16, 28, 8, 20, 4, 24, 16 };
+			// Build one aperiodic multi-scale 2D texture (zero spatial periodicity, unlike a repeating checkerboard
+			// which aliases by exact (48*a, 48*b) symmetries in optical flow).
+			const auto texBase = std::make_shared<std::vector<uint16_t>>(static_cast<size_t>(1920) * 1080u);
+			{
+				auto hash2d = [](uint32_t x, uint32_t y, uint32_t seed) -> uint32_t {
+					uint32_t h = (x * 374761393u) ^ (y * 668265263u) ^ (seed * 2246822519u);
+					h = (h ^ (h >> 13)) * 1274126177u;
+					return (h ^ (h >> 16)) & 255u;
+				};
+				auto smoothCell = [&](int x, int y, int step, uint32_t seed) -> uint32_t {
+					const int gx = x / step;
+					const int gy = y / step;
+					const int fx = x - gx * step;
+					const int fy = y - gy * step;
+					const uint32_t v00 = hash2d(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), seed);
+					const uint32_t v10 = hash2d(static_cast<uint32_t>(gx + 1), static_cast<uint32_t>(gy), seed);
+					const uint32_t v01 = hash2d(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy + 1), seed);
+					const uint32_t v11 = hash2d(static_cast<uint32_t>(gx + 1), static_cast<uint32_t>(gy + 1), seed);
+					const uint32_t top = (v00 * static_cast<uint32_t>(step - fx) + v10 * static_cast<uint32_t>(fx)) / static_cast<uint32_t>(step);
+					const uint32_t bot = (v01 * static_cast<uint32_t>(step - fx) + v11 * static_cast<uint32_t>(fx)) / static_cast<uint32_t>(step);
+					return (top * static_cast<uint32_t>(step - fy) + bot * static_cast<uint32_t>(fy)) / static_cast<uint32_t>(step);
+				};
+				for (int y = 0; y < 1080; ++y)
+				{
+					for (int x = 0; x < 1920; ++x)
+					{
+						const uint32_t coarse = smoothCell(x, y, 64, 1u);
+						const uint32_t mid = smoothCell(x, y, 16, 2u);
+						const uint32_t fine = smoothCell(x, y, 6, 3u);
+						const uint32_t v = 120u + (coarse * 3u + mid * 2u + fine) / 2u;
+						(*texBase)[static_cast<size_t>(y) * 1920u + static_cast<size_t>(x)] =
+							static_cast<uint16_t>((std::min)(900u, (std::max)(100u, v)));
+					}
+				}
+			}
 			FramePlan plan;
 			plan.rateNumerator = 24000;
 			plan.rateDenominator = 1001;
 			plan.preRenderCount = 12;
 			plan.enforceSourceOnTime = true;
 			plan.waitForRendering = true;
-			plan.customFill = [](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
+			plan.customFill = [texBase](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
 				const int ox = kPanDx[k % 12];
 				for (int y = 0; y < h; ++y)
 				{
+					const uint16_t* baseRow = texBase->data() + static_cast<size_t>(y) * static_cast<size_t>(w);
 					uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rb * y);
 					for (int pack = 0; pack < (w + 5) / 6; ++pack)
 					{
 						auto luma = [&](int x) -> uint32_t {
 							int sx = (x - ox) % w;
 							if (sx < 0) sx += w;
-							const uint32_t pat = (((sx / 48) + (y / 48)) & 1) ? 780u : 180u;
-							return pat + static_cast<uint32_t>((sx & 15) * 4);
+							return static_cast<uint32_t>(baseRow[sx]);
 						};
 						const int x = pack * 6;
 						row[pack * 4 + 0] = 512u | (luma(x) << 10) | (512u << 20);
