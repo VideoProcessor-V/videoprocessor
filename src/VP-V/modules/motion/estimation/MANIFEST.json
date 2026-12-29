@@ -239,7 +239,9 @@
     "src/VP-V/modules/motion/estimation/scene_camera/CardCameraShaderSource.h",
     "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.h",
     "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.cpp",
-    "src/VP-V/modules/motion/estimation/scene_camera/README.md"
+    "src/VP-V/modules/motion/estimation/scene_camera/README.md",
+    "src/VP-V/modules/motion/estimation/scene_camera/tests/CardCameraStep1CpuTests.cpp",
+    "src/VP-V/modules/motion/estimation/scene_camera/tests/CardCameraStep1GpuTests.cpp"
   ],
   "parked_files": [
     "src/VP-V/modules/motion/estimation/fast_objects/README.md",
