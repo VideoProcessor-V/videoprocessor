@@ -125,41 +125,41 @@ bool ProjectPlaceToFrameHalf(
     int2 halfDim,
     out float2 outPtHalf) {
     outPtHalf = float2(0.0f, 0.0f);
+    bool ok = false;
     float2 xyh = (place4K + 0.5f) * 0.5f;
     int delta = frameIdx - anchorFrameIdx;
 
     if (thingId == kFrameFetchThingBg) {
-        float2 p0 = BackLookbackBg5(anchorMotionTex, false, xyh, moment, halfDim);
-        if (delta == 0) {
-            outPtHalf = p0;
-            return true;
+        if (delta >= -1 && delta <= 2) {
+            float2 p0 = BackLookbackBg5(anchorMotionTex, false, xyh, moment, halfDim);
+            if (delta == 0) {
+                outPtHalf = p0;
+                ok = true;
+            } else if (delta == -1) {
+                outPtHalf = p0 + SampleBgMotion(anchorMotionTex, true, p0, halfDim);
+                ok = true;
+            } else {
+                float2 p1 = p0 + SampleBgMotion(anchorMotionTex, false, p0, halfDim);
+                if (delta == 1) {
+                    outPtHalf = p1;
+                    ok = true;
+                } else {
+                    outPtHalf = p1 + SampleBgMotion(nextMotionTex, false, p1, halfDim);
+                    ok = true;
+                }
+            }
         }
-        if (delta == -1) {
-            outPtHalf = p0 + SampleBgMotion(anchorMotionTex, true, p0, halfDim);
-            return true;
-        }
-        float2 p1 = p0 + SampleBgMotion(anchorMotionTex, false, p0, halfDim);
-        if (delta == 1) {
-            outPtHalf = p1;
-            return true;
-        }
-        if (delta == 2) {
-            outPtHalf = p1 + SampleBgMotion(nextMotionTex, false, p1, halfDim);
-            return true;
-        }
-        return false;
     } else {
         // Thing motion (forward from anchor k, backward from k+1).
         if (delta == 0) {
             outPtHalf = BackLookbackThing5(anchorMotionTex, false, xyh, moment, halfDim);
-            return true;
-        }
-        if (delta == 1) {
+            ok = true;
+        } else if (delta == 1) {
             outPtHalf = BackLookbackThing5(nextMotionTex, true, xyh, 1.0f - moment, halfDim);
-            return true;
+            ok = true;
         }
-        return false;
     }
+    return ok;
 }
 
 // Picture sampling helpers routed strictly through Access.hlsli (part-pixel capable).
