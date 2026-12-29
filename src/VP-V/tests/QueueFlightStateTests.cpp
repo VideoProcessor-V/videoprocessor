@@ -1003,5 +1003,80 @@ namespace QueueFlightStateTestsNs
 					L"negative control: AfterPresent verifier must catch CurrentQueueHold inside a renamed m_queueMutex scope");
 			}
 		}
+
+		// Exact host drop seq tracking across PopFrontQueueWithMetaAndTransitionLocked,
+		// BacklogDropPruneAndCountLocked(empty vs non-empty), RecordPendingDropLocked cap,
+		// TakePendingDropsBeforeLocked split, and ResetMode::GenerationReset clear.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PendingDropSeqsTrackExactUndequeuedDropsAcrossAllPaths)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PendingDropSeqsTrackExactUndequeuedDropsAcrossAllPaths)
+		{
+			// 1. PopFrontQueueWithMetaAndTransitionLocked records !dequeuedOnce only when no repeat remains.
+			{
+				TestFlightState st;
+				st.frameMeta[10u] = TestMeta{ /*dequeuedOnce=*/false, false, 60.0 };
+				st.frameMeta[11u] = TestMeta{ /*dequeuedOnce=*/true, false, 60.0 };
+				st.frameMeta[12u] = TestMeta{ /*dequeuedOnce=*/false, false, 60.0 };
+				std::deque<TestQueuedFrame> q;
+				q.push_back(TestQueuedFrame{ 10u, false });
+				q.push_back(TestQueuedFrame{ 10u, true }); // cadence repeat of 10 still queued
+				q.push_back(TestQueuedFrame{ 11u, false });
+				q.push_back(TestQueuedFrame{ 12u, false });
+
+				Assert::IsTrue(PopFrontQueueWithMetaAndTransitionLocked(q, st, [](const TestQueuedFrame&) {}));
+				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size(), L"repeat of seq 10 still queued must not record drop yet");
+				Assert::IsTrue(PopFrontQueueWithMetaAndTransitionLocked(q, st, [](const TestQueuedFrame&) {}));
+				Assert::AreEqual(size_t(1), st.pendingDropSeqs.size(), L"last copy of undequeued seq 10 must record drop");
+				Assert::AreEqual(uint64_t(10), st.pendingDropSeqs[0]);
+				Assert::IsTrue(PopFrontQueueWithMetaAndTransitionLocked(q, st, [](const TestQueuedFrame&) {}));
+				Assert::AreEqual(size_t(1), st.pendingDropSeqs.size(), L"already-dequeued seq 11 must not record drop");
+				Assert::IsTrue(PopFrontQueueWithMetaAndTransitionLocked(q, st, [](const TestQueuedFrame&) {}));
+				Assert::AreEqual(size_t(2), st.pendingDropSeqs.size(), L"undequeued seq 12 must record drop");
+				Assert::AreEqual(uint64_t(12), st.pendingDropSeqs[1]);
+
+				// TakePendingDropsBeforeLocked(12) drains < 12 and retains >= 12.
+				const std::vector<uint64_t> before12 = st.TakePendingDropsBeforeLocked(12u);
+				Assert::AreEqual(size_t(1), before12.size());
+				Assert::AreEqual(uint64_t(10), before12[0]);
+				Assert::AreEqual(size_t(1), st.pendingDropSeqs.size());
+				Assert::AreEqual(uint64_t(12), st.pendingDropSeqs[0]);
+			}
+
+			// 2. BacklogDropPruneAndCountLocked records undequeued seqs ONLY when queue empties (non-empty notifies directly).
+			{
+				TestFlightState stNonEmpty;
+				stNonEmpty.frameMeta[20u] = TestMeta{ false, false, 60.0 };
+				stNonEmpty.frameMeta[21u] = TestMeta{ false, false, 60.0 };
+				std::deque<TestQueuedFrame> q;
+				q.push_back(TestQueuedFrame{ 21u, false });
+				(void)BacklogDropPruneAndCountLocked(q, stNonEmpty);
+				Assert::AreEqual(size_t(0), stNonEmpty.pendingDropSeqs.size(),
+					L"non-empty backlog prune notifies Drop directly in OnBacklogDrop and must not double-record");
+
+				TestFlightState stEmpty;
+				stEmpty.frameMeta[30u] = TestMeta{ true, false, 60.0 };
+				stEmpty.frameMeta[31u] = TestMeta{ false, false, 60.0 };
+				std::deque<TestQueuedFrame> emptyQ;
+				(void)BacklogDropPruneAndCountLocked(emptyQ, stEmpty);
+				Assert::AreEqual(size_t(1), stEmpty.pendingDropSeqs.size(),
+					L"empty-queue backlog prune must record undequeued seq 31 for next dequeue");
+				Assert::AreEqual(uint64_t(31), stEmpty.pendingDropSeqs[0]);
+			}
+
+			// 3. Cap enforcement keeps newest kMaxPendingDropSeqs entries and GenerationReset clears them.
+			{
+				TestFlightState st;
+				st.RecordPendingDropLocked(0u);
+				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size(), L"seq 0 must be ignored");
+				for (uint64_t s = 1u; s <= TestFlightState::kMaxPendingDropSeqs + 5u; ++s)
+					st.RecordPendingDropLocked(s);
+				Assert::AreEqual(TestFlightState::kMaxPendingDropSeqs, st.pendingDropSeqs.size());
+				Assert::AreEqual(uint64_t(6u), st.pendingDropSeqs.front(), L"overflow cap must retain newest entries");
+				Assert::AreEqual(uint64_t(TestFlightState::kMaxPendingDropSeqs + 5u), st.pendingDropSeqs.back());
+				st.ResetLocked(TestFlightState::ResetMode::GenerationReset);
+				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size(), L"GenerationReset must clear pendingDropSeqs");
+			}
+		}
 	};
 }
