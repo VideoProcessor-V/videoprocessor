@@ -17,6 +17,7 @@
 #include "VpvQueueRows.h"
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
 #include "VpvRenderingProfileSections.h"
 #include <VP-V/modules/control/config/VpvLiveFallbacksShm.h>
 
@@ -2434,15 +2435,12 @@ namespace Vpv
 					std::string vd = state->Get("vector_demand");
 					if (vd.empty()) vd = TierTable().Default("vector_demand");
 					const bool motionOff = SameValue(vd, "off");
-					// F23: fast objects require both the motion engine and the camera model to be enabled
-					// (preserving the F22 hold on camera_fit defaults).
-					const bool cameraModelOn = state->host.value &&
-						state->host.value(QStringLiteral("vpv.camera"), QStringLiteral("camera_model")).trimmed()
-							.compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0;
-					const bool lockFastObj = motionOff || !cameraModelOn;
+					// CAMERA-BUILD-SPEC-2 s2: "Fast objects" needs the retired P7/P8 camera record (no longer produced);
+					// keep it locked unconditionally.
+					const bool lockFastObj = true;
 					const QString why = motionOff
 						? QStringLiteral("Used only when the motion engine is on.")
-						: QStringLiteral("Needs the camera model enabled first ([vpv.camera] camera_model = on).");
+						: QStringLiteral("Locked: Fast objects needs the old camera record (no longer produced).");
 					auto setLocked = [&](QWidget* w, bool shouldLock)
 					{
 						if (!w) return;
@@ -2477,7 +2475,7 @@ namespace Vpv
 						for (const QPointer<QWidget>& wp : lock->cachedControls)
 							setLocked(wp.data(), true);
 						lock->locked = true;
-						lock->unusedBecause = motionOff ? QStringLiteral("the motion engine is off") : QStringLiteral("the camera model is off");
+						lock->unusedBecause = motionOff ? QStringLiteral("the motion engine is off") : QStringLiteral("the old camera record is no longer produced");
 						if (lock->note)
 						{
 							lock->note->setText(why);
@@ -2503,34 +2501,30 @@ namespace Vpv
 		void ApplyF106OverrideNotices(const std::shared_ptr<State>& state, bool vpvOn,
 			const WidgetNameIndex* upstreamIdx, const WidgetNameIndex* rootIdx);   // defined below
 
-		// Camera K3 (docs 61 section 3.1): everyday preview toggle on Motion > Main (default off).
-		// All 18 developer diagnostic switches live in Developer > Pipeline & Diagnostics (MakeCameraDebugCard)
-		// and stay synchronised through state->RefreshAll().
+		// CAMERA-BUILD-SPEC-2 s2: scene camera toggle on Motion > Main (on by default; unticking writes explicit "off").
+		// Legacy developer switches live in Developer > Pipeline & Diagnostics (MakeCameraDebugCard) marked "no longer used".
 		CardBox MakeCameraPreviewCard(const std::shared_ptr<State>& state, QVBoxLayout* parentLayout = nullptr)
 		{
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("motion.card.camera")),
-				QStringLiteral("Global Camera Model (Experimental \u2014 Default Off)"),
-				QStringLiteral("Experimental: fits one global camera motion per source frame pair. Off by default and off on the Original pathway."),
+				QStringLiteral("Scene Camera Model"),
+				QStringLiteral("Fits the scene's camera motion per source frame pair inside the motion stage to refine block vectors. On by default; off on the Original pathway."),
 				false);
 			if (parentLayout) parentLayout->addWidget(card.frame);
 
 			auto* model = new QCheckBox(QStringLiteral("Camera model"));
 			model->setObjectName(ObjectName(QStringLiteral("camera.camera_model")));
-			model->setToolTip(QStringLiteral("Experimental (default off). Key camera_model (section [vpv.camera]). Fits one camera motion per source frame pair "
-				"for camera-guided motion steps. Needs Camera link = Report in Developer > Pipeline & Diagnostics ([vpv.skeleton] camera_link = report) to attach."));
+			model->setToolTip(QStringLiteral("Key camera_model (section [vpv.camera], default on). Fits one scene camera motion per source frame pair "
+				"inside the motion stage. Untick to disable (writes off). Works without analysis_lane or camera_link."));
 			card.Form()->addRow(QStringLiteral("Camera model"), model);
 
 			auto* previewNote = Help(QStringLiteral(
-				"Experimental feature (default off). Follows the motion engine: when the motion engine is off, the camera model is off. "
-				"Developer switches and diagnostics live in Developer > Pipeline & Diagnostics (enable \"Show developer tools\" above)."));
+				"On by default. Follows the motion engine: when the motion engine is off, the scene camera is off. "
+				"Unticking writes camera_model = off; leaving it untouched writes nothing."));
 			previewNote->setProperty("help", true);
 			card.Add(previewNote);
 
-			// W23-CFG-H3: surface inline guidance whenever camera_model = on while [vpv.skeleton] camera_link is off.
-			auto* linkWarn = Help(QStringLiteral(
-				"Camera link is currently off ([vpv.skeleton] camera_link = off), so the camera fit will stay detached. "
-				"Enable Camera link = Report in Developer > Pipeline & Diagnostics to attach it."));
+			auto* linkWarn = Help(QString());
 			linkWarn->setObjectName(ObjectName(QStringLiteral("camera.camera_link_warning")));
 			linkWarn->setVisible(false);
 			card.Add(linkWarn);
@@ -2538,8 +2532,9 @@ namespace Vpv
 			QObject::connect(model, &QCheckBox::toggled, model, [state, camSection](bool on)
 			{
 				if (state->refreshing || !state->host.setValue) return;
-				state->host.setValue(camSection, QStringLiteral("camera_model"), on ? QStringLiteral("on") : QString());
-				state->RefreshAll();   // the dependants in Developer > Camera diagnostics grey or un-grey at once
+				// CAMERA-BUILD-SPEC-2 s2: unticking MUST explicitly write "off" (deleting the key means on).
+				state->host.setValue(camSection, QStringLiteral("camera_model"), on ? QStringLiteral("on") : QStringLiteral("off"));
+				state->RefreshAll();
 			});
 
 			state->refreshers.push_back([model, linkWarn, camSection](const std::shared_ptr<State>& state)
@@ -2548,20 +2543,19 @@ namespace Vpv
 				{
 					return state->host.value ? state->host.value(section, key).trimmed() : QString();
 				};
-				const auto isOn = [](const QString& v) { return v.compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0; };
 				const bool original = !state->vpvOn;   // W23-CFG-L2
 				std::string vd = state->Get("vector_demand");
 				if (vd.empty()) vd = TierTable().Default("vector_demand");
 				const bool motionOff = SameValue(vd, "off");
-				const bool modelOn = isOn(get(camSection, QStringLiteral("camera_model")));
-				const bool linkOn = get(QStringLiteral("vpv.skeleton"), QStringLiteral("camera_link")).compare(QStringLiteral("report"), Qt::CaseInsensitive) == 0;
+				const std::string rawModel = get(camSection, QStringLiteral("camera_model")).toStdString();
+				const bool modelOn = Vpv::Camera::ResolveCameraModel(rawModel.empty() ? nullptr : &rawModel, original).enabled;
 				const QString originalReason = QStringLiteral("Greyed: the Original pathway is on (VP's additions are off).");
 				const QString motionOffReason = QStringLiteral("Used only when the motion engine is on.");
 				const QSignalBlocker blocker(model);
 				model->setChecked(modelOn);
 				model->setEnabled(!original && !motionOff);
 				SetGreyReason(model, original ? originalReason : motionOff ? motionOffReason : QString());
-				linkWarn->setVisible(!original && !motionOff && modelOn && !linkOn);
+				linkWarn->setVisible(false);
 			});
 			return card;
 		}
@@ -2599,9 +2593,8 @@ namespace Vpv
 					"Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit. Default off.", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
-			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),
-				QStringLiteral("Experimental diagnostics and per-stage switches for the global camera model (enable Camera model on Motion > Main first). "
-					"Everything is off by default and the Original pathway keeps it off. The switches act only while Camera model is on."), true);
+			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Legacy camera switches (no longer used)"),
+				QStringLiteral("These switches belonged to the retired camera link and are no longer used. Stored values are kept untouched in the file and have no effect."), true);
 			if (parentLayout) parentLayout->addWidget(card.frame);
 
 			auto* overlay = new QComboBox;
@@ -2657,15 +2650,10 @@ namespace Vpv
 				};
 				const auto isOn = [](const QString& v) { return v.compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0; };
 				const bool original = !state->vpvOn;   // W23-CFG-L2
-				std::string vd = state->Get("vector_demand");
-				if (vd.empty()) vd = TierTable().Default("vector_demand");
-				const bool motionOff = SameValue(vd, "off");
-				const bool modelOn = isOn(get(camSection, QStringLiteral("camera_model")));
-				const QString originalReason = QStringLiteral("Greyed: the Original pathway is on (VP's additions are off).");
-				const QString motionOffReason = QStringLiteral("Greyed: used only when the motion engine is on (the stored value is kept).");
-				const QString modelReason = QStringLiteral("Greyed: used only when Camera model is on (the stored value is kept).");
-				const bool enabled = !original && !motionOff && modelOn;
-				const QString reason = original ? originalReason : motionOff ? motionOffReason : !modelOn ? modelReason : QString();
+				const std::string rawModel = get(camSection, QStringLiteral("camera_model")).toStdString();
+				const bool modelOn = Vpv::Camera::ResolveCameraModel(rawModel.empty() ? nullptr : &rawModel, original).enabled;
+				(void)modelOn;
+				const QString retiredReason = QStringLiteral("No longer used (kept in file; has no effect).");
 				{
 					const QSignalBlocker blocker(overlay);
 					const QString value = get(camSection, QStringLiteral("camera_model_overlay")).toLower();
@@ -2673,34 +2661,19 @@ namespace Vpv
 					for (int i = 0; i < overlay->count(); ++i)
 						if (overlay->itemData(i).toString() == value) index = i;
 					overlay->setCurrentIndex(index);
-					overlay->setEnabled(enabled);
-					SetGreyReason(overlay, reason);
+					overlay->setEnabled(false);
+					SetGreyReason(overlay, retiredReason);
 				}
 				const int prefix = ObjectName(QStringLiteral("camera.")).size();
-				const QString unwiredReason = QStringLiteral("Greyed: not yet wired in downstream modules.");
 				for (size_t i = 0; i < boxes.size(); ++i)
 				{
 					QCheckBox* box = boxes[i];
 					const QSignalBlocker blocker(box);
-					// F143 / F176: show the running value; camera_fit_water_exclude and camera_fit_dyn_texture
-					// default ON via CameraSettings::ActiveProfileFit() when not explicitly set to "off".
 					const QString key = box->objectName().mid(prefix);
 					const QString val = get(camSection, key);
-					const bool defaultOn =
-						key == QStringLiteral("camera_fit_water_exclude") ||
-						key == QStringLiteral("camera_fit_dyn_texture");
-					const bool isOff = val.compare(QStringLiteral("off"), Qt::CaseInsensitive) == 0;
-					box->setChecked(isOn(val) ? true : isOff ? false : defaultOn);
-					if (kBoxes[i].unwired)
-					{
-						box->setEnabled(false);
-						SetGreyReason(box, unwiredReason);
-					}
-					else
-					{
-						box->setEnabled(enabled);
-						SetGreyReason(box, reason);
-					}
+					box->setChecked(isOn(val));
+					box->setEnabled(false);
+					SetGreyReason(box, retiredReason);
 				}
 			});
 			return card;
@@ -3329,10 +3302,10 @@ namespace Vpv
 
 			auto* cameraLink = new QComboBox;
 			cameraLink->setObjectName(ObjectName(QStringLiteral("expert.camera_link")));
-			cameraLink->addItem(QStringLiteral("Off (experimental, default)"), QString());
-			cameraLink->addItem(QStringLiteral("Report (attach camera link)"), QStringLiteral("report"));
-			cameraLink->setToolTip(QStringLiteral("Key camera_link ([vpv.skeleton]). Experimental, off by default; required for Global Camera Model to attach."));
-			form->addRow(QStringLiteral("Camera link"), cameraLink);
+			cameraLink->addItem(QStringLiteral("Off (no longer used)"), QString());
+			cameraLink->addItem(QStringLiteral("Report (no longer used)"), QStringLiteral("report"));
+			cameraLink->setToolTip(QStringLiteral("Key camera_link ([vpv.skeleton]). No longer used (kept in file; has no effect)."));
+			form->addRow(QStringLiteral("Camera link (no longer used)"), cameraLink);
 			QObject::connect(cameraLink, qOverload<int>(&QComboBox::currentIndexChanged), cameraLink, [state, cameraLink, skelSection](int i)
 			{
 				if (state->refreshing || i < 0 || !state->host.setValue) return;
@@ -3340,10 +3313,10 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			auto* cameraAheadFit = new QCheckBox(QStringLiteral("Ahead camera fit (experimental, default off)"));
+			auto* cameraAheadFit = new QCheckBox(QStringLiteral("Ahead camera fit (no longer used)"));
 			cameraAheadFit->setObjectName(ObjectName(QStringLiteral("expert.camera_ahead_fit")));
-			cameraAheadFit->setToolTip(QStringLiteral("Key camera_ahead_fit ([vpv.camera]). Experimental, off by default; feeds the camera fit from ahead NVOF pairs."));
-			form->addRow(QStringLiteral("Camera ahead fit"), cameraAheadFit);
+			cameraAheadFit->setToolTip(QStringLiteral("Key camera_ahead_fit ([vpv.camera]). No longer used (kept in file; has no effect)."));
+			form->addRow(QStringLiteral("Camera ahead fit (no longer used)"), cameraAheadFit);
 			QObject::connect(cameraAheadFit, &QCheckBox::toggled, cameraAheadFit, [state, camSection](bool on)
 			{
 				if (state->refreshing || !state->host.setValue) return;
@@ -3418,14 +3391,14 @@ namespace Vpv
 					const QSignalBlocker blocker(cameraLink);
 					const QString value = getSec(skelSection, "camera_link").toLower();
 					cameraLink->setCurrentIndex(value == QStringLiteral("report") ? 1 : 0);
-					cameraLink->setEnabled(!original);
-					SetGreyReason(cameraLink, origTip);
+					cameraLink->setEnabled(false);
+					SetGreyReason(cameraLink, QStringLiteral("No longer used (kept in file; has no effect)."));
 				}
 				{
 					const QSignalBlocker blocker(cameraAheadFit);
 					cameraAheadFit->setChecked(getSec(camSection, "camera_ahead_fit").compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0);
-					cameraAheadFit->setEnabled(!original);
-					SetGreyReason(cameraAheadFit, origTip);
+					cameraAheadFit->setEnabled(false);
+					SetGreyReason(cameraAheadFit, QStringLiteral("No longer used (kept in file; has no effect)."));
 				}
 				{
 					const QSignalBlocker blocker(faceDetect);

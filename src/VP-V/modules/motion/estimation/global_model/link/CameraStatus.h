@@ -161,97 +161,18 @@ namespace Vpv
 			if (!keyProblems.empty())
 				t.fallbacks.push_back("camera_settings: " + Detail::Join(keyProblems, "; "));
 
-			if (!c.AnySet())
-			{
-				addDump();
-				return t;
-			}
-
-			const std::vector<std::string> setKeys = Detail::SetKeys(c);
-			std::string users;
-			{
-				std::vector<std::string> names;
-				for (const ConsumerFact& f : Detail::UseRows(in))
-					if (f.on)
-						names.push_back(f.name);
-				users = names.empty() ? std::string("none") : Detail::Join(names, "+");
-			}
-
-			if (!c.model)
+			// CAMERA-BUILD-SPEC-2 s2: the old camera link and its switches never start. Any retired keys kept in
+			// the file are shown visibly as "no longer used" without requiring camera_link or analysis_lane.
+			std::vector<std::string> legacyKeys = Detail::SetKeys(c);
+			if (in.linkReport)
+				legacyKeys.insert(legacyKeys.begin(), std::string("camera_link"));
+			if (!legacyKeys.empty())
 			{
 				t.state = CameraState::InertSwitches;
-				const std::string why = "camera_model is off, so " + Detail::Join(setKeys, ", ") + " have no effect";
-				t.lines.push_back("camera: model off; " + why);
-				t.fallbacks.push_back("camera_model: " + why);
-				addDump();
-				return t;
+				const std::string why = Detail::Join(legacyKeys, ", ") + ": no longer used (kept in file; has no effect)";
+				t.lines.push_back("camera: " + why);
+				t.fallbacks.push_back("camera_settings: " + why);
 			}
-
-			// camera_model on.
-			std::string fit;
-			if (!in.linkReport)
-			{
-				t.state = CameraState::LinkOff;
-				fit = "camera: model on; the camera link is not attached (camera_link is off): nothing is fitted, no consumer uses the camera";
-				t.fallbacks.push_back("camera_model: camera_link is off: the camera link is not attached, so no fit runs and no consumer uses the camera");
-			}
-			else if (!in.coreAlive)
-			{
-				t.state = CameraState::LinkUnavailable;
-				fit = "camera: model on; the camera link is unavailable (" + (in.linkProblem.empty() ? std::string("starting") : in.linkProblem) + ")";
-			}
-			else if (!in.engineAvailable)
-			{
-				t.state = CameraState::WaitingForEngine;
-				fit = "camera: model on; waiting for the vector engine (P5a pending): no fit runs, no consumer uses the camera";
-				t.fallbacks.push_back("camera_model: waiting for the vector engine (P5a pending): no fit runs, no consumer uses the camera");
-			}
-			else if (!in.fit.have)
-			{
-				t.state = CameraState::NoFitYet;
-				fit = "camera: model on; no fit published yet; users " + users + "; reason none yet";
-			}
-			else
-			{
-				t.state = CameraState::Fitting;
-				char b[96];
-				std::snprintf(b, sizeof(b), "camera: %s %.2f, fit %.1f ms; users ", ModelTypeText(in.fit.type), in.fit.confidence, in.fit.fitMs);
-				fit = std::string(b) + users + "; reason " + CameraModel::ReasonTextOf(in.fit.reason, in.fit.verdictFlags);
-				if (!in.fit.published)
-					fit += " (late: not published before the frame)";
-			}
-			t.lines.push_back(fit);
-
-			if (c.overlay != OverlayMode::Off)
-			{
-				const std::string why = std::string(OverlayModeText(c.overlay)) +
-					" requested, but it cannot draw yet (the overlay stage is not wired to the fitted labels): nothing is drawn";
-				t.lines.push_back("camera overlay: " + why);
-				t.fallbacks.push_back("camera_model_overlay: " + why);
-			}
-
-			// Ctrl+Alt+D.
-			t.detail.push_back(std::string("camera labels: ") + (c.labelsGpu ? "computed on the GPU (camera_labels_gpu on)" : "uploaded from the fit (camera_labels_gpu off)"));
-			if (in.engineAvailable)
-			{
-				char b[128];
-				std::snprintf(b, sizeof(b), "camera deadline misses: %llu late (fitted %llu, published %llu)",
-					static_cast<unsigned long long>(in.late), static_cast<unsigned long long>(in.fitted), static_cast<unsigned long long>(in.published));
-				t.detail.push_back(b);
-			}
-			t.detail.push_back(in.measurementLine.empty()
-				? std::string(c.meas.Any() ? "camera guidance: no pair guided yet" : "camera guidance: off (no measurement switch is on)")
-				: in.measurementLine);
-			for (const ConsumerFact& f : Detail::UseRows(in))
-			{
-				char b[96];
-				if (f.weight < 0)
-					std::snprintf(b, sizeof(b), "camera use %s: %s, weight n/a (no fit)", f.name.c_str(), f.on ? "on" : "off");
-				else
-					std::snprintf(b, sizeof(b), "camera use %s: %s, weight %.2f", f.name.c_str(), f.on ? "on" : "off", f.weight);
-				t.detail.push_back(b);
-			}
-
 			addDump();
 			return t;
 		}

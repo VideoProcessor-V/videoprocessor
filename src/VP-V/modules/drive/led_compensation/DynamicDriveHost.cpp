@@ -8,6 +8,7 @@
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
@@ -902,14 +903,12 @@ namespace LedDrive
 			if (const auto* values = config.GetSectionValues(section))
 				for (const auto& value : *values)
 					next += section + "." + value.first + "=" + value.second + "\n";
-		// B8 M-2: [vpv.camera] camera_model + camera_use_drive gate pan-energy damping; track in signature so live edits apply.
+		// CAMERA-BUILD-SPEC-2 s2: camera_model is decided by the single helper (ResolveCameraModelConfig);
+		// camera_use_drive belongs to the retired P7 camera record (kept in file, no longer used).
 		{
-			std::string camModel, camDrive;
-			const bool modelOn = config.TryGetString("vpv.camera", "camera_model", camModel) &&
-				ConfigFile::NormalizeName(camModel) == "on";
-			const bool driveOn = config.TryGetString("vpv.camera", "camera_use_drive", camDrive) &&
-				ConfigFile::NormalizeName(camDrive) == "on";
-			next += std::string("vpv.camera.camera_use_drive=") + ((modelOn && driveOn) ? "on\n" : "off\n");
+			const bool modelOn = Vpv::Camera::ResolveCameraModelConfig(config).enabled;
+			(void)modelOn;
+			next += "vpv.camera.camera_use_drive=off\n";
 		}
 		// Both spellings in one file: [led_drive.*] wins; said once per change.
 		const std::string conflict = LedDriveAliasConflict(config);

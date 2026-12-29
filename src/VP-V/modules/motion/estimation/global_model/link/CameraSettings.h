@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// Camera K3: the camera model's switches, section [vpv.camera] of VideoProcessor.cfg. Every key defaults to OFF and the
-// Original pathway forces every key off (Effective(), the accessors below). Pure, header-only, C++14: parser, validators and
-// a serialiser; no state, no threads. The H1 adapter (CameraExtension) reads them at GpuCreated and every SettingsApplied.
+// Camera K3 / CAMERA-BUILD-SPEC-2 s2: the camera model's switches, section [vpv.camera] of VideoProcessor.cfg.
+// `camera_model` defaults to ON when missing (owner 28 Dec 2026); `off` disables it, `on` enables it, invalid acts as missing (on)
+// and is reported visibly. Original pathway, unreadable settings file, and unknown renderers explicitly force `camera_model` OFF.
+// All legacy camera keys (camera_link, camera_ahead_fit, camera_labels_gpu, camera_model_overlay, camera_meas_*, camera_use_*,
+// camera_fit_*) are retired ("no longer used"): kept untouched in the file, never starting the old camera.
+// Pure, header-only, C++14: single resolver, parser, validators and serialiser; no state, no threads.
 //
 //   camera_model                 on | off                              the camera model (P7 fit) and its diagnostics
 //   camera_model_overlay         off | labels | residual | vectors     diagnostic overlay (never default)
@@ -108,25 +111,110 @@ namespace Vpv
 
 		enum class Verdict { NotMine, Valid, Invalid };
 
+		// CAMERA-BUILD-SPEC-2 s2: ONE single authoritative function decides [vpv.camera] camera_model for all callers.
+		//   - Original pathway or unreadable config file -> explicitly OFF (never inherits default on)
+		//   - Missing (rawValue == nullptr) -> ON
+		//   - "off" -> OFF
+		//   - "on" -> ON
+		//   - Any other value (including present-but-empty) -> as missing (ON), with invalid == true so it is shown.
+		struct CameraModelDecision
+		{
+			bool enabled = true;
+			bool present = false;
+			bool invalid = false;
+			std::string rawValue;
+		};
+
+		inline CameraModelDecision ResolveCameraModel(
+			const std::string* rawValue,
+			bool originalPathway = false,
+			bool configReadable = true)
+		{
+			CameraModelDecision d;
+			if (originalPathway || !configReadable)
+			{
+				d.enabled = false;
+				return d;
+			}
+			if (!rawValue)
+			{
+				d.enabled = true;
+				return d;
+			}
+			d.present = true;
+			d.rawValue = *rawValue;
+			const std::string norm = ConfigFile::NormalizeName(*rawValue);
+			if (norm == "off")
+			{
+				d.enabled = false;
+				return d;
+			}
+			if (norm == "on")
+			{
+				d.enabled = true;
+				return d;
+			}
+			d.enabled = true;   // invalid = as missing (on), and shown
+			d.invalid = true;
+			return d;
+		}
+
+		inline CameraModelDecision ResolveCameraModelSection(
+			const std::map<std::string, std::string>* values,
+			bool originalPathway = false,
+			bool configReadable = true)
+		{
+			if (originalPathway || !configReadable)
+				return ResolveCameraModel(nullptr, originalPathway, configReadable);
+			if (!values)
+				return ResolveCameraModel(nullptr, false, true);
+			for (const std::pair<const std::string, std::string>& kv : *values)
+			{
+				if (ConfigFile::NormalizeName(kv.first) == "camera_model")
+					return ResolveCameraModel(&kv.second, false, true);
+			}
+			return ResolveCameraModel(nullptr, false, true);
+		}
+
+		inline CameraModelDecision ResolveCameraModelConfig(
+			const ConfigFile& config,
+			bool originalPathway = false,
+			bool configReadable = true)
+		{
+			if (originalPathway || !configReadable)
+				return ResolveCameraModel(nullptr, originalPathway, configReadable);
+			return ResolveCameraModelSection(config.GetSectionValues(kSection), false, true);
+		}
+
 		struct CameraSettings
 		{
-			bool model = false;                              // camera_model
-			OverlayMode overlay = OverlayMode::Off;          // camera_model_overlay
-			bool labelsGpu = false;                          // camera_labels_gpu
-			CameraModel::MeasurementSwitches meas;           // camera_meas_*  (`objects` has no key: it stays off)
-			UseSwitches use;                                 // camera_use_*
-			bool aheadFit = false;                           // camera_ahead_fit (link key)
+			bool model = true;                               // camera_model (CAMERA-BUILD-SPEC-2 s2: default ON when missing)
+			OverlayMode overlay = OverlayMode::Off;          // camera_model_overlay (retired: no longer used)
+			bool labelsGpu = false;                          // camera_labels_gpu (retired: no longer used)
+			CameraModel::MeasurementSwitches meas;           // camera_meas_* (retired: no longer used)
+			UseSwitches use;                                 // camera_use_* (retired: no longer used)
+			bool aheadFit = false;                           // camera_ahead_fit (retired: no longer used)
 			bool aheadFitExplicit = false;
-			FitSwitches fit;                                 // camera_fit_* (fit keys)
+			FitSwitches fit;                                 // camera_fit_* (retired: no longer used)
 			bool originalPathway = false;                    // [vpv] pipeline_original_pathway = on (set by the caller)
-			std::vector<std::string> problems;               // invalid values (kept at the default)
+			std::vector<std::string> problems;               // invalid values / unreadable settings file
 			std::vector<std::string> unknownKeys;            // keys of [vpv.camera] this version does not know (kept in the file)
 
+			// Explicitly all-off settings (Original pathway, unreadable settings file, unknown renderer: never inherit default on).
+			static CameraSettings AllOff()
+			{
+				CameraSettings s;
+				s.model = false;
+				return s;
+			}
+
+			// True when any retired legacy [vpv.camera] key (other than camera_model) is set on.
+			bool AnyLegacySet() const { return overlay != OverlayMode::Off || labelsGpu || meas.Any() || use.Any() || aheadFit || fit.Any(); }
 			// True when any key is set on (before the Original pathway and the model switch are applied).
-			bool AnySet() const { return model || overlay != OverlayMode::Off || labelsGpu || meas.Any() || use.Any() || aheadFit || fit.Any(); }
-			// The camera model runs (or would, once a vector engine exists).
+			bool AnySet() const { return model || AnyLegacySet(); }
+			// The scene camera model is enabled (not Original and camera_model resolves on).
 			bool ModelWanted() const { return !originalPathway && model; }
-			// Something is set that the status must show (a set switch under a model that is off is shown as inert).
+			// Something is set that the legacy extension must report (retired keys or problems).
 			bool Wanted() const { return !originalPathway && AnySet(); }
 
 			// What the consumers are allowed to read: everything off unless the model is wanted.
@@ -159,7 +247,7 @@ namespace Vpv
 			{
 				if (!originalPathway)
 					return *this;
-				CameraSettings off;
+				CameraSettings off = AllOff();
 				off.originalPathway = true;
 				return off;
 			}
@@ -218,11 +306,17 @@ namespace Vpv
 		inline CameraSettings ParseSection(const std::map<std::string, std::string>* values)
 		{
 			CameraSettings s;
+			const CameraModelDecision camDec = ResolveCameraModelSection(values, false, true);
+			s.model = camDec.enabled;
+			if (camDec.invalid)
+				s.problems.push_back("camera_model '" + camDec.rawValue + "' is not valid (on|off); kept on");
 			if (!values)
 				return s;
 			for (const std::pair<const std::string, std::string>& kv : *values)
 			{
 				const std::string key = ConfigFile::NormalizeName(kv.first);
+				if (key == "camera_model")
+					continue;   // already decided via ResolveCameraModelSection above
 				const std::string value = ConfigFile::NormalizeName(kv.second);
 				switch (Validate(key, value))
 				{
@@ -262,13 +356,17 @@ namespace Vpv
 
 		// A loader of the configuration file (the same type as Skeleton::ConfigLoader; this header stays free of the skeleton so the
 		// Config tests can include it). The caller passes the skeleton's loader, or Skeleton::DefaultLoader when it has none.
-		// An unreadable file (or no loader) gives defaults (everything off).
+		// CAMERA-BUILD-SPEC-2 s2: an unreadable file (or no loader) explicitly forces camera_model OFF and records the problem.
 		using ConfigLoader = std::function<bool(ConfigFile&)>;
 		inline CameraSettings Load(const ConfigLoader& loader)
 		{
 			ConfigFile config;
 			if (!loader || !loader(config))
-				return CameraSettings();
+			{
+				CameraSettings off = CameraSettings::AllOff();
+				off.problems.push_back("camera settings file unreadable; camera_model kept off");
+				return off;
+			}
 			return Parse(config);
 		}
 

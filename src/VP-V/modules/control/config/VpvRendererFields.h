@@ -489,6 +489,9 @@ namespace VpvRenderer
 		// W23-CFG-H1: canonicalized snapshots of [vpv.camera] and [vpv.skeleton] so live edits trigger SettingsApplied.
 		std::string vpvCameraSnapshot;
 		std::string vpvSkeletonSnapshot;
+		// CAMERA-BUILD-SPEC-2 s2: [vpv.camera] camera_model resolved through Vpv::Camera::ResolveCameraModelConfig
+		// (default ON when missing; explicitly OFF in Original pathway or on unreadable settings file).
+		bool sceneCameraModel = true;
 		// CORE-3: the verbatim [vpv.skeleton] / [vpv.camera] section maps this load applied (empty when absent). They carry
 		// the values to the skeleton and camera link through SettingsApplied; the snapshots above stay the change key and
 		// these are not part of Fingerprint, Delta or CopyLive.

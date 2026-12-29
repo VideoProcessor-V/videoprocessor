@@ -6,6 +6,7 @@
 #endif
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <DebugLog.h>
 
@@ -843,15 +844,12 @@ namespace LedDrive
 		}
 		ApplyLedDriveSection(config, ResolveLedDriveSection(config), result);
 		ApplyCommandSource(result);
-		// B8 M-2: [vpv.camera] camera_use_drive (default OFF) gates P7 pan-energy damping in LED Dynamic Drive
-		// only when camera_model is also enabled.
+		// CAMERA-BUILD-SPEC-2 s2: camera_model is decided by the single helper (ResolveCameraModelConfig);
+		// camera_use_drive belongs to the retired P7 camera record (kept in file, no longer used, never active).
 		{
-			std::string camModel, camDrive;
-			const bool modelOn = config.TryGetString("vpv.camera", "camera_model", camModel) &&
-				ConfigFile::NormalizeName(camModel) == "on";
-			const bool driveOn = config.TryGetString("vpv.camera", "camera_use_drive", camDrive) &&
-				ConfigFile::NormalizeName(camDrive) == "on";
-			result.cameraUseDrive = modelOn && driveOn;
+			const bool modelOn = Vpv::Camera::ResolveCameraModelConfig(config).enabled;
+			(void)modelOn;
+			result.cameraUseDrive = false;
 		}
 		return result;
 	}

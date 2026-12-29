@@ -551,7 +551,19 @@ namespace Vpv
 		CameraSettings CameraExtension::CameraSettingsOf(const void* host) const
 		{
 			const std::shared_ptr<CameraHostState> st = StateOf(host);
-			return st ? st->cam : CameraSettings();
+			if (st)
+				return st->cam.Effective();
+			SettingsCache cache;
+			if (host != nullptr && CachedSettings(host, cache))
+			{
+				CameraSettings cam = cache.camera;
+				const bool orig = (cache.originalFlag > 0) ||
+					(cache.originalFlag < 0 && Hub::ExtensionHub::Instance().OriginalPathway(host));
+				cam.originalPathway = orig;
+				return cam.Effective();
+			}
+			// CAMERA-BUILD-SPEC-2 s2: unknown renderer explicitly returns off (never inherits default on).
+			return CameraSettings::AllOff();
 		}
 		const CameraLink::CameraDump* CameraExtension::DumpOf(const void* host) const
 		{
@@ -1201,10 +1213,10 @@ namespace Vpv
 					configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
 				}
 				cache.skeleton = configOk ? Skeleton::Parse(loadedConfig) : Skeleton::Settings();
-				// [vpv.camera] (K3): parsed from the same effective sidecar config.
-				cache.camera = configOk ? Parse(loadedConfig) : CameraSettings();
-				if (!configOk && !sidecarErr.empty())
-					cache.problem = sidecarErr;
+				// [vpv.camera] (K3 / CAMERA-BUILD-SPEC-2 s2): unreadable settings file explicitly forces off and is shown.
+				cache.camera = configOk ? Parse(loadedConfig) : CameraSettings::AllOff();
+				if (!configOk)
+					cache.problem = sidecarErr.empty() ? std::string("camera settings file unreadable; camera_model kept off") : sidecarErr;
 				StoreSettings(host, cache);
 			}
 			Skeleton::Settings s = cache.skeleton;
@@ -1223,186 +1235,63 @@ namespace Vpv
 				s.cameraProblems.push_back(cache.problem);
 			}
 			cam.originalPathway = s.originalPathway;
-			const bool linkWanted = s.CameraWanted();
-			if (!linkWanted && !cam.Wanted())
-			{
-				if (st)
-					Teardown(st, false);
-				// An unreadable camera_link or [vpv.camera] key is shown, never ignored.
-				StatusInput keyIn;
-				keyIn.cam = cam;
-				const std::vector<std::string> keyProblems = BuildStatus(keyIn).fallbacks;
-				if (!s.originalPathway && (!s.cameraProblems.empty() || !keyProblems.empty()))
-				{
-					bool publishState = false;
-					if (!st)
-					{
-						if (!rec)
-							rec = RecordOf(host, true);
-						if (!rec)
-							return;
-						st = std::make_shared<CameraHostState>(host);
-						st->renderThread.store(rec->renderThread.load(std::memory_order_acquire), std::memory_order_release);
-						publishState = true;
-					}
-					std::string problems;
-					for (const std::string& p : s.cameraProblems)
-						problems += (problems.empty() ? "" : "; ") + p;
-					{
-						std::lock_guard<std::mutex> lock(st->statusMutex);
-						st->fallbackLines.clear();
-						if (!problems.empty())
-							st->fallbackLines.push_back("camera_link: " + problems);
-						for (const std::string& p : keyProblems)
-							st->fallbackLines.push_back(p);
-					}
-					st->reporting.store(true, std::memory_order_release);
-					if (publishState)
-						std::atomic_store(&rec->state, st);
-				}
+			// CAMERA-BUILD-SPEC-2 s2: the old camera NEVER starts and NEVER fills P7, P7f, P8, P9, or P7g.
+			// Retired legacy keys (camera_link, camera_ahead_fit, camera_labels_gpu, camera_model_overlay,
+			// camera_meas_*, camera_use_*, camera_fit_*) are kept inert in the file and shown as "no longer used".
+			const bool legacyLinkSet = s.CameraWanted();
+			if (st)
+				Teardown(st, false);
+			StatusInput keyIn;
+			keyIn.cam = cam.Effective();
+			keyIn.linkReport = !s.originalPathway && legacyLinkSet;
+			const StatusText k3 = BuildStatus(keyIn);
+			const bool hasProblems = !s.originalPathway && (!s.cameraProblems.empty() || !k3.fallbacks.empty());
+			if (!hasProblems)
 				return;
-			}
 			bool publishState = false;
 			if (!st)
 			{
 				if (!rec)
 					rec = RecordOf(host, true);
 				if (!rec)
-				{
-					DebugLog::Log("Camera: host table full; camera_link stays off for this renderer");
 					return;
-				}
 				st = std::make_shared<CameraHostState>(host);
 				st->renderThread.store(rec->renderThread.load(std::memory_order_acquire), std::memory_order_release);
 				publishState = true;
 			}
 			st->settings = s;
-			st->cam = cam;
-			st->dump = DumpRequested();
-			st->problem.clear();
-			// Camera live: what the keys ask for. The switches and consumers are inert unless camera_model is on (CameraSettings).
-			const bool fitWanted = linkWanted && cam.ModelWanted();
-			const bool guideRequested = fitWanted && cam.Measurement().Any();
-			const bool guideWanted = guideRequested && !guidanceLocked_;   // unlocked: the d = 0 rule and the governor apply (the lock is a test seam)
-			st->guideLocked = guideRequested && guidanceLocked_;
-			// Labels are built only when a P8-label consumer, overlay, or explicit GPU labels switch asks for them (SLICE7-H-01).
-			const bool labelsWanted = fitWanted && (cam.Overlay() != OverlayMode::Off || cam.Use().LabelsWiredAny() || cam.LabelsGpu());
-			// Audit F2: a deterministic run takes ONE path, the seed fit through the lag bridge. The flag is the lane's
-			// (analysis_lane_deterministic = on; auto follows the host's deterministic run, which the skeleton passes as false): then no ahead
-			// fit and no skeleton demand. Shown, never silent.
-			const bool deterministic = s.lane.deterministic == VpSkeleton::LaneSettings::Det::On;
-			const bool aheadWanted = fitWanted && cam.AheadFit() && !deterministic;
-			st->aheadDeterministic = fitWanted && cam.AheadFit() && deterministic;
-			if ((st->liveBuilt || st->demand) && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
-				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu() || !(st->liveFit == cam.ActiveProfileFit())))
-				ReleaseLive(*st);   // rebuilt at the next frame over the new wants (also withdraws hoisted F21 demand)
-			st->fitWanted = fitWanted;
-			st->guideWanted = guideWanted;
-			st->labelsWanted = labelsWanted;
-			st->aheadWanted = aheadWanted;
+			st->cam = cam.Effective();
+			st->fitWanted = false;
+			st->guideWanted = false;
+			st->labelsWanted = false;
+			st->aheadWanted = false;
+			st->aheadDeterministic = false;
+			st->guideLocked = false;
 			st->gpu = gpu;
-			st->graphRefused = false;
-			if (!fitWanted)
+			std::string problems;
+			for (const std::string& p : s.cameraProblems)
+				problems += (problems.empty() ? "" : "; ") + p;
 			{
-				st->engineProblem.clear();
-				st->graphProblem.clear();
+				std::lock_guard<std::mutex> lock(st->statusMutex);
+				st->lines.clear();
+				st->fallbackLines.clear();
+				if (!problems.empty())
+					st->fallbackLines.push_back("camera_settings: " + problems);
+				for (const std::string& p : k3.fallbacks)
+					st->fallbackLines.push_back(p);
+				std::string full;
+				for (const std::string& p : st->fallbackLines)
+					full += (full.empty() ? "" : "\n") + p;
+				st->fullText = std::move(full);
 			}
-			FrameAnalysis::Store* store = linkWanted ? VpFrameAnalysis::SourceFrameTap::StoreFor(host) : nullptr;
-			if (st->core && (!linkWanted || st->builtStore != store))
-			{
-				ReleaseLive(*st);   // the adapter and the table refer to the core and the store: they go first
-				if (st->dumpWriter)
-					st->core->SetDump(nullptr);
-				st->core->OnGpuReleased();
-				std::unique_ptr<CameraLink::CameraLinkCore> oldCore;
-				{
-					std::lock_guard<std::mutex> lk(st->coreHookMutex);
-					oldCore = std::move(st->core);
-				}
-				oldCore.reset();   // camera_link went off, or built over a store that is gone or replaced
-				st->builtStore = nullptr;
-			}
-			if (linkWanted && !st->core)
-			{
-				if (!store)
-					st->problem = "no frame analysis store for this renderer (the renderer does not register one); the camera link cannot report";
-				else
-				{
-					std::unique_ptr<CameraLink::CameraLinkCore> freshCore(new CameraLink::CameraLinkCore(*store));
-					{
-						std::lock_guard<std::mutex> lk(st->coreHookMutex);
-						st->core = std::move(freshCore);
-					}
-					st->builtStore = store;
-				}
-			}
-			if (st->core)
-			{
-				// p7Wanted only with camera_model on: then the fit exists once the engine has a field (EnsureLive), else nothing is allocated.
-				CameraLink::CameraLinkSettings settings;
-				settings.p7Wanted = fitWanted;
-				settings.aheadFit = aheadWanted;
-				settings.fit.cpuLabels = !cam.LabelsGpu();
-				// camera_fit_*: the fitter refinements, default off; shown on the status line while on.
-				const Vpv::Camera::FitSwitches fs = cam.ActiveProfileFit();
-				settings.fit.waterBlockExclude = fs.waterExclude;
-				settings.fit.dynTexture = fs.dynTexture;
-				settings.fit.staticCamera = fs.staticCamera;
-				st->core->OnSettings(settings);
-				if (st->adapter)
-				{
-					CameraLink::GuidanceSettings gs;
-					gs.switches = cam.Measurement();
-					st->adapter->SetSettings(gs);
-				}
-			}
-			if (st->core && gpu)
-				st->core->OnGpuCreated(gpu);
-			// K3: the dump writer exists only when VP_CAMERA_DUMP names a directory and a core can feed it.
-			ReconcileDump(*st, cam);
-			// The reader of the camera fit on the Indicator: registered through the one shared seal, once per renderer.
-			if (linkWanted && !st->sealHooked)
-			{
-				if (VpSeal::FrameSeal* seal = Resync::ResyncExtension::SealFor(host))
-				{
-					const std::weak_ptr<CameraHostState> weak = st;
-					seal->AddProvider(kName, [weak](const std::shared_ptr<VpIndicator::Indicator>& ind) {
-						if (const std::shared_ptr<CameraHostState> s2 = weak.lock())
-						{
-							if (!ind)
-								return;
-							// Register a host-state-bound reader (never raw CameraLinkCore*): survives live
-							// camera_link report -> off -> report toggles within the same Indicator era with
-							// zero UAF and zero rejected late readers.
-							CameraLink::CameraReaderHooks h;
-							h.reset = [weak]() {
-								if (const std::shared_ptr<CameraHostState> live = weak.lock())
-								{
-									std::lock_guard<std::mutex> lk(live->coreHookMutex);
-									if (live->core)
-										live->core->OnIndicatorReset();
-								}
-							};
-							h.relatchTiming = [weak]() {
-								if (const std::shared_ptr<CameraHostState> live = weak.lock())
-								{
-									std::lock_guard<std::mutex> lk(live->coreHookMutex);
-									if (live->core)
-										live->core->OnIndicatorRelatchTiming();
-								}
-							};
-							CameraLink::RegisterCameraReader(*ind, "camera-fit", std::move(h));
-						}
-					});
-					st->sealHooked = true;
-				}
-				else if (st->problem.empty())
-					st->problem = "no resync seal for this renderer (resync_event=on required); the camera link cannot report";
-			}
-			Refresh(*st);
-			st->active.store(true, std::memory_order_release);
-			if (publishState && rec)
-				std::atomic_store(&rec->state, st);   // BLKR-1: publish only after all fields, core, FrameSeal, and initial status are ready
+			st->active.store(false, std::memory_order_release);
+			st->reporting.store(true, std::memory_order_release);
+			if (publishState)
+				std::atomic_store(&rec->state, st);
+			// Keep retired legacy helpers referenced without warnings while their code stays until acceptance (CAMERA-BUILD-SPEC-2 s2).
+			(void)&DumpRequested;
+			(void)&ReconcileDump;
+			return;
 		}
 
 		void CameraExtension::Teardown(const std::shared_ptr<CameraHostState>& st, bool releaseSlot)

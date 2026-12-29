@@ -231,8 +231,9 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	vectorFacts.vectorDemandSetting = vpvSettings.vectorDemand;
 	vectorFacts.sigmaDeltaRanLast = sigmaDeltaRanLast;
 	vectorFacts.opticalFlow = vpvSettings.opticalFlow;
-	// CAMERA-BUILD-SPEC-2 Step 2: the scene camera reads the matcher's own shared hinted NVIDIA pair;
+	// CAMERA-BUILD-SPEC-2 Step 2 & Step 3: the scene camera reads the matcher's own shared hinted NVIDIA pair;
 	// never open or run the legacy unhinted Flow::camera NVOF session in production.
+	vectorFacts.sceneCameraModel = vpvSettings.sceneCameraModel && !pipelineSlots.OriginalPathway() && vpvSettings.vectorDemand;
 	vectorFacts.disableLegacyCameraStream = true;
 	// Batch B (plan-motion-engine-switch.md): the engine is ONE switch (vector_demand); any registered want is served, there is no
 	// starter. The wants are previous-frame state (VectorDemandInput).

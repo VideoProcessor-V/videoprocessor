@@ -13,6 +13,7 @@
 #include <VP-V/core/lib/IntentDescriptor.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
 #include <RendererConfigView.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
@@ -194,13 +195,18 @@ namespace
 	const ConfigFile& EffectiveSidecarConfig(
 		const ConfigFile& hostConfig,
 		ConfigFile& storage,
-		VpvRenderer::Fields& settings)
+		VpvRenderer::Fields& settings,
+		bool* outLoadFailed = nullptr)
 	{
+		if (outLoadFailed)
+			*outLoadFailed = false;
 		if (IsLoadedVpvSidecarPath(hostConfig.GetLoadedPath()))
 			return hostConfig;
 		std::string sidecarError;
 		if (!Vpv::SidecarConfig::LoadEffective(hostConfig, storage, nullptr, &sidecarError))
 		{
+			if (outLoadFailed)
+				*outLoadFailed = true;
 			if (!sidecarError.empty() &&
 				settings.pipelineSettingsProblems.find(sidecarError) == std::string::npos)
 			{
@@ -210,6 +216,24 @@ namespace
 		}
 		return storage;
 	}
+
+	// CAMERA-BUILD-SPEC-2 s2: resolves [vpv.camera] camera_model through the ONE shared helper.
+	void ApplySceneCameraModelSetting(const ConfigFile& config, bool configReadable, VpvRenderer::Fields& settings)
+	{
+		const Vpv::Camera::CameraModelDecision dec =
+			Vpv::Camera::ResolveCameraModelConfig(config, settings.pipelineOriginalPathway, configReadable);
+		settings.sceneCameraModel = dec.enabled;
+		if (dec.invalid && !settings.pipelineOriginalPathway)
+		{
+			const std::string prob = "camera_model '" + dec.rawValue + "' (on|off); ";
+			if (settings.pipelineSettingsProblems.find(prob) == std::string::npos)
+			{
+				DebugLog::Log("libplacebo: invalid [vpv.camera] camera_model value '%s'; using on", dec.rawValue.c_str());
+				InvalidChoice::Report("vpv.camera", "camera_model", dec.rawValue, "on");
+				settings.pipelineSettingsProblems += prob;
+			}
+		}
+	}
 }
 
 namespace VpvRendererSettings
@@ -218,7 +242,8 @@ namespace VpvRendererSettings
 		bool ruleContentGated, VpvRenderer::Fields& settings)
 	{
 		ConfigFile effectiveStorage;
-		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings);
+		bool sidecarFailed = false;
+		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings, &sidecarFailed);
 		// The host's DisplayRule fields this reads, kept under the old name so the moved text is verbatim.
 		const struct { const std::string& section; const std::string& name; bool contentGated; } rule{ ruleSection, ruleName, ruleContentGated };
 		// Hunk B1 (profile-start block: content-gate guard, ignored keys, retired-key log, raw values)
@@ -1522,13 +1547,15 @@ namespace VpvRendererSettings
 		const auto* cameraValues = config.GetSectionValues("vpv.camera");
 		settings.vpvSkeletonValues = skeletonValues ? *skeletonValues : std::map<std::string, std::string>();
 		settings.vpvCameraValues = cameraValues ? *cameraValues : std::map<std::string, std::string>();
+		ApplySceneCameraModelSetting(config, !sidecarFailed, settings);
 	}
 
 	// ---- ReadGlobal: the global pipeline keys ([vpv] first, then [vprenderer]) ----
 	void ReadGlobal(const ConfigFile& hostConfig, VpvRenderer::Fields& settings)
 	{
 		ConfigFile effectiveStorage;
-		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings);
+		bool sidecarFailed = false;
+		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings, &sidecarFailed);
 		std::string raw;
 		// ADR-0023: the VP-V Config section stores these global keys in [vpv] (renderer profiles are
 		// renamed and reordered by Config, the [vpv] section never is); [vprenderer] stays readable.
@@ -1623,6 +1650,7 @@ namespace VpvRendererSettings
 			settings.ambientLuxDark = ambientRoom.luxDark;
 			settings.ambientLuxLit = ambientRoom.luxLit;
 		}
+		ApplySceneCameraModelSetting(config, !sidecarFailed, settings);
 	}
 
 	// ---- PostLoad: the Original pathway overlay, the slot switches, the presentation owner ----
@@ -1785,6 +1813,7 @@ namespace VpvRendererSettings
 		settings.ditherNeed = "off";                       // key=dither_need
 		settings.temporalDetail = "off";                   // orig-key=temporal_detail (TD-S7: Original matches Bill bit-exact; draft module)
 		settings.fastObjects = false;                      // orig-key=fast_objects (Wave B: Original matches Bill bit-exact; 0 VRAM / 0 GPU passes)
+		settings.sceneCameraModel = false;                 // orig-key=camera_model (CAMERA-BUILD-SPEC-2 s2: Original matches Bill bit-exact; 0 passes / 0 MB / 0 shaders)
 		settings.latencyMode = VpSkeleton::Admission::LatencyMode::Standard; // orig-key=latency_mode (Wave B T-A3: Original matches Bill bit-exact)
 		settings.tdGamesMode = false;                      // orig-key=td_games_mode (Wave B T-A3: Original matches Bill bit-exact)
 		settings.tdLookaheadFrames = DelayBudget::kDesignDepth; // orig-key=td_lookahead_frames (Wave B T-A7: Original matches Bill bit-exact)
@@ -2073,7 +2102,8 @@ namespace VpvRendererSettings
 			<< settings.tdRegionTailoring << '|'
 			<< settings.tdBokehMatchDelta << '|'
 			<< settings.tdRegionDeband << '|'
-			<< settings.tdHBandTopSigma << '|';
+			<< settings.tdHBandTopSigma << '|'
+			<< (settings.sceneCameraModel ? 1 : 0) << '|';
 		if (includeLive)
 		{
 			// Planner Q4: the applied profiles' raw values (structural: any key, present or
@@ -2309,6 +2339,7 @@ namespace VpvRendererSettings
 		currentTransport.edgeBlanking = next.edgeBlanking;
 		currentTransport.vpvCameraSnapshot = next.vpvCameraSnapshot;
 		currentTransport.vpvSkeletonSnapshot = next.vpvSkeletonSnapshot;
+		currentTransport.sceneCameraModel = next.sceneCameraModel;
 		currentTransport.vpvSkeletonValues = next.vpvSkeletonValues;
 		currentTransport.vpvCameraValues = next.vpvCameraValues;
 	}
@@ -2381,6 +2412,7 @@ namespace VpvRendererSettings
 		changed(current.entranceGpuDrain != next.entranceGpuDrain, "entrance_gpu_drain");
 		changed(current.ditherNeed != next.ditherNeed, "dither_need");
 		changed(current.vpvCameraSnapshot != next.vpvCameraSnapshot, "vpv.camera");
+		changed(current.sceneCameraModel != next.sceneCameraModel, "camera_model");
 		changed(current.vpvSkeletonSnapshot != next.vpvSkeletonSnapshot, "vpv.skeleton");
 		changed(current.adaptive.cnnResidualStabilise != next.adaptive.cnnResidualStabilise ||
 			current.adaptive.ssimResidualStabilise != next.adaptive.ssimResidualStabilise, "residual_stabilise");
@@ -2767,7 +2799,8 @@ namespace VpvRendererSettings
 		<< "td_region_tailoring=" << s.tdRegionTailoring << "\n"
 		<< "td_bokeh_match_delta=" << s.tdBokehMatchDelta << "\n"
 		<< "td_region_deband=" << s.tdRegionDeband << "\n"
-		<< "td_h_band_top_sigma=" << s.tdHBandTopSigma << "\n";
+		<< "td_h_band_top_sigma=" << s.tdHBandTopSigma << "\n"
+		<< "camera_model=" << (s.sceneCameraModel ? "on" : "off") << "\n";
 		return o.str();
 	}
 
