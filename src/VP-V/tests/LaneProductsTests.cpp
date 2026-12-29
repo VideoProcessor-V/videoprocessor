@@ -1791,15 +1791,17 @@ namespace HalfLumaUnitTestsNs
 			auto runSkippedSequence = [](bool discardSkippedGap, int& outTooEarly, uint64_t& outPublishedP1) {
 				outTooEarly = 0;
 				outPublishedP1 = 0;
-				Registry reg = DefaultRegistry();
-				AnalysisLane lane;
+				const Registry reg = FirstProducts();
+				VpIndicator::Indicator ind(VpIndicator::NextEra(), 256);
+				std::atomic<uint64_t> clk{ 0 };
+				auto nowUs = [&]() { return clk.fetch_add(3) + 3; };
+				AnalysisLane lane(&ind, nowUs);
+				VpLaneProducts::HalfLumaProducer p1Prod(nowUs);
+				lane.RegisterProducer(&p1Prod);
 				lane.SetWorkersRunning(true);
 				lane.RegisterCpuLiveCompute(kP1HalfLuma,
-					[](uint64_t, const SourceFrameView&, const AnalysisLane::InputResolver&,
-						uint8_t* dst, size_t cap, size_t* written, bool*) -> bool {
-						if (cap >= 4) std::memset(dst, 0x33, 4);
-						if (written) *written = cap >= 4 ? 4 : cap;
-						return true;
+					[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
 					});
 				lane.SetPublishedSink([&](ProductId id, uint64_t) {
 					if (id == kP1HalfLuma)

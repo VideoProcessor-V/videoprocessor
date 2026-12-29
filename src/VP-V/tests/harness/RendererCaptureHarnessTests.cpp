@@ -1807,17 +1807,21 @@ namespace
 			if (VpvCalls::GetModuleStatus(extension, "vp", status))
 			{
 				const std::string vpStatus = CStringA(status).GetString();
-				const size_t skAt = vpStatus.find("skeleton=");
+				size_t skAt = std::string::npos;
+				if (vpStatus.compare(0, 9, "skeleton=") == 0)
+					skAt = 0;
+				else
+				{
+					const size_t nlSk = vpStatus.find("\nskeleton=");
+					if (nlSk != std::string::npos)
+						skAt = nlSk + 1;
+				}
 				if (skAt != std::string::npos)
 				{
 					const size_t skEnd = vpStatus.find('\n', skAt);
 					result.skeletonStatus = skEnd == std::string::npos
 						? vpStatus.substr(skAt)
 						: vpStatus.substr(skAt, skEnd - skAt);
-				}
-				else
-				{
-					result.skeletonStatus = vpStatus;
 				}
 			}
 			status.Empty();
@@ -12649,9 +12653,19 @@ namespace Tests
 								const bool stripe = (((x + stripePhase) / 32) & 1) != 0;
 								uint32_t v = 0u;
 								if (shotB)
-									v = topHalf ? (stripe ? 560u : 400u) : (stripe ? 3500u : 3200u);
+								{
+									const uint32_t base = topHalf
+										? (320u + static_cast<uint32_t>((y * 600) / 1080))
+										: (2400u + static_cast<uint32_t>(((y - 1080) * 1200) / 1080));
+									v = stripe ? (base + 40u) : base;
+								}
 								else
-									v = topHalf ? (stripe ? 2900u : 2500u) : (stripe ? 680u : 520u);
+								{
+									const uint32_t base = topHalf
+										? (1800u + static_cast<uint32_t>((y * 1200) / 1080))
+										: (500u + static_cast<uint32_t>(((y - 1080) * 600) / 1080));
+									v = stripe ? (base + 40u) : base;
+								}
 								if (fadeStep > 0 && v > black12)
 									v = black12 + static_cast<uint32_t>(static_cast<double>(v - black12) * fadeGain);
 								pic.intensity[idx] = static_cast<uint16_t>((std::min<uint32_t>)(3800u, (std::max<uint32_t>)(black12, v)));
@@ -12685,9 +12699,19 @@ namespace Tests
 									const bool stripe = (((x + stripePhase) / 32) & 1) != 0;
 									uint32_t v = 0u;
 									if (shotB)
-										v = topHalf ? (stripe ? 150u : 110u) : (stripe ? 880u : 800u);
+									{
+										const uint32_t base = topHalf
+											? (80u + static_cast<uint32_t>((y * 150) / (h / 2)))
+											: (600u + static_cast<uint32_t>(((y - h / 2) * 300) / (h / 2)));
+										v = stripe ? (base + 10u) : base;
+									}
 									else
-										v = topHalf ? (stripe ? 760u : 660u) : (stripe ? 180u : 140u);
+									{
+										const uint32_t base = topHalf
+											? (450u + static_cast<uint32_t>((y * 300) / (h / 2)))
+											: (125u + static_cast<uint32_t>(((y - h / 2) * 150) / (h / 2)));
+										v = stripe ? (base + 10u) : base;
+									}
 									if (fadeStep > 0 && v > 64u)
 										v = 64u + static_cast<uint32_t>(static_cast<double>(v - 64u) * fadeGain);
 									return (std::min)(940u, (std::max)(64u, v));
