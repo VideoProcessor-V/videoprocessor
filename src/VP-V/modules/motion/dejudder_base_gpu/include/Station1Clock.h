@@ -97,7 +97,16 @@ private:
     int32_t vetoed_ = 0;
 };
 
+// Effective snap tolerance in source frames (Added 10:55):
+// When locked to a rhythm of grid denominator grid_num > 0 (step h = 1 / grid_num),
+// cap tolerance at min(tolerance_ms * film_hz / 1000, 0.25 / grid_num) so legitimate
+// in-between grid lines are never pulled onto the nearest film frame.
+double EffectiveClockToleranceFrames(double tolerance_ms, double film_hz, int32_t grid_num = 0);
+
 // Station 1 resolver matching dj-base/stations/station1_time.py:run_station1_time.
+// Single decision point: when clock_state != "direct", Station1Clock::Show already
+// decided snapping and ResolveStation1Time will NOT snap a second time (only exact
+// s <= 1e-7 / s >= 1 - 1e-7 pass through).
 // Supports clean 4 -> 3 -> 2 frame step-down when k+2 (or k-1) is unavailable in the queue:
 //   queue_ahead_frames >= 2 (step == 1) -> uses up to 4 frames {k-1, k, k+1, k+2}
 //   queue_ahead_frames == 1 (step == 2) -> steps down cleanly to 3 frames {k-1, k, k+1} (no k+2 wait)
@@ -110,6 +119,7 @@ Station1TimeDecision ResolveStation1Time(
     double time_tolerance_ms,
     double film_hz,
     int32_t step = 1,
-    const std::string& clock_state = "direct");
+    const std::string& clock_state = "direct",
+    int32_t grid_num = 0);
 
 } // namespace VpV::DejudderBaseGpu

@@ -498,6 +498,7 @@ int main(int argc, char** argv) {
     auto loadAndExecuteOnePicture = [&](
         int32_t pairK,
         double sReq,
+        const std::string& clockState,
         const std::string& labelForClip,
         bool allowReuseCache,
         std::vector<uint16_t>* outY,
@@ -508,7 +509,7 @@ int main(int argc, char** argv) {
         StationTimingsMs* outTimings,
         FallbackTelemetry* outTel) -> bool {
         const Station1TimeDecision td = ResolveStation1Time(
-            opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step);
+            opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step, clockState);
 
         const int32_t dirInt = td.mirrored ? 1 : 0;
         const char* dirTag = td.mirrored ? "mir" : "fwd";
@@ -665,7 +666,7 @@ int main(int argc, char** argv) {
             resetSlotCaches();
             StationTimingsMs tm{};
             if (!loadAndExecuteOnePicture(
-                    opt.pair_k, opt.shift_s, "", false, &outY, &outUV, &bgY, &bgUV, &frIdx, &tm, &tel)) {
+                    opt.pair_k, opt.shift_s, "direct", "", false, &outY, &outUV, &bgY, &bgUV, &frIdx, &tm, &tel)) {
                 std::cerr << "Parity run failed: " << err << "\n";
                 return 4;
             }
@@ -718,6 +719,7 @@ int main(int argc, char** argv) {
         for (int32_t shownIdx = 0; shownIdx < opt.num_shown; ++shownIdx) {
             int32_t kCur = opt.pair_k;
             double sCur = 0.0;
+            std::string clockStateCur = "direct";
             if (!opt.explicit_shifts.empty()) {
                 const size_t nPat = opt.explicit_shifts.size();
                 kCur = opt.pair_k + static_cast<int32_t>(static_cast<size_t>(shownIdx) / nPat);
@@ -726,12 +728,13 @@ int main(int argc, char** argv) {
                 const auto tk = clock.Show(shownIdx);
                 kCur = opt.pair_k + tk.film_frame_k;
                 sCur = tk.shift_s;
+                clockStateCur = tk.state;
             }
 
             StationTimingsMs tm{};
             FallbackTelemetry tel{};
             if (!loadAndExecuteOnePicture(
-                    kCur, sCur, opt.corner_label, true, &outY, &outUV, nullptr, nullptr, nullptr, &tm, &tel)) {
+                    kCur, sCur, clockStateCur, opt.corner_label, true, &outY, &outUV, nullptr, nullptr, nullptr, &tm, &tel)) {
                 std::cerr << "Clip frame " << shownIdx << " (k=" << kCur << ", s=" << sCur << ") failed: " << err << "\n";
                 _pclose(ffPipe);
                 return 4;
