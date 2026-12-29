@@ -1698,6 +1698,7 @@ namespace HalfLumaUnitTestsNs
 				Assert::AreEqual(uint8_t(4), g.Find(kP6EntranceAhead)->ring, L"A11: GPU Vram ring ignores plannedAhead");
 
 				GraphKey kA, kB;
+				kA.set = true; kB.set = true;
 				kA.gs = gs; kA.gs.laneLead = 5; kA.gs.plannedAhead = 2;
 				kB.gs = gs; kB.gs.laneLead = 5; kB.gs.plannedAhead = 4;
 				Assert::AreEqual(uint32_t(0), RebuildReasons(kA, kB, true) & kRebuildQueue,
