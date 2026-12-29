@@ -132,11 +132,69 @@ namespace VpSceneCamera
 		};
 		static_assert(sizeof(SceneCameraCB1) == 32, "SceneCameraCB1 must match HLSL cbuffer C1 (32 bytes)");
 
+		constexpr size_t kDiagBufferBytes = 160u;
+
 		std::string FormatHr(const char* what, HRESULT hr)
 		{
-			char buf[160] = {};
+			char buf[kDiagBufferBytes] = {};
 			std::snprintf(buf, sizeof(buf), "%s (HRESULT 0x%08lX)", what, static_cast<unsigned long>(hr));
 			return std::string(buf);
+		}
+
+		std::string TrimErrorForReason(const std::string& raw)
+		{
+			std::string clean;
+			clean.reserve((std::min)(raw.size(), kDiagBufferBytes));
+			bool prevSpace = true;
+			for (char ch : raw)
+			{
+				const bool ws = (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ');
+				if (ws)
+				{
+					if (!prevSpace)
+					{
+						clean.push_back(' ');
+						prevSpace = true;
+					}
+					continue;
+				}
+				clean.push_back(ch);
+				prevSpace = false;
+			}
+			while (!clean.empty() && clean.back() == ' ')
+				clean.pop_back();
+			if (clean.size() > kDiagBufferBytes)
+			{
+				clean.resize(kDiagBufferBytes - 3u);
+				clean += "...";
+			}
+			return clean;
+		}
+
+		bool IsFatalD3D11Hr(HRESULT hr) noexcept
+		{
+			return hr == E_OUTOFMEMORY ||
+				hr == DXGI_ERROR_DEVICE_REMOVED ||
+				hr == DXGI_ERROR_DEVICE_RESET ||
+				hr == DXGI_ERROR_DEVICE_HUNG ||
+				hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+		}
+
+		void EmitThrottledWarn(pl_gpu gpu, uint64_t occurrence, const std::string& msg) noexcept
+		{
+			// Power-of-two cadence (1, 2, 4, 8, ...): immediate visibility with zero log flooding.
+			if (occurrence == 0u || (occurrence & (occurrence - 1u)) != 0u)
+				return;
+			const std::string line = "SceneCamera: " + msg;
+			if (gpu && gpu->log && gpu->log->params.log_cb && gpu->log->params.log_level >= PL_LOG_WARN)
+			{
+				gpu->log->params.log_cb(gpu->log->params.log_priv, PL_LOG_WARN, line.c_str());
+			}
+			else
+			{
+				const std::string withNl = line + "\n";
+				OutputDebugStringA(withNl.c_str());
+			}
 		}
 
 		// Process-wide cache of precompiled CS 5.0 blobs (populated ONLY by PrecompileAllSceneCameraShaders
@@ -202,9 +260,9 @@ namespace VpSceneCamera
 
 		struct ComputeStateScopeGuard
 		{
-			ID3D11DeviceContext* ctx = nullptr;
-			explicit ComputeStateScopeGuard(ID3D11DeviceContext* c) noexcept : ctx(c) {}
-			~ComputeStateScopeGuard() { UnbindComputeState(ctx); }
+			const ComPtr<ID3D11DeviceContext>& ctxRef;
+			explicit ComputeStateScopeGuard(const ComPtr<ID3D11DeviceContext>& c) noexcept : ctxRef(c) {}
+			~ComputeStateScopeGuard() { UnbindComputeState(ctxRef.Get()); }
 			ComputeStateScopeGuard(const ComputeStateScopeGuard&) = delete;
 			ComputeStateScopeGuard& operator=(const ComputeStateScopeGuard&) = delete;
 		};
@@ -360,6 +418,10 @@ namespace VpSceneCamera
 		std::string statusText = "none: waiting";
 		std::atomic<bool> sessionDisabled{ false };
 		std::string sessionDisabledReason;
+		std::string lastExecuteError;
+		std::atomic<uint64_t> readbackDropCount{ 0 };
+		std::atomic<uint64_t> readbackErrorCount{ 0 };
+		std::atomic<uint64_t> executeFailureCount{ 0 };
 
 		explicit Impl(pl_gpu g) : gpu(g) {}
 		~Impl() { ReleaseResources(); }
@@ -391,13 +453,36 @@ namespace VpSceneCamera
 
 		void LatchSessionDisabled(const std::string& reason)
 		{
+			const std::string clean = TrimErrorForReason(reason);
+			const std::string shown = clean.empty() ? std::string("unavailable") : clean;
+			EmitThrottledWarn(gpu, 1u, "disabled for session: " + shown);
 			ReleaseResources();
 			{
 				std::lock_guard<std::mutex> lock(stateMutex);
 				sessionDisabled.store(true, std::memory_order_release);
-				sessionDisabledReason = reason;
-				statusText = "none: not available: " + reason;
+				sessionDisabledReason = shown;
+				lastExecuteError = shown;
+				statusText = "none: not available: " + shown;
 			}
+		}
+
+		void RecordExecuteFailure(const std::string& reason, HRESULT hr = S_OK, bool forceFatal = false)
+		{
+			const uint64_t count = executeFailureCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			const std::string clean = TrimErrorForReason(reason);
+			const std::string detail = clean.empty() ? std::string("execution failed") : clean;
+			{
+				std::lock_guard<std::mutex> lock(stateMutex);
+				lastExecuteError = detail;
+			}
+			EmitThrottledWarn(gpu, count, detail + " (failures: " + std::to_string(count) + ")");
+			const bool deviceRemoved = device && FAILED(device->GetDeviceRemovedReason());
+			if (forceFatal || IsFatalD3D11Hr(hr) || deviceRemoved)
+			{
+				LatchSessionDisabled(detail);
+				return;
+			}
+			SetSilentStatus(("execution failed: " + detail).c_str());
 		}
 
 		void ReleaseResources()
@@ -445,6 +530,8 @@ namespace VpSceneCamera
 			sampler.Reset();
 			cb0.Reset();
 			cb1.Reset();
+			if (ctx)
+				UnbindComputeState(ctx.Get());
 			ctx.Reset();
 			device.Reset();
 			ready = false;
@@ -819,7 +906,11 @@ namespace VpSceneCamera
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			const HRESULT hr = ctx->Map(cb1.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
 			if (FAILED(hr))
+			{
+				// Blocking D3D11_MAP_WRITE_DISCARD fails only on fatal GPU/OOM/device-lost conditions.
+				RecordExecuteFailure(FormatHr("Map(CB1) failed", hr), hr, true);
 				return false;
+			}
 			std::memcpy(mapped.pData, &cb1Data, sizeof(cb1Data));
 			ctx->Unmap(cb1.Get(), 0);
 			return true;
@@ -832,7 +923,13 @@ namespace VpSceneCamera
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			const HRESULT hr = ctx->Map(cb0.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
 			if (FAILED(hr))
+			{
+				RecordExecuteFailure(
+					FormatHr(std::string("Map(CB0) failed before ").append(kEntryNames[id]).c_str(), hr),
+					hr,
+					true);
 				return false;
+			}
 			std::memcpy(mapped.pData, &cb0Data, sizeof(cb0Data));
 			ctx->Unmap(cb0.Get(), 0);
 			ctx->CSSetShader(shaders[id].Get(), nullptr, 0);
@@ -856,8 +953,11 @@ namespace VpSceneCamera
 			ctx->CSSetUnorderedAccessViews(uavSlot, 1, &dstUav, nullptr);
 			ctx->CSSetShaderResources(6, 1, &srcSrv);
 			const bool ok = DispatchPass(id, 120, 68, 0, 0);
-			ctx->CSSetUnorderedAccessViews(uavSlot, 1, &nullUav, nullptr);
-			ctx->CSSetShaderResources(6, 1, &nullSrv);
+			if (ctx)
+			{
+				ctx->CSSetUnorderedAccessViews(uavSlot, 1, &nullUav, nullptr);
+				ctx->CSSetShaderResources(6, 1, &nullSrv);
+			}
 			return ok;
 		}
 
@@ -945,6 +1045,14 @@ namespace VpSceneCamera
 				if (FAILED(qhr))
 				{
 					slot.pending = false;
+					const uint64_t errs = readbackErrorCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+					const std::string msg = FormatHr("async readback GetData failed", qhr);
+					EmitThrottledWarn(gpu, errs, msg + " (errors: " + std::to_string(errs) + ")");
+					if (IsFatalD3D11Hr(qhr))
+					{
+						LatchSessionDisabled(msg);
+						return;
+					}
 					continue;
 				}
 
@@ -956,6 +1064,14 @@ namespace VpSceneCamera
 				if (FAILED(hrHs))
 				{
 					slot.pending = false;
+					const uint64_t errs = readbackErrorCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+					const std::string msg = FormatHr("async readback Map(stagingHs) failed", hrHs);
+					EmitThrottledWarn(gpu, errs, msg + " (errors: " + std::to_string(errs) + ")");
+					if (IsFatalD3D11Hr(hrHs))
+					{
+						LatchSessionDisabled(msg);
+						return;
+					}
 					continue;
 				}
 				std::array<float, kCameraStateFloats> hs{};
@@ -965,11 +1081,23 @@ namespace VpSceneCamera
 				uint32_t sums[4] = {};
 				D3D11_MAPPED_SUBRESOURCE mapSum{};
 				const HRESULT hrSum = ctx->Map(slot.stagingSummary.Get(), 0, D3D11_MAP_READ, mapFlags, &mapSum);
-				if (SUCCEEDED(hrSum))
+				if (hrSum == DXGI_ERROR_WAS_STILL_DRAWING)
+					continue; // Keep slot.pending = true so both staging buffers retry cleanly next frame.
+				if (FAILED(hrSum))
 				{
-					std::memcpy(sums, mapSum.pData, sizeof(sums));
-					ctx->Unmap(slot.stagingSummary.Get(), 0);
+					slot.pending = false;
+					const uint64_t errs = readbackErrorCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+					const std::string msg = FormatHr("async readback Map(stagingSummary) failed", hrSum);
+					EmitThrottledWarn(gpu, errs, msg + " (errors: " + std::to_string(errs) + ")");
+					if (IsFatalD3D11Hr(hrSum))
+					{
+						LatchSessionDisabled(msg);
+						return;
+					}
+					continue; // Never publish fabricated zero counts when stagingSummary fails to map.
 				}
+				std::memcpy(sums, mapSum.pData, sizeof(sums));
+				ctx->Unmap(slot.stagingSummary.Get(), 0);
 
 				slot.pending = false;
 
@@ -1049,8 +1177,32 @@ namespace VpSceneCamera
 		{
 			if (!ready || !ctx)
 				return;
-			ReadbackSlot& slot = readbacks[nextReadbackSlot];
-			nextReadbackSlot = (nextReadbackSlot + 1) % kReadbackSlots;
+			int chosen = -1;
+			for (int offset = 0; offset < kReadbackSlots; ++offset)
+			{
+				const int idx = (nextReadbackSlot + offset) % kReadbackSlots;
+				if (!readbacks[idx].pending)
+				{
+					chosen = idx;
+					break;
+				}
+			}
+			if (chosen < 0)
+			{
+				// All staging slots still in flight: never overwrite an active staging buffer.
+				const uint64_t drops = readbackDropCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+				char buf[kDiagBufferBytes] = {};
+				std::snprintf(buf, sizeof(buf),
+					"async readback ring full (%d pending); readback deferred for pair %llu->%llu (drops: %llu)",
+					kReadbackSlots,
+					static_cast<unsigned long long>(fromSeq),
+					static_cast<unsigned long long>(toSeq),
+					static_cast<unsigned long long>(drops));
+				EmitThrottledWarn(gpu, drops, buf);
+				return;
+			}
+			ReadbackSlot& slot = readbacks[chosen];
+			nextReadbackSlot = (chosen + 1) % kReadbackSlots;
 			ctx->CopyResource(slot.stagingHs.Get(), bufs[5].b.Get());
 			ctx->CopyResource(slot.stagingSummary.Get(), summaryBuf.Get());
 			ctx->End(slot.eventQuery.Get());
@@ -1158,7 +1310,11 @@ namespace VpSceneCamera
 		std::string compileErr;
 		if (DidSceneCameraShaderCompileFail(&compileErr))
 		{
-			im.LatchSessionDisabled("shader compile failed");
+			const std::string detail = TrimErrorForReason(compileErr);
+			const std::string reason = detail.empty()
+				? std::string("shader compile failed")
+				: (std::string("shader compile failed: ") + detail);
+			im.LatchSessionDisabled(reason);
 			return PrepareResult::Silent;
 		}
 		if (!AreSceneCameraShadersReady())
@@ -1266,11 +1422,21 @@ namespace VpSceneCamera
 	bool SceneCameraEngine::RunFit(const PairInput& in, bool& outHistoryReady)
 	{
 		outHistoryReady = false;
-		if (!m_impl || !m_impl->ready || !FlowHasSceneCameraInputs(in.flow))
+		if (!m_impl)
 			return false;
 		Impl& im = *m_impl;
+		if (!im.ready)
+		{
+			im.RecordExecuteFailure("RunFit called while engine not ready");
+			return false;
+		}
+		if (!FlowHasSceneCameraInputs(in.flow))
+		{
+			im.RecordExecuteFailure("RunFit missing NVIDIA flow inputs");
+			return false;
+		}
 
-		ComputeStateScopeGuard unbind(im.ctx.Get());
+		ComputeStateScopeGuard unbind(im.ctx);
 		UnbindComputeState(im.ctx.Get());
 
 		if (im.gpuResetPending)
@@ -1347,16 +1513,19 @@ namespace VpSceneCamera
 			ID3D11ShaderResourceView* nvofSrvs[2] = { im.cachedNvofSrv[0].Get(), im.cachedNvofSrv[1].Get() };
 			im.ctx->CSSetShaderResources(8, 2, nvofSrvs);
 			const bool okLoad = im.DispatchPass(kLoadVec, (kNvofCols + 7) / 8, (kNvofRows + 7) / 8);
-			ID3D11ShaderResourceView* nullNvof[2] = {};
-			im.ctx->CSSetShaderResources(8, 2, nullNvof);
 			if (!okLoad)
 				return false;
+			ID3D11ShaderResourceView* nullNvof[2] = {};
+			im.ctx->CSSetShaderResources(8, 2, nullNvof);
 		}
 		else
 		{
 			im.cpuVecScratch.resize(static_cast<size_t>(kNvofCellCount) * 4u);
 			if (!ConvertNvofS105PairToRefPx(in.flow->forward.data(), in.flow->backward.data(), kNvofCellCount, im.cpuVecScratch.data()))
+			{
+				im.RecordExecuteFailure("RunFit failed converting NVIDIA S10.5 vectors");
 				return false;
+			}
 			const UINT byteStart = static_cast<UINT>(slot * kNvofCellCount * 16);
 			const UINT byteEnd = static_cast<UINT>((slot + 1) * kNvofCellCount * 16);
 			const D3D11_BOX box{ byteStart, 0u, 0u, byteEnd, 1u, 1u };
@@ -1424,13 +1593,21 @@ namespace VpSceneCamera
 		PairOutput& out)
 	{
 		out = PairOutput{};
-		if (!m_impl || !m_impl->ready)
+		if (!m_impl)
 			return false;
 		Impl& im = *m_impl;
-		if (im.lastFitPairIndex != im.pairCursor)
+		if (!im.ready)
+		{
+			im.RecordExecuteFailure("RunCorrection called while engine not ready");
 			return false;
+		}
+		if (im.lastFitPairIndex != im.pairCursor)
+		{
+			im.RecordExecuteFailure("RunCorrection called without matching RunFit");
+			return false;
+		}
 
-		ComputeStateScopeGuard unbind(im.ctx.Get());
+		ComputeStateScopeGuard unbind(im.ctx);
 		UnbindComputeState(im.ctx.Get());
 
 		im.cb1Data.trustMode = static_cast<int32_t>(trust);
@@ -1526,8 +1703,13 @@ namespace VpSceneCamera
 	bool SceneCameraEngine::ExecutePreparedPair(const PairInput& in, PairOutput& out)
 	{
 		out = PairOutput{};
-		if (!m_impl || !m_impl->ready)
+		if (!m_impl)
 			return false;
+		if (!m_impl->ready)
+		{
+			m_impl->RecordExecuteFailure("ExecutePreparedPair called while engine not ready");
+			return false;
+		}
 		bool historyReady = false;
 		if (!RunFit(in, historyReady))
 			return false;
@@ -1613,6 +1795,27 @@ namespace VpSceneCamera
 		m_impl->overlayMaskDirty = true;
 	}
 
+	void SceneCameraEngine::NoteExternalFailure(const std::string& reason, bool fatal)
+	{
+		if (!m_impl)
+			return;
+		Impl& im = *m_impl;
+		im.RecordExecuteFailure(reason, S_OK, fatal);
+		if (!fatal && !im.sessionDisabled.load(std::memory_order_acquire))
+		{
+			// Clear temporal state without clobbering the visible execution-failed status text.
+			im.pairCursor = 0;
+			im.hasPrev = false;
+			im.lastFromSeq = 0;
+			im.lastToSeq = 0;
+			im.lastFieldModified = false;
+			im.hasActiveRect = false;
+			im.lumaTracker.Reset();
+			im.gpuResetPending = true;
+			++im.clearEpoch;
+		}
+	}
+
 	std::string SceneCameraEngine::StatusText() const
 	{
 		if (!m_impl)
@@ -1637,6 +1840,29 @@ namespace VpSceneCamera
 	uint64_t SceneCameraEngine::AllocatedVramBytes() const noexcept
 	{
 		return (m_impl && m_impl->ready) ? m_impl->allocatedBytes : 0u;
+	}
+
+	uint64_t SceneCameraEngine::ReadbackDropCount() const noexcept
+	{
+		return m_impl ? m_impl->readbackDropCount.load(std::memory_order_relaxed) : 0u;
+	}
+
+	uint64_t SceneCameraEngine::ReadbackErrorCount() const noexcept
+	{
+		return m_impl ? m_impl->readbackErrorCount.load(std::memory_order_relaxed) : 0u;
+	}
+
+	uint64_t SceneCameraEngine::ExecuteFailureCount() const noexcept
+	{
+		return m_impl ? m_impl->executeFailureCount.load(std::memory_order_relaxed) : 0u;
+	}
+
+	std::string SceneCameraEngine::LastExecuteError() const
+	{
+		if (!m_impl)
+			return std::string();
+		std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+		return m_impl->lastExecuteError;
 	}
 
 	void SceneCameraEngine::FlushReadbacksForTest()

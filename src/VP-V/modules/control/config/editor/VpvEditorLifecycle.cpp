@@ -3388,6 +3388,24 @@ Vpv::Host VpvConfigDialog::buildVpvHost()
             return self->readRendererValue(section, key, true);
         return self->readSidecarValue(section, key);
     };
+    vpvHost.hasKey = [self](const QString& section, const QString& key) -> bool
+    {
+        if (!self) return false;
+        const QString sentinel = QStringLiteral("\x01");
+        if (key.compare(QStringLiteral("when"), Qt::CaseInsensitive) == 0)
+            return !self->readEffectiveRuleValue(section).isEmpty();
+        const bool isDefaultRenderer =
+            section.compare(self->defaultRendererSectionName(), Qt::CaseInsensitive) == 0;
+        if (isDefaultRenderer)
+        {
+            if (self->readSidecarValue(section, key, sentinel) != sentinel)
+                return true;
+            if (section.compare(QStringLiteral("vprenderer"), Qt::CaseInsensitive) != 0)
+                return self->readSidecarValue(QStringLiteral("vprenderer"), key, sentinel) != sentinel;
+            return false;
+        }
+        return self->readSidecarValue(section, key, sentinel) != sentinel;
+    };
     vpvHost.setValue = [self](const QString& section, const QString& key, const QString& text)
     {
         if (!self || !self->vpvDoc_) return;

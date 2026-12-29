@@ -6,6 +6,7 @@
 #include <libplacebo/log.h>
 #include <libplacebo/dispatch.h>
 
+#include <cstdint>
 #include <map>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
@@ -662,6 +663,9 @@ namespace Dejudder
 		std::string SceneCameraStatusText() const;
 		bool SceneCameraSessionDisabled() const;
 		std::string SceneCameraSessionDisabledReason() const;
+		uint64_t SceneCameraReadbackDrops() const;
+		uint64_t SceneCameraReadbackErrors() const;
+		uint64_t SceneCameraExecuteFailures() const;
 		// Internal test-only switches (NOT exposed in Config; Spec Section 6 & Order item b).
 		void SetSceneCameraCorrectionModeForTest(VpSceneCamera::CorrectionMode mode);
 		void SetSceneCameraTrustOptionForTest(VpSceneCamera::TrustOption opt);
@@ -947,6 +951,7 @@ namespace Dejudder
 		bool sceneCameraRepeatFrame = false;
 		uint8_t sceneCameraCorrectionMode = 1; // VpSceneCamera::CorrectionMode::CameraRule
 		int32_t sceneCameraTrustMode = 0;      // VpSceneCamera::TrustOption::A_KeepMatcher
+		uint64_t sceneCameraExternalFailures = 0;
 		bool RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Cut, bool u7Fade);
 		void ReleaseSceneCamera();
 		void ForgetSceneCameraHistory();

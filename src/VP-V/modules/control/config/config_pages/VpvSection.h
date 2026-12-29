@@ -66,6 +66,9 @@ namespace Vpv
 		// The stored value of key in section ("" when absent). Sections are the editor's names:
 		// "vprenderer", "vprenderer.<profile>", "queue", "vpv".
 		std::function<QString(const QString& section, const QString& key)> value;
+		// True when key is explicitly present in section (even when empty, e.g. "camera_model =").
+		// Optional: when unset, callers distinguish present-but-empty from absent via !value(...).isNull().
+		std::function<bool(const QString& section, const QString& key)> hasKey;
 		// Writes the value; an empty value removes the key. The host marks the document dirty.
 		std::function<void(const QString& section, const QString& key, const QString& value)> setValue;
 		// The profile sections under a root in file order, the default profile first, e.g.

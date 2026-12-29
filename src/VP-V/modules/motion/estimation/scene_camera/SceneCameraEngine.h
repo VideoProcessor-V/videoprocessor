@@ -283,11 +283,18 @@ namespace VpSceneCamera
 		// Prepared unused overlay block mask (Spec Section 7; 8040 uints, nonzero = excluded; null = off).
 		void SetOverlayMask(const uint32_t* mask8040);
 
-		// Thread-safe status & session-availability accessors (UI / FallbackCatalog).
+		// Records an external interop/copy/execute failure from MotionWarp so it is never swallowed silently.
+		void NoteExternalFailure(const std::string& reason, bool fatal = false);
+
+		// Thread-safe status, session-availability & diagnostic failure counters (UI / FallbackCatalog).
 		std::string StatusText() const;
 		bool SessionDisabled() const noexcept;
 		std::string SessionDisabledReason() const;
 		uint64_t AllocatedVramBytes() const noexcept;
+		uint64_t ReadbackDropCount() const noexcept;
+		uint64_t ReadbackErrorCount() const noexcept;
+		uint64_t ExecuteFailureCount() const noexcept;
+		std::string LastExecuteError() const;
 
 		// Test-only synchronous drain for deterministic readback verification (NEVER called in production).
 		void FlushReadbacksForTest();

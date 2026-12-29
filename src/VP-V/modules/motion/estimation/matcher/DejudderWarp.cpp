@@ -4566,13 +4566,15 @@ if (q.x < s.x && q.y < s.y) {
 )GLSL";
 
 		// CAMERA-BUILD-SPEC-2 s6: enlarge scene-camera auxiliary error + marks (120x68 -> 240x135 at 4K lowRes=all):
-		// double stated error (.r), copy marks (.g) and reserved fields (.ba).
+		// double stated error (.r) only for active/marked blocks (v.g > 0.0) so silent pairs (v.r == 9.0, v.g == 0.0)
+		// remain exact 9.0 matching Spec s4, copy marks (.g) and reserved fields (.ba).
 		const char* const SCENE_CAM_AUX_UP_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 s = imageSize(dst);
 if (q.x < s.x && q.y < s.y) {
     vec4 v = texelFetch(src, min(q / 2, textureSize(src, 0) - ivec2(1)), 0);
-    v.r *= 2.0;
+    if (v.g > 0.0)
+        v.r *= 2.0;
     imageStore(dst, q, v);
 }
 )GLSL";
@@ -4785,7 +4787,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
 						if (Dispatch("VideoProcessor de-judder: scene camera aux to source grid (lowRes)", nullptr,
 								SCENE_CAM_AUX_UP_BODY, ad, 2, nullptr, 0, sceneCameraAuxUp->params.w, sceneCameraAuxUp->params.h, 8))
 							sceneCameraAuxUpValid = true;
+						else if (inner->sceneCameraEngine)
+							inner->sceneCameraEngine->NoteExternalFailure("enlarge scene camera aux dispatch failed", false);
+						else
+							++sceneCameraExternalFailures;
 					}
+					else if (inner->sceneCameraEngine)
+						inner->sceneCameraEngine->NoteExternalFailure("recreate 4K scene camera aux texture failed", false);
+					else
+						++sceneCameraExternalFailures;
 				}
 			}
 			if (settings.estSplit && inner->subField && subField && !up(inner->subField, subField))
@@ -6427,6 +6437,33 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		return sceneCameraEngine ? sceneCameraEngine->SessionDisabledReason() : std::string();
 	}
 
+	uint64_t MotionWarp::SceneCameraReadbackDrops() const
+	{
+		if (!base.sceneCamera)
+			return 0u;
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraReadbackDrops();
+		return sceneCameraEngine ? sceneCameraEngine->ReadbackDropCount() : 0u;
+	}
+
+	uint64_t MotionWarp::SceneCameraReadbackErrors() const
+	{
+		if (!base.sceneCamera)
+			return 0u;
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraReadbackErrors();
+		return sceneCameraEngine ? sceneCameraEngine->ReadbackErrorCount() : 0u;
+	}
+
+	uint64_t MotionWarp::SceneCameraExecuteFailures() const
+	{
+		if (!base.sceneCamera)
+			return 0u;
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return sceneCameraExternalFailures + inner->SceneCameraExecuteFailures();
+		return sceneCameraExternalFailures + (sceneCameraEngine ? sceneCameraEngine->ExecuteFailureCount() : 0u);
+	}
+
 	void MotionWarp::SetSceneCameraCorrectionModeForTest(VpSceneCamera::CorrectionMode mode)
 	{
 		sceneCameraCorrectionMode = static_cast<uint8_t>(mode);
@@ -6525,8 +6562,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		}
 		if (prep == VpSceneCamera::PrepareResult::ReuseSamePair)
 		{
-			if (sceneCameraEngine->LastFieldModified() && sceneCameraEngine->FieldOutTex())
-				(void)Copy(sceneCameraEngine->FieldOutTex(), field);
+			if (sceneCameraEngine->LastFieldModified())
+			{
+				pl_tex reusedOut = sceneCameraEngine->FieldOutTex();
+				if (!reusedOut || !Copy(reusedOut, field))
+				{
+					sceneCameraEngine->NoteExternalFailure("copy reused scene camera field output failed", false);
+					return true;
+				}
+			}
 			sceneCameraAuxEngineValid = (sceneCameraEngine->AuxTex() != nullptr);
 			return true;
 		}
@@ -6534,15 +6578,39 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// Native D3D11 on the render device (Spec Section 5): copy matcher field into wrapped D3D11 input,
 		// flush libplacebo, run native D3D11 compute passes (which unbind all CS slots on exit), then copy back.
 		pl_tex fieldIn = sceneCameraEngine->FieldInTex();
-		if (!fieldIn || !Copy(field, fieldIn))
+		if (!fieldIn)
+		{
+			sceneCameraEngine->NoteExternalFailure("missing scene camera field input texture", true);
 			return true;
+		}
+		if (!Copy(field, fieldIn))
+		{
+			sceneCameraEngine->NoteExternalFailure("copy matcher field to scene camera input failed", false);
+			return true;
+		}
 		pl_gpu_flush(gpu);
 
+		const uint64_t failuresBefore = sceneCameraEngine->ExecuteFailureCount();
 		VpSceneCamera::PairOutput out{};
 		const bool ran = sceneCameraEngine->ExecutePreparedPair(in, out);
-		if (ran && out.fieldModified && sceneCameraEngine->FieldOutTex())
-			(void)Copy(sceneCameraEngine->FieldOutTex(), field);
-		sceneCameraAuxEngineValid = ran && out.auxValid && (sceneCameraEngine->AuxTex() != nullptr);
+		if (!ran)
+		{
+			if (sceneCameraEngine->ExecuteFailureCount() == failuresBefore)
+				sceneCameraEngine->NoteExternalFailure("ExecutePreparedPair failed", false);
+			sceneCameraAuxEngineValid = false;
+			return true;
+		}
+		if (out.fieldModified)
+		{
+			pl_tex fieldOut = sceneCameraEngine->FieldOutTex();
+			if (!fieldOut || !Copy(fieldOut, field))
+			{
+				sceneCameraEngine->NoteExternalFailure("copy corrected scene camera field back to matcher failed", false);
+				sceneCameraAuxEngineValid = false;
+				return true;
+			}
+		}
+		sceneCameraAuxEngineValid = out.auxValid && (sceneCameraEngine->AuxTex() != nullptr);
 		return true;
 	}
 

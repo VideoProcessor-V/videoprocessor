@@ -2539,23 +2539,35 @@ namespace Vpv
 
 			state->refreshers.push_back([model, linkWarn, camSection](const std::shared_ptr<State>& state)
 			{
-				const auto get = [&](const QString& section, const QString& key)
-				{
-					return state->host.value ? state->host.value(section, key).trimmed() : QString();
-				};
 				const bool original = !state->vpvOn;   // W23-CFG-L2
 				std::string vd = state->Get("vector_demand");
 				if (vd.empty()) vd = TierTable().Default("vector_demand");
 				const bool motionOff = SameValue(vd, "off");
-				const std::string rawModel = get(camSection, QStringLiteral("camera_model")).toStdString();
-				const bool modelOn = Vpv::Camera::ResolveCameraModel(rawModel.empty() ? nullptr : &rawModel, original).enabled;
+				const QString rawQ = state->host.value ? state->host.value(camSection, QStringLiteral("camera_model")) : QString();
+				const bool hasModelKey = state->host.hasKey
+					? state->host.hasKey(camSection, QStringLiteral("camera_model"))
+					: !rawQ.isNull();
+				const std::string rawModel = rawQ.trimmed().toStdString();
+				const Vpv::Camera::CameraModelDecision camDecision =
+					Vpv::Camera::ResolveCameraModel(hasModelKey ? &rawModel : nullptr, original);
+				const bool modelOn = camDecision.enabled;
 				const QString originalReason = QStringLiteral("Greyed: the Original pathway is on (VP's additions are off).");
 				const QString motionOffReason = QStringLiteral("Used only when the motion engine is on.");
 				const QSignalBlocker blocker(model);
 				model->setChecked(modelOn);
 				model->setEnabled(!original && !motionOff);
 				SetGreyReason(model, original ? originalReason : motionOff ? motionOffReason : QString());
-				linkWarn->setVisible(false);
+				if (camDecision.invalid && !original)
+				{
+					const QString shownVal = rawModel.empty() ? QStringLiteral("(empty)") : QString::fromStdString(rawModel);
+					linkWarn->setText(QStringLiteral("Stored value camera_model = %1 is not valid (use on or off); treated as default on.").arg(shownVal));
+					linkWarn->setVisible(true);
+				}
+				else
+				{
+					linkWarn->clear();
+					linkWarn->setVisible(false);
+				}
 			});
 			return card;
 		}
@@ -2650,8 +2662,12 @@ namespace Vpv
 				};
 				const auto isOn = [](const QString& v) { return v.compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0; };
 				const bool original = !state->vpvOn;   // W23-CFG-L2
-				const std::string rawModel = get(camSection, QStringLiteral("camera_model")).toStdString();
-				const bool modelOn = Vpv::Camera::ResolveCameraModel(rawModel.empty() ? nullptr : &rawModel, original).enabled;
+				const QString rawQ = state->host.value ? state->host.value(camSection, QStringLiteral("camera_model")) : QString();
+				const bool hasModelKey = state->host.hasKey
+					? state->host.hasKey(camSection, QStringLiteral("camera_model"))
+					: !rawQ.isNull();
+				const std::string rawModel = rawQ.trimmed().toStdString();
+				const bool modelOn = Vpv::Camera::ResolveCameraModel(hasModelKey ? &rawModel : nullptr, original).enabled;
 				(void)modelOn;
 				const QString retiredReason = QStringLiteral("No longer used (kept in file; has no effect).");
 				{
