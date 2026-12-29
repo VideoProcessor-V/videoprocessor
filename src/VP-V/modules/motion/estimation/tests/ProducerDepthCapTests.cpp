@@ -561,29 +561,54 @@ namespace VideoProcessorTest
 				feed->OnArrival(MakeFeedEntry(110u, 1u, buf));
 				Assert::AreEqual(subsOff, feed->SnapshotStats().submits, L"activeDepth == 0 must not submit");
 
-				// Pass 7 MF-2 regression: stale gen-1 entry (seq=500) must be purged on SyncConfig(gen=2) and
-				// must never inflate seqAhead to spuriously engage gen=2 on a single frame.
+				// Pass 8 MF-1: SyncConfig gen-bump purge check (non-vacuous on pre-fix ec735b395~1 because
+				// activeDepth=0 and configuredDepth=3 prevent pre-fix PumpLocked from masking the missing purge).
 				auto ka500 = std::make_shared<int>(500);
 				std::weak_ptr<int> w500 = ka500;
 				feed->OnArrival(MakeFeedEntry(500u, 1u, buf, ka500));
 				ka500.reset();
+				Assert::IsFalse(w500.expired(), L"Precondition: stale gen-1 entry 500 is queued while activeDepth==0");
 				const uint64_t staleBeforeGen2 = feed->SnapshotStats().staleDropped;
+				MotionAhead::MotionFeed::Config gen2OffCfg = DefaultFeedConfig(2);
+				gen2OffCfg.queuedAhead = 0;
+				gen2OffCfg.configuredDepth = 3;
+				gen2OffCfg.activeDepth = 0;
+				feed->SyncConfig(gen2OffCfg);
+				Assert::IsFalse(feed->Engaged(), L"Pass 8: SyncConfig gen bump must not spuriously engage on stale gen-1 entries");
+				Assert::IsTrue(w500.expired(), L"Pass 8: SyncConfig gen bump must purge and release stale gen-1 entries even when activeDepth==0");
+				Assert::AreEqual(staleBeforeGen2 + 2u, feed->SnapshotStats().staleDropped,
+					L"Pass 8: both stale gen-1 entries (110 and 500) must be purged and counted in staleDropped");
 				MotionAhead::MotionFeed::Config gen2Cfg = DefaultFeedConfig(2);
 				gen2Cfg.queuedAhead = 0;
 				gen2Cfg.configuredDepth = 2;
 				gen2Cfg.activeDepth = 2;
 				feed->SyncConfig(gen2Cfg);
-				Assert::IsTrue(w500.expired(), L"Pass 7 MF-2: SyncConfig gen bump must purge and release stale gen-1 entries");
-				Assert::IsTrue(feed->SnapshotStats().staleDropped >= staleBeforeGen2 + 1u,
-					L"Pass 7 MF-2: purged stale gen-1 entry must be counted in staleDropped");
 				feed->OnTaken(99u, 2u);
 				feed->OnArrival(MakeFeedEntry(100u, 2u, buf));
 				Assert::IsFalse(feed->Engaged(),
-					L"Pass 7 MF-2: 1 frame of gen=2 must NOT spuriously engage from stale gen-1 seq=500");
-				const uint64_t staleWhileDisengaged = feed->SnapshotStats().staleDropped;
-				feed->OnArrival(MakeFeedEntry(501u, 1u, buf));
-				Assert::AreEqual(staleWhileDisengaged + 1u, feed->SnapshotStats().staleDropped,
-					L"Pass 7 SF-3: stale gen-1 arrival must be drained immediately even while !engaged_");
+					L"Pass 8: 1 frame of gen=2 must NOT spuriously engage from stale gen-1 seq=500");
+
+				// Pass 8 MF-1 (part 2): isolate top-of-PumpLocked stale-gen drain while !engaged_ && activeDepth==0.
+				// Fresh feed has prevGen==0 so SyncConfig's prevGen!=0 guard does not run, and gen=0 arrival bypasses
+				// OnArrival's staleGen drop; only PumpLocked's top-of-function drain can purge & release w500b.
+				{
+					auto feed2 = std::make_shared<MotionAhead::MotionFeed>();
+					feed2->SetTestP1Hooks([](uint64_t) { return 1; }, nullptr);
+					feed2->Attach(nullptr, producer);
+					auto ka500b = std::make_shared<int>(500);
+					std::weak_ptr<int> w500b = ka500b;
+					feed2->OnArrival(MakeFeedEntry(500u, 0u, buf, ka500b));
+					ka500b.reset();
+					Assert::IsFalse(w500b.expired(), L"Precondition: gen=0 entry queued before first SyncConfig");
+					feed2->SyncConfig(gen2OffCfg);   // prevGen==0 -> only top-of-PumpLocked drain runs (with !engaged_ && activeDepth==0)
+					Assert::IsTrue(w500b.expired(),
+						L"Pass 8: top-of-PumpLocked drain must purge stale gen=0 entry even when !engaged_ && activeDepth==0");
+					Assert::AreEqual(1ull, feed2->SnapshotStats().staleDropped,
+						L"Pass 8: top-of-PumpLocked drain must count purged stale entry");
+					Assert::IsFalse(feed2->Engaged(), L"Pass 8: drained stale entry must not engage feed2");
+					feed2->DetachSignal();
+					feed2->Close();
+				}
 			}
 
 			feed->DetachSignal();
