@@ -2132,4 +2132,584 @@ namespace Tests
 			Assert::IsFalse(std::isnan(identity.MapNits(pinf)));
 		}
 	};
+
+	TEST_CLASS(Hdr10PlusDtmMissingP4Tests)
+	{
+	private:
+		// Derives a Q6 analysis-axis P4 measurement input directly from physical luminance (cd/m^2)
+		// using SMPTE ST 2084 (DvMath::PqFromNits), 10-bit max code (1023), Q6 scale (1 << 6 = 64),
+		// and ITU-R BT.2100 10-bit studio range [64..940]. Zero arbitrary/magic constants.
+		static Hdr10PlusDtmFallback::FallbackMeasurementInput MakeP4Input(
+			double peakNits, double avgNits,
+			double staticMaxCll, double staticMasteringMaxNits, double staticMaxFall,
+			bool haveP4 = true, bool p4InStudioDomain = true)
+		{
+			constexpr double kAxisMax = 1023.0;                  // (1u << 10) - 1u
+			constexpr double kQ6Scale = 64.0;                    // 1u << 6
+			constexpr double kStudioLo10 = 64.0;                 // BT.2100 10-bit narrow black code
+			constexpr double kStudioSpan10 = 940.0 - 64.0;       // BT.2100 10-bit narrow span
+
+			Hdr10PlusDtmFallback::FallbackMeasurementInput in{};
+			in.hasValidDynamic = false;
+			in.upstreamMaxPqY = 0.0f;
+			in.upstreamAvgPqY = 0.0f;
+			in.haveP4 = haveP4;
+			in.p4InStudioDomain = p4InStudioDomain;
+			in.staticMaxCll = staticMaxCll;
+			in.staticMasteringMaxNits = staticMasteringMaxNits;
+			in.staticMaxFall = staticMaxFall;
+
+			if (haveP4)
+			{
+				const auto nitsToCode10 = [kAxisMax, kStudioLo10, kStudioSpan10, p4InStudioDomain](double nits)
+				{
+					const double pq = DvMath::PqFromNits(nits);
+					const double raw = p4InStudioDomain
+						? (kStudioLo10 + pq * kStudioSpan10)
+						: (pq * kAxisMax);
+					return raw < 0.0 ? 0.0 : (raw > kAxisMax ? kAxisMax : raw);
+				};
+				const double peakCode10 = nitsToCode10(peakNits);
+				const double avgCode10 = nitsToCode10(avgNits);
+				in.p4MaxCodeQ6 = static_cast<uint32_t>(std::lround(peakCode10 * kQ6Scale));
+				in.p4HiBin = static_cast<uint32_t>(std::lround(peakCode10));
+				in.p4HasNonZeroHist = true;
+				in.p4MeanNorm = avgCode10 / kAxisMax;
+			}
+			return in;
+		}
+
+		static uint64_t DoubleBits(double value)
+		{
+			uint64_t bits = 0;
+			std::memcpy(&bits, &value, sizeof(bits));
+			return bits;
+		}
+
+		// Mirrors CoreSegments.inl:480-562 production HDR10+ fallback chain for one frame.
+		struct ChainResult
+		{
+			pl_hdr_metadata hdr{};
+			pl_color_map_params cmap = pl_color_map_default_params;
+			SceneDescriptor fallbackScene{};
+			double measuredPeakNits = 0.0;
+			double measuredAvgNits = 0.0;
+		};
+
+		static ChainResult RunProductionChainFrame(
+			DvHostStage& stage,
+			const HDRData& master,
+			bool hdr10PlusEnabled,
+			bool peakDetectionEnabled,
+			bool haveP4,
+			double p4PeakNits,
+			double p4AvgNits,
+			const Hdr10PlusMetadata* optionalPacket,
+			bool confirmedCut,
+			bool cadenceRepeat,
+			double sourceRateHz,
+			uint64_t frameCounter,
+			const pl_frame& target)
+		{
+			ChainResult out;
+			const DisplayProfile display;
+			MappingPolicy policy = MappingPolicies::Default();
+
+			const SceneDescriptor staticFrameScene = SceneDescriptorParsers::FromStaticHdr(&master);
+			SceneDescriptor frameScene = staticFrameScene;
+			pl_hdr_metadata renderHdr = MappingPolicies::ToLibplaceboHdrMetadata(frameScene, display, policy);
+
+			bool hasValidDynamic = false;
+			if (hdr10PlusEnabled)
+			{
+				if (optionalPacket != nullptr)
+				{
+					frameScene = SceneDescriptorParsers::FromHdr10Plus(*optionalPacket, staticFrameScene);
+					hasValidDynamic = frameScene.valid;
+					if (hasValidDynamic)
+						renderHdr = MappingPolicies::ToLibplaceboHdrMetadata(frameScene, display, policy);
+				}
+
+				Hdr10PlusDtmFallback::FallbackMeasurementInput dtmIn = MakeP4Input(
+					p4PeakNits, p4AvgNits,
+					master.maxCll, master.masteringDisplayMaxLuminance, master.maxFall,
+					haveP4, true);
+				dtmIn.hasValidDynamic = hasValidDynamic;
+				dtmIn.dynamicPeakPresent = frameScene.sceneMax.present;
+				dtmIn.dynamicPeakNits = frameScene.sceneMax.present ? static_cast<double>(frameScene.sceneMax.nits) : 0.0;
+				dtmIn.dynamicAvgPresent = frameScene.sceneAvg.present;
+				dtmIn.dynamicAvgNits = frameScene.sceneAvg.present ? static_cast<double>(frameScene.sceneAvg.nits) : 0.0;
+				dtmIn.upstreamMaxPqY = renderHdr.max_pq_y;
+				dtmIn.upstreamAvgPqY = renderHdr.avg_pq_y;
+
+				Hdr10PlusDtmFallback::ResolveFallbackMeasurement(dtmIn, out.measuredPeakNits, out.measuredAvgNits);
+				stage.PrepareHdr10PlusDtmFallback(
+					true, hasValidDynamic, out.measuredPeakNits, out.measuredAvgNits,
+					sourceRateHz, confirmedCut, peakDetectionEnabled, cadenceRepeat);
+
+				if (!hasValidDynamic && stage.Hdr10PlusFallbackState().active)
+				{
+					out.fallbackScene = stage.ActiveHdr10PlusFallbackScene(staticFrameScene);
+					if (out.fallbackScene.valid)
+					{
+						policy.useMeasuredDtmFallback = true;
+						renderHdr = MappingPolicies::ToLibplaceboHdrMetadata(out.fallbackScene, display, policy);
+						if (optionalPacket == nullptr)
+							frameScene = out.fallbackScene;
+					}
+				}
+			}
+			else
+			{
+				stage.PrepareHdr10PlusDtmFallback(false, false, 0.0, 0.0, 0.0, false, peakDetectionEnabled);
+			}
+
+			out.hdr = renderHdr;
+			pl_frame img = MakeCpuFrame(false,
+				static_cast<float>(master.masteringDisplayMinLuminance),
+				static_cast<float>(master.masteringDisplayMaxLuminance));
+			img.color.hdr = renderHdr;
+
+			out.cmap = pl_color_map_default_params;
+			out.cmap.tone_mapping_function = &pl_tone_map_bt2390;
+			out.cmap.lut_size = 256;
+
+			const std::string modeLibplacebo = "libplacebo";
+			const std::string curveBt2390 = "bt.2390";
+			const std::string noCompare;
+			VideoState videoState;
+			CustomHookChain::TemplateValues templates;
+			bool trimsWanted = false;
+			DvHostStage::ParameterList trimsParams;
+
+			DvHostStage::Frame frame{
+				modeLibplacebo, false, curveBt2390, noCompare, true,
+				img, target, nullptr, 2.2, videoState, nullptr, frameCounter,
+				true, nullptr, nullptr, &frameScene, hdr10PlusEnabled, peakDetectionEnabled
+			};
+			stage.PrepareToneAndTrims(frame, out.cmap, templates, trimsWanted, trimsParams);
+			return out;
+		}
+
+	public:
+		// Section 2 Test 1:
+		// A single missing P4 on a dark scene (~120 nits) with static MaxCLL = 1000, MaxCLL = 4000,
+		// and MaxCLL = 0 / mastering = 4000 outputs exact 0.0 / 0.0 from ResolveFallbackMeasurement,
+		// leaves trackedPeakNits / trackedAvgNits bit-exact unchanged, and visibly reports holding.
+		// In-test negative control: feeding static MaxCLL (1000 / 4000) into StepFallback jumps the
+		// tracked peak by > 50% in a single 24p frame (~56.6% via 1 - exp(-1 / (0.05 * 23.976))).
+		BEGIN_TEST_METHOD_ATTRIBUTE(MissingP4OnDarkSceneLeavesTrackedPeakUnchanged)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MissingP4OnDarkSceneLeavesTrackedPeakUnchanged)
+		{
+			constexpr double kFps24p = 24000.0 / 1001.0;
+			constexpr double kDarkPeakNits = 120.0;
+			constexpr double kDarkAvgNits = 25.0;
+			const double expectedAttackAlpha = 1.0 - std::exp(
+				-1.0 / (Hdr10PlusDtmFallback::kDefaultTauAttackSeconds * kFps24p));
+
+			const struct MissingCase
+			{
+				double staticMaxCll;
+				double staticMasteringMax;
+				double staticMaxFall;
+				bool runAttackNegativeControl;
+				const wchar_t* label;
+			} cases[] = {
+				{ 1000.0, 1000.0, 200.0, true,  L"MaxCLL 1000 / mastering 1000" },
+				{ 4000.0, 4000.0, 400.0, true,  L"MaxCLL 4000 / mastering 4000" },
+				{ 0.0,    4000.0, 0.0,   false, L"MaxCLL 0 / mastering 4000" },
+			};
+
+			for (const MissingCase& tc : cases)
+			{
+				HostRegistry reg;
+				DvHostStage stage(NoShadersLoader(), reg.Engage(), reg.Release());
+				const HDRData master = Bt2020Master(tc.staticMasteringMax, 0.005, tc.staticMaxCll, tc.staticMaxFall);
+				const SceneDescriptor staticBase = SceneDescriptorParsers::FromStaticHdr(&master);
+
+				// Frame 0: seed dark scene via real P4 Q6 codes.
+				const auto seedIn = MakeP4Input(
+					kDarkPeakNits, kDarkAvgNits,
+					tc.staticMaxCll, tc.staticMasteringMax, tc.staticMaxFall,
+					true, true);
+				double seedPeak = 0.0;
+				double seedAvg = 0.0;
+				Hdr10PlusDtmFallback::ResolveFallbackMeasurement(seedIn, seedPeak, seedAvg);
+				Assert::IsTrue(seedPeak > 118.0 && seedPeak < 122.0, tc.label);
+				Assert::IsTrue(seedAvg > 24.0 && seedAvg < 26.0, tc.label);
+
+				stage.PrepareHdr10PlusDtmFallback(true, false, seedPeak, seedAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State seeded = stage.Hdr10PlusFallbackState();
+				Assert::IsTrue(seeded.active, tc.label);
+				const uint64_t seededPeakBits = DoubleBits(seeded.trackedPeakNits);
+				const uint64_t seededAvgBits = DoubleBits(seeded.trackedAvgNits);
+
+				// Frame 1: P4 missing with static InfoFrame peak present.
+				const auto missingIn = MakeP4Input(
+					0.0, 0.0,
+					tc.staticMaxCll, tc.staticMasteringMax, tc.staticMaxFall,
+					false, true);
+				double measPeak = 999.0; // sentinel to prove ResolveFallbackMeasurement overwrites with exact 0.0
+				double measAvg = 999.0;
+				Hdr10PlusDtmFallback::ResolveFallbackMeasurement(missingIn, measPeak, measAvg);
+				Assert::AreEqual(0.0, measPeak, 0.0, tc.label);
+				Assert::AreEqual(0.0, measAvg, 0.0, tc.label);
+
+				stage.PrepareHdr10PlusDtmFallback(true, false, measPeak, measAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State& held = stage.Hdr10PlusFallbackState();
+				Assert::IsTrue(held.active, tc.label);
+				Assert::AreEqual(seededPeakBits, DoubleBits(held.trackedPeakNits), tc.label);
+				Assert::AreEqual(seededAvgBits, DoubleBits(held.trackedAvgNits), tc.label);
+				Assert::IsFalse(held.statusText.empty(), tc.label);
+				Assert::IsTrue(held.statusText.find("holding") != std::string::npos, tc.label);
+				Assert::IsTrue(stage.Hdr10PlusStatus().find("holding") != std::string::npos, tc.label);
+				Assert::IsTrue(reg.Has("HDR10+ DTM fallback"), tc.label);
+
+				// Active fallback scene must reflect the held dark peak, never static MaxCLL/mastering peak.
+				const SceneDescriptor activeScene = stage.ActiveHdr10PlusFallbackScene(staticBase);
+				Assert::IsTrue(activeScene.valid, tc.label);
+				Assert::AreEqual(static_cast<float>(seeded.trackedPeakNits), activeScene.sceneMax.nits, 0.0f, tc.label);
+
+				// Mandatory in-test negative control: feeding static MaxCLL directly into StepFallback
+				// on the exact same dark-seeded state jumps the tracked peak by > 50% in one 24p frame.
+				if (tc.runAttackNegativeControl)
+				{
+					Hdr10PlusDtmFallback::Tracker polluted;
+					polluted.StepFallback(seeded.trackedPeakNits, seeded.trackedAvgNits, kFps24p, false);
+					const auto& jumped = polluted.StepFallback(tc.staticMaxCll, tc.staticMaxFall, kFps24p, false);
+					const double jumpFraction =
+						(jumped.trackedPeakNits - seeded.trackedPeakNits) / (tc.staticMaxCll - seeded.trackedPeakNits);
+					Assert::AreEqual(expectedAttackAlpha, jumpFraction, 1e-9, tc.label);
+					Assert::IsTrue(jumpFraction > 0.50, tc.label);
+				}
+			}
+		}
+
+		// Section 2 Test 2:
+		// Missing P4 at stream start with static MaxCLL = 4000 / mastering = 4000 leaves the tracker
+		// uninitialized across multiple frames (both confirmedCut = false and true), keeps ordinary
+		// static mapping in PrepareToneAndTrims, visibly reports awaiting valid measured peak, and
+		// then initializes immediately (cutSnaps == 0) on the first valid P4 measurement (~150 nits).
+		BEGIN_TEST_METHOD_ATTRIBUTE(MissingP4AtStartStaysUninitializedAndUsesStaticMapping)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MissingP4AtStartStaysUninitializedAndUsesStaticMapping)
+		{
+			constexpr double kFps24p = 24000.0 / 1001.0;
+			constexpr double kStaticPeak = 4000.0;
+			constexpr double kStaticFall = 400.0;
+			constexpr double kFirstValidPeak = 150.0;
+			constexpr double kFirstValidAvg = 30.0;
+
+			const HDRData master = Bt2020Master(kStaticPeak, 0.005, kStaticPeak, kStaticFall);
+			const SceneDescriptor staticBase = SceneDescriptorParsers::FromStaticHdr(&master);
+			const pl_frame target100 = MakeCpuTarget(0.005f, 100.0f);
+			const DisplayProfile display;
+			const pl_hdr_metadata expectedStaticHdr =
+				MappingPolicies::ToLibplaceboHdrMetadata(staticBase, display, MappingPolicies::Default());
+
+			HostRegistry reg;
+			DvHostStage stage(NoShadersLoader(), reg.Engage(), reg.Release());
+
+			const struct StartFrame { bool confirmedCut; bool cadenceRepeat; } startFrames[] = {
+				{ false, false },
+				{ false, false },
+				{ true,  false },
+				{ false, true  },
+				{ false, false },
+				{ true,  false },
+			};
+
+			for (size_t i = 0; i < sizeof(startFrames) / sizeof(startFrames[0]); ++i)
+			{
+				const ChainResult r = RunProductionChainFrame(
+					stage, master, true, true, false, 0.0, 0.0, nullptr,
+					startFrames[i].confirmedCut, startFrames[i].cadenceRepeat,
+					kFps24p, static_cast<uint64_t>(i + 1u), target100);
+
+				const Hdr10PlusDtmFallback::State& st = stage.Hdr10PlusFallbackState();
+				Assert::AreEqual(0.0, r.measuredPeakNits, 0.0);
+				Assert::AreEqual(0.0, r.measuredAvgNits, 0.0);
+				Assert::IsTrue(st.active);
+				Assert::AreEqual(0.0, st.trackedPeakNits, 0.0);
+				Assert::AreEqual(0.0, st.trackedAvgNits, 0.0);
+				Assert::IsFalse(st.pendingCutSnap);
+				Assert::IsFalse(st.snappedOnCut);
+				Assert::AreEqual<uint64_t>(0ull, st.cutSnaps);
+				Assert::IsFalse(st.statusText.empty());
+				Assert::IsTrue(st.statusText.find("awaiting valid measured peak") != std::string::npos);
+				Assert::IsTrue(stage.Hdr10PlusStatus().find("awaiting valid measured peak") != std::string::npos);
+				Assert::IsTrue(reg.Has("HDR10+ DTM fallback"));
+				Assert::IsTrue(reg.engaged.at("HDR10+ DTM fallback").find("awaiting valid measured peak") != std::string::npos);
+
+				Assert::IsFalse(r.fallbackScene.valid);
+				Assert::IsFalse(stage.ActiveHdr10PlusFallbackScene(staticBase).valid);
+				Assert::IsTrue(MappingPolicies::SameHdrMetadataBits(r.hdr, expectedStaticHdr));
+				Assert::IsTrue(r.cmap.tone_mapping_function == &pl_tone_map_bt2390);
+				Assert::AreEqual(256, r.cmap.lut_size);
+				Assert::IsFalse(stage.Hdr10PlusToneRunning());
+				Assert::IsTrue(stage.LastHdr10PlusCurve().identity);
+			}
+
+			// First valid P4 measurement arrives (~150 nits) -> immediate initialization, zero cut snaps.
+			const auto firstValidIn = MakeP4Input(
+				kFirstValidPeak, kFirstValidAvg, kStaticPeak, kStaticPeak, kStaticFall, true, true);
+			double firstPeak = 0.0;
+			double firstAvg = 0.0;
+			Hdr10PlusDtmFallback::ResolveFallbackMeasurement(firstValidIn, firstPeak, firstAvg);
+			Assert::IsTrue(firstPeak > 148.0 && firstPeak < 152.0);
+			Assert::IsTrue(firstAvg > 28.0 && firstAvg < 32.0);
+
+			stage.PrepareHdr10PlusDtmFallback(true, false, firstPeak, firstAvg, kFps24p, false, true, false);
+			const Hdr10PlusDtmFallback::State& initState = stage.Hdr10PlusFallbackState();
+			Assert::AreEqual(firstPeak, initState.trackedPeakNits, 0.0);
+			Assert::AreEqual(firstAvg, initState.trackedAvgNits, 0.0);
+			Assert::AreEqual<uint64_t>(0ull, initState.cutSnaps);
+			Assert::IsFalse(initState.snappedOnCut);
+			Assert::IsFalse(initState.pendingCutSnap);
+			const SceneDescriptor activeAfterFirst = stage.ActiveHdr10PlusFallbackScene(staticBase);
+			Assert::IsTrue(activeAfterFirst.valid);
+			Assert::IsTrue(activeAfterFirst.source == SceneMetadataSource::Measured);
+			Assert::AreEqual(static_cast<float>(firstPeak), activeAfterFirst.sceneMax.nits, 0.0f);
+		}
+
+		// Section 2 Test 3:
+		// Missing P4 on a confirmed cut from bright (~1500 nits) to dark (~80 nits) holds the bright
+		// value (never polluted by static MaxCLL 4000), preserves pendingCutSnap across cadence repeat
+		// and subsequent missing-P4 frames, snaps cleanly in 1 frame on the first valid dark peak,
+		// handles a second cut before any valid measurement (single snap), and clears pendingCutSnap
+		// when dynamic metadata resumes.
+		// In-test negative control: without pending cut-snap preservation, the first valid dark frame
+		// only decays by alpha_release (~2.7% at 24p) and remains > 1400 nits.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MissingP4OnConfirmedCutPreservesPendingSnap)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MissingP4OnConfirmedCutPreservesPendingSnap)
+		{
+			constexpr double kFps24p = 24000.0 / 1001.0;
+			constexpr double kStaticPeak = 4000.0;
+			constexpr double kStaticFall = 400.0;
+			constexpr double kBrightPeak = 1500.0;
+			constexpr double kBrightAvg = 300.0;
+			constexpr double kDarkPeak = 80.0;
+			constexpr double kDarkAvg = 15.0;
+
+			const auto brightIn = MakeP4Input(kBrightPeak, kBrightAvg, kStaticPeak, kStaticPeak, kStaticFall, true, true);
+			double brightPeak = 0.0;
+			double brightAvg = 0.0;
+			Hdr10PlusDtmFallback::ResolveFallbackMeasurement(brightIn, brightPeak, brightAvg);
+			Assert::IsTrue(brightPeak > 1480.0 && brightPeak < 1520.0);
+
+			const auto darkIn = MakeP4Input(kDarkPeak, kDarkAvg, kStaticPeak, kStaticPeak, kStaticFall, true, true);
+			double darkPeak = 0.0;
+			double darkAvg = 0.0;
+			Hdr10PlusDtmFallback::ResolveFallbackMeasurement(darkIn, darkPeak, darkAvg);
+			Assert::IsTrue(darkPeak > 78.0 && darkPeak < 82.0);
+
+			const auto missingIn = MakeP4Input(0.0, 0.0, kStaticPeak, kStaticPeak, kStaticFall, false, true);
+			double missingPeak = 999.0;
+			double missingAvg = 999.0;
+			Hdr10PlusDtmFallback::ResolveFallbackMeasurement(missingIn, missingPeak, missingAvg);
+			Assert::AreEqual(0.0, missingPeak, 0.0);
+			Assert::AreEqual(0.0, missingAvg, 0.0);
+
+			// 3A. Missing P4 on cut -> cadence repeat -> second missing-P4 non-cut -> valid dark peak -> next dark frame.
+			{
+				HostRegistry reg;
+				DvHostStage stage(NoShadersLoader(), reg.Engage(), reg.Release());
+				stage.PrepareHdr10PlusDtmFallback(true, false, brightPeak, brightAvg, kFps24p, false, true, false);
+				const uint64_t brightPeakBits = DoubleBits(stage.Hdr10PlusFallbackState().trackedPeakNits);
+				const uint64_t brightAvgBits = DoubleBits(stage.Hdr10PlusFallbackState().trackedAvgNits);
+
+				// Cut frame with missing P4.
+				stage.PrepareHdr10PlusDtmFallback(true, false, missingPeak, missingAvg, kFps24p, true, true, false);
+				const Hdr10PlusDtmFallback::State& onCut = stage.Hdr10PlusFallbackState();
+				Assert::AreEqual(brightPeakBits, DoubleBits(onCut.trackedPeakNits));
+				Assert::AreEqual(brightAvgBits, DoubleBits(onCut.trackedAvgNits));
+				Assert::IsTrue(onCut.pendingCutSnap);
+				Assert::IsFalse(onCut.snappedOnCut);
+				Assert::AreEqual<uint64_t>(0ull, onCut.cutSnaps);
+				Assert::IsTrue(onCut.statusText.find("cut snap pending") != std::string::npos);
+				Assert::IsTrue(stage.Hdr10PlusStatus().find("cut snap pending") != std::string::npos);
+
+				// Cadence repeat preserves pendingCutSnap and held peak.
+				stage.PrepareHdr10PlusDtmFallback(true, false, missingPeak, missingAvg, kFps24p, false, true, true);
+				const Hdr10PlusDtmFallback::State& onRepeat = stage.Hdr10PlusFallbackState();
+				Assert::AreEqual(brightPeakBits, DoubleBits(onRepeat.trackedPeakNits));
+				Assert::IsTrue(onRepeat.pendingCutSnap);
+				Assert::IsFalse(onRepeat.snappedOnCut);
+				Assert::AreEqual<uint64_t>(0ull, onRepeat.cutSnaps);
+
+				// Second missing-P4 non-cut frame preserves pendingCutSnap and held peak.
+				stage.PrepareHdr10PlusDtmFallback(true, false, missingPeak, missingAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State& onMiss2 = stage.Hdr10PlusFallbackState();
+				Assert::AreEqual(brightPeakBits, DoubleBits(onMiss2.trackedPeakNits));
+				Assert::IsTrue(onMiss2.pendingCutSnap);
+				Assert::IsFalse(onMiss2.snappedOnCut);
+				Assert::AreEqual<uint64_t>(0ull, onMiss2.cutSnaps);
+				Assert::IsTrue(onMiss2.statusText.find("cut snap pending") != std::string::npos);
+
+				// First valid dark-shot measurement snaps immediately in 1 frame.
+				stage.PrepareHdr10PlusDtmFallback(true, false, darkPeak, darkAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State& snapped = stage.Hdr10PlusFallbackState();
+				Assert::AreEqual(darkPeak, snapped.trackedPeakNits, 0.0);
+				Assert::AreEqual(darkAvg, snapped.trackedAvgNits, 0.0);
+				Assert::IsFalse(snapped.pendingCutSnap);
+				Assert::IsTrue(snapped.snappedOnCut);
+				Assert::AreEqual<uint64_t>(1ull, snapped.cutSnaps);
+				Assert::IsTrue(snapped.statusText.find("cut snap") != std::string::npos);
+				Assert::IsTrue(snapped.statusText.find("pending") == std::string::npos);
+
+				// Next valid dark frame clears snappedOnCut and preserves cutSnaps == 1.
+				stage.PrepareHdr10PlusDtmFallback(true, false, darkPeak, darkAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State& postSnap = stage.Hdr10PlusFallbackState();
+				Assert::IsFalse(postSnap.snappedOnCut);
+				Assert::IsFalse(postSnap.pendingCutSnap);
+				Assert::AreEqual<uint64_t>(1ull, postSnap.cutSnaps);
+			}
+
+			// 3B. Second cut before any valid measurement snaps cleanly once.
+			{
+				HostRegistry reg;
+				DvHostStage stage(NoShadersLoader(), reg.Engage(), reg.Release());
+				stage.PrepareHdr10PlusDtmFallback(true, false, brightPeak, brightAvg, kFps24p, false, true, false);
+				stage.PrepareHdr10PlusDtmFallback(true, false, missingPeak, missingAvg, kFps24p, true, true, false);
+				Assert::IsTrue(stage.Hdr10PlusFallbackState().pendingCutSnap);
+				Assert::AreEqual<uint64_t>(0ull, stage.Hdr10PlusFallbackState().cutSnaps);
+
+				// Second confirmed cut before any valid peak arrives.
+				stage.PrepareHdr10PlusDtmFallback(true, false, missingPeak, missingAvg, kFps24p, true, true, false);
+				Assert::AreEqual(brightPeak, stage.Hdr10PlusFallbackState().trackedPeakNits, 0.0);
+				Assert::IsTrue(stage.Hdr10PlusFallbackState().pendingCutSnap);
+				Assert::AreEqual<uint64_t>(0ull, stage.Hdr10PlusFallbackState().cutSnaps);
+
+				// First valid dark measurement snaps exactly once.
+				stage.PrepareHdr10PlusDtmFallback(true, false, darkPeak, darkAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State& snapped = stage.Hdr10PlusFallbackState();
+				Assert::AreEqual(darkPeak, snapped.trackedPeakNits, 0.0);
+				Assert::AreEqual(darkAvg, snapped.trackedAvgNits, 0.0);
+				Assert::IsFalse(snapped.pendingCutSnap);
+				Assert::IsTrue(snapped.snappedOnCut);
+				Assert::AreEqual<uint64_t>(1ull, snapped.cutSnaps);
+			}
+
+			// 3C. OnDynamicMetadataPresent clears a pending cut snap so it cannot fire spuriously later.
+			{
+				HostRegistry reg;
+				DvHostStage stage(NoShadersLoader(), reg.Engage(), reg.Release());
+				stage.PrepareHdr10PlusDtmFallback(true, false, brightPeak, brightAvg, kFps24p, false, true, false);
+				stage.PrepareHdr10PlusDtmFallback(true, false, missingPeak, missingAvg, kFps24p, true, true, false);
+				Assert::IsTrue(stage.Hdr10PlusFallbackState().pendingCutSnap);
+
+				// Dynamic metadata resumes.
+				stage.PrepareHdr10PlusDtmFallback(true, true, brightPeak, brightAvg, kFps24p, false, true, false);
+				Assert::IsFalse(stage.Hdr10PlusFallbackState().pendingCutSnap);
+				Assert::IsFalse(stage.Hdr10PlusFallbackState().active);
+
+				// Dynamic metadata drops later with a lower non-cut measurement -> must smoothly release, not snap.
+				constexpr double kLaterDropNits = 1000.0;
+				constexpr double kLaterDropAvg = 200.0;
+				stage.PrepareHdr10PlusDtmFallback(true, false, kLaterDropNits, kLaterDropAvg, kFps24p, false, true, false);
+				const Hdr10PlusDtmFallback::State& afterResume = stage.Hdr10PlusFallbackState();
+				Assert::IsFalse(afterResume.pendingCutSnap);
+				Assert::IsFalse(afterResume.snappedOnCut);
+				Assert::AreEqual<uint64_t>(0ull, afterResume.cutSnaps);
+				Assert::IsTrue(afterResume.trackedPeakNits > 1400.0 && afterResume.trackedPeakNits < brightPeak);
+			}
+
+			// 3D. Mandatory in-test negative control: without pending cut-snap preservation,
+			// the first valid dark frame after a missing-P4 cut only decays by alpha_release (~2.7%).
+			{
+				Hdr10PlusDtmFallback::Tracker noPendingSnap;
+				noPendingSnap.StepFallback(brightPeak, brightAvg, kFps24p, false);
+				const auto& decayed = noPendingSnap.StepFallback(darkPeak, darkAvg, kFps24p, false);
+				const double expectedReleaseAlpha = 1.0 - std::exp(
+					-1.0 / (Hdr10PlusDtmFallback::kDefaultTauReleaseSeconds * kFps24p));
+				const double actualReleaseFrac = (brightPeak - decayed.trackedPeakNits) / (brightPeak - darkPeak);
+				Assert::AreEqual(expectedReleaseAlpha, actualReleaseFrac, 1e-9);
+				Assert::IsTrue(decayed.trackedPeakNits > 1400.0);
+				Assert::IsFalse(decayed.snappedOnCut);
+				Assert::AreEqual<uint64_t>(0ull, decayed.cutSnaps);
+			}
+		}
+
+		// Section 2 Test 4:
+		// When P4 is never available across a 50-frame PQ HDR10 sequence (MaxCLL 1000 and 4000,
+		// including confirmed cuts, cadence repeats, and invalid HDR10+ packets), the full
+		// production chain produces bit-exact identical rendering parameters to ordinary static
+		// mapping (hdr10PlusEnabled = false).
+		// In-test negative control: on the exact same dark scene with valid P4 present (~150 nits
+		// on a 100-nit target), ActiveHdr10PlusFallbackScene is valid, pl_hdr_metadata differs
+		// (max_pq_y > 0), Hdr10PlusToneRunning() == true, and LastHdr10PlusCurve().identity == false.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MissingP4AlwaysMatchesOrdinaryStaticMapping)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MissingP4AlwaysMatchesOrdinaryStaticMapping)
+		{
+			constexpr double kFps24p = 24000.0 / 1001.0;
+			const pl_frame target100 = MakeCpuTarget(0.005f, 100.0f);
+			const HDRData master1000 = Bt2020Master(1000.0, 0.005, 1000.0, 200.0);
+			const HDRData master4000 = Bt2020Master(4000.0, 0.005, 4000.0, 400.0);
+
+			// Invalid ST 2094-40 packet (wrong country_code with hasIdentification = true).
+			Hdr10PlusMetadata invalidPacket = MakeSentinelMetadata();
+			invalidPacket.hasIdentification = true;
+			invalidPacket.countryCode = 0xB4u;
+
+			HostRegistry regAuto;
+			HostRegistry regStatic;
+			DvHostStage stageAuto(NoShadersLoader(), regAuto.Engage(), regAuto.Release());
+			DvHostStage stageStatic(NoShadersLoader(), regStatic.Engage(), regStatic.Release());
+
+			for (uint64_t f = 0ull; f < 50ull; ++f)
+			{
+				const HDRData& master = (f < 25ull) ? master1000 : master4000;
+				const bool confirmedCut = (f == 10ull || f == 25ull || f == 35ull);
+				const bool cadenceRepeat = (f == 12ull || f == 36ull);
+				const Hdr10PlusMetadata* packet = (f == 20ull || f == 40ull) ? &invalidPacket : nullptr;
+
+				const ChainResult autoRes = RunProductionChainFrame(
+					stageAuto, master, true, true, false, 0.0, 0.0, packet,
+					confirmedCut, cadenceRepeat, kFps24p, f + 1ull, target100);
+				const ChainResult staticRes = RunProductionChainFrame(
+					stageStatic, master, false, true, false, 0.0, 0.0, nullptr,
+					confirmedCut, cadenceRepeat, kFps24p, f + 1ull, target100);
+
+				Assert::IsFalse(autoRes.fallbackScene.valid);
+				Assert::IsTrue(MappingPolicies::SameHdrMetadataBits(autoRes.hdr, staticRes.hdr));
+				Assert::IsTrue(MappingPolicies::SameFloatBits(autoRes.hdr.max_pq_y, 0.0f));
+				Assert::IsTrue(MappingPolicies::SameFloatBits(autoRes.hdr.avg_pq_y, 0.0f));
+				Assert::IsTrue(MappingPolicies::SameFloatBits(autoRes.hdr.max_luma, static_cast<float>(master.masteringDisplayMaxLuminance)));
+				Assert::IsTrue(MappingPolicies::SameFloatBits(autoRes.hdr.max_cll, static_cast<float>(master.maxCll)));
+				Assert::IsTrue(MappingPolicies::SameFloatBits(autoRes.hdr.max_fall, static_cast<float>(master.maxFall)));
+				Assert::IsTrue(autoRes.cmap.tone_mapping_function == staticRes.cmap.tone_mapping_function);
+				Assert::IsTrue(autoRes.cmap.tone_mapping_function == &pl_tone_map_bt2390);
+				Assert::AreEqual(staticRes.cmap.lut_size, autoRes.cmap.lut_size);
+				Assert::AreEqual(256, autoRes.cmap.lut_size);
+				Assert::IsFalse(stageAuto.Hdr10PlusToneRunning());
+				Assert::IsTrue(stageAuto.LastHdr10PlusCurve().identity);
+				Assert::IsTrue(stageAuto.Hdr10PlusStatus().find("awaiting valid measured peak") != std::string::npos);
+			}
+
+			// Mandatory in-test negative control: valid P4 (~150 nits) on the exact same dark scene
+			// and 100-nit target activates measured fallback, alters pl_hdr_metadata, and runs non-identity curve.
+			HostRegistry regP4;
+			DvHostStage stageP4(NoShadersLoader(), regP4.Engage(), regP4.Release());
+			const ChainResult p4Res = RunProductionChainFrame(
+				stageP4, master4000, true, true, true, 150.0, 30.0, nullptr,
+				false, false, kFps24p, 1ull, target100);
+			const ChainResult staticCtrl = RunProductionChainFrame(
+				stageStatic, master4000, false, true, false, 0.0, 0.0, nullptr,
+				false, false, kFps24p, 51ull, target100);
+
+			Assert::IsTrue(p4Res.fallbackScene.valid);
+			Assert::IsFalse(MappingPolicies::SameHdrMetadataBits(p4Res.hdr, staticCtrl.hdr));
+			Assert::IsTrue(p4Res.hdr.max_pq_y > 0.0f);
+			Assert::IsTrue(p4Res.hdr.avg_pq_y > 0.0f);
+			Assert::IsTrue(stageP4.Hdr10PlusToneRunning());
+			Assert::IsFalse(stageP4.LastHdr10PlusCurve().identity);
+		}
+	};
 }
