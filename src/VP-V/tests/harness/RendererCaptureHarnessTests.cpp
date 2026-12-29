@@ -1804,7 +1804,22 @@ namespace
 			if (VpvCalls::GetLedDriveStatus(extension, status)) result.ledStatus = CStringA(status).GetString();
 			if (VpvCalls::GetFallbacksStatus(extension, status)) result.fallbacksStatus = CStringA(status).GetString();
 			if (VpvCalls::GetSourceResolutionStatus(extension, status)) result.sourceStatus = CStringA(status).GetString();
-			if (VpvCalls::GetModuleStatus(extension, "skeleton", status)) result.skeletonStatus = CStringA(status).GetString();
+			if (VpvCalls::GetModuleStatus(extension, "vp", status))
+			{
+				const std::string vpStatus = CStringA(status).GetString();
+				const size_t skAt = vpStatus.find("skeleton=");
+				if (skAt != std::string::npos)
+				{
+					const size_t skEnd = vpStatus.find('\n', skAt);
+					result.skeletonStatus = skEnd == std::string::npos
+						? vpStatus.substr(skAt)
+						: vpStatus.substr(skAt, skEnd - skAt);
+				}
+				else
+				{
+					result.skeletonStatus = vpStatus;
+				}
+			}
 			status.Empty();
 			if (renderer->GetPresentationTimingStatus(status)) result.presentationStatus = CStringA(status).GetString();
 			resources.ReleaseRenderer();
@@ -12607,8 +12622,9 @@ namespace Tests
 				{ "4K 24p DV tunnel full",    true,  true  },
 				{ "4K 24p v210",              false, false },
 			};
-			// Build 16 pre-rendered frames: frames 0..7 = shot A, frames 8..11 = planted cut (shot B),
-			// frames 12..15 = planted fade steps (bright -> dark).
+			// Build 24 pre-rendered frames: frames 0..7 = shot A (top bright / bottom dark + seamless moving stripes),
+			// frames 8..11 = planted cut (shot B: inverted top dark / bottom bright),
+			// frames 12..23 = smooth 12-frame linear fade (6% per frame, ~5.5 8-bit codes/frame inside CutFadeJudge's fade law).
 			for (const Leg& leg : legs)
 			{
 				g_harnessDolbyVision = leg.dv;
@@ -12616,22 +12632,29 @@ namespace Tests
 				if (leg.dv)
 				{
 					const auto dmPackets = Tests::DvSender::Packetize(Tests::DvSender::DmBody());
-					for (int f = 0; f < 16; ++f)
+					for (int f = 0; f < 24; ++f)
 					{
 						Tests::DvSender::SenderPicture pic(leg.full, 3840, 2160);
 						const bool shotB = (f >= 8 && f < 12);
 						const int fadeStep = (f >= 12) ? (f - 11) : 0;
+						const uint32_t black12 = leg.full ? 0u : 256u;
+						const double fadeGain = fadeStep > 0 ? (1.0 - 0.06 * static_cast<double>(fadeStep)) : 1.0;
+						const int stripePhase = (f < 8) ? (f * 8) : 0;
 						for (int y = 0; y < 2160; ++y)
 						{
+							const bool topHalf = (y < 1080);
 							for (int x = 0; x < 3840; ++x)
 							{
 								const size_t idx = static_cast<size_t>(y) * 3840u + static_cast<size_t>(x);
-								uint32_t v = shotB
-									? ((((x / 64) ^ (y / 64)) & 1) ? 3400u : 900u)
-									: ((((x + f * 8) / 32) & 1) ? 2600u : 500u);
-								if (fadeStep > 0)
-									v = (v * static_cast<uint32_t>(5 - fadeStep)) / 5u + 256u;
-								pic.intensity[idx] = static_cast<uint16_t>((std::min<uint32_t>)(3800u, v));
+								const bool stripe = (((x + stripePhase) / 32) & 1) != 0;
+								uint32_t v = 0u;
+								if (shotB)
+									v = topHalf ? (stripe ? 560u : 400u) : (stripe ? 3500u : 3200u);
+								else
+									v = topHalf ? (stripe ? 2900u : 2500u) : (stripe ? 680u : 520u);
+								if (fadeStep > 0 && v > black12)
+									v = black12 + static_cast<uint32_t>(static_cast<double>(v - black12) * fadeGain);
+								pic.intensity[idx] = static_cast<uint16_t>((std::min<uint32_t>)(3800u, (std::max<uint32_t>)(black12, v)));
 								pic.chroma[idx] = 2048u;
 								pic.Pack(idx);
 							}
@@ -12643,24 +12666,30 @@ namespace Tests
 				FramePlan plan;
 				plan.rateNumerator = 24000;
 				plan.rateDenominator = 1001;
-				plan.preRenderCount = 16;
+				plan.preRenderCount = 24;
 				plan.enforceSourceOnTime = true;
 				if (!leg.dv)
 				{
 					plan.customFill = [](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
 						const bool shotB = (k >= 8 && k < 12);
 						const int fadeStep = (k >= 12) ? (k - 11) : 0;
+						const double fadeGain = fadeStep > 0 ? (1.0 - 0.06 * static_cast<double>(fadeStep)) : 1.0;
+						const int stripePhase = (k < 8) ? (k * 8) : 0;
 						for (int y = 0; y < h; ++y)
 						{
+							const bool topHalf = (y < h / 2);
 							uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rb * y);
 							for (int pack = 0; pack < (w + 5) / 6; ++pack)
 							{
 								auto luma = [&](int x) -> uint32_t {
-									uint32_t v = shotB
-										? ((((x / 64) ^ (y / 64)) & 1) ? 880u : 220u)
-										: ((((x + k * 8) / 32) & 1) ? 720u : 120u);
-									if (fadeStep > 0)
-										v = 64u + ((v - 64u) * static_cast<uint32_t>(5 - fadeStep)) / 5u;
+									const bool stripe = (((x + stripePhase) / 32) & 1) != 0;
+									uint32_t v = 0u;
+									if (shotB)
+										v = topHalf ? (stripe ? 150u : 110u) : (stripe ? 880u : 800u);
+									else
+										v = topHalf ? (stripe ? 760u : 660u) : (stripe ? 180u : 140u);
+									if (fadeStep > 0 && v > 64u)
+										v = 64u + static_cast<uint32_t>(static_cast<double>(v - 64u) * fadeGain);
 									return (std::min)(940u, (std::max)(64u, v));
 								};
 								const int x = pack * 6;
@@ -12672,11 +12701,12 @@ namespace Tests
 						}
 					};
 				}
-				// Steady shot A (0..7), planted cut at n=240 (index 8..11), planted fade at n=320 (12..15), then shot A.
+				// Steady shot A (0..7), planted cut at n=240 (index 8..11), planted smooth 12-frame fade at n=320..331 (12..23), then shot A.
 				plan.step = [](int n) {
 					FrameStep s; s.send = true;
 					if (n >= 240 && n < 260) s.content = 8 + (n % 4);
-					else if (n >= 320 && n < 344) s.content = 12 + (std::min)(3, (n - 320) / 6);
+					else if (n >= 320 && n < 332) s.content = 12 + (n - 320);
+					else if (n >= 332 && n < 344) s.content = 23;
 					else s.content = n % 8;
 					return s;
 				};

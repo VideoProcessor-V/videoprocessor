@@ -1781,5 +1781,99 @@ namespace HalfLumaUnitTestsNs
 				Assert::IsTrue(waitTooEarlyHits > 0, L"A11: WaitSlotSink must report WaitSlotReason::TooEarly when ring fills");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartD1_SkippedFramesUnwedgeP1RingAndExposeNextExpectedRetire)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartD1_SkippedFramesUnwedgeP1RingAndExposeNextExpectedRetire)
+		{
+			using namespace VpSkeleton;
+			auto runSkippedSequence = [](bool discardSkippedGap, int& outTooEarly, uint64_t& outPublishedP1) {
+				outTooEarly = 0;
+				outPublishedP1 = 0;
+				Registry reg = DefaultRegistry();
+				AnalysisLane lane;
+				lane.SetWorkersRunning(true);
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[](uint64_t, const SourceFrameView&, const AnalysisLane::InputResolver&,
+						uint8_t* dst, size_t cap, size_t* written, bool*) -> bool {
+						if (cap >= 4) std::memset(dst, 0x33, 4);
+						if (written) *written = cap >= 4 ? 4 : cap;
+						return true;
+					});
+				lane.SetPublishedSink([&](ProductId id, uint64_t) {
+					if (id == kP1HalfLuma)
+						++outPublishedP1;
+				});
+				lane.SetWaitSlotSink([&](ProductId id, uint64_t, WaitSlotReason r, uint8_t, uint64_t) {
+					if (id == kP1HalfLuma && r == WaitSlotReason::TooEarly)
+						++outTooEarly;
+				});
+				LaneSettings ls;
+				ls.mode = LaneSettings::Mode::On;
+				GraphSettings gs;
+				gs.dims = Dims{ 64, 48 };
+				gs.renderAhead = 0;
+				gs.laneLead = 2;
+				gs.plannedAhead = 0;
+				gs.queueDepth = 4;
+				CardProfile card;
+				card.vramBudgetBytes = 4ull << 30;
+				card.systemRamFreeBytes = 4ull << 30;
+				card.uploadGBps = 10.0;
+				card.computeScale = 1.0;
+				TierInput tier;
+				tier.framePeriodMs = 16.67;
+				ConsumerDecl c; c.id = 1; c.name = "p1only"; AddConsume(c, kP1HalfLuma);
+				lane.Configure(ls, reg, { c }, gs, card, tier, 1, false);
+				Assert::AreEqual<uint64_t>(1ull, lane.NextExpectedRetire());
+
+				std::vector<uint16_t> pixels(64u * 48u, 512u);
+				auto makeView = [&](uint64_t seq) {
+					SourceFrameView v;
+					v.seq = seq; v.luma = pixels.data(); v.width = 64; v.height = 48; v.strideSamples = 64; v.msbShift = 6;
+					return v;
+				};
+
+				// Simulate 60p backlog recovery: 2 of every 3 frames are dropped after P1 runs ahead, rendering 1, 4, 7, ..., 37.
+				uint64_t deliveredUpTo = 0;
+				for (uint64_t renderSeq = 1; renderSeq <= 37; renderSeq += 3)
+				{
+					while (deliveredUpTo < renderSeq + 2u)
+					{
+						++deliveredUpTo;
+						lane.OnSourceFrame(makeView(deliveredUpTo));
+					}
+					for (int step = 0; step < 32 && lane.StepWorker(Backend::Cpu, 10000); ++step) {}
+					if (discardSkippedGap)
+					{
+						const uint64_t nextExp = lane.NextExpectedRetire();
+						for (uint64_t d = nextExp; d < renderSeq; ++d)
+							lane.OnFrameDropped(d);
+					}
+					(void)lane.OnRenderStart(renderSeq, 4000);
+					lane.OnFrameRetired(renderSeq, 0);
+					Assert::AreEqual(renderSeq + 1u, lane.NextExpectedRetire());
+				}
+			};
+
+			int fixedTooEarly = 0;
+			uint64_t fixedPublished = 0;
+			runSkippedSequence(true, fixedTooEarly, fixedPublished);
+			Assert::AreEqual(0, fixedTooEarly,
+				L"Discarding un-notified skipped frames [NextExpectedRetire, seq) must prevent P1 ring TooEarly wedges");
+			Assert::IsTrue(fixedPublished >= 30ull,
+				L"P1 worker must continue publishing across ring wraparound after skipped frames");
+
+			// Mandatory in-test negative control: without discarding skipped frames before OnRenderStart,
+			// ahead-published P1 slots stay Published past ReleaseThrough and wedge Claim on TooEarly.
+			int unguardedTooEarly = 0;
+			uint64_t unguardedPublished = 0;
+			runSkippedSequence(false, unguardedTooEarly, unguardedPublished);
+			Assert::IsTrue(unguardedTooEarly > 0,
+				L"Negative control: skipping OnFrameDropped on ahead-published slots must trigger WaitSlotReason::TooEarly");
+			Assert::IsTrue(unguardedPublished < fixedPublished,
+				L"Negative control: wedged ring stalls P1 publications compared to the unwedged path");
+		}
 	};
 }
