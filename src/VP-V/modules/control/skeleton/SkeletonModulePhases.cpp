@@ -1532,7 +1532,7 @@ namespace Vpv
 			}
 			const bool priorFrameRetired =
 				(st.lastRenderBeginSeq <= 0) || (preDropNextRetire > static_cast<uint64_t>(st.lastRenderBeginSeq));
-			if (priorFrameRetired && preDropNextRetire > 0u && seq > preDropNextRetire && (seq - preDropNextRetire) <= 256u)
+			if (priorFrameRetired && preDropNextRetire > 0u && seq > preDropNextRetire && (seq - preDropNextRetire) <= kDropQueue)
 			{
 				drops.reserve(drops.size() + static_cast<size_t>(seq - preDropNextRetire));
 				for (uint64_t d = preDropNextRetire; d < seq; ++d)
