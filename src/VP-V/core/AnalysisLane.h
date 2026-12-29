@@ -629,6 +629,17 @@ public:
     uint64_t P4Ahead() const { return p4Ahead_; }
     uint64_t P4InRender() const { return p4InRender_; }
     uint64_t P1P4LiveFillMaxUs() const { return p1p4LiveFillMaxUs_; }
+    // S5: catch, count, log, and surface worker-loop and published-callback exceptions without terminating the player.
+    void NoteWorkerException(Backend b, const char* what) noexcept;
+    void NotePublishedSinkException(ProductId id, uint64_t seq, const char* what) noexcept;
+    uint64_t WorkerLoopExceptions() const { return workerLoopExceptions_.load(std::memory_order_relaxed); }
+    uint64_t PublishedSinkExceptions() const { return publishedSinkExceptions_.load(std::memory_order_relaxed); }
+    uint64_t TotalWorkerExceptions() const
+    {
+        return workerLoopExceptions_.load(std::memory_order_relaxed)
+             + publishedSinkExceptions_.load(std::memory_order_relaxed);
+    }
+    std::string LastWorkerException() const;
     size_t RegulatorTraces(RegTrace* out, size_t max) const { return regulator_.Traces(out, max); }
 
     // The active-picture walk to use: Bill's original unless the lane was requested AND P4 is available.
@@ -871,6 +882,10 @@ private:
     std::vector<ProductId> optionalFillIds_;
     std::atomic<bool> optionalFillsAllowed_{ true };
     std::atomic<bool> regulatorSheddingEnabled_{ true };
+    std::atomic<uint64_t> workerLoopExceptions_{ 0 };
+    std::atomic<uint64_t> publishedSinkExceptions_{ 0 };
+    mutable std::mutex workerExceptionMutex_;
+    std::string lastWorkerException_;
 };
 
 // ---------------------------------------------------------------------------------------------

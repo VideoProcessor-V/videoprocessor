@@ -193,7 +193,7 @@ namespace Vpv
 			Vpv::TapSource::Counters tapCounters;   // P10 D5: per-frame GPU-source / CPU-tap causes (the phase C reader counts into it)
 			uint64_t activeRenderSeq = 0;           // W23-BLOCKER1: unretired sourceSequence across multi-draw & cadenceRepeat
 			std::atomic<bool> resetActiveRenderSeqPending{ false };  // Box2 A-01: cross-thread reset on epoch bump / discontinuity
-			std::atomic<bool> resetLaneRingPending{ false };         // Reset AnalysisLane SlotTable & NextExpectedRetire on QueueEvent::Gap
+			std::atomic<bool> resetLaneRingPending{ false };         // M1: reset AnalysisLane SlotTable & NextExpectedRetire ONLY on QueueEvent::Gap with dropListOverflow
 			uint64_t lastAfterRenderSeq = 0;        // W23-NEON-H2: detects secondary draws / cadence repeats without inflating skipped
 			std::atomic<bool> active{ false };
 			std::atomic<bool> reporting{ false };   // off, but an invalid key is being shown

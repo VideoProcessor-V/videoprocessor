@@ -270,7 +270,7 @@ namespace VpMotion
 		std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
 		std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
 		std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
-		uint64_t motionAheadP1WaitSeq = 0; unsigned long long motionAheadP1WaitPasses = 0; uint64_t motionAheadLastBypassedSeq = 0; bool motionAheadP1BypassShown = false; bool motionAheadP1DecodedInPlaceShown = false; // H-02 / W6-CARBON HIGH-01 render-loop P1 deferral state
+		uint64_t motionAheadP1WaitSeq = 0; unsigned long long motionAheadP1WaitPasses = 0; uint64_t motionAheadLastBypassedSeq = 0; bool motionAheadP1BypassShown = false; bool motionAheadP1DecodedInPlaceShown = false; bool motionAheadP1NoLaneShown = false; // H-02 / W6-CARBON HIGH-01 / S3 render-loop P1 deferral & no-lane fallback state
 		// The render loop's hand-off of frames to the producer (render loop thread writes).
 		std::atomic<double> motionHandoffMaxMs{ 0.0 }, motionHandoffTotalMs{ 0.0 };
 		std::atomic<unsigned long long> motionHandoffCount{ 0 };

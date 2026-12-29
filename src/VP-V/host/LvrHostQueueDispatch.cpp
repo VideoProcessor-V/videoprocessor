@@ -589,9 +589,9 @@ void VpvHostAccess::OnFrameDequeued(
 				static_cast<unsigned long long>(pendingDropOverflowCount),
 				static_cast<unsigned long long>(sourceSequence),
 				VpvHostAccess::RendererState::QueueFlightState::kMaxPendingDropSeqs);
-			// Emit QueueEvent::Gap before FramePhase::Begin so SkeletonModule resets the
-			// AnalysisLane slot ring and NextExpectedRetire instead of wedging permanently
-			// on evicted drop sequences that can no longer be sent via QueueEvent::Drop.
+			// M1: Emit QueueEvent::Gap with explicit dropListOverflow=true before FramePhase::Begin
+			// so SkeletonModule resets the AnalysisLane slot ring and NextExpectedRetire ONLY when
+			// pendingDropSeqs actually overflowed (never on ordinary gaps).
 			RendererExtension::NotifyQueue(
 				RendererExtension::QueueEvent::Gap,
 				s,
@@ -601,7 +601,8 @@ void VpvHostAccess::OnFrameDequeued(
 				0,
 				(dequeuedMeta.gapBefore && dequeuedMeta.gapCause != nullptr)
 					? dequeuedMeta.gapCause
-					: "queue drop tracker overflow");
+					: "queue drop tracker overflow",
+				true);
 			emittedOverflowGap = true;
 		}
 		if (!pendingDrops.empty())
@@ -638,7 +639,8 @@ void VpvHostAccess::OnFrameDequeued(
 				0,
 				0,
 				0,
-				dequeuedMeta.gapCause);
+				dequeuedMeta.gapCause,
+				false);
 		}
 		if (dequeuedMeta.fileDiscontinuity || (discontinuity && !isRepeatDequeueOfSameFrame))
 		{
@@ -682,15 +684,18 @@ void VpvHostAccess::OnFrameDequeued(
 					Sleep(static_cast<DWORD>(holdMs));
 			}
 		}
-		// On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. queueSteadyPolicy = 2),
-		// if the pre-Begin preview-ahead walk deferred frame N+1 because the skeleton lane's
-		// ahead window was still anchored at the previous seal (lastSeal_ == sourceSequence - 1),
-		// FramePhase::Begin just advanced lastSeal_ to sourceSequence so sourceSequence + 1 is now
-		// admitted (AheadOfSeal == true). Retry only strictly-ahead queued frames here, and never
-		// run this synchronous retry on deep queues (queueAheadCapacity > 1) where the background
-		// lane worker produces P1 ahead of dequeue.
+		// S4: On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. Games target_frames = 2),
+		// if the pre-Begin preview-ahead walk could not submit frame N+1 because the skeleton lane's
+		// ahead window was still anchored at the previous seal (lastSeal_ == sourceSequence - 1) and
+		// OnMotionFeedTaken above still left N+1 waiting for P1, FramePhase::Begin just advanced
+		// lastSeal_ to sourceSequence so sourceSequence + 1 is now admitted (AheadOfSeal == true).
+		// Retry only strictly-ahead unsubmitted queued frames here; never run on deep queues
+		// (queueAheadCapacity > 1) where the background lane worker produces P1 ahead of dequeue.
+		const auto retryFeed = s->vectorEngine.MotionFeedPtr();
+		const uint64_t retryGen = s->motionValidity.StreamGeneration();
 		if (s->queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
-			s->vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0)
+			(s->vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0 ||
+			 (retryFeed && retryFeed->HasWaitingAfter(sourceSequence, retryGen))))
 		{
 			const auto retryProducer = std::atomic_load(&s->vectorEngine.motionProducer);
 			const int retryDepth = s->vectorEngine.motionAheadDepth.load(std::memory_order_acquire);
@@ -707,8 +712,11 @@ void VpvHostAccess::OnFrameDequeued(
 					}
 				} retryGuard{ retryFrames };
 
+				const uint64_t feedLastSubmitted = retryFeed
+					? retryFeed->LastSubmittedSeq(retryGen)
+					: retryProducer->LastSubmitted();
 				const uint64_t lastSubmitted = (std::max)(
-					retryProducer->LastSubmitted(),
+					feedLastSubmitted,
 					s->vectorEngine.motionAheadLastBypassedSeq);
 				const uint64_t nextSkipSeq = (std::max)(lastSubmitted, sourceSequence);
 				{
@@ -794,6 +802,10 @@ void VpvHostAccess::OnFrameDequeued(
 						r.m_measuredFrameRate
 					};
 					MotionAhead::RunQueueWalk(retryView);
+				}
+				else
+				{
+					s->vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
 				}
 			}
 		}

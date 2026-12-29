@@ -674,10 +674,11 @@ namespace VpMotion
 			motionAheadP1WaitPasses = 0;
 			motionAheadLastBypassedSeq = 0;
 			motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-			if (motionAheadP1BypassShown || motionAheadP1DecodedInPlaceShown)   // W6-CARBON MED-02: never outlive vector_demand=off
+			if (motionAheadP1BypassShown || motionAheadP1DecodedInPlaceShown || motionAheadP1NoLaneShown)   // W6-CARBON MED-02 / S3: never outlive vector_demand=off
 			{
 				motionAheadP1BypassShown = false;
 				motionAheadP1DecodedInPlaceShown = false;
+				motionAheadP1NoLaneShown = false;
 				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
 			ReleaseSustainRateFallback();   // D3 #2: never leak "motion sustain thresholds" when vector_demand is off
@@ -766,10 +767,11 @@ namespace VpMotion
 			motionAheadP1WaitPasses = 0;
 			motionAheadLastBypassedSeq = 0;
 			motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-			if (motionAheadP1BypassShown || motionAheadP1DecodedInPlaceShown)   // W6-CARBON MED-02: release when producer stops or becomes inactive
+			if (motionAheadP1BypassShown || motionAheadP1DecodedInPlaceShown || motionAheadP1NoLaneShown)   // W6-CARBON MED-02 / S3: release when producer stops or becomes inactive
 			{
 				motionAheadP1BypassShown = false;
 				motionAheadP1DecodedInPlaceShown = false;
+				motionAheadP1NoLaneShown = false;
 				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
 		}

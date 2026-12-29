@@ -140,6 +140,10 @@ namespace RendererExtension
 		uint32_t frames = 0;
 		int32_t cause = 0;
 		const char* text = nullptr;
+		// M1: explicit structured marker set ONLY on QueueEvent::Gap emitted for pendingDropSeqs
+		// overflow (never inferred from `text`). Ordinary gaps leave this false so the analysis lane
+		// keeps its generation and ahead P1/P4 slots intact.
+		bool dropListOverflow = false;
 	};
 
 	// ---- Per-frame phases --------------------------------------------------------------------
@@ -508,7 +512,7 @@ namespace RendererExtension
 		Notify(f);
 	}
 	inline void NotifyQueue(QueueEvent kind, const void* host, int64_t seq = -1, int64_t generation = 0,
-		uint32_t frames = 0, int32_t cause = 0, const char* text = nullptr) noexcept
+		uint32_t frames = 0, int32_t cause = 0, const char* text = nullptr, bool dropListOverflow = false) noexcept
 	{
 		if (!Any()) return;
 		QueueFacts f;
@@ -519,6 +523,7 @@ namespace RendererExtension
 		f.frames = frames;
 		f.cause = cause;
 		f.text = text;
+		f.dropListOverflow = dropListOverflow;
 		Queue(f);
 	}
 	inline double ResolveFor(Resolve kind, const void* host, double billValue) noexcept

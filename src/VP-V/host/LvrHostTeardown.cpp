@@ -279,6 +279,8 @@ namespace VpvHostTeardown
 				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
 				HdrInference::SyncSceneDemand(s, false);
 				s->vectorEngine.motionAheadP1BypassShown = false;
+				s->vectorEngine.motionAheadP1DecodedInPlaceShown = false;
+				s->vectorEngine.motionAheadP1NoLaneShown = false;
 				s->vectorEngine.motionAheadP1WaitSeq = 0;
 				s->vectorEngine.motionAheadP1WaitPasses = 0;
 				s->vectorEngine.motionAheadLastBypassedSeq = 0;

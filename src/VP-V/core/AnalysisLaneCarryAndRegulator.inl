@@ -679,6 +679,9 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
         const LaneRunner::PublishedSink sink = publishedSink_;
         st->runner->SetPublishedSink(sink);
     }
+    st->runner->SetSinkExceptionHandler([this](ProductId id, uint64_t seq, const char* what) {
+        NotePublishedSinkException(id, seq, what);
+    });
     const std::shared_ptr<CarriedCpuCache> carried = carried_;
     st->runner->SetAdopt([sp, carried, this](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
         const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;

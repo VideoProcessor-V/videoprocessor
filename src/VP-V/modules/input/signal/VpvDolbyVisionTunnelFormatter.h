@@ -96,6 +96,8 @@ public:
 	// The truncated-frame check (last row all zero).
 	static bool LastRowBlank(const RasterView& raster);
 	uint64_t TruncatedFrames() const { return m_truncatedFrames; }
+	// S1/S2: derived pre-lock hold limit in source pictures (from kPacketLossSeconds = ~1.001 s at active frame rate, floored at 2).
+	uint64_t UnconfirmedTunnelHoldFrames() const { return m_unconfirmedHoldFrames; }
 	LONG GetOutFrameSize() const override { return m_outputSize; }
 	VideoFrameFormatterOutputContract GetOutputContract() const override
 	{
@@ -133,7 +135,7 @@ private:
 	uint32_t ReadTunnelWord(const uint8_t* source, size_t pixel) const; // PRECISION-OK WIRE-BYTES: raw packed DV tunnel byte buffer pointer
 	bool ReadPacketCopies(const uint8_t* source, size_t index, bool leftAligned,
 		uint8_t* packet);
-	bool LooksLikeTunnel(const uint8_t* source, bool allowNeutralRHeuristic) const;
+	bool LooksLikeTunnel(const uint8_t* source) const;
 	void BeginTitle();
 	void LogTitleLevels(const char* reason);
 	// Every row, split over the row workers at 1080p and above.
@@ -208,6 +210,12 @@ private:
 	double m_frameRate = 24000.0 / 1001.0;
 	uint32_t m_packetLossLimit = 24;      // ~1.001 s, derived from frame rate
 	uint64_t m_sdrFallbackFrames = 48;    // ~2 s, derived from frame rate
+	uint64_t m_unconfirmedHoldFrames = m_packetLossLimit; // S1/S2: max(2, m_packetLossLimit) before unconfirmed tunnel-like picture releases to SDR
+	bool m_unconfirmedTunnelHold = false;
+	uint64_t m_unconfirmedTunnelStartCounter = 0;
+	uint64_t m_unconfirmedTunnelPictures = 0;
+	uint64_t m_unconfirmedNonTunnelPictures = 0;
+	bool m_unconfirmedTunnelReleased = false;
 	bool m_sdrSuspect = false;
 	uint64_t m_sdrSuspectStartCounter = 0;
 	uint64_t m_lastHeaderCounter = 0;

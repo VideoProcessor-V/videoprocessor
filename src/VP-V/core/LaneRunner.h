@@ -140,6 +140,10 @@ public:
     // Part D1 (DESIGN-4K-FEED.md section A): general skeleton "published" signal invoked strictly AFTER cpuChunkMutex is released.
     using PublishedSink = std::function<void(ProductId, uint64_t)>;
     void SetPublishedSink(PublishedSink f) { publishedSink_ = std::move(f); }
+    // S5: catch, count, and report exceptions thrown by published/observer sinks without terminating the worker thread.
+    using SinkExceptionHandler = std::function<void(ProductId, uint64_t, const char*)>;
+    void SetSinkExceptionHandler(SinkExceptionHandler f) { sinkExceptionHandler_ = std::move(f); }
+    uint64_t PublishedSinkExceptions() const { return publishedSinkExceptions_.load(std::memory_order_relaxed); }
     void SetReadsSource(ProductId id, bool reads)
     {
         if (State* st = StateOf(id))
@@ -367,6 +371,11 @@ private:
     static void RecordDiscontinuityDeferred(State& st, uint64_t seq);
     void RecordWaitSlot(State& st, uint64_t seq, WaitSlotReason reason);
     bool DiscontinuityMoved(uint64_t seq, const VpIndicator::Stamp* stampOpt = nullptr) const;
+    void ReportSinkException(ProductId id, uint64_t seq, const char* what) noexcept;
+    void InvokePublishedSink(ProductId id, uint64_t seq) noexcept;
+    void InvokeWorkerReusedSink(ProductId id, uint64_t seq) noexcept;
+    void InvokeCarriedAdoptedSink(ProductId id, uint64_t seq) noexcept;
+    void InvokeWaitSlotSink(ProductId id, uint64_t seq, WaitSlotReason reason, uint8_t ring, uint64_t sealed) noexcept;
 
     SlotTable& table_;
     const VpIndicator::Indicator* indicator_;
@@ -385,6 +394,8 @@ private:
     std::function<void(ProductId)> carriedAdoptedSink_;
     WaitSlotSink waitSlotSink_;
     PublishedSink publishedSink_;
+    SinkExceptionHandler sinkExceptionHandler_;
+    std::atomic<uint64_t> publishedSinkExceptions_{ 0 };
     std::atomic<uint64_t> arrived_{ 0 };
     std::atomic<uint64_t> skipBefore_{ 0 };
     std::atomic<uint64_t> lateSkipBefore_{ 0 };   // B3 X1: SetLateSkipBefore (lowered by each node's sealLag)

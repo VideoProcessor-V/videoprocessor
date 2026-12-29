@@ -86,6 +86,7 @@ namespace MotionAhead
 			bool sourceDiscontinuity = false;
 			bool dolbyVisionTunnel = false;
 			bool nativePlanarUnconverted = false;
+			bool waitedForP1 = false;
 			OfferState offerState = OfferState::None;
 			uint64_t offerId = 0;
 			int64_t arrivedQpc = 0;
@@ -120,6 +121,9 @@ namespace MotionAhead
 			uint64_t duplicateSubmits = 0;
 			uint64_t nonMonotonicSubmits = 0;
 			uint64_t noLaneOffers = 0;
+			uint64_t p1LateDrops = 0;
+			uint64_t lastP1LateSeq = 0;
+			uint64_t onP1PublishedExceptions = 0;
 			uint64_t p1Signals = 0;
 			uint64_t lastSubmittedSeq = 0;
 			uint64_t p1ToSubmitCount = 0;
@@ -157,8 +161,8 @@ namespace MotionAhead
 		void OnArrival(Entry entry);
 
 		// Signal 2: Skeleton published P1 for `seq` (called on lane processor thread with zero locks held).
-		// Wake-up only; Pump checks the slot itself.
-		void OnP1Published(uint64_t seq);
+		// Wake-up only; Pump checks the slot itself. Guaranteed noexcept (S5: catches, counts, logs).
+		void OnP1Published(uint64_t seq) noexcept;
 
 		// Signal 3: Frame `seq` is now being shown (OnFrameDequeued, render thread).
 		// Drops entries <= seq (counting unsubmitted current-gen entries as late) and pumps. Never waits.
@@ -171,10 +175,24 @@ namespace MotionAhead
 		// Safety-net pump called by RunQueueWalk (no second Submit caller).
 		void Pump();
 
+		struct P1FallbackState
+		{
+			bool noLaneActive = false;
+			bool p1LateActive = false;
+			bool cleanLaneActive = false;
+			uint64_t noLaneOffers = 0;
+			uint64_t p1LateDrops = 0;
+			uint64_t lastP1LateSeq = 0;
+		};
+
 		bool Engaged() const;
 		uint64_t EngagedGeneration() const;
 		bool Closed() const;
 		bool HasOrPassed(uint64_t seq, uint64_t generation) const;
+		bool HasSubmittedOrTaken(uint64_t seq, uint64_t generation) const;
+		bool HasWaitingAfter(uint64_t seq, uint64_t generation) const;
+		uint64_t LastSubmittedSeq(uint64_t generation) const;
+		P1FallbackState GetP1FallbackState() const;
 		Stats SnapshotStats() const;
 		std::string StatusSegment() const;
 
@@ -219,6 +237,10 @@ namespace MotionAhead
 		uint64_t lastSubmittedSeq_ = 0;
 		uint64_t lastSubmittedGen_ = 0;
 		uint64_t nextOfferId_ = 0;
+		bool p1FallbackNoLane_ = false;
+		bool p1FallbackLate_ = false;
+		bool p1CleanLaneSeen_ = false;
+		std::atomic<uint64_t> onP1PublishedExceptions_{ 0 };
 
 		std::deque<Entry> entries_;
 

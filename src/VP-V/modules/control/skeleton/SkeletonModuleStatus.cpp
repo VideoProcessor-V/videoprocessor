@@ -271,6 +271,8 @@ namespace Vpv
 						static_cast<double>(lane.P1P4LiveFillMaxUs()) / 1000.0);
 					line += p1p4Buf;
 				}
+				if (lane.TotalWorkerExceptions() > 0u)
+					line += ", worker exceptions " + std::to_string(lane.TotalWorkerExceptions());
 				if (!lane.Active())
 					line += " (lane unavailable)";
 				if (st.periodMs > 0.0)

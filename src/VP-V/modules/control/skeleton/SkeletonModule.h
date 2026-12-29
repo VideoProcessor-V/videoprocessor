@@ -415,11 +415,7 @@ namespace Vpv
 				if (publishedBroker_)
 					publishedBroker_->UnsubscribeAndWait(token);
 			}
-			void NotifyPublished(const void* host, VpSkeleton::ProductId product, uint64_t seq) override
-			{
-				if (publishedBroker_)
-					publishedBroker_->Notify(host, product, seq);
-			}
+			void NotifyPublished(const void* host, VpSkeleton::ProductId product, uint64_t seq) override;
 		private:
 			bool cardOverride_ = false;
 			bool startWorkers_ = true;

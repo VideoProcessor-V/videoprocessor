@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 
 namespace MotionAhead
 {
@@ -70,6 +71,9 @@ namespace MotionAhead
 		lastTakenSeq_ = 0;
 		lastSubmittedSeq_ = 0;
 		lastSubmittedGen_ = 0;
+		p1FallbackNoLane_ = false;
+		p1FallbackLate_ = false;
+		p1CleanLaneSeen_ = false;
 		earlyP1_.fill(EarlyP1Stamp{});
 		submittedRing_.fill(SubmittedStamp{});
 		submittedRingHead_ = 0;
@@ -298,30 +302,66 @@ namespace MotionAhead
 			PumpWithSideEffects();
 	}
 
-	void MotionFeed::OnP1Published(uint64_t seq)
+	void MotionFeed::OnP1Published(uint64_t seq) noexcept
 	{
 		if (seq == 0)
 			return;
-		const int64_t nowQpc = QueryQpcNow();
-		bool shouldPump = false;
+		try
 		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			++stats_.p1Signals;
-			earlyP1_[seq % kEarlyP1Ring] = EarlyP1Stamp{ seq, nowQpc };
-			if (closed_ || !producer_)
-				return;
-			for (Entry& e : entries_)
+			const int64_t nowQpc = QueryQpcNow();
+			bool shouldPump = false;
 			{
-				if (e.seq == seq && e.p1PublishedQpc == 0)
+				std::lock_guard<std::mutex> lock(mutex_);
+				++stats_.p1Signals;
+				earlyP1_[seq % kEarlyP1Ring] = EarlyP1Stamp{ seq, nowQpc };
+				if (closed_ || !producer_)
+					return;
+				for (Entry& e : entries_)
 				{
-					e.p1PublishedQpc = nowQpc;
-					break;
+					if (e.seq == seq && e.p1PublishedQpc == 0)
+					{
+						e.p1PublishedQpc = nowQpc;
+						break;
+					}
+				}
+				shouldPump = true;
+			}
+			if (shouldPump)
+				PumpWithSideEffects();
+		}
+		catch (const std::exception& e)
+		{
+			const uint64_t count = onP1PublishedExceptions_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if ((count & (count - 1u)) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("MotionFeed::OnP1Published: caught exception #%llu on seq=%llu: %s",
+						static_cast<unsigned long long>(count),
+						static_cast<unsigned long long>(seq),
+						e.what() ? e.what() : "std::exception");
+				}
+				catch (...)
+				{
 				}
 			}
-			shouldPump = true;
 		}
-		if (shouldPump)
-			PumpWithSideEffects();
+		catch (...)
+		{
+			const uint64_t count = onP1PublishedExceptions_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if ((count & (count - 1u)) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("MotionFeed::OnP1Published: caught unknown exception #%llu on seq=%llu",
+						static_cast<unsigned long long>(count),
+						static_cast<unsigned long long>(seq));
+				}
+				catch (...)
+				{
+				}
+			}
+		}
 	}
 
 	void MotionFeed::OnTaken(uint64_t seq, uint64_t generation)
@@ -355,6 +395,13 @@ namespace MotionAhead
 				{
 					// Shown before it was handed over: the one drop for lateness before Submit.
 					++stats_.late;
+					if (front.waitedForP1)
+					{
+						++stats_.p1LateDrops;
+						stats_.lastP1LateSeq = front.seq;
+						p1FallbackLate_ = true;
+						p1CleanLaneSeen_ = false;
+					}
 					released.push_back(std::move(entries_.front()));
 					entries_.pop_front();
 					continue;
@@ -678,6 +725,13 @@ namespace MotionAhead
 			if (lastTakenSeq_ > 0 && front.seq <= lastTakenSeq_)
 			{
 				++stats_.late;
+				if (front.waitedForP1)
+				{
+					++stats_.p1LateDrops;
+					stats_.lastP1LateSeq = front.seq;
+					p1FallbackLate_ = true;
+					p1CleanLaneSeen_ = false;
+				}
 				releasedOut.push_back(std::move(entries_.front()));
 				entries_.pop_front();
 				continue;
@@ -701,7 +755,11 @@ namespace MotionAhead
 			bool hasLane = true;
 			const int p1State = CheckP1StateLocked(front.seq, leasesOut, testReady, hasLane);
 			if (p1State == 0)
+			{
+				p1FallbackNoLane_ = false;
+				front.waitedForP1 = true;
 				break;   // Stop at first unready frame so sequence order is never broken.
+			}
 			if (!hasLane)
 			{
 				if (front.offerState == OfferState::Offering)
@@ -714,6 +772,8 @@ namespace MotionAhead
 					front.offerId = nextId;
 					nextOfferId_ = nextId;
 					++stats_.noLaneOffers;
+					p1FallbackNoLane_ = true;
+					p1CleanLaneSeen_ = false;
 					break;   // Unlock, run OfferP1CpuSource outside mutex_, mark Offered, then re-pump cleanly.
 				}
 			}
@@ -750,6 +810,12 @@ namespace MotionAhead
 
 			// THE ONLY CALLER OF Producer::Submit FOR LOOK-AHEAD FRAMES.
 			producer_->Submit(front.seq, front.generation, front.source, breakBefore, framesAheadOfThis);
+			if (hasLane && front.offerState == OfferState::None)
+			{
+				p1FallbackNoLane_ = false;
+				p1FallbackLate_ = false;
+				p1CleanLaneSeen_ = true;
+			}
 
 			if (front.p1PublishedQpc > 0 && ticksPerMs > 0.0)
 			{
@@ -814,11 +880,65 @@ namespace MotionAhead
 		return false;
 	}
 
+	bool MotionFeed::HasSubmittedOrTaken(uint64_t seq, uint64_t generation) const
+	{
+		if (seq == 0)
+			return true;
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (closed_)
+			return true;
+		const uint64_t g = (generation != 0) ? generation : cfg_.generation;
+		if (cfg_.generation != 0 && g != cfg_.generation)
+			return true;
+		if (lastTakenSeq_ > 0 && seq <= lastTakenSeq_)
+			return true;
+		if (lastSubmittedGen_ == g && seq <= lastSubmittedSeq_)
+			return true;
+		return false;
+	}
+
+	bool MotionFeed::HasWaitingAfter(uint64_t seq, uint64_t generation) const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (closed_ || !producer_ || !producer_->Running())
+			return false;
+		const uint64_t g = (generation != 0) ? generation : cfg_.generation;
+		for (const Entry& e : entries_)
+		{
+			if (e.seq > seq && (g == 0 || e.generation == g))
+				return true;
+		}
+		return false;
+	}
+
+	uint64_t MotionFeed::LastSubmittedSeq(uint64_t generation) const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		const uint64_t g = (generation != 0) ? generation : cfg_.generation;
+		if (g != 0 && lastSubmittedGen_ != g)
+			return 0;
+		return lastSubmittedSeq_;
+	}
+
+	MotionFeed::P1FallbackState MotionFeed::GetP1FallbackState() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		P1FallbackState fb;
+		fb.noLaneActive = p1FallbackNoLane_;
+		fb.p1LateActive = p1FallbackLate_;
+		fb.cleanLaneActive = p1CleanLaneSeen_;
+		fb.noLaneOffers = stats_.noLaneOffers;
+		fb.p1LateDrops = stats_.p1LateDrops;
+		fb.lastP1LateSeq = stats_.lastP1LateSeq;
+		return fb;
+	}
+
 	MotionFeed::Stats MotionFeed::SnapshotStats() const
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		Stats out = stats_;
 		out.waiting = entries_.size();
+		out.onP1PublishedExceptions = onP1PublishedExceptions_.load(std::memory_order_relaxed);
 		if (out.p1ToSubmitCount > 0)
 		{
 			out.p1ToSubmitMeanMs = p1ToSubmitSumMs_ / static_cast<double>(out.p1ToSubmitCount);
@@ -837,18 +957,30 @@ namespace MotionAhead
 	std::string MotionFeed::StatusSegment() const
 	{
 		const Stats s = SnapshotStats();
-		if (s.handedOver == 0 && s.late == 0 && s.waiting == 0)
+		if (s.handedOver == 0 && s.late == 0 && s.waiting == 0 &&
+			s.noLaneOffers == 0 && s.p1LateDrops == 0 && s.overflowDropped == 0 &&
+			s.nonMonotonicSubmits == 0 && s.onP1PublishedExceptions == 0)
 			return std::string();
-		char buf[256];
-		std::snprintf(buf, sizeof(buf),
-			"motion feed: handed over %llu, late %llu, waiting %llu, dups %llu, P1 to Submit %.2f ms (p95 %.2f ms, max %.2f ms)",
+		char buf[384];
+		const int n = std::snprintf(buf, sizeof(buf),
+			"motion feed: handed over %llu, late %llu, waiting %llu, dups %llu, no-lane offers %llu, P1 to Submit %.2f ms (p95 %.2f ms, max %.2f ms)",
 			static_cast<unsigned long long>(s.handedOver),
 			static_cast<unsigned long long>(s.late),
 			static_cast<unsigned long long>(s.waiting),
 			static_cast<unsigned long long>(s.duplicateSubmits),
+			static_cast<unsigned long long>(s.noLaneOffers),
 			s.p1ToSubmitMeanMs,
 			s.p1ToSubmitP95Ms,
 			s.p1ToSubmitMaxMs);
-		return std::string(buf);
+		std::string out = (n > 0) ? std::string(buf) : std::string();
+		if (s.p1LateDrops > 0)
+			out += ", p1-late drops " + std::to_string(s.p1LateDrops);
+		if (s.overflowDropped > 0)
+			out += ", overflow " + std::to_string(s.overflowDropped);
+		if (s.nonMonotonicSubmits > 0)
+			out += ", non-monotonic " + std::to_string(s.nonMonotonicSubmits);
+		if (s.onP1PublishedExceptions > 0)
+			out += ", p1-cb exceptions " + std::to_string(s.onP1PublishedExceptions);
+		return out;
 	}
 }

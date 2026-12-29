@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -80,11 +81,33 @@ void LaneWorkerThreads::Stop()
 
 void LaneWorkerThreads::Loop(Backend b)
 {
+    uint32_t consecutiveExceptions = 0u;
     while (!stop_.load(std::memory_order_acquire)) {
-        const uint64_t seen = lane_.WakeCount();
-        if (!lane_.StepWorker(b, 0, &stop_))
-            if (!stop_.load(std::memory_order_acquire))
-                lane_.WaitWake(seen, 500u);
+        try {
+            const uint64_t seen = lane_.WakeCount();
+            if (!lane_.StepWorker(b, 0, &stop_))
+                if (!stop_.load(std::memory_order_acquire))
+                    lane_.WaitWake(seen, 500u);
+            consecutiveExceptions = 0u;
+        } catch (const std::exception& e) {
+            lane_.NoteWorkerException(b, e.what());
+            ++consecutiveExceptions;
+            if (!stop_.load(std::memory_order_acquire)) {
+                if (consecutiveExceptions == 1u)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } catch (...) {
+            lane_.NoteWorkerException(b, "unknown exception");
+            ++consecutiveExceptions;
+            if (!stop_.load(std::memory_order_acquire)) {
+                if (consecutiveExceptions == 1u)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
     }
 }
 

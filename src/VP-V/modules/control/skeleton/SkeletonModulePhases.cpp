@@ -292,6 +292,33 @@ namespace Vpv
 		}
 
 
+		void SkeletonModule::NotifyPublished(const void* host, VpSkeleton::ProductId product, uint64_t seq)
+		{
+			if (!publishedBroker_)
+				return;
+			publishedBroker_->Notify(host, product, seq,
+				[this](const void* h, VpSkeleton::ProductId pid, uint64_t pseq, const char* what) {
+					if (const std::shared_ptr<HostState> st = LaneStateOf(h))
+					{
+						if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
+						{
+							b->lane.NotePublishedSinkException(pid, pseq, what);
+							return;
+						}
+					}
+					try
+					{
+						DebugLog::Log("Skeleton: published-signal callback threw (product=%u, seq=%llu): %s",
+							static_cast<unsigned>(pid),
+							static_cast<unsigned long long>(pseq),
+							(what != nullptr && what[0] != '\0') ? what : "unknown exception");
+					}
+					catch (...)
+					{
+					}
+				});
+		}
+
 		// =========================================================================
 
 		// 11. Capture/Queue Ingress, Memo Epoch/Discard & Queue-Window Derivation
@@ -369,7 +396,7 @@ namespace Vpv
 						hst->queueDiscontinuityDone.fetch_add(1u, std::memory_order_release);
 						hst->resetSparePending.store(true, std::memory_order_release);
 						hst->resetActiveRenderSeqPending.store(true, std::memory_order_release);
-						if (f.kind == RE::QueueEvent::Gap)
+						if (f.kind == RE::QueueEvent::Gap && f.dropListOverflow)
 						{
 							std::lock_guard<std::mutex> dropLock(hst->dropMutex);
 							hst->resetLaneRingPending.store(true, std::memory_order_release);
@@ -1042,9 +1069,28 @@ namespace Vpv
 				{
 					const std::shared_ptr<VpSkeleton::PublishedSignalBroker> broker = publishedBroker_;
 					const void* const pubHost = st.host;
-					b->lane.SetPublishedSink([broker, pubHost](VpSkeleton::ProductId id, uint64_t pubSeq) {
-						if (broker)
-							broker->Notify(pubHost, id, pubSeq);
+					const std::weak_ptr<Bundle> weakBundle = b;
+					b->lane.SetPublishedSink([broker, pubHost, weakBundle](VpSkeleton::ProductId id, uint64_t pubSeq) {
+						if (!broker)
+							return;
+						broker->Notify(pubHost, id, pubSeq,
+							[weakBundle](const void*, VpSkeleton::ProductId pid, uint64_t pseq, const char* what) {
+								if (const std::shared_ptr<Bundle> live = weakBundle.lock())
+									live->lane.NotePublishedSinkException(pid, pseq, what);
+								else
+								{
+									try
+									{
+										DebugLog::Log("Skeleton: published-signal callback threw (product=%u, seq=%llu): %s",
+											static_cast<unsigned>(pid),
+											static_cast<unsigned long long>(pseq),
+											(what != nullptr && what[0] != '\0') ? what : "unknown exception");
+									}
+									catch (...)
+									{
+									}
+								}
+							});
 					});
 				}
 				b->lane.SetRegulatorSheddingEnabled(GetRegulatorGate() == RegulatorGate::Act);

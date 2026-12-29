@@ -24,6 +24,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,18 @@ namespace VpSkeleton {
 class PublishedSignalBroker {
 public:
     using Callback = std::function<void(ProductId, uint64_t)>;
+    using ExceptionSink = std::function<void(const void*, ProductId, uint64_t, const char*)>;
+
+    void SetExceptionSink(ExceptionSink sink)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        exceptionSink_ = std::move(sink);
+    }
+
+    uint64_t CallbackExceptions() const
+    {
+        return callbackExceptions_.load(std::memory_order_relaxed);
+    }
 
     uint64_t Subscribe(const void* host, ProductId product, Callback cb)
     {
@@ -80,7 +93,8 @@ public:
         });
     }
 
-    void Notify(const void* host, ProductId product, uint64_t seq)
+    void Notify(const void* host, ProductId product, uint64_t seq,
+                const ExceptionSink& onException = ExceptionSink())
     {
         std::vector<std::shared_ptr<Entry>> targets;
         const std::thread::id self = std::this_thread::get_id();
@@ -140,9 +154,40 @@ public:
                     broker->cv_.notify_all();
             }
         } guard{ this, &targets, self };
+        auto reportException = [&](const char* what) noexcept {
+            callbackExceptions_.fetch_add(1u, std::memory_order_relaxed);
+            const char* msg = (what != nullptr && what[0] != '\0') ? what : "unknown exception";
+            if (onException) {
+                try {
+                    onException(host, product, seq, msg);
+                } catch (...) {
+                }
+                return;
+            }
+            ExceptionSink sinkCopy;
+            try {
+                std::lock_guard<std::mutex> lock(mutex_);
+                sinkCopy = exceptionSink_;
+            } catch (...) {
+                return;
+            }
+            if (sinkCopy) {
+                try {
+                    sinkCopy(host, product, seq, msg);
+                } catch (...) {
+                }
+            }
+        };
         for (const std::shared_ptr<Entry>& e : targets) {
-            if (e->cb)
+            if (!e->cb)
+                continue;
+            try {
                 e->cb(product, seq);
+            } catch (const std::exception& ex) {
+                reportException(ex.what());
+            } catch (...) {
+                reportException("unknown exception");
+            }
         }
     }
 
@@ -167,6 +212,8 @@ private:
     std::condition_variable cv_;
     uint64_t nextToken_ = 0;
     std::vector<std::shared_ptr<Entry>> entries_;
+    ExceptionSink exceptionSink_;
+    std::atomic<uint64_t> callbackExceptions_{ 0 };
 };
 
 } // namespace VpSkeleton

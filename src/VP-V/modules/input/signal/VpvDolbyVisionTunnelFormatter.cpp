@@ -677,7 +677,7 @@ namespace
 	constexpr size_t kMinPlacementVotes = 16;
 
 	bool LooksLikeTunnelWith(const TunnelWordReader& readWord, uint32_t width,
-		uint32_t height, bool bugHuntFixes, bool allowNeutralRHeuristic = true)
+		uint32_t height, bool bugHuntFixes)
 	{
 		// audit 2026-10-16: cheap content check, evaluated only while a locked
 		// tunnel has no CRC-valid header. In the RGB8 tunnel G = I[11:4] (smooth,
@@ -738,11 +738,12 @@ namespace
 			// R = G and used to hold the SDR exit off indefinitely; tunnel black
 			// has G near 0 with R near 128. Mid-grey tunnel content relies on the
 			// noisy-B cue above.
-			// F82: gate Cue 2 on allowNeutralRHeuristic (enabled only once a
-			// tunnel is confirmed) so unconfirmed progressive non-DV SDR scenes
-			// (e.g., smooth dark teal/green/brown UI) are never black-screened.
-			if (allowNeutralRHeuristic &&
-				neutral[placement] * 10 >= pairs * 2 * 8 &&
+			// S1/S2: evaluate BOTH Cue 1 and Cue 2 before lock as well as after lock so a
+			// black/flat tunnel opening with an unreadable first header stays black instead of
+			// flashing dark red as SDR; the pre-lock hold in AnalyzeFrame bounds this by
+			// m_unconfirmedHoldFrames (~1.001 s, derived from kPacketLossSeconds) so rare
+			// progressive SDR triggering either cue never stays permanently black.
+			if (neutral[placement] * 10 >= pairs * 2 * 8 &&
 				(!bugHuntFixes || rDistanceFromG[placement] > 32 * pairs * 2))
 				return true;
 		}
@@ -885,8 +886,18 @@ void VpvDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 		std::floor(m_frameRate * kPacketLossSeconds + 0.5)));
 	m_sdrFallbackFrames = static_cast<uint64_t>((std::max)(2.0,
 		std::ceil(m_frameRate * kSdrFallbackSeconds - 1e-9)));
+	// S1/S2: derive pre-lock hold limit directly from kPacketLossSeconds (~1.001 s: the existing
+	// protocol packet-loss tolerance, matching DolbyVisionTunnelHandoffProbe::kHandoffSeconds = 1.0 s),
+	// floored at 2 pictures (same floor as m_sdrFallbackFrames) so at least the initial picture is always
+	// guarded before an unconfirmed tunnel-like signal is released as SDR.
+	m_unconfirmedHoldFrames = (std::max<uint64_t>)(2u, static_cast<uint64_t>(m_packetLossLimit));
 	if (m_metadataExtension)
 		m_metadataExtension->OnSignal(m_frameRate, kSdrFallbackSeconds);
+	m_unconfirmedTunnelHold = false;
+	m_unconfirmedTunnelStartCounter = 0;
+	m_unconfirmedTunnelPictures = 0;
+	m_unconfirmedNonTunnelPictures = 0;
+	m_unconfirmedTunnelReleased = false;
 	m_sdrSuspect = false;
 	m_sdrSuspectStartCounter = 0;
 	m_lastHeaderCounter = 0;
@@ -896,13 +907,14 @@ void VpvDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 	BeginTitle();
 	DebugLog::Log("Dolby Vision RGB tunnel unpack: %s, row workers=%u",
 		m_hasAVX2 ? "AVX2" : "scalar", m_workerCount);
-	DebugLog::Log("Dolby Vision RGB tunnel: container=%s %ux%u%s %.3f Hz; loss limit=%u pictures; SDR exit without EOS after %llu header-less non-tunnel pictures%s",
+	DebugLog::Log("Dolby Vision RGB tunnel: container=%s %ux%u%s %.3f Hz; loss limit=%u pictures; unconfirmed hold=%llu pictures; SDR exit without EOS after %llu header-less non-tunnel pictures%s",
 		m_wordLayout == WordLayout::R210 ? "r210" :
 		m_wordLayout == WordLayout::R10_BIG_ENDIAN ? "R10b" :
 		m_wordLayout == WordLayout::R10_LITTLE_ENDIAN ? "R10l" :
 		m_wordLayout == WordLayout::RGB8_ARGB ? "ARGB" : "BGRA",
 		m_width, m_height, m_tunnelCapable ? "p" : "i", m_frameRate,
-		m_packetLossLimit, static_cast<unsigned long long>(m_sdrFallbackFrames),
+		m_packetLossLimit, static_cast<unsigned long long>(m_unconfirmedHoldFrames),
+		static_cast<unsigned long long>(m_sdrFallbackFrames),
 		m_tunnelCapable ? "" : "; interlaced: DV lock disabled, SDR passthrough only");
 }
 
@@ -933,15 +945,14 @@ bool VpvDolbyVisionTunnelFormatter::ReadPacketCopies(const uint8_t* source,
 	return ok;
 }
 
-bool VpvDolbyVisionTunnelFormatter::LooksLikeTunnel(const uint8_t* source,
-	bool allowNeutralRHeuristic) const
+bool VpvDolbyVisionTunnelFormatter::LooksLikeTunnel(const uint8_t* source) const
 {
 	TunnelWordReader reader;
 	reader.source = source;
 	reader.width = m_width;
 	reader.stride = m_stride;
 	reader.layout = ToLayout(static_cast<int>(m_wordLayout));
-	return LooksLikeTunnelWith(reader, m_width, m_height, m_bugHuntFixes, allowNeutralRHeuristic);
+	return LooksLikeTunnelWith(reader, m_width, m_height, m_bugHuntFixes);
 }
 
 namespace
@@ -1086,6 +1097,11 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		m_pendingFidelity = {};
 		m_hasEndOfStream = false;
 		m_tunnelConfirmed = false;
+		m_unconfirmedTunnelHold = false;
+		m_unconfirmedTunnelStartCounter = 0;
+		m_unconfirmedTunnelPictures = 0;
+		m_unconfirmedNonTunnelPictures = 0;
+		m_unconfirmedTunnelReleased = false;
 		m_sdrSuspect = false; // audit 2026-10-16
 		BeginTitle();         // audit 2026-10-16: EOS ends the title
 		DebugLog::Log("Dolby Vision RGB tunnel: EOS boundary; allowing SDR RGB passthrough");
@@ -1238,6 +1254,11 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		if (!m_tunnelConfirmed)
 			BeginTitle(); // audit 2026-10-16: a new DV lock starts a title
 		m_tunnelConfirmed = true;
+		m_unconfirmedTunnelHold = false;
+		m_unconfirmedTunnelStartCounter = 0;
+		m_unconfirmedTunnelPictures = 0;
+		m_unconfirmedNonTunnelPictures = 0;
+		m_unconfirmedTunnelReleased = false;
 		m_sdrSuspect = false;
 		m_alignment = candidate;
 		// Header information remains usable even if a later packet fails.
@@ -1454,13 +1475,57 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 	// On source exit, ordinary RGB/blank pixels must never use cached DV matrices.
 	m_currentPictureHasValidHeader = supportedHeader;
 	m_currentPictureDmAccepted = acceptedMetadata;
-	// F82: detect tunnel-like content on unconfirmed progressive frames BEFORE the first good
-	// header lock so a damaged first tunnel frame is never silently passed through as normal
-	// SDR RGB. Never run on !m_tunnelCapable signals (interlaced rasters are SDR passthrough
-	// only), and restrict unconfirmed frames (!m_tunnelConfirmed) to Cue 1 (noisy low-nibble B
-	// vs smooth G) so ordinary smooth progressive SDR scenes are never falsely black-screened.
-	const bool currentLooksLikeTunnel = m_tunnelCapable && !supportedHeader &&
-		LooksLikeTunnel(source, m_tunnelConfirmed);
+	// S1/S2 (F82 refined): before DV lock (!m_tunnelConfirmed), evaluate BOTH tunnel-content cues
+	// (noisy low-nibble B vs smooth G, AND near-neutral R with |R - G| > 32) on progressive rasters
+	// so a black/flat tunnel opening with an unreadable first header stays black instead of flashing
+	// dark red as SDR. Bound this pre-lock hold by m_unconfirmedHoldFrames (~1.001 s, derived from
+	// kPacketLossSeconds = 24 * 1001 / 24000 s at m_frameRate, floored at 2 pictures) so rare
+	// progressive SDR matching either cue (e.g. noisy blue over smooth green) releases to SDR rather
+	// than staying permanently black. Interlaced rasters (!m_tunnelCapable) pass through immediately.
+	const bool rawLooksLikeTunnel = m_tunnelCapable && !supportedHeader &&
+		LooksLikeTunnel(source);
+	bool currentLooksLikeTunnel = rawLooksLikeTunnel;
+	if (!m_tunnelConfirmed)
+	{
+		if (!rawLooksLikeTunnel)
+		{
+			m_unconfirmedTunnelHold = false;
+			m_unconfirmedTunnelPictures = 0;
+			if (m_unconfirmedTunnelReleased && ++m_unconfirmedNonTunnelPictures >= m_sdrFallbackFrames)
+			{
+				m_unconfirmedTunnelReleased = false;
+				m_unconfirmedNonTunnelPictures = 0;
+			}
+		}
+		else if (m_unconfirmedTunnelReleased)
+		{
+			m_unconfirmedNonTunnelPictures = 0;
+			currentLooksLikeTunnel = false;
+		}
+		else
+		{
+			m_unconfirmedNonTunnelPictures = 0;
+			if (!m_unconfirmedTunnelHold || counter < m_unconfirmedTunnelStartCounter)
+			{
+				m_unconfirmedTunnelHold = true;
+				m_unconfirmedTunnelStartCounter = counter;
+				m_unconfirmedTunnelPictures = 0;
+			}
+			++m_unconfirmedTunnelPictures;
+			const uint64_t counterSpan = counter - m_unconfirmedTunnelStartCounter + 1;
+			const uint64_t elapsed = (std::max)(counterSpan, m_unconfirmedTunnelPictures);
+			if (elapsed >= m_unconfirmedHoldFrames)
+			{
+				m_unconfirmedTunnelReleased = true;
+				m_unconfirmedTunnelHold = false;
+				currentLooksLikeTunnel = false;
+				DebugLog::Log("Dolby Vision RGB tunnel: unconfirmed tunnel-like content without a CRC-valid header for %llu pictures (%.2f s at %.3f Hz); allowing SDR passthrough",
+					static_cast<unsigned long long>(elapsed),
+					static_cast<double>(elapsed) / m_frameRate,
+					m_frameRate);
+			}
+		}
+	}
 	m_currentPictureLooksLikeTunnel = currentLooksLikeTunnel;
 	if (acceptedMetadata)
 	{
@@ -1565,6 +1630,11 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 			m_hasPendingMetadata = false;
 			m_hasEndOfStream = false;
 			m_tunnelConfirmed = false;
+			m_unconfirmedTunnelHold = false;
+			m_unconfirmedTunnelStartCounter = 0;
+			m_unconfirmedTunnelPictures = 0;
+			m_unconfirmedNonTunnelPictures = 0;
+			m_unconfirmedTunnelReleased = false;
 			m_sdrSuspect = false;
 			m_currentPictureHasValidHeader = false;
 			m_currentPictureLooksLikeTunnel = false;

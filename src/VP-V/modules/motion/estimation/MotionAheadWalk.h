@@ -248,20 +248,31 @@ namespace MotionAhead
 		template <class Engine> void SetP1DecodedInPlaceShownImpl(Engine&, bool, std::false_type) {}
 		template <class Engine> bool P1DecodedInPlaceShown(const Engine& e) { return P1DecodedInPlaceShownImpl(e, HasP1DecodedInPlaceShown<Engine>()); }
 		template <class Engine> void SetP1DecodedInPlaceShown(Engine& e, bool v) { SetP1DecodedInPlaceShownImpl(e, v, HasP1DecodedInPlaceShown<Engine>()); }
+		template <class Engine, class = void> struct HasP1NoLaneShown : std::false_type {};
+		template <class Engine> struct HasP1NoLaneShown<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadP1NoLaneShown)>::type> : std::true_type {};
+		template <class Engine> bool P1NoLaneShownImpl(const Engine& e, std::true_type) { return e.motionAheadP1NoLaneShown; }
+		template <class Engine> bool P1NoLaneShownImpl(const Engine&, std::false_type) { return false; }
+		template <class Engine> void SetP1NoLaneShownImpl(Engine& e, bool v, std::true_type) { e.motionAheadP1NoLaneShown = v; }
+		template <class Engine> void SetP1NoLaneShownImpl(Engine&, bool, std::false_type) {}
+		template <class Engine> bool P1NoLaneShown(const Engine& e) { return P1NoLaneShownImpl(e, HasP1NoLaneShown<Engine>()); }
+		template <class Engine> void SetP1NoLaneShown(Engine& e, bool v) { SetP1NoLaneShownImpl(e, v, HasP1NoLaneShown<Engine>()); }
 		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type) {
 			const bool wasShown = impl.vectorEngine.motionAheadP1BypassShown;
 			const bool wasDecoded = P1DecodedInPlaceShown(impl.vectorEngine);
+			const bool wasNoLane = P1NoLaneShown(impl.vectorEngine);
 			if (bypassed) {
-				// Sync only on Off -> Bypassed or DecodedInPlace -> Bypassed; Bypassed -> Bypassed is already
+				// Sync only on Off -> Bypassed or DecodedInPlace/NoLane -> Bypassed; Bypassed -> Bypassed is already
 				// visibly engaged and must not churn the rolling frame seq in Fallbacks heading / RepeatRenderReuse signature.
-				if (!wasShown || wasDecoded) {
+				if (!wasShown || wasDecoded || wasNoLane) {
 					impl.vectorEngine.motionAheadP1BypassShown = true;
 					SetP1DecodedInPlaceShown(impl.vectorEngine, false);
+					SetP1NoLaneShown(impl.vectorEngine, false);
 					impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes));
 				}
-			} else if (wasShown || wasDecoded) {
+			} else if (wasShown || wasDecoded || wasNoLane) {
 				impl.vectorEngine.motionAheadP1BypassShown = false;
 				SetP1DecodedInPlaceShown(impl.vectorEngine, false);
+				SetP1NoLaneShown(impl.vectorEngine, false);
 				impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
 		}
@@ -291,6 +302,7 @@ namespace MotionAhead
 			{
 				impl.vectorEngine.motionAheadP1BypassShown = true;
 				SetP1DecodedInPlaceShown(impl.vectorEngine, true);
+				SetP1NoLaneShown(impl.vectorEngine, false);
 				impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
 			}
 		}
@@ -303,6 +315,31 @@ namespace MotionAhead
 		void SyncP1DecodedInPlaceFallback(Impl& impl)
 		{
 			SyncP1DecodedInPlaceImpl(impl, HasP1DeferCap<decltype(impl.vectorEngine)>());
+		}
+		template <class Impl>
+		void SyncP1NoLaneImpl(Impl& impl, std::true_type)
+		{
+			if (!P1NoLaneShown(impl.vectorEngine))
+			{
+				impl.vectorEngine.motionAheadP1BypassShown = true;
+				SetP1DecodedInPlaceShown(impl.vectorEngine, false);
+				SetP1NoLaneShown(impl.vectorEngine, true);
+				impl.SyncFallback(FallbackCatalog::Engaged(
+					"motion ahead P1",
+					"motion feed: shared P1 lane unavailable; offering source directly to P1CpuFill"));
+			}
+		}
+		template <class Impl>
+		void SyncP1NoLaneImpl(Impl& impl, std::false_type)
+		{
+			impl.SyncFallback(FallbackCatalog::Engaged(
+				"motion ahead P1",
+				"motion feed: shared P1 lane unavailable; offering source directly to P1CpuFill"));
+		}
+		template <class Impl>
+		void SyncP1NoLaneFallback(Impl& impl)
+		{
+			SyncP1NoLaneImpl(impl, HasP1DeferCap<decltype(impl.vectorEngine)>());
 		}
 		template <class Queued>
 		inline auto MakeFrameKeepAliveImpl(const Queued& q, int)
@@ -357,11 +394,16 @@ namespace MotionAhead
 			};
 
 			using ImplT = typename std::remove_reference<decltype(impl)>::type;
+			bool shallowP1NotReady = false;
+			uint64_t shallowDeferredSeq = 0;
 			for (auto& ahead : view.frames)
 			{
 				if (!ahead.state || !ahead.state->displayMode)
 					continue;
-				// SF-5: skip redundant PrepareFrameAnalysis + frameKeepAlive allocation when already queued or passed
+				// Already submitted or taken: never re-prepare or re-submit.
+				if (feed->HasSubmittedOrTaken(ahead.sourceSequence, generation))
+					continue;
+				// SF-5: skip redundant PrepareFrameAnalysis + frameKeepAlive allocation when already queued
 				// (unless steadySubRateGap needs to clear an arrival's blockingGap or shallow 1-ahead needs EnsureShallowAheadP1Ready).
 				if (feed->HasOrPassed(ahead.sourceSequence, generation) && !SteadySubRateGapOf(ahead) && cfg.queueAheadCapacity != 1)
 					continue;
@@ -389,8 +431,13 @@ namespace MotionAhead
 				if (epochClear && cfg.queueAheadCapacity == 1)
 				{
 					const VpvAnalysisLumaSource p1Source(prepared.source);
-					(void)EnsureShallowAheadP1Ready(&impl, ahead.sourceSequence, aheadRateHz,
-						&p1Source, cfg.sourceCodingFixes, aheadState.dolbyVisionTunnel);
+					if (!EnsureShallowAheadP1Ready(&impl, ahead.sourceSequence, aheadRateHz,
+						&p1Source, cfg.sourceCodingFixes, aheadState.dolbyVisionTunnel))
+					{
+						shallowP1NotReady = true;
+						if (shallowDeferredSeq == 0)
+							shallowDeferredSeq = ahead.sourceSequence;
+					}
 				}
 
 				MotionFeed::Entry entry;
@@ -421,8 +468,33 @@ namespace MotionAhead
 			feed->Pump();
 			impl.vectorEngine.motionAheadEngaged = feed->Engaged();
 			impl.vectorEngine.motionAheadEngagedGeneration = feed->EngagedGeneration();
-			ResetP1DeferStreak(impl.vectorEngine);
-			SyncP1DeferFallback(impl, false, 0, 0);
+			// S3: Reflect actual MotionFeed P1 fallback state (no-lane direct offer or P1-late drops)
+			// instead of unconditionally clearing the "motion ahead P1" fallback line.
+			const MotionFeed::P1FallbackState p1Fb = feed->GetP1FallbackState();
+			if (p1Fb.noLaneActive)
+			{
+				SyncP1NoLaneFallback(impl);
+			}
+			else if (p1Fb.p1LateActive)
+			{
+				SyncP1DeferFallback(impl, true, p1Fb.lastP1LateSeq, p1Fb.p1LateDrops);
+			}
+			else if (p1Fb.cleanLaneActive)
+			{
+				SyncP1DeferFallback(impl, false, 0, 0);
+			}
+			// S4: On 1-ahead shallow queues, preserve a non-zero defer streak when EnsureShallowAheadP1Ready
+			// could not publish P1 before Begin so LvrHostQueueDispatch's post-Begin retry executes once
+			// Begin advances the seal window.
+			if (cfg.queueAheadCapacity == 1 && shallowP1NotReady && shallowDeferredSeq != 0 &&
+				!feed->HasSubmittedOrTaken(shallowDeferredSeq, generation))
+			{
+				NoteP1Deferred(impl.vectorEngine, shallowDeferredSeq, P1DeferCause::LaneWait);
+			}
+			else if (p1Fb.cleanLaneActive || (cfg.queueAheadCapacity == 1 && !shallowP1NotReady))
+			{
+				ResetP1DeferStreak(impl.vectorEngine);
+			}
 			return true;
 		}
 		template <class View>

@@ -9,6 +9,7 @@
 #include <VP-V/core/ComputeOnce.h>
 #include "LaneRunner.h"
 
+#include <exception>
 #include <string>
 
 namespace VpSkeleton {
@@ -160,8 +161,7 @@ LaneRunner::OwnerFormClaim LaneRunner::BeginOwnerFormOrTakeOver(ProductId id, ui
         const StepOutcome res = TakeOverLocked(st, &droppedSrc, &publishedSeq);
         if (res == StepOutcome::Published) {
             lock.unlock();
-            if (publishedSink_)
-                publishedSink_(st.node->id, publishedSeq);
+            InvokePublishedSink(st.node->id, publishedSeq);
             return OwnerFormClaim::TookOverPublished;
         }
         if (alreadyBegan)
@@ -221,8 +221,8 @@ bool LaneRunner::TakeOverCpuInFlight(ProductId id, uint64_t seq)
             return false;
         res = TakeOverLocked(st, &droppedSrc, &publishedSeq);
     }
-    if (res == StepOutcome::Published && publishedSink_)
-        publishedSink_(st.node->id, publishedSeq);
+    if (res == StepOutcome::Published)
+        InvokePublishedSink(st.node->id, publishedSeq);
     return res != StepOutcome::WaitingDevice;
 }
 
@@ -244,8 +244,16 @@ LaneRunner::GpuTakeOver LaneRunner::TakeOverGpuDeferred(ProductId id, uint64_t s
         const uint64_t t0 = Now();
         const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
         ChunkResult r = ChunkResult::More;
-        while (r == ChunkResult::More)
-            r = st.producer->RunChunk(st.job, 0u);
+        try {
+            while (r == ChunkResult::More)
+                r = st.producer->RunChunk(st.job, 0u);
+        } catch (...) {
+            st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
+            try { st.producer->Cancel(st.job); } catch (...) {}
+            st.phase.store(Phase::Abandoning, std::memory_order_release);
+            AbandonJobLocked(st, nullptr);
+            throw;
+        }
         const uint64_t t1 = Now();
         const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
         st.costUs += dt;
@@ -414,7 +422,16 @@ StepOutcome LaneRunner::TakeOverLocked(State& st, SourceFrameView* droppedSrc, u
         const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
         for (;;) {
             const uint64_t t0 = Now();
-            const ChunkResult r = st.producer->RunChunk(st.job, kTakeoverBudgetUs);
+            ChunkResult r = ChunkResult::Failed;
+            try {
+                r = st.producer->RunChunk(st.job, kTakeoverBudgetUs);
+            } catch (...) {
+                st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
+                try { st.producer->Cancel(st.job); } catch (...) {}
+                st.phase.store(Phase::Abandoning, std::memory_order_release);
+                AbandonJobLocked(st, droppedSrc);
+                throw;
+            }
             const uint64_t t1 = Now();
             const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
             st.costUs += dt;
@@ -496,8 +513,7 @@ bool LaneRunner::StartJob(State& st, StepOutcome* out)
         st.counters.staleSkips.fetch_add(1, std::memory_order_relaxed);
         if (st.set->RenderMade(seq)) {
             st.counters.workerReused.fetch_add(1, std::memory_order_relaxed);
-            if (workerReusedSink_)
-                workerReusedSink_(st.node->id);
+            InvokeWorkerReusedSink(st.node->id, seq);
         }
         *out = StepOutcome::Late;
         return false;
@@ -613,8 +629,8 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
             adopted = true;
         }
         // Notify SkeletonMemo strictly AFTER unlocking cpuChunkMutex (preserves stepMutex -> SkeletonMemo::mutex_ -> cpuChunkMutex).
-        if (adopted && carriedAdoptedSink_)
-            carriedAdoptedSink_(st.node->id);
+        if (adopted)
+            InvokeCarriedAdoptedSink(st.node->id, st.seq);
         return true;
     }
 
@@ -673,7 +689,16 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
             return true;
         }
         const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(job.seq), "lane", static_cast<int64_t>(st.node->id));
-        if (!st.producer->Begin(job)) {
+        bool beganOk = false;
+        try {
+            beganOk = st.producer->Begin(job);
+        } catch (...) {
+            st.counters.beginFailures.fetch_add(1, std::memory_order_relaxed);
+            st.phase.store(Phase::Abandoning, std::memory_order_release);
+            AbandonJobLocked(st, &droppedSrc);
+            throw;
+        }
+        if (!beganOk) {
             st.counters.beginFailures.fetch_add(1, std::memory_order_relaxed);
             st.phase.store(Phase::Abandoning, std::memory_order_release);   // nothing submitted: the default fence values apply
             return true;
@@ -699,8 +724,8 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
     // Notify SkeletonMemo / wait-slot observer strictly AFTER unlocking cpuChunkMutex.
     if (ownerFormWaited)
         RecordWaitSlot(st, st.seq, WaitSlotReason::OwnerForm);
-    if (adoptedCarriedOwnerForm && carriedAdoptedSink_)
-        carriedAdoptedSink_(st.node->id);
+    if (adoptedCarriedOwnerForm)
+        InvokeCarriedAdoptedSink(st.node->id, st.seq);
     return entered;
 }
 
@@ -728,7 +753,7 @@ void LaneRunner::RecordWaitSlot(State& st, uint64_t seq, WaitSlotReason reason)
     }
     if (waitSlotSink_) {
         const uint64_t sealed = (indicator_ && indicator_->HasSealed()) ? indicator_->LastSealed() : 0u;
-        waitSlotSink_(st.node->id, seq, reason, st.node->ring, sealed);
+        InvokeWaitSlotSink(st.node->id, seq, reason, st.node->ring, sealed);
     }
 }
 
@@ -744,7 +769,16 @@ StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool complete
     }
     const uint64_t t0 = Now();
     const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
-    const ChunkResult r = st.producer->RunChunk(st.job, budgetUs);
+    ChunkResult r = ChunkResult::Failed;
+    try {
+        r = st.producer->RunChunk(st.job, budgetUs);
+    } catch (...) {
+        st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
+        try { st.producer->Cancel(st.job); } catch (...) {}
+        st.phase.store(Phase::Abandoning, std::memory_order_release);
+        AbandonJobLocked(st, droppedOut);
+        throw;
+    }
     const uint64_t t1 = Now();
     const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
     st.costUs += dt;
@@ -773,8 +807,8 @@ StepOutcome LaneRunner::RunJob(State& st, uint32_t budgetUs, bool completeOnDone
     } else {
         res = RunJobLocked(st, budgetUs, completeOnDone, nullptr, &publishedSeq);
     }
-    if (res == StepOutcome::Published && publishedSink_)
-        publishedSink_(st.node->id, publishedSeq);
+    if (res == StepOutcome::Published)
+        InvokePublishedSink(st.node->id, publishedSeq);
     return res;
 }
 
@@ -821,9 +855,72 @@ StepOutcome LaneRunner::CompleteJob(State& st)
     } else {
         res = CompleteJobLocked(st, nullptr, &publishedSeq);
     }
-    if (res == StepOutcome::Published && publishedSink_)
-        publishedSink_(st.node->id, publishedSeq);
+    if (res == StepOutcome::Published)
+        InvokePublishedSink(st.node->id, publishedSeq);
     return res;
+}
+
+void LaneRunner::ReportSinkException(ProductId id, uint64_t seq, const char* what) noexcept
+{
+    publishedSinkExceptions_.fetch_add(1u, std::memory_order_relaxed);
+    if (sinkExceptionHandler_) {
+        try {
+            sinkExceptionHandler_(id, seq, (what != nullptr && what[0] != '\0') ? what : "unknown exception");
+        } catch (...) {
+        }
+    }
+}
+
+void LaneRunner::InvokePublishedSink(ProductId id, uint64_t seq) noexcept
+{
+    if (!publishedSink_)
+        return;
+    try {
+        publishedSink_(id, seq);
+    } catch (const std::exception& e) {
+        ReportSinkException(id, seq, e.what());
+    } catch (...) {
+        ReportSinkException(id, seq, "unknown exception");
+    }
+}
+
+void LaneRunner::InvokeWorkerReusedSink(ProductId id, uint64_t seq) noexcept
+{
+    if (!workerReusedSink_)
+        return;
+    try {
+        workerReusedSink_(id);
+    } catch (const std::exception& e) {
+        ReportSinkException(id, seq, e.what());
+    } catch (...) {
+        ReportSinkException(id, seq, "unknown exception");
+    }
+}
+
+void LaneRunner::InvokeCarriedAdoptedSink(ProductId id, uint64_t seq) noexcept
+{
+    if (!carriedAdoptedSink_)
+        return;
+    try {
+        carriedAdoptedSink_(id);
+    } catch (const std::exception& e) {
+        ReportSinkException(id, seq, e.what());
+    } catch (...) {
+        ReportSinkException(id, seq, "unknown exception");
+    }
+}
+
+void LaneRunner::InvokeWaitSlotSink(ProductId id, uint64_t seq, WaitSlotReason reason, uint8_t ring, uint64_t sealed) noexcept
+{
+    if (!waitSlotSink_)
+        return;
+    try {
+        waitSlotSink_(id, seq, reason, ring, sealed);
+    } catch (const std::exception& e) {
+        ReportSinkException(id, seq, e.what());
+    } catch (...) {
+        ReportSinkException(id, seq, "unknown exception");
+    }
 }
 
 StepOutcome LaneRunner::AbandonJobLocked(State& st, SourceFrameView* droppedOut)

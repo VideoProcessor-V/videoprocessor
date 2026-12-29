@@ -696,6 +696,19 @@ std::vector<std::string> AnalysisLane::StatusLines() const
     const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
     if (!st) {
         out.push_back(std::string("Analysis lane: unavailable") + (error_.empty() ? "" : " (" + error_ + ")"));
+        const uint64_t loopEx = workerLoopExceptions_.load(std::memory_order_relaxed);
+        const uint64_t sinkEx = publishedSinkExceptions_.load(std::memory_order_relaxed);
+        const uint64_t totalEx = loopEx + sinkEx;
+        if (totalEx > 0u) {
+            std::string msg = "Analysis: worker exceptions caught " + std::to_string(totalEx)
+                            + " (loop " + std::to_string(loopEx)
+                            + ", publish callbacks " + std::to_string(sinkEx);
+            const std::string lastEx = LastWorkerException();
+            if (!lastEx.empty())
+                msg += "; last: " + lastEx;
+            msg += ")";
+            out.push_back(std::move(msg));
+        }
         return out;
     }
     out.push_back(settings_.mode == LaneSettings::Mode::Shadow ? "Analysis lane: shadow (results not used)"
@@ -837,7 +850,65 @@ std::vector<std::string> AnalysisLane::StatusLines() const
     if (usersN > 0)
         out.push_back("Analysis: other VRAM users re-planned " + std::to_string(usersN)
                       + " time(s) on a kept lane state (the lane's own products unchanged)");
+    const uint64_t loopEx = workerLoopExceptions_.load(std::memory_order_relaxed);
+    const uint64_t sinkEx = publishedSinkExceptions_.load(std::memory_order_relaxed);
+    const uint64_t totalEx = loopEx + sinkEx;
+    if (totalEx > 0u) {
+        std::string msg = "Analysis: worker exceptions caught " + std::to_string(totalEx)
+                        + " (loop " + std::to_string(loopEx)
+                        + ", publish callbacks " + std::to_string(sinkEx);
+        const std::string lastEx = LastWorkerException();
+        if (!lastEx.empty())
+            msg += "; last: " + lastEx;
+        msg += ")";
+        out.push_back(std::move(msg));
+    }
     return out;
+}
+
+void AnalysisLane::NoteWorkerException(Backend b, const char* what) noexcept
+{
+    const uint64_t count = workerLoopExceptions_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const char* msg = (what != nullptr && what[0] != '\0') ? what : "unknown exception";
+    const char* backendName = (b == Backend::Ofa) ? "OFA" : (b == Backend::Cpu ? "CPU" : "GPU");
+    try {
+        {
+            std::lock_guard<std::mutex> lock(workerExceptionMutex_);
+            lastWorkerException_ = std::string(backendName) + " worker: " + msg;
+        }
+        if ((count & (count - 1u)) == 0u) {
+            DebugLog::Log("AnalysisLane: caught %s worker exception #%llu: %s",
+                backendName, static_cast<unsigned long long>(count), msg);
+        }
+    } catch (...) {
+    }
+}
+
+void AnalysisLane::NotePublishedSinkException(ProductId id, uint64_t seq, const char* what) noexcept
+{
+    const uint64_t count = publishedSinkExceptions_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const char* msg = (what != nullptr && what[0] != '\0') ? what : "unknown exception";
+    try {
+        {
+            std::lock_guard<std::mutex> lock(workerExceptionMutex_);
+            lastWorkerException_ = "publish callback (product " + std::to_string(unsigned(id))
+                                 + ", seq " + std::to_string(seq) + "): " + msg;
+        }
+        if ((count & (count - 1u)) == 0u) {
+            DebugLog::Log("AnalysisLane: caught publish-callback exception #%llu (product=%u, seq=%llu): %s",
+                static_cast<unsigned long long>(count),
+                static_cast<unsigned>(id),
+                static_cast<unsigned long long>(seq),
+                msg);
+        }
+    } catch (...) {
+    }
+}
+
+std::string AnalysisLane::LastWorkerException() const
+{
+    std::lock_guard<std::mutex> lock(workerExceptionMutex_);
+    return lastWorkerException_;
 }
 
 std::vector<FallbackCatalog::Decision> AnalysisLane::Fallbacks() const
