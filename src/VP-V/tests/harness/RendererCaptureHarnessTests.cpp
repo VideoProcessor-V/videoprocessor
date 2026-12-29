@@ -566,6 +566,9 @@ namespace
 		size_t preRenderCount = 0;
 		// Part B0: when true, maxSourceLatenessMs > 0.5 * sourcePeriodMs fails the test as INVALID (RED).
 		bool enforceSourceOnTime = false;
+		// Wait for RENDERSTATE_RENDERING before sending n=0 so frame n=0 is deterministically sourceSequence=1
+		// (no startup frames discarded before the render thread finishes initializing).
+		bool waitForRendering = false;
 		// Optional custom pre-render filler(buffer, width, height, rowBytes, contentIndex).
 		std::function<void(std::vector<BYTE>&, int, int, size_t, int)> customFill;
 	};
@@ -1538,6 +1541,18 @@ namespace
 			}
 			renderer->Start();
 			resources.Started();
+			if (plan && plan->waitForRendering)
+			{
+				const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (callback.state.load() != static_cast<int>(RendererState::RENDERSTATE_RENDERING) &&
+					callback.state.load() != static_cast<int>(RendererState::RENDERSTATE_FAILED) &&
+					std::chrono::steady_clock::now() < waitDeadline)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				Assert::AreEqual(static_cast<int>(RendererState::RENDERSTATE_RENDERING), callback.state.load(),
+					L"waitForRendering timed out or renderer failed before RENDERSTATE_RENDERING");
+			}
 			struct HighResPacer
 			{
 				HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -12682,6 +12697,7 @@ namespace Tests
 				plan.rateDenominator = 1001;
 				plan.preRenderCount = 24;
 				plan.enforceSourceOnTime = true;
+				plan.waitForRendering = true;
 				if (!leg.dv)
 				{
 					plan.customFill = [](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
@@ -12784,6 +12800,7 @@ namespace Tests
 				int fadeDetectedCount = 0;
 				bool cutOnRightFrame = false;
 				bool fadeOnRightFrame = false;
+				std::string cutSeqs;
 				for (const std::string& line : r.log)
 				{
 					const size_t at = line.find("VP_TEST_SCENE seq=");
@@ -12797,6 +12814,11 @@ namespace Tests
 						if (sCut || sCutHere)
 						{
 							++cutDetectedCount;
+							if (cutSeqs.size() < 96u)
+							{
+								if (!cutSeqs.empty()) cutSeqs += ",";
+								cutSeqs += std::to_string(sSeq);
+							}
 							if (sSeq >= 239 && sSeq <= 245)
 								cutOnRightFrame = true;
 							else if (sSeq >= 40 && sSeq <= 235)
@@ -12813,11 +12835,11 @@ namespace Tests
 				double maxExitMs = 0.0;
 				for (double ms : r.exitLatencyMs)
 					if (ms > maxExitMs) maxExitMs = ms;
-				char summary[896];
+				char summary[1024];
 				std::snprintf(summary, sizeof(summary),
-					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | P1=%.1f%% (%llu/%llu) P4=%.1f%% (%llu/%llu) maxLateFill=%.2f ms | total=(%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
+					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d,seqs=[%s]) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | P1=%.1f%% (%llu/%llu) P4=%.1f%% (%llu/%llu) maxLateFill=%.2f ms | total=(%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
 					leg.name, r.presented ? 1 : 0, r.maxSourceLatenessMs, m.sawAnalysisSummary ? 1 : 0, m.analysisProcessed, m.analysisDropped, m.renderThreadUnpacks, maxExitMs,
-					cutDetectedCount, cutOnRightFrame ? 1 : 0, falseCutInShotA, fadeDetectedCount, fadeOnRightFrame ? 1 : 0,
+					cutDetectedCount, cutOnRightFrame ? 1 : 0, falseCutInShotA, cutSeqs.c_str(), fadeDetectedCount, fadeOnRightFrame ? 1 : 0,
 					m.shareUsedPct(), m.taken, m.taken + m.missed,
 					p1AheadPct, p1Ahead, p1Total, p4AheadPct, p4Ahead, p4Total, maxLateFillMs,
 					laneAhead, laneInRender, laneDeclined,
@@ -12860,6 +12882,7 @@ namespace Tests
 			plan.rateDenominator = 1001;
 			plan.preRenderCount = 12;
 			plan.enforceSourceOnTime = true;
+			plan.waitForRendering = true;
 			plan.customFill = [](std::vector<BYTE>& frame, int w, int h, size_t rb, int k) {
 				const int ox = kPanDx[k % 12];
 				for (int y = 0; y < h; ++y)
@@ -12903,7 +12926,7 @@ namespace Tests
 					continue;
 				ObsPair p;
 				if (sscanf_s(line.c_str() + at, "VP_TEST_PAIR seq=%llu->%llu gx=%lf gy=%lf",
-					&p.from, &p.to, &p.gx, &p.gy) == 4 && p.to == p.from + 1)
+					&p.from, &p.to, &p.gx, &p.gy) == 4 && p.from >= 1ull && p.to == p.from + 1ull)
 				{
 					obs.push_back(p);
 				}
@@ -12928,10 +12951,20 @@ namespace Tests
 			const size_t wrongPhaseMatches = countMatches(1);
 			const double matchPct = obs.empty() ? 0.0 : (100.0 * static_cast<double>(exactMatches) / static_cast<double>(obs.size()));
 			const double wrongPct = obs.empty() ? 0.0 : (100.0 * static_cast<double>(wrongPhaseMatches) / static_cast<double>(obs.size()));
-			char msg[384];
+			std::string samplePairs;
+			for (size_t i = 0u; i < obs.size() && i < 6u; ++i)
+			{
+				const int idxFrom = static_cast<int>((obs[i].from - 1ull) % 12ull);
+				const int idxTo = static_cast<int>((obs[i].to - 1ull) % 12ull);
+				char pb[64];
+				std::snprintf(pb, sizeof(pb), "%s%llu->%llu:(%.1f,%.1f exp=%d)",
+					i ? " " : "", obs[i].from, obs[i].to, obs[i].gx, obs[i].gy, kPanDx[idxTo] - kPanDx[idxFrom]);
+				samplePairs += pb;
+			}
+			char msg[768];
 			std::snprintf(msg, sizeof(msg),
-				"Part B2 [known varying pan]: used=%llu missed=%llu share=%.1f%% maxLate=%.2f ms | pairsVerified=%zu exactMatch=%.1f%% wrongPhaseNegCtrl=%.1f%%\n",
-				m.taken, m.missed, m.shareUsedPct(), r.maxSourceLatenessMs, obs.size(), matchPct, wrongPct);
+				"Part B2 [known varying pan]: used=%llu missed=%llu share=%.1f%% maxLate=%.2f ms | pairsVerified=%zu exactMatch=%.1f%% wrongPhaseNegCtrl=%.1f%% | sample=[%s]\n",
+				m.taken, m.missed, m.shareUsedPct(), r.maxSourceLatenessMs, obs.size(), matchPct, wrongPct, samplePairs.c_str());
 			Logger::WriteMessage(msg);
 			AssertSourceKeptTime(r, L"Part B2");
 			Assert::IsTrue(r.presented, L"B2: frames presented");
