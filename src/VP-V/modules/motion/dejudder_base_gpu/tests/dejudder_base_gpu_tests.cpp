@@ -11,11 +11,13 @@
 //   D — Station 7 Bar Clamping, Unsure-Share Telemetry, CornerLabel Invariance & Governance
 //   E — .djpack / .djpair Binary Contract, Fail-Closed Loader & Partial-Repair GPU Round-Trip
 //   F — Access.hlsli Exchangeability Static Audit & Passthrough/Disjoint GPU Timestamp Hygiene
+//   G — Added 11:40 Shared FrameFetchContract (C++ Arbitrary Mapping & GPU FetchFramePlace Proof)
 
 #include "../include/DjBaseConfig.h"
 #include "../include/DjBaseGpuPipeline.h"
 #include "../include/DjPackFormat.h"
 #include "../include/DjPackLoader.h"
+#include "../include/FrameFetchContract.h"
 #include "../include/Station1Clock.h"
 
 #ifndef NOMINMAX
@@ -156,9 +158,9 @@ bool ParseArgs(int argc, char** argv, TestCli* cli) {
                 << "Usage: dejudder_base_gpu_tests.exe [options]\n"
                 << "  --shader-dir <dir>       Production HLSL folder (Coord.hlsli, Access.hlsli, Station*.hlsl)\n"
                 << "  --test-shader-dir <dir>  Test HLSL folder (test_adversarial_kernels.hlsl)\n"
-                << "  --suite <ALL|A|B|C|D|E|F>\n"
+                << "  --suite <ALL|A|B|C|D|E|F|G>\n"
                 << "  --warp                   Use D3D11 WARP adapter (default: hardware GPU)\n"
-                << "  --cpu-only               Run CPU-only suites (A, D4-config, E1-E2, F1-static)\n";
+                << "  --cpu-only               Run CPU-only suites (A, D4-config, E1-E2, F1-static, G1-contract)\n";
             return false;
         } else {
             std::cerr << "Unknown option: " << a << "\n";
@@ -584,6 +586,15 @@ struct alignas(16) CbPrefilterTest {
     uint32_t W, H, Pad0, Pad1;
 };
 
+struct alignas(16) CbTestFetchFramePlace {
+    uint32_t W4, H4, W, H;
+    int32_t FrameIdx, AnchorIdx;
+    uint32_t FrameAvail, ThingId;
+    float Moment;
+    uint32_t UsePartPixel, HasPrefilter, Pad0;
+};
+static_assert(sizeof(CbTestFetchFramePlace) == 48, "CbTestFetchFramePlace must match HLSL b1 48-byte layout");
+
 bool InitTestGpuCtx(bool prefer_warp, TestGpuCtx* out, std::string* err) {
     const D3D_DRIVER_TYPE drv = prefer_warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
     const D3D_FEATURE_LEVEL req[1] = { D3D_FEATURE_LEVEL_11_0 };
@@ -648,14 +659,19 @@ bool CompileTestCS(
 }
 
 template <typename T>
-void UploadCb(const TestGpuCtx& g, const T& val) {
+void UploadCbSlot(const TestGpuCtx& g, UINT slot, const T& val) {
     D3D11_MAPPED_SUBRESOURCE mp{};
     if (SUCCEEDED(g.ctx->Map(g.cb_generic.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
         std::memcpy(mp.pData, &val, sizeof(T));
         g.ctx->Unmap(g.cb_generic.Get(), 0);
     }
     ID3D11Buffer* cbs[1] = { g.cb_generic.Get() };
-    g.ctx->CSSetConstantBuffers(0, 1, cbs);
+    g.ctx->CSSetConstantBuffers(slot, 1, cbs);
+}
+
+template <typename T>
+void UploadCb(const TestGpuCtx& g, const T& val) {
+    UploadCbSlot(g, 0u, val);
 }
 
 void ClearCs(ID3D11DeviceContext* ctx) {
@@ -3810,7 +3826,8 @@ std::vector<std::string> ScanForDirectAccessBypasses(const std::string& filename
         "tPreY0", "tPreY1", "tPreY2", "tPreY3", "tPreYA", "tPreYB",
         "tPreUV0", "tPreUV1", "tPreUV2", "tPreUV3", "tPreUVA", "tPreUVB",
         "tWoY0", "tWoC0", "tWoFrIdx", "tFixY0", "tFixC0",
-        "tAlphaA", "tShownAlphaA", "tFgBounds", "tGMap", "tHalfMasks"
+        "tAlphaA", "tShownAlphaA", "tFgBounds", "tGMap", "tHalfMasks",
+        "anchorMotionTex", "nextMotionTex", "preY", "preUV", "targetPreY", "targetPreUV"
     };
     const std::unordered_set<std::string> direct_methods = {
         "Load", "Sample", "SampleLevel", "SampleGrad", "SampleBias",
@@ -3881,6 +3898,7 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
     // F1: Static source audit of Station 5, 6, 7 shaders + Mandatory Negative Control!
     {
         const std::vector<std::string> st567_shaders = {
+            "FrameFetchContract.hlsli",
             "Station5_BgMotion.hlsl",
             "Station5_BgFetch.hlsl",
             "Station6_CutPrep.hlsl",
@@ -3915,14 +3933,22 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
         };
         tc->Check(fileContains("Station5_BgMotion.hlsl", "LoadCameraMotionHalf(")
             && fileContains("Station5_BgFetch.hlsl", "BackLookbackBg5(")
-            && fileContains("Station5_BgFetch.hlsl", "SamplePrefilterY(")
+            && fileContains("Station5_BgFetch.hlsl", "LocateFramePlaceAt(")
+            && fileContains("Station5_BgFetch.hlsl", "SampleFramePlaceLuma(")
+            && fileContains("Station5_BgFetch.hlsl", "SampleFramePlaceChroma(")
+            && fileContains("FrameFetchContract.hlsli", "BackLookbackBg5(")
+            && fileContains("FrameFetchContract.hlsli", "BackLookbackThing5(")
+            && fileContains("FrameFetchContract.hlsli", "SampleBgMotion(")
+            && fileContains("FrameFetchContract.hlsli", "SamplePrefilterY(")
+            && fileContains("FrameFetchContract.hlsli", "SamplePrefilterUV(")
             && fileContains("Station6_Draw.hlsl", "BackLookbackThing5(")
             && fileContains("Station6_Draw.hlsl", "LoadRimAlpha(")
             && fileContains("Station6_Draw.hlsl", "LoadRimWoYCode10("),
-            "F1 Station 5/6 shaders actively invoke Access.hlsli exchange accessors");
+            "F1 Station 5/6 & FrameFetchContract shaders actively invoke Access.hlsli exchange accessors");
 
         // Mandatory In-Test Negative Controls: prove scanner catches single-line, multiline/whitespace,
-        // .Gather*/.SampleGrad/.SampleBias/.SampleCmp*, and guarded tFixY0/tFixC0/tRepV/tRepVB bypasses!
+        // .Gather*/.SampleGrad/.SampleBias/.SampleCmp*, guarded tFixY0/tFixC0/tRepV/tRepVB, AND
+        // FrameFetchContract.hlsli parameter bypasses (anchorMotionTex/nextMotionTex/targetPreY/targetPreUV)!
         const std::string bad_motion = "float4 m = tBaBbA.Load(int3(0, 0, 0));\n";
         const std::string bad_prefilter = "float2 p = tPreY0.SampleLevel(sLinearClamp, uv, 0.0f);\n";
         const std::string bad_rim = "float a = tAlphaA.Load(int3(xy, 0));\n";
@@ -3934,8 +3960,9 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
         const std::string bad_sbias = "float2 s = tPreY2.SampleBias(sLinearClamp, uv, 0.0f);\n";
         const std::string bad_scmp = "float s = tPreY3.SampleCmpLevelZero(sCmp, uv, 0.5f);\n";
         const std::string bad_fix_rep = "float y = tFixY0.Load(int3(0,0,0)); float2 c = tFixC0.Gather(s, uv); float2 rv = tRepV.Load(p).xy; float2 rvb = tRepVB [id.xy].xy;\n";
+        const std::string bad_fetch_contract = "float4 am = anchorMotionTex.Load(int3(0,0,0)); float4 nm = nextMotionTex[xy]; float2 py = targetPreY.SampleLevel(s, uv, 0.0f); float4 puv = targetPreUV.Gather(s, uv);\n";
         const std::string clean_comment_and_accessor =
-            "// tPreY0.Load(0)\n/* tRepV.Load(p) */\nfloat y = SamplePrefilterY(tSrcY0, tPreY0, sLinearClamp, xy, p4, dim, true, true);\n";
+            "// tPreY0.Load(0)\n/* tRepV.Load(p) anchorMotionTex.Load(0) */\nfloat y = SamplePrefilterY(tSrcY0, tPreY0, sLinearClamp, xy, p4, dim, true, true);\n";
         tc->Check(!ScanForDirectAccessBypasses("neg_motion.hlsl", bad_motion).empty()
             && !ScanForDirectAccessBypasses("neg_pre.hlsl", bad_prefilter).empty()
             && !ScanForDirectAccessBypasses("neg_rim.hlsl", bad_rim).empty()
@@ -3947,8 +3974,9 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
             && !ScanForDirectAccessBypasses("neg_sbias.hlsl", bad_sbias).empty()
             && !ScanForDirectAccessBypasses("neg_scmp.hlsl", bad_scmp).empty()
             && ScanForDirectAccessBypasses("neg_fix_rep.hlsl", bad_fix_rep).size() == 4u
+            && ScanForDirectAccessBypasses("neg_fetch_contract.hlsli", bad_fetch_contract).size() == 4u
             && ScanForDirectAccessBypasses("pos_clean.hlsl", clean_comment_and_accessor).empty(),
-            "F1 NegControl bypass scanner catches single/multiline/Gather/SampleGrad/tFix/tRepV bypasses with zero false positives");
+            "F1 NegControl bypass scanner catches single/multiline/Gather/SampleGrad/tFix/tRepV/FrameFetchContract bypasses with zero false positives");
     }
 
     if (cli.cpu_only || !gpu_opt) {
@@ -4115,6 +4143,597 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
     }
 }
 
+// =============================================================================
+// SUITE G — Added 11:40 Shared FrameFetchContract (C++ & GPU End-to-End Proof)
+// =============================================================================
+static_assert(static_cast<uint32_t>(FrameFetchVisibility::Visible) == 0u, "FrameFetchVisibility::Visible must be 0");
+static_assert(static_cast<uint32_t>(FrameFetchVisibility::Hidden) == 1u, "FrameFetchVisibility::Hidden must be 1");
+static_assert(static_cast<uint32_t>(FrameFetchVisibility::Outside) == 2u, "FrameFetchVisibility::Outside must be 2");
+static_assert(kFrameFetchThingBackground == 0u, "kFrameFetchThingBackground must be 0");
+static_assert(FrameFetchActiveWindowSlot(10, 10) == 0, "k -> slot 0");
+static_assert(FrameFetchActiveWindowSlot(11, 10) == 1, "k+1 -> slot 1");
+static_assert(FrameFetchActiveWindowSlot(9, 10) == 2, "k-1 -> slot 2");
+static_assert(FrameFetchActiveWindowSlot(12, 10) == 3, "k+2 -> slot 3");
+static_assert(FrameFetchActiveWindowSlot(5, 10) == -1, "k-5 -> -1");
+static_assert(FrameFetchActiveWindowSlot(110, 10) == -1, "k+100 -> -1");
+
+void RunSuiteG(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) {
+    std::cout << "\n=== Suite G: Added 11:40 Shared FrameFetchContract ===\n";
+
+    // G1: C++ Contract Types, Fail-Closed Defaults & Arbitrary Frame Mapping
+    {
+        const FrameFetchRequest def_req{};
+        const FrameFetchResult def_res{};
+        tc->Check(
+            def_req.frame_idx == 0
+            && def_req.anchor_frame_idx == 0
+            && def_req.place_x4 == 0.0f
+            && def_req.place_y4 == 0.0f
+            && def_req.thing_id == kFrameFetchThingBackground
+            && def_req.moment == 0.0f
+            && def_req.part_pixel,
+            "G1 FrameFetchRequest defaults match Added 11:40 contract (bg, part_pixel=true)");
+
+        tc->Check(
+            def_res.visibility == FrameFetchVisibility::Outside
+            && def_res.trust == 0.0f
+            && def_res.pos_x4 == 0.0f
+            && def_res.pos_y4 == 0.0f
+            && def_res.luma_unorm == 0.0f
+            && def_res.chroma_u_unorm == 0.0f
+            && def_res.chroma_v_unorm == 0.0f,
+            "G1 FrameFetchResult defaults fail closed to Outside / trust=0.0");
+
+        // Verify arbitrary anchor offsets (negative, zero, positive) for active {k-1, k, k+1, k+2}
+        // AND arbitrary out-of-window frames {k-100, k-5, k-3, k-2, k+3, k+5, k+100} -> -1.
+        const std::array<int32_t, 4> anchors = { -10, 0, 17, 1000 };
+        bool map_ok = true;
+        std::ostringstream map_err;
+        for (int32_t k : anchors) {
+            if (FrameFetchActiveWindowSlot(k, k) != 0
+                || FrameFetchActiveWindowSlot(k + 1, k) != 1
+                || FrameFetchActiveWindowSlot(k - 1, k) != 2
+                || FrameFetchActiveWindowSlot(k + 2, k) != 3) {
+                map_ok = false;
+                map_err << "active mismatch at k=" << k << "; ";
+            }
+            const std::array<int32_t, 7> outside_deltas = { -100, -5, -3, -2, 3, 5, 100 };
+            for (int32_t d : outside_deltas) {
+                const int32_t got = FrameFetchActiveWindowSlot(k + d, k);
+                if (got != -1) {
+                    map_ok = false;
+                    map_err << "outside mismatch at k=" << k << " d=" << d << " got=" << got << "; ";
+                }
+            }
+        }
+        tc->Check(map_ok,
+            "G1 FrameFetchActiveWindowSlot maps {k,k+1,k-1,k+2}->{0,1,2,3} and arbitrary outside frames->-1",
+            map_err.str());
+    }
+
+    if (cli.cpu_only || !gpu_opt) {
+        return;
+    }
+
+    // G2: GPU FetchFramePlace End-to-End Contract Proof via CSTestFetchFramePlace
+    {
+        const TestGpuCtx& gpu = *gpu_opt;
+        constexpr uint32_t kW4 = 128u;
+        constexpr uint32_t kH4 = 128u;
+        constexpr uint32_t kW = kW4 / 2u;
+        constexpr uint32_t kH = kH4 / 2u;
+        constexpr double kUnormToCode10 = 65535.0 / 64.0;
+        constexpr int32_t kAnchorIdx = 10;
+        constexpr float kMoment = 0.4f;
+
+        // Distinct constant motion vectors in half-px units so every frame slot & thing branch
+        // yields an unmistakable, non-integer sub-pixel shift and independently verifies which
+        // motion texture/channel (.xy vs .zw, anchor vs next) is read.
+        constexpr float kAnchorFwdX = 2.0f;   // anchor.xy -> delta=0 shift (-1.6, -1.6) full-px; delta=+1 (+2.4, +2.4)
+        constexpr float kAnchorFwdY = 2.0f;
+        constexpr float kAnchorBwdX = -2.5f;  // anchor.zw -> delta=-1 bg shift (-6.6, -4.6) full-px
+        constexpr float kAnchorBwdY = -1.5f;
+        constexpr float kNextFwdX = 1.5f;     // next.xy   -> delta=+2 bg shift (+5.4, +7.4) full-px
+        constexpr float kNextFwdY = 2.5f;
+        constexpr float kNextBwdX = -2.5f;    // next.zw   -> delta=+1 thing shift (+3.0, +1.8) full-px
+        constexpr float kNextBwdY = -1.5f;
+
+        ComPtr<ID3D11ComputeShader> cs_pre_yh, cs_pre_yv, cs_pre_ch, cs_pre_cv, cs_fetch;
+        std::string err;
+        const std::string pre_path = cli.shader_dir + "\\Station6_Prefilter.hlsl";
+        const std::string test_path = cli.test_shader_dir + "\\test_adversarial_kernels.hlsl";
+        if (!CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaH", &cs_pre_yh, &err)
+            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaV", &cs_pre_yv, &err)
+            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaH", &cs_pre_ch, &err)
+            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaV", &cs_pre_cv, &err)
+            || !CompileTestCS(gpu.device.Get(), test_path, "CSTestFetchFramePlace", &cs_fetch, &err)) {
+            tc->Check(false, "G2 Compile Station6_Prefilter + CSTestFetchFramePlace", err);
+            return;
+        }
+
+        SimpleTex raw_y, scratch_y, pre_y, raw_uv, scratch_uv, pre_uv;
+        SimpleTex anchor_mot, next_mot, mask_tex;
+        SimpleTex out_pos_luma_trust, out_chroma_frac, out_meta;
+        const bool ok_tex = CreateSimpleTex(gpu.device.Get(), kW4, kH4, DXGI_FORMAT_R16_UNORM, false, &raw_y)
+            && CreateSimpleTex(gpu.device.Get(), kW4, kH4, DXGI_FORMAT_R32G32_FLOAT, true, &scratch_y)
+            && CreateSimpleTex(gpu.device.Get(), kW4, kH4, DXGI_FORMAT_R16G16_SNORM, true, &pre_y)
+            && CreateSimpleTex(gpu.device.Get(), kW, kH, DXGI_FORMAT_R16G16_UNORM, false, &raw_uv)
+            && CreateSimpleTex(gpu.device.Get(), kW, kH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &scratch_uv)
+            && CreateSimpleTex(gpu.device.Get(), kW, kH, DXGI_FORMAT_R16G16B16A16_SNORM, true, &pre_uv)
+            && CreateSimpleTex(gpu.device.Get(), kW, kH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &anchor_mot)
+            && CreateSimpleTex(gpu.device.Get(), kW, kH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &next_mot)
+            && CreateSimpleTex(gpu.device.Get(), kW, kH, DXGI_FORMAT_R8_UINT, false, &mask_tex)
+            && CreateSimpleTex(gpu.device.Get(), kW4, kH4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &out_pos_luma_trust)
+            && CreateSimpleTex(gpu.device.Get(), kW4, kH4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &out_chroma_frac)
+            && CreateSimpleTex(gpu.device.Get(), kW4, kH4, DXGI_FORMAT_R32G32B32A32_UINT, true, &out_meta);
+        if (!ok_tex) {
+            tc->Check(false, "G2 CreateSimpleTex");
+            return;
+        }
+
+        // Exact studio-range linear ramps (reproduced analytically by 2-copy cubic B-spline in interior):
+        //   Y(x4, y4) = 128 + 4*x4 + 2*y4   in [128..890]
+        //   U(xh, yh) = 128 + 8*xh + 4*yh   in [128..884]
+        //   V(xh, yh) = 884 - 6*xh - 4*yh   in [254..884] (opposing slope catches U/V swaps & sign flips)
+        std::vector<uint16_t> y_ramp(static_cast<size_t>(kW4) * kH4);
+        for (uint32_t y4 = 0; y4 < kH4; ++y4) {
+            for (uint32_t x4 = 0; x4 < kW4; ++x4) {
+                y_ramp[static_cast<size_t>(y4) * kW4 + x4] = Code10ToMsb16(128u + 4u * x4 + 2u * y4);
+            }
+        }
+        std::vector<uint16_t> uv_ramp(static_cast<size_t>(kW) * kH * 2u);
+        for (uint32_t yh = 0; yh < kH; ++yh) {
+            for (uint32_t xh = 0; xh < kW; ++xh) {
+                const size_t idx = (static_cast<size_t>(yh) * kW + xh) * 2u;
+                uv_ramp[idx + 0u] = Code10ToMsb16(128u + 8u * xh + 4u * yh);
+                uv_ramp[idx + 1u] = Code10ToMsb16(884u - 6u * xh - 4u * yh);
+            }
+        }
+        gpu.ctx->UpdateSubresource(raw_y.tex.Get(), 0, nullptr, y_ramp.data(), kW4 * 2u, 0);
+        gpu.ctx->UpdateSubresource(raw_uv.tex.Get(), 0, nullptr, uv_ramp.data(), kW * 4u, 0);
+
+        // Build real production 2-copy B-spline prefilter textures via Station6_Prefilter.hlsl.
+        {
+            CbPrefilterTest cbp_y{ kW4, kH4, 0u, 0u };
+            UploadCb(gpu, cbp_y);
+            ID3D11ShaderResourceView* sYH[1] = { raw_y.srv.Get() };
+            ID3D11UnorderedAccessView* uYH[1] = { scratch_y.uav.Get() };
+            gpu.ctx->CSSetShader(cs_pre_yh.Get(), nullptr, 0);
+            gpu.ctx->CSSetShaderResources(0, 1, sYH);
+            gpu.ctx->CSSetUnorderedAccessViews(0, 1, uYH, nullptr);
+            gpu.ctx->Dispatch((kW4 + 7u) / 8u, (kH4 + 7u) / 8u, 1u);
+            ClearCs(gpu.ctx.Get());
+
+            ID3D11ShaderResourceView* sYV[1] = { scratch_y.srv.Get() };
+            ID3D11UnorderedAccessView* uYV[1] = { pre_y.uav.Get() };
+            gpu.ctx->CSSetShader(cs_pre_yv.Get(), nullptr, 0);
+            gpu.ctx->CSSetShaderResources(1, 1, sYV);
+            gpu.ctx->CSSetUnorderedAccessViews(0, 1, uYV, nullptr);
+            gpu.ctx->Dispatch((kW4 + 7u) / 8u, (kH4 + 7u) / 8u, 1u);
+            ClearCs(gpu.ctx.Get());
+
+            CbPrefilterTest cbp_c{ kW, kH, 0u, 0u };
+            UploadCb(gpu, cbp_c);
+            ID3D11ShaderResourceView* sCH[1] = { raw_uv.srv.Get() };
+            ID3D11UnorderedAccessView* uCH[1] = { scratch_uv.uav.Get() };
+            gpu.ctx->CSSetShader(cs_pre_ch.Get(), nullptr, 0);
+            gpu.ctx->CSSetShaderResources(2, 1, sCH);
+            gpu.ctx->CSSetUnorderedAccessViews(0, 1, uCH, nullptr);
+            gpu.ctx->Dispatch((kW + 7u) / 8u, (kH + 7u) / 8u, 1u);
+            ClearCs(gpu.ctx.Get());
+
+            ID3D11ShaderResourceView* sCV[1] = { scratch_uv.srv.Get() };
+            ID3D11UnorderedAccessView* uCV[1] = { pre_uv.uav.Get() };
+            gpu.ctx->CSSetShader(cs_pre_cv.Get(), nullptr, 0);
+            gpu.ctx->CSSetShaderResources(3, 1, sCV);
+            gpu.ctx->CSSetUnorderedAccessViews(0, 1, uCV, nullptr);
+            gpu.ctx->Dispatch((kW + 7u) / 8u, (kH + 7u) / 8u, 1u);
+            ClearCs(gpu.ctx.Get());
+        }
+
+        // Upload uniform motion fields and 5-region half-res mask.
+        std::vector<float> anchor_mot_data(static_cast<size_t>(kW) * kH * 4u);
+        std::vector<float> next_mot_data(static_cast<size_t>(kW) * kH * 4u);
+        for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i) {
+            anchor_mot_data[i * 4u + 0u] = kAnchorFwdX;
+            anchor_mot_data[i * 4u + 1u] = kAnchorFwdY;
+            anchor_mot_data[i * 4u + 2u] = kAnchorBwdX;
+            anchor_mot_data[i * 4u + 3u] = kAnchorBwdY;
+            next_mot_data[i * 4u + 0u] = kNextFwdX;
+            next_mot_data[i * 4u + 1u] = kNextFwdY;
+            next_mot_data[i * 4u + 2u] = kNextBwdX;
+            next_mot_data[i * 4u + 3u] = kNextBwdY;
+        }
+        gpu.ctx->UpdateSubresource(anchor_mot.tex.Get(), 0, nullptr, anchor_mot_data.data(), kW * 16u, 0);
+        gpu.ctx->UpdateSubresource(next_mot.tex.Get(), 0, nullptr, next_mot_data.data(), kW * 16u, 0);
+
+        // 5 distinct half-res mask regions (4K spans in comments):
+        //   R1 [0..31,  0..31] (4K [0..63,   0..63])  : 0 (clean bg; !fg)
+        //   R2 [32..63, 0..31] (4K [64..127, 0..63])  : kUn (uncertain bg; !fg)
+        //   R3 [0..21,  32..63](4K [0..43,   64..127]): kFg | kZone (clean fg; occluded bg)
+        //   R4 [22..43, 32..63](4K [44..87,  64..127]): kFg | kZone | kUn | kUnk (uncertain fg; Zone>Un for bg)
+        //   R5 [44..63, 32..63](4K [88..127, 64..127]): kZone | kUnk (!fg with Unk -> Hidden for both!)
+        std::vector<uint8_t> mask_flags(static_cast<size_t>(kW) * kH, 0u);
+        for (uint32_t yh = 0; yh < kH; ++yh) {
+            for (uint32_t xh = 0; xh < kW; ++xh) {
+                uint8_t bits = 0u;
+                if (yh < 32u) {
+                    bits = (xh < 32u) ? 0u : FgZoneUnBits::kUn;
+                } else if (xh < 22u) {
+                    bits = static_cast<uint8_t>(FgZoneUnBits::kFg | FgZoneUnBits::kZone);
+                } else if (xh < 44u) {
+                    bits = static_cast<uint8_t>(
+                        FgZoneUnBits::kFg | FgZoneUnBits::kZone | FgZoneUnBits::kUn | FgZoneUnBits::kUnk);
+                } else {
+                    bits = static_cast<uint8_t>(FgZoneUnBits::kZone | FgZoneUnBits::kUnk);
+                }
+                mask_flags[static_cast<size_t>(yh) * kW + xh] = bits;
+            }
+        }
+        gpu.ctx->UpdateSubresource(mask_tex.tex.Get(), 0, nullptr, mask_flags.data(), kW, 0);
+
+        struct FetchReadback {
+            std::vector<float> pos_luma_trust; // 4 floats/texel: (posX, posY, luma, trust)
+            std::vector<float> chroma_frac;    // 4 floats/texel: (u, v, fracX, fracY)
+            std::vector<uint32_t> meta;        // 4 uints/texel : (vis, wholeX, wholeY, asuint(winSlot))
+        };
+
+        auto dispatchFetch = [&](
+            int32_t frame_idx,
+            bool frame_avail,
+            uint32_t thing_id,
+            float moment,
+            bool use_part_pixel,
+            bool has_prefilter,
+            FetchReadback* out_rb) -> bool {
+            CbTestFetchFramePlace cb{};
+            cb.W4 = kW4;
+            cb.H4 = kH4;
+            cb.W = kW;
+            cb.H = kH;
+            cb.FrameIdx = frame_idx;
+            cb.AnchorIdx = kAnchorIdx;
+            cb.FrameAvail = frame_avail ? 1u : 0u;
+            cb.ThingId = thing_id;
+            cb.Moment = moment;
+            cb.UsePartPixel = use_part_pixel ? 1u : 0u;
+            cb.HasPrefilter = has_prefilter ? 1u : 0u;
+            UploadCbSlot(gpu, 1u, cb);
+
+            ID3D11ShaderResourceView* srvs[9] = {
+                nullptr,
+                raw_y.srv.Get(),
+                pre_y.srv.Get(),
+                raw_uv.srv.Get(),
+                pre_uv.srv.Get(),
+                nullptr,
+                anchor_mot.srv.Get(),
+                next_mot.srv.Get(),
+                mask_tex.srv.Get()
+            };
+            ID3D11SamplerState* samps[1] = { gpu.linear_clamp.Get() };
+            ID3D11UnorderedAccessView* uavs[3] = {
+                out_pos_luma_trust.uav.Get(),
+                out_chroma_frac.uav.Get(),
+                out_meta.uav.Get()
+            };
+            gpu.ctx->CSSetShader(cs_fetch.Get(), nullptr, 0);
+            gpu.ctx->CSSetShaderResources(0, 9, srvs);
+            gpu.ctx->CSSetSamplers(0, 1, samps);
+            gpu.ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+            gpu.ctx->Dispatch((kW4 + 7u) / 8u, (kH4 + 7u) / 8u, 1u);
+            ClearCs(gpu.ctx.Get());
+
+            const bool ok0 = ReadbackSimpleTex(gpu, out_pos_luma_trust, 4u, &out_rb->pos_luma_trust);
+            const bool ok1 = ReadbackSimpleTex(gpu, out_chroma_frac, 4u, &out_rb->chroma_frac);
+            const bool ok2 = ReadbackSimpleTex(gpu, out_meta, 4u, &out_rb->meta);
+            return ok0 && ok1 && ok2
+                && out_rb->pos_luma_trust.size() == static_cast<size_t>(kW4) * kH4 * 4u
+                && out_rb->chroma_frac.size() == static_cast<size_t>(kW4) * kH4 * 4u
+                && out_rb->meta.size() == static_cast<size_t>(kW4) * kH4 * 4u;
+        };
+
+        auto expectedYCode = [](double pos4_x, double pos4_y) -> double {
+            return 128.0 + 4.0 * (pos4_x - 0.5) + 2.0 * (pos4_y - 0.5);
+        };
+        auto expectedUCode = [](double pos4_x, double pos4_y) -> double {
+            return 128.0 + 8.0 * ((pos4_x - 0.5) * 0.5) + 4.0 * ((pos4_y - 0.5) * 0.5);
+        };
+        auto expectedVCode = [](double pos4_x, double pos4_y) -> double {
+            return 884.0 - 6.0 * ((pos4_x - 0.5) * 0.5) - 4.0 * ((pos4_y - 0.5) * 0.5);
+        };
+
+        // 16-bit SNORM prefilter quantization bound: 10.0 / 32767 * (65535/64) ~= 0.3125 10-bit codes;
+        // allow 0.45 10-bit code ceiling (derived from 1 SNORM LSB + FP32 linear filter rounding).
+        constexpr double kPartPxRampTolCodes = 0.45;
+
+        auto verifySample = [&](
+            const FetchReadback& rb,
+            uint32_t x4,
+            uint32_t y4,
+            double exp_pos_x,
+            double exp_pos_y,
+            FrameFetchVisibility exp_vis,
+            double exp_trust,
+            int32_t exp_slot,
+            bool check_part_px_ramp,
+            const std::string& label) {
+            const size_t i4 = (static_cast<size_t>(y4) * kW4 + x4) * 4u;
+            const double got_px = rb.pos_luma_trust[i4 + 0u];
+            const double got_py = rb.pos_luma_trust[i4 + 1u];
+            const double got_y = rb.pos_luma_trust[i4 + 2u] * kUnormToCode10;
+            const double got_trust = rb.pos_luma_trust[i4 + 3u];
+            const double got_u = rb.chroma_frac[i4 + 0u] * kUnormToCode10;
+            const double got_v = rb.chroma_frac[i4 + 1u] * kUnormToCode10;
+            const double got_fx = rb.chroma_frac[i4 + 2u];
+            const double got_fy = rb.chroma_frac[i4 + 3u];
+            const uint32_t got_vis = rb.meta[i4 + 0u];
+            const uint32_t got_wx = rb.meta[i4 + 1u];
+            const uint32_t got_wy = rb.meta[i4 + 2u];
+            const int32_t got_slot = static_cast<int32_t>(rb.meta[i4 + 3u]);
+
+            const bool pos_ok = std::fabs(got_px - exp_pos_x) < 1e-4 && std::fabs(got_py - exp_pos_y) < 1e-4;
+            const bool vis_ok = (got_vis == static_cast<uint32_t>(exp_vis));
+            const bool trust_ok = std::fabs(got_trust - exp_trust) < 1e-6;
+            const bool slot_ok = (got_slot == exp_slot);
+
+            bool wf_ok = true;
+            if (exp_vis != FrameFetchVisibility::Outside) {
+                const uint32_t exp_wx = static_cast<uint32_t>(std::floor(exp_pos_x));
+                const uint32_t exp_wy = static_cast<uint32_t>(std::floor(exp_pos_y));
+                const double exp_fx = exp_pos_x - static_cast<double>(exp_wx);
+                const double exp_fy = exp_pos_y - static_cast<double>(exp_wy);
+                wf_ok = (got_wx == exp_wx && got_wy == exp_wy
+                    && std::fabs(got_fx - exp_fx) < 1e-4 && std::fabs(got_fy - exp_fy) < 1e-4);
+            }
+
+            bool pix_ok = true;
+            std::ostringstream ss;
+            ss << std::fixed << std::setprecision(4)
+               << "xy=(" << x4 << "," << y4 << ") pos=(" << got_px << "," << got_py
+               << ") want=(" << exp_pos_x << "," << exp_pos_y << ") whole=(" << got_wx << "," << got_wy
+               << ") frac=(" << got_fx << "," << got_fy << ") vis=" << got_vis
+               << " trust=" << got_trust << " slot=" << got_slot;
+
+            if (exp_vis == FrameFetchVisibility::Outside) {
+                pix_ok = (rb.pos_luma_trust[i4 + 2u] == 0.0f
+                    && rb.chroma_frac[i4 + 0u] == 0.0f
+                    && rb.chroma_frac[i4 + 1u] == 0.0f);
+                ss << " oob_yuv=(" << got_y << "," << got_u << "," << got_v << ")";
+            } else if (check_part_px_ramp) {
+                const double wy = expectedYCode(exp_pos_x, exp_pos_y);
+                const double wu = expectedUCode(exp_pos_x, exp_pos_y);
+                const double wv = expectedVCode(exp_pos_x, exp_pos_y);
+                const double ey = std::fabs(got_y - wy);
+                const double eu = std::fabs(got_u - wu);
+                const double ev = std::fabs(got_v - wv);
+                pix_ok = (ey <= kPartPxRampTolCodes && eu <= kPartPxRampTolCodes && ev <= kPartPxRampTolCodes);
+                ss << " Y=" << got_y << "(w=" << wy << ",e=" << ey << ")"
+                   << " U=" << got_u << "(w=" << wu << ",e=" << eu << ")"
+                   << " V=" << got_v << "(w=" << wv << ",e=" << ev << ")";
+            }
+
+            tc->Check(pos_ok && wf_ok && vis_ok && trust_ok && slot_ok && pix_ok, label, ss.str());
+        };
+
+        // G2a: thingId == 0 (bg) on anchor frame k (delta=0, shift = (-1.6, -1.6) full-px)
+        //      covering ALL 4 states (clean, kBitUn, kBitZone / kBitZone|kBitUn, and OOB border)
+        //      on BOTH even AND odd 4K pixel coordinates!
+        FetchReadback rb_bg_k_part{};
+        const bool ok_bg_k_part = dispatchFetch(kAnchorIdx, true, kFrameFetchThingBackground, kMoment, true, true, &rb_bg_k_part);
+        tc->Check(ok_bg_k_part, "G2a Dispatch & ReadbackSimpleTex (bg, frame k, part-pixel)");
+        if (ok_bg_k_part) {
+            const double dx = -2.0 * static_cast<double>(kMoment) * static_cast<double>(kAnchorFwdX); // -1.6
+            const double dy = -2.0 * static_cast<double>(kMoment) * static_cast<double>(kAnchorFwdY); // -1.6
+            verifySample(rb_bg_k_part, 32u, 32u, 32.5 + dx, 32.5 + dy, FrameFetchVisibility::Visible, 1.0, 0, true,
+                "G2a bg k clean visible even (32,32): exact pos4K + part-px Y/UV");
+            verifySample(rb_bg_k_part, 33u, 33u, 33.5 + dx, 33.5 + dy, FrameFetchVisibility::Visible, 1.0, 0, true,
+                "G2a bg k clean visible odd (33,33): exact pos4K + odd-px part-px Y/UV");
+            verifySample(rb_bg_k_part, 96u, 32u, 96.5 + dx, 32.5 + dy, FrameFetchVisibility::Visible, 0.5, 0, true,
+                "G2a bg k uncertain (kBitUn) even (96,32): Visible + trust=0.5");
+            verifySample(rb_bg_k_part, 97u, 33u, 97.5 + dx, 33.5 + dy, FrameFetchVisibility::Visible, 0.5, 0, true,
+                "G2a bg k uncertain (kBitUn) odd (97,33): Visible + trust=0.5");
+            verifySample(rb_bg_k_part, 26u, 92u, 26.5 + dx, 92.5 + dy, FrameFetchVisibility::Hidden, 0.0, 0, false,
+                "G2a bg k occluded (kBitZone) (26,92): Hidden + trust=0.0");
+            verifySample(rb_bg_k_part, 66u, 92u, 66.5 + dx, 92.5 + dy, FrameFetchVisibility::Hidden, 0.0, 0, false,
+                "G2a bg k Zone|Un precedence (66,92): Hidden + trust=0.0");
+            verifySample(rb_bg_k_part, 0u, 32u, 0.5 + dx, 32.5 + dy, FrameFetchVisibility::Outside, 0.0, 0, false,
+                "G2a bg k left-border OOB (0,32): Outside + trust=0.0");
+            verifySample(rb_bg_k_part, 32u, 0u, 32.5 + dx, 0.5 + dy, FrameFetchVisibility::Outside, 0.0, 0, false,
+                "G2a bg k top-border OOB (32,0): Outside + trust=0.0");
+        }
+
+        // G2b: Mandatory In-Test Negative Control — Whole-Pixel Rounding (usePartPixel=false)
+        //      on the EXACT SAME inputs + odd-pixel whole-px chroma alignment proof!
+        FetchReadback rb_bg_k_whole{};
+        const bool ok_bg_k_whole = dispatchFetch(kAnchorIdx, true, kFrameFetchThingBackground, kMoment, false, true, &rb_bg_k_whole);
+        tc->Check(ok_bg_k_whole, "G2b Dispatch & ReadbackSimpleTex (bg, frame k, whole-pixel neg control)");
+        if (ok_bg_k_whole) {
+            const double dx = -1.6;
+            const double dy = -1.6;
+            for (const std::pair<uint32_t, uint32_t>& pt : std::array<std::pair<uint32_t, uint32_t>, 2>{ { { 32u, 32u }, { 33u, 33u } } }) {
+                const uint32_t x4 = pt.first;
+                const uint32_t y4 = pt.second;
+                const size_t i4 = (static_cast<size_t>(y4) * kW4 + x4) * 4u;
+                const double true_px = static_cast<double>(x4) + 0.5 + dx;
+                const double true_py = static_cast<double>(y4) + 0.5 + dy;
+                const double got_y = rb_bg_k_whole.pos_luma_trust[i4 + 2u] * kUnormToCode10;
+                const double got_u = rb_bg_k_whole.chroma_frac[i4 + 0u] * kUnormToCode10;
+                const double got_v = rb_bg_k_whole.chroma_frac[i4 + 1u] * kUnormToCode10;
+
+                const double err_y = std::fabs(got_y - expectedYCode(true_px, true_py));
+                const double err_u = std::fabs(got_u - expectedUCode(true_px, true_py));
+                const double err_v = std::fabs(got_v - expectedVCode(true_px, true_py));
+
+                // Also verify exact whole-pixel integer landing (floor(true_px) = x4-2) on Y and
+                // exact odd-pixel half-sample cubic chroma landing (wholeXY4 * 0.5, NOT mis-aligned even!).
+                const int32_t wxy_x = static_cast<int32_t>(std::floor(true_px));
+                const int32_t wxy_y = static_cast<int32_t>(std::floor(true_py));
+                const double exp_whole_u = expectedUCode(static_cast<double>(wxy_x) + 0.5, static_cast<double>(wxy_y) + 0.5);
+                const double exp_whole_v = expectedVCode(static_cast<double>(wxy_x) + 0.5, static_cast<double>(wxy_y) + 0.5);
+                const double align_err_u = std::fabs(got_u - exp_whole_u);
+                const double align_err_v = std::fabs(got_v - exp_whole_v);
+
+                std::ostringstream ss;
+                ss << std::fixed << std::setprecision(4)
+                   << "xy=(" << x4 << "," << y4 << ") whole_err(Y,U,V)=(" << err_y << "," << err_u << "," << err_v
+                   << ") odd_align_err(U,V)=(" << align_err_u << "," << align_err_v << ")";
+                tc->Check(
+                    err_y >= 2.0 && err_u >= 2.0 && err_v >= 1.8,
+                    std::string("G2b NegControl whole-pixel rounding FAILS sub-pixel ramp accuracy at (")
+                        + std::to_string(x4) + "," + std::to_string(y4) + ")",
+                    ss.str());
+                tc->Check(
+                    align_err_u < 0.05 && align_err_v < 0.05,
+                    std::string("G2b Whole-pixel chroma alignment exact (incl. odd-px half-sample) at (")
+                        + std::to_string(x4) + "," + std::to_string(y4) + ")",
+                    ss.str());
+            }
+        }
+
+        // G2c: thingId == 0 (bg) across the remaining 3 active window slots {k+1, k-1, k+2}
+        //      verifying exact motion-chain projection, sub-pixel Y/UV, OOB border, and HLSL slot ID.
+        struct BgWindowCase {
+            const char* name;
+            int32_t frame_idx;
+            int32_t exp_slot;
+            double dx4;
+            double dy4;
+            uint32_t oob_x;
+            uint32_t oob_y;
+        };
+        const std::array<BgWindowCase, 3> bg_win_cases = {{
+            { "k+1", kAnchorIdx + 1, 1,
+              2.0 * (1.0 - kMoment) * kAnchorFwdX,
+              2.0 * (1.0 - kMoment) * kAnchorFwdY,
+              kW4 - 1u, 32u },
+            { "k-1", kAnchorIdx - 1, 2,
+              -2.0 * kMoment * kAnchorFwdX + 2.0 * kAnchorBwdX,
+              -2.0 * kMoment * kAnchorFwdY + 2.0 * kAnchorBwdY,
+              0u, 32u },
+            { "k+2", kAnchorIdx + 2, 3,
+              2.0 * (1.0 - kMoment) * kAnchorFwdX + 2.0 * kNextFwdX,
+              2.0 * (1.0 - kMoment) * kAnchorFwdY + 2.0 * kNextFwdY,
+              kW4 - 1u, 32u },
+        }};
+        for (const auto& c : bg_win_cases) {
+            FetchReadback rb{};
+            const bool ok = dispatchFetch(c.frame_idx, true, kFrameFetchThingBackground, kMoment, true, true, &rb);
+            tc->Check(ok, std::string("G2c Dispatch & ReadbackSimpleTex (bg, ") + c.name + ")");
+            if (!ok) continue;
+            verifySample(rb, 32u, 32u, 32.5 + c.dx4, 32.5 + c.dy4, FrameFetchVisibility::Visible, 1.0, c.exp_slot, true,
+                std::string("G2c bg ") + c.name + " clean visible even (32,32): exact pos4K + part-px Y/UV");
+            verifySample(rb, 33u, 33u, 33.5 + c.dx4, 33.5 + c.dy4, FrameFetchVisibility::Visible, 1.0, c.exp_slot, true,
+                std::string("G2c bg ") + c.name + " clean visible odd (33,33): exact pos4K + part-px Y/UV");
+            verifySample(rb, c.oob_x, c.oob_y, static_cast<double>(c.oob_x) + 0.5 + c.dx4,
+                static_cast<double>(c.oob_y) + 0.5 + c.dy4, FrameFetchVisibility::Outside, 0.0, c.exp_slot, false,
+                std::string("G2c bg ") + c.name + " border OOB: Outside + trust=0.0");
+        }
+
+        // G2d: thingId == 1 (foreground/thing) on EXACT SAME mask regions for k (delta=0) & k+1 (delta=+1)
+        //      verifying kBitFg clean -> Visible/1.0, kBitFg|kBitUnk -> Visible/0.5, !kBitFg -> Hidden/0.0,
+        //      !kBitFg|kBitUnk -> Hidden/0.0, border -> Outside/0.0, and k+1 uses nextMotionTex.zw at (1-moment)!
+        {
+            FetchReadback rb_fg_k{}, rb_fg_k1{};
+            const bool ok_k = dispatchFetch(kAnchorIdx, true, 1u, kMoment, true, true, &rb_fg_k);
+            const bool ok_k1 = dispatchFetch(kAnchorIdx + 1, true, 1u, kMoment, true, true, &rb_fg_k1);
+            tc->Check(ok_k && ok_k1, "G2d Dispatch & ReadbackSimpleTex (thingId=1, frames k & k+1)");
+            if (ok_k) {
+                const double dx = -2.0 * static_cast<double>(kMoment) * static_cast<double>(kAnchorFwdX);
+                const double dy = -2.0 * static_cast<double>(kMoment) * static_cast<double>(kAnchorFwdY);
+                verifySample(rb_fg_k, 26u, 92u, 26.5 + dx, 92.5 + dy, FrameFetchVisibility::Visible, 1.0, 0, true,
+                    "G2d thingId=1 frame k clean fg (26,92): Visible + trust=1.0 + part-px Y/UV");
+                verifySample(rb_fg_k, 27u, 93u, 27.5 + dx, 93.5 + dy, FrameFetchVisibility::Visible, 1.0, 0, true,
+                    "G2d thingId=1 frame k clean fg odd (27,93): Visible + trust=1.0 + part-px Y/UV");
+                verifySample(rb_fg_k, 66u, 92u, 66.5 + dx, 92.5 + dy, FrameFetchVisibility::Visible, 0.5, 0, true,
+                    "G2d thingId=1 frame k uncertain fg (kBitFg|kBitUnk) (66,92): Visible + trust=0.5");
+                verifySample(rb_fg_k, 32u, 32u, 32.5 + dx, 32.5 + dy, FrameFetchVisibility::Hidden, 0.0, 0, false,
+                    "G2d thingId=1 frame k clean bg (!kBitFg) (32,32): Hidden + trust=0.0");
+                verifySample(rb_fg_k, 96u, 32u, 96.5 + dx, 32.5 + dy, FrameFetchVisibility::Hidden, 0.0, 0, false,
+                    "G2d thingId=1 frame k bg kBitUn (!kBitFg) (96,32): Hidden + trust=0.0");
+                verifySample(rb_fg_k, 106u, 92u, 106.5 + dx, 92.5 + dy, FrameFetchVisibility::Hidden, 0.0, 0, false,
+                    "G2d thingId=1 frame k !kBitFg|kBitUnk (106,92): Hidden + trust=0.0");
+                verifySample(rb_fg_k, 0u, 92u, 0.5 + dx, 92.5 + dy, FrameFetchVisibility::Outside, 0.0, 0, false,
+                    "G2d thingId=1 frame k left-border OOB (0,92): Outside + trust=0.0");
+            }
+            if (ok_k1) {
+                const double dx1 = -2.0 * (1.0 - static_cast<double>(kMoment)) * static_cast<double>(kNextBwdX); // +3.0
+                const double dy1 = -2.0 * (1.0 - static_cast<double>(kMoment)) * static_cast<double>(kNextBwdY); // +1.8
+                verifySample(rb_fg_k1, 26u, 92u, 26.5 + dx1, 92.5 + dy1, FrameFetchVisibility::Visible, 1.0, 1, true,
+                    "G2d thingId=1 frame k+1 clean fg (26,92): nextMotion.zw at (1-moment) + part-px Y/UV");
+                verifySample(rb_fg_k1, 66u, 92u, 66.5 + dx1, 92.5 + dy1, FrameFetchVisibility::Visible, 0.5, 1, true,
+                    "G2d thingId=1 frame k+1 uncertain fg (66,92): Visible + trust=0.5");
+                verifySample(rb_fg_k1, 32u, 32u, 32.5 + dx1, 32.5 + dy1, FrameFetchVisibility::Hidden, 0.0, 1, false,
+                    "G2d thingId=1 frame k+1 !kBitFg (32,32): Hidden + trust=0.0");
+                verifySample(rb_fg_k1, kW4 - 1u, 92u, static_cast<double>(kW4 - 1u) + 0.5 + dx1, 92.5 + dy1,
+                    FrameFetchVisibility::Outside, 0.0, 1, false,
+                    "G2d thingId=1 frame k+1 right-border OOB (127,92): Outside + trust=0.0");
+            }
+        }
+
+        // G2e: Arbitrary out-of-window frames (anchor+5, anchor-3, anchor-2, anchor+3), thingId=1 on
+        //      {k-1, k+2}, AND frameAvailable=false -> ALL pixels cleanly return Outside / trust=0.0 / zero crash!
+        struct OutsideCase {
+            const char* name;
+            int32_t frame_idx;
+            bool frame_avail;
+            uint32_t thing_id;
+            int32_t exp_slot;
+        };
+        const std::array<OutsideCase, 10> outside_cases = {{
+            { "bg frameIdx=anchor+5",       kAnchorIdx + 5, true,  0u, -1 },
+            { "bg frameIdx=anchor-3",       kAnchorIdx - 3, true,  0u, -1 },
+            { "bg frameIdx=anchor-2",       kAnchorIdx - 2, true,  0u, -1 },
+            { "bg frameIdx=anchor+3",       kAnchorIdx + 3, true,  0u, -1 },
+            { "bg frameAvailable=false",    kAnchorIdx,     false, 0u,  0 },
+            { "thing frameIdx=anchor+5",    kAnchorIdx + 5, true,  1u, -1 },
+            { "thing frameIdx=anchor-3",    kAnchorIdx - 3, true,  1u, -1 },
+            { "thing frameIdx=anchor-1",    kAnchorIdx - 1, true,  1u,  2 },
+            { "thing frameIdx=anchor+2",    kAnchorIdx + 2, true,  1u,  3 },
+            { "thing frameAvailable=false", kAnchorIdx,     false, 1u,  0 },
+        }};
+        for (const auto& oc : outside_cases) {
+            FetchReadback rb{};
+            const bool ok = dispatchFetch(oc.frame_idx, oc.frame_avail, oc.thing_id, kMoment, true, true, &rb);
+            tc->Check(ok, std::string("G2e Dispatch & ReadbackSimpleTex (") + oc.name + ")");
+            if (!ok) continue;
+
+            uint32_t bad_count = 0u;
+            for (size_t px = 0; px < static_cast<size_t>(kW4) * kH4; ++px) {
+                const size_t i4 = px * 4u;
+                const bool ok_px = (rb.meta[i4 + 0u] == static_cast<uint32_t>(FrameFetchVisibility::Outside))
+                    && (static_cast<int32_t>(rb.meta[i4 + 3u]) == oc.exp_slot)
+                    && (rb.pos_luma_trust[i4 + 0u] == 0.0f)
+                    && (rb.pos_luma_trust[i4 + 1u] == 0.0f)
+                    && (rb.pos_luma_trust[i4 + 2u] == 0.0f)
+                    && (rb.pos_luma_trust[i4 + 3u] == 0.0f)
+                    && (rb.chroma_frac[i4 + 0u] == 0.0f)
+                    && (rb.chroma_frac[i4 + 1u] == 0.0f);
+                if (!ok_px) {
+                    ++bad_count;
+                }
+            }
+            tc->Check(bad_count == 0u,
+                std::string("G2e ") + oc.name + ": all 128x128 pixels return Outside / trust=0.0 / zero payload",
+                "bad_count=" + std::to_string(bad_count));
+        }
+
+        // G2f: Clean fallback when usePartPixel=true but hasPrefilter=false (matches whole-pixel output).
+        {
+            FetchReadback rb_nopre{};
+            const bool ok = dispatchFetch(kAnchorIdx, true, kFrameFetchThingBackground, kMoment, true, false, &rb_nopre);
+            tc->Check(ok, "G2f Dispatch & ReadbackSimpleTex (usePartPixel=true, hasPrefilter=false)");
+            if (ok && ok_bg_k_whole) {
+                const bool exact_fallback = (rb_nopre.pos_luma_trust == rb_bg_k_whole.pos_luma_trust)
+                    && (rb_nopre.chroma_frac == rb_bg_k_whole.chroma_frac)
+                    && (rb_nopre.meta == rb_bg_k_whole.meta);
+                tc->Check(exact_fallback,
+                    "G2f hasPrefilter=false falls back bit-for-bit to whole-pixel + cubic chroma");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4134,7 +4753,8 @@ int main(int argc, char** argv) {
     bool gpu_ready = false;
 
     const bool need_gpu = !cli.cpu_only
-        && (WantSuite(cli, "B") || WantSuite(cli, "C") || WantSuite(cli, "D") || WantSuite(cli, "E") || WantSuite(cli, "F"));
+        && (WantSuite(cli, "B") || WantSuite(cli, "C") || WantSuite(cli, "D")
+            || WantSuite(cli, "E") || WantSuite(cli, "F") || WantSuite(cli, "G"));
     if (need_gpu) {
         std::string err;
         gpu_ready = InitTestGpuCtx(cli.prefer_warp, &gpu, &err);
@@ -4151,6 +4771,7 @@ int main(int argc, char** argv) {
     if (WantSuite(cli, "D")) RunSuiteD(cli, gpu, &tc);
     if (WantSuite(cli, "E")) RunSuiteE(cli, gpu, &tc);
     if (WantSuite(cli, "F")) RunSuiteF(cli, gpu_ready ? &gpu : nullptr, &tc);
+    if (WantSuite(cli, "G")) RunSuiteG(cli, gpu_ready ? &gpu : nullptr, &tc);
 
     std::cout << "\n===========================================================\n"
               << "TOTAL: " << tc.passed << " passed, " << tc.failed << " failed.\n";

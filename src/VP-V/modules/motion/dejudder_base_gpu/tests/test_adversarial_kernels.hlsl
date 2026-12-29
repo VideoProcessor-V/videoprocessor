@@ -18,8 +18,12 @@
 //   5. CSNegControlPrefilterHalfScaleV & CSTestBSplineLatticeBadScale : reproduces
 //      g.hlsl's +/-2.0 (0.5x) SNORM storage scale on the exact same checkerboard to prove
 //      Suite C catches heavy (>100 10-bit code) clipping error.
+//   6. CSTestFetchFramePlace : invokes production FrameFetchContract.hlsli::FetchFramePlace(...)
+//      directly across arbitrary frameIdx, thingId (bg vs fg), moment, frameAvailable,
+//      usePartPixel, and hasPrefilter into write-only FP32/UINT32 readback UAVs (Suite G).
 
 #include "../shaders/Coord.hlsli"
+#include "../shaders/FrameFetchContract.hlsli"
 
 cbuffer TestKernelParams : register(b0) {
     uint gW;
@@ -32,12 +36,30 @@ cbuffer TestKernelParams : register(b0) {
     uint gPad0;
 };
 
+cbuffer TestFetchFramePlaceParams : register(b1) {
+    uint gFetchW4;
+    uint gFetchH4;
+    uint gFetchW;
+    uint gFetchH;
+    int gFetchFrameIdx;
+    int gFetchAnchorIdx;
+    uint gFetchFrameAvail;
+    uint gFetchThingId;
+    float gFetchMoment;
+    uint gFetchUsePartPixel;
+    uint gFetchHasPrefilter;
+    uint gFetchPad0;
+};
+
 Texture2D<float4> tCellIn : register(t0);
 Texture2D<float> tRawYIn : register(t1);
 Texture2D<float2> tPreYIn : register(t2);
 Texture2D<float2> tRawUVIn : register(t3);
 Texture2D<float4> tPreUVIn : register(t4);
 Texture2D<float2> tScratchYIn : register(t5);
+Texture2D<float4> tAnchorMotionIn : register(t6);
+Texture2D<float4> tNextMotionIn : register(t7);
+Texture2D<uint> tTargetMaskIn : register(t8);
 
 SamplerState sLinearClamp : register(s0);
 
@@ -46,6 +68,8 @@ RWTexture2D<unorm float> uOutY : register(u0);
 RWTexture2D<unorm float2> uOutUV : register(u0);
 RWTexture2D<snorm float2> uOutPreBad : register(u0);
 RWTexture2D<int2> uOutI2 : register(u0);
+RWTexture2D<float4> uFetchChromaFrac : register(u1);
+RWTexture2D<uint4> uFetchMeta : register(u2);
 
 // 1. Negative Control for Design C Section 7 (soft.hlsl:60-63 PROD bug):
 // Cell grid sits at stride 4 half-px (= 8 full-res px, cell center (xc + 0.5) * 4 half-px).
@@ -218,4 +242,39 @@ void CSNegControlPrefilterHalfScaleV(uint3 id : SV_DispatchThreadID) {
     } else {
         uOutPreBad[id.xy] = clamp((acc - kPrefilterOffset) * 0.5f, -1.0f, 1.0f);
     }
+}
+
+// 6. Direct production FetchFramePlace(...) contract harness (Added 11:40, Suite G2).
+//    Strictly write-only typed UAV outputs (zero D3D11.0 UAV loads):
+//      u0 (uOutF4)           : (position4K.x, position4K.y, lumaUnorm, trust)
+//      u1 (uFetchChromaFrac) : (chromaUnorm.x, chromaUnorm.y, frac4K.x, frac4K.y)
+//      u2 (uFetchMeta)       : (visibility, uint(wholeXY4.x), uint(wholeXY4.y), asuint(winSlot))
+[numthreads(8, 8, 1)]
+void CSTestFetchFramePlace(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= gFetchW4 || id.y >= gFetchH4) {
+        return;
+    }
+    FramePlaceSample s = FetchFramePlace(
+        gFetchFrameIdx,
+        gFetchAnchorIdx,
+        gFetchFrameAvail != 0u,
+        int2(id.xy),
+        gFetchThingId,
+        gFetchMoment,
+        tAnchorMotionIn,
+        tNextMotionIn,
+        tTargetMaskIn,
+        tRawYIn,
+        tPreYIn,
+        tRawUVIn,
+        tPreUVIn,
+        sLinearClamp,
+        int2(int(gFetchW4), int(gFetchH4)),
+        int2(int(gFetchW), int(gFetchH)),
+        gFetchUsePartPixel != 0u,
+        gFetchHasPrefilter != 0u);
+    int winSlot = FrameFetchWindowSlot(gFetchFrameIdx, gFetchAnchorIdx);
+    uOutF4[id.xy] = float4(s.position4K.x, s.position4K.y, s.lumaUnorm, s.trust);
+    uFetchChromaFrac[id.xy] = float4(s.chromaUnorm.x, s.chromaUnorm.y, s.frac4K.x, s.frac4K.y);
+    uFetchMeta[id.xy] = uint4(s.visibility, uint(s.wholeXY4.x), uint(s.wholeXY4.y), asuint(winSlot));
 }
