@@ -3694,6 +3694,46 @@ namespace SkeletonModuleTestsNs
 			Assert::IsTrue(rig.Command().find("2 drops applied") != std::string::npos);
 		}
 
+		TEST_METHOD(QueueDropsSortDedupeFilterRetiredAndNeverSynthesizeUnnotifiedDrops)
+		{
+			Rig rig(Lane("on"));
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			for (int64_t s = 1; s <= 3; ++s)
+				rig.Frame(s);
+			// Pre-deliver frames 4, 5, 6, 7 so 6 is live in the lane ring.
+			for (int64_t s = 4; s <= 7; ++s)
+			{
+				rig.Ingress(s);
+				rig.Deliver(static_cast<uint64_t>(s));
+			}
+			// Explicit drops: already-retired {1, 2} (< NextExpectedRetire=4), out-of-order {5} then {4},
+			// plus duplicate {4, 5}. Frame 6 is intentionally NOT dropped.
+			auto postDrop = [&](int64_t survivor, uint32_t frames) {
+				RE::QueueFacts d;
+				d.host = rig.Host();
+				d.kind = RE::QueueEvent::Drop;
+				d.seq = survivor;
+				d.frames = frames;
+				d.cause = 0;
+				rig.sk.OnQueue(d);
+			};
+			postDrop(3, 2); // 1, 2 -> already retired, filtered out
+			postDrop(6, 1); // 5
+			postDrop(5, 1); // 4 (out of order)
+			postDrop(6, 2); // 4, 5 (duplicates)
+
+			rig.Begin(7);
+			// Only the two unique unretired explicit drops (4 and 5) apply; 1,2 were filtered,
+			// duplicates deduped, and un-notified frame 6 was NOT synthetically discarded.
+			Assert::IsTrue(rig.Command().find("2 drops applied") != std::string::npos,
+				L"Begin must sort, dedupe, filter < NextExpectedRetire, and apply exactly 2 explicit drops (4 and 5)");
+			VpSkeleton::SourceFrameView view6{};
+			Assert::IsTrue(rig.sk.LaneOf(rig.Host())->SourceOf(6u, &view6),
+				L"Un-notified skipped frame 6 must NOT be synthetically dropped by Begin(7)");
+			rig.After(7);
+		}
+
 		TEST_METHOD(OffAndOriginalNeverConstructADispatcher)
 		{
 			const unsigned long long before = SkeletonModule::GpuDispatchersCreated();

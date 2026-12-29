@@ -31,6 +31,8 @@ using Vpv::QueueFlight::QueueFlightStateT;
 using Vpv::QueueFlight::PopFrontQueueWithMetaAndTransitionLocked;
 using Vpv::QueueFlight::BacklogDropPruneAndCountLocked;
 using Vpv::QueueFlight::BacklogDropPruneResult;
+using Vpv::QueueFlight::BuildPendingDropChunks;
+using Vpv::QueueFlight::PendingDropChunk;
 
 namespace QueueFlightStateTestsNs
 {
@@ -1035,6 +1037,11 @@ namespace QueueFlightStateTestsNs
 				Assert::AreEqual(size_t(2), st.pendingDropSeqs.size(), L"undequeued seq 12 must record drop");
 				Assert::AreEqual(uint64_t(12), st.pendingDropSeqs[1]);
 
+				// TakePendingDropsBeforeLocked(0) returns empty without draining.
+				const std::vector<uint64_t> before0 = st.TakePendingDropsBeforeLocked(0u);
+				Assert::AreEqual(size_t(0), before0.size(), L"TakePendingDropsBeforeLocked(0) must return empty without draining");
+				Assert::AreEqual(size_t(2), st.pendingDropSeqs.size());
+
 				// TakePendingDropsBeforeLocked(12) drains < 12 and retains >= 12.
 				const std::vector<uint64_t> before12 = st.TakePendingDropsBeforeLocked(12u);
 				Assert::AreEqual(size_t(1), before12.size());
@@ -1043,7 +1050,8 @@ namespace QueueFlightStateTestsNs
 				Assert::AreEqual(uint64_t(12), st.pendingDropSeqs[0]);
 			}
 
-			// 2. BacklogDropPruneAndCountLocked records undequeued seqs ONLY when queue empties (non-empty notifies directly).
+			// 2. BacklogDropPruneAndCountLocked records undequeued seqs ONLY when queue empties (non-empty notifies directly),
+			//    and sorts ascending before capping so > kMaxPendingDropSeqs drops retain newest sequences deterministically.
 			{
 				TestFlightState stNonEmpty;
 				stNonEmpty.frameMeta[20u] = TestMeta{ false, false, 60.0 };
@@ -1062,20 +1070,126 @@ namespace QueueFlightStateTestsNs
 				Assert::AreEqual(size_t(1), stEmpty.pendingDropSeqs.size(),
 					L"empty-queue backlog prune must record undequeued seq 31 for next dequeue");
 				Assert::AreEqual(uint64_t(31), stEmpty.pendingDropSeqs[0]);
+
+				TestFlightState stEmptyOverflow;
+				const uint64_t totalUndequeued = TestFlightState::kMaxPendingDropSeqs + 7u;
+				for (uint64_t s = 1u; s <= totalUndequeued; ++s)
+					stEmptyOverflow.frameMeta[s] = TestMeta{ false, false, 60.0 };
+				std::deque<TestQueuedFrame> emptyQ2;
+				(void)BacklogDropPruneAndCountLocked(emptyQ2, stEmptyOverflow);
+				Assert::AreEqual(TestFlightState::kMaxPendingDropSeqs, stEmptyOverflow.pendingDropSeqs.size());
+				Assert::AreEqual(uint64_t(7u), stEmptyOverflow.pendingDropSeqsOverflowCount,
+					L"empty-queue backlog overflow must count exact evicted older drops");
+				Assert::AreEqual(uint64_t(8u), stEmptyOverflow.pendingDropSeqs.front(),
+					L"empty-queue backlog overflow must retain newest ascending sequences deterministically");
+				Assert::AreEqual(totalUndequeued, stEmptyOverflow.pendingDropSeqs.back());
 			}
 
-			// 3. Cap enforcement keeps newest kMaxPendingDropSeqs entries and GenerationReset clears them.
+			// 3. Deduplication, cap + overflow counter, non-GenerationReset preservation, and GenerationReset clear.
 			{
 				TestFlightState st;
 				st.RecordPendingDropLocked(0u);
 				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size(), L"seq 0 must be ignored");
+				st.RecordPendingDropLocked(42u);
+				st.RecordPendingDropLocked(42u);
+				Assert::AreEqual(size_t(1), st.pendingDropSeqs.size(), L"duplicate pending drop seq must not consume cap slots");
+
+				// Non-GenerationReset modes must preserve pendingDropSeqs.
+				const TestFlightState::ResetMode preserveModes[] = {
+					TestFlightState::ResetMode::MaterialSourceTransition,
+					TestFlightState::ResetMode::StopTeardown,
+					TestFlightState::ResetMode::WaitForDequeue,
+					TestFlightState::ResetMode::BacklogDrop
+				};
+				for (TestFlightState::ResetMode m : preserveModes)
+				{
+					st.ResetLocked(m);
+					Assert::AreEqual(size_t(1), st.pendingDropSeqs.size(), L"non-GenerationReset must preserve pendingDropSeqs");
+				}
+
+				st.ResetLocked(TestFlightState::ResetMode::GenerationReset);
+				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size());
+
 				for (uint64_t s = 1u; s <= TestFlightState::kMaxPendingDropSeqs + 5u; ++s)
 					st.RecordPendingDropLocked(s);
 				Assert::AreEqual(TestFlightState::kMaxPendingDropSeqs, st.pendingDropSeqs.size());
+				Assert::AreEqual(uint64_t(5u), st.pendingDropSeqsOverflowCount,
+					L"cap overflow must visibly count discarded older drop seqs");
 				Assert::AreEqual(uint64_t(6u), st.pendingDropSeqs.front(), L"overflow cap must retain newest entries");
 				Assert::AreEqual(uint64_t(TestFlightState::kMaxPendingDropSeqs + 5u), st.pendingDropSeqs.back());
 				st.ResetLocked(TestFlightState::ResetMode::GenerationReset);
 				Assert::AreEqual(size_t(0), st.pendingDropSeqs.size(), L"GenerationReset must clear pendingDropSeqs");
+				Assert::AreEqual(uint64_t(0u), st.pendingDropSeqsOverflowCount, L"GenerationReset must clear overflow counter");
+			}
+		}
+
+		// Verifies BuildPendingDropChunks drift-suffix exclusion, driftDropDelta >= sourceSequence underflow guard,
+		// contiguous chunking <= 16 (kMaxDropsPerEvent), dedup/sorting, and host call-site wiring (including pendingLowLatencyDrop).
+		BEGIN_TEST_METHOD_ATTRIBUTE(BuildPendingDropChunksAndHostDropWiringInvariants)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BuildPendingDropChunksAndHostDropWiringInvariants)
+		{
+			// 1. Drift-drop suffix exclusion [sourceSequence - driftDropDelta, sourceSequence) + dedup + sort + non-contiguous split.
+			{
+				const std::vector<uint64_t> raw = { 0u, 24u, 23u, 20u, 21u, 21u, 15u, 25u };
+				// sourceSequence = 25, driftDropDelta = 2 -> driftStart = 23 -> excludes 0, 23, 24, 25 -> keeps {15}, {20, 21}.
+				const std::vector<PendingDropChunk> chunks = BuildPendingDropChunks(raw, 25u, 2u, 16u);
+				Assert::AreEqual(size_t(2), chunks.size());
+				Assert::AreEqual(uint64_t(16u), chunks[0].survivorSeq);
+				Assert::AreEqual(uint32_t(1u), chunks[0].count);
+				Assert::AreEqual(uint64_t(22u), chunks[1].survivorSeq);
+				Assert::AreEqual(uint32_t(2u), chunks[1].count);
+			}
+
+			// 2. Underflow guard: driftDropDelta >= sourceSequence sets driftStart = 0 and returns empty (zero wrap).
+			{
+				const std::vector<uint64_t> raw = { 1u, 5u, 10u };
+				Assert::AreEqual(size_t(0), BuildPendingDropChunks(raw, 10u, 10u, 16u).size());
+				Assert::AreEqual(size_t(0), BuildPendingDropChunks(raw, 10u, 25u, 16u).size());
+				Assert::AreEqual(size_t(0), BuildPendingDropChunks(raw, 0u, 0u, 16u).size());
+				Assert::AreEqual(size_t(0), BuildPendingDropChunks(raw, 20u, 0u, 0u).size());
+			}
+
+			// 3. Contiguous run > 16 splits cleanly at 16 (matching SkeletonModule::kMaxDropsPerEvent) with exact coverage.
+			{
+				std::vector<uint64_t> raw;
+				for (uint64_t s = 10u; s <= 29u; ++s) // 20 contiguous drops
+					raw.push_back(s);
+				const std::vector<PendingDropChunk> chunks = BuildPendingDropChunks(raw, 30u, 0u, 16u);
+				Assert::AreEqual(size_t(2), chunks.size());
+				Assert::AreEqual(uint64_t(26u), chunks[0].survivorSeq);
+				Assert::AreEqual(uint32_t(16u), chunks[0].count);
+				Assert::AreEqual(uint64_t(30u), chunks[1].survivorSeq);
+				Assert::AreEqual(uint32_t(4u), chunks[1].count);
+			}
+
+			// 4. Host drop-site wiring contract: pendingLowLatencyDrop + OnFrameEnqueued + TimedFileFrames + Original-gated OnFrameDequeued.
+			{
+				const std::string ingressSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
+				const size_t llPos = ingressSrc.find("pendingLowLatencyDrop.exchange");
+				Assert::IsTrue(llPos != std::string::npos);
+				const size_t llReturnPos = ingressSrc.find("return;", llPos);
+				Assert::IsTrue(llReturnPos != std::string::npos);
+				const size_t llRecPos = ingressSrc.find("RecordPendingDropLocked(dropped.sourceSequence)", llPos);
+				Assert::IsTrue(llRecPos != std::string::npos && llRecPos < llReturnPos,
+					L"pendingLowLatencyDrop early return must record dropped.sourceSequence via RecordPendingDropLocked");
+
+				const size_t evictPos = ingressSrc.find("evicted.emplace_back(seq, it->second)");
+				Assert::IsTrue(evictPos != std::string::npos);
+				const size_t evictRecPos = ingressSrc.find("RecordPendingDropLocked(seq)", evictPos);
+				Assert::IsTrue(evictRecPos != std::string::npos && evictRecPos < evictPos + 200u,
+					L"OnFrameEnqueued overflow eviction must record evicted seq via RecordPendingDropLocked");
+
+				const std::string fileSrc = ReadRepoFile("src\\VP-V\\modules\\input\\queue_timing\\TimedFileFrames.inl");
+				Assert::IsTrue(fileSrc.find("RecordPendingDropLocked(dropCandidate->sourceSequence)") != std::string::npos,
+					L"TimedFileFrames overflow eviction must record dropCandidate->sourceSequence");
+
+				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
+				const size_t origGatePos = dispatchSrc.find("if (!originalOnDequeue)");
+				const size_t chunkCallPos = dispatchSrc.find("BuildPendingDropChunks");
+				Assert::IsTrue(origGatePos != std::string::npos && chunkCallPos != std::string::npos && chunkCallPos > origGatePos,
+					L"OnFrameDequeued must emit BuildPendingDropChunks strictly inside if (!originalOnDequeue)");
 			}
 		}
 	};
