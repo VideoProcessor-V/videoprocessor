@@ -1239,15 +1239,19 @@ namespace Vpv
 			// Retired legacy keys (camera_link, camera_ahead_fit, camera_labels_gpu, camera_model_overlay,
 			// camera_meas_*, camera_use_*, camera_fit_*) are kept inert in the file and shown as "no longer used".
 			const bool legacyLinkSet = s.CameraWanted();
-			if (st)
-				Teardown(st, false);
 			StatusInput keyIn;
 			keyIn.cam = cam.Effective();
 			keyIn.linkReport = !s.originalPathway && legacyLinkSet;
 			const StatusText k3 = BuildStatus(keyIn);
 			const bool hasProblems = !s.originalPathway && (!s.cameraProblems.empty() || !k3.fallbacks.empty());
 			if (!hasProblems)
+			{
+				if (st)
+					Teardown(st, true);
 				return;
+			}
+			if (st)
+				Teardown(st, false);
 			bool publishState = false;
 			if (!st)
 			{

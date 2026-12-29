@@ -148,6 +148,8 @@ namespace VpSceneCamera
 			bool prevSpace = true;
 			for (char ch : raw)
 			{
+				if (ch == '\0')
+					continue;
 				const bool ws = (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ');
 				if (ws)
 				{
@@ -180,21 +182,33 @@ namespace VpSceneCamera
 				hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 		}
 
-		void EmitThrottledWarn(pl_gpu gpu, uint64_t occurrence, const std::string& msg) noexcept
+		void EmitThrottledWarn(pl_gpu gpu, uint64_t occurrence, const char* msg) noexcept
 		{
 			// Power-of-two cadence (1, 2, 4, 8, ...): immediate visibility with zero log flooding.
 			if (occurrence == 0u || (occurrence & (occurrence - 1u)) != 0u)
 				return;
-			const std::string line = "SceneCamera: " + msg;
+			const char* const text = msg ? msg : "";
+			char buf[kDiagBufferBytes * 2u] = {};
 			if (gpu && gpu->log && gpu->log->params.log_cb && gpu->log->params.log_level >= PL_LOG_WARN)
 			{
-				gpu->log->params.log_cb(gpu->log->params.log_priv, PL_LOG_WARN, line.c_str());
+				std::snprintf(buf, sizeof(buf), "SceneCamera: %s", text);
+				gpu->log->params.log_cb(gpu->log->params.log_priv, PL_LOG_WARN, buf);
 			}
 			else
 			{
-				const std::string withNl = line + "\n";
-				OutputDebugStringA(withNl.c_str());
+				const int n = std::snprintf(buf, sizeof(buf), "SceneCamera: %s\n", text);
+				if (n < 0 || static_cast<size_t>(n) >= sizeof(buf))
+				{
+					buf[sizeof(buf) - 2u] = '\n';
+					buf[sizeof(buf) - 1u] = '\0';
+				}
+				OutputDebugStringA(buf);
 			}
+		}
+
+		void EmitThrottledWarn(pl_gpu gpu, uint64_t occurrence, const std::string& msg) noexcept
+		{
+			EmitThrottledWarn(gpu, occurrence, msg.c_str());
 		}
 
 		// Process-wide cache of precompiled CS 5.0 blobs (populated ONLY by PrecompileAllSceneCameraShaders
@@ -311,8 +325,15 @@ namespace VpSceneCamera
 				std::string msg = FormatHr(std::string("D3DCompile failed for ").append(kEntryNames[i]).c_str(), hr);
 				if (err && err->GetBufferPointer() && err->GetBufferSize() > 0)
 				{
-					msg += ": ";
-					msg.append(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize());
+					const char* errText = static_cast<const char*>(err->GetBufferPointer());
+					size_t errLen = err->GetBufferSize();
+					while (errLen > 0 && errText[errLen - 1] == '\0')
+						--errLen;
+					if (errLen > 0)
+					{
+						msg += ": ";
+						msg.append(errText, errLen);
+					}
 				}
 				cache.error = msg;
 				cache.failed.store(true, std::memory_order_release);
@@ -453,16 +474,20 @@ namespace VpSceneCamera
 
 		void LatchSessionDisabled(const std::string& reason)
 		{
+			if (sessionDisabled.load(std::memory_order_acquire))
+				return;
 			const std::string clean = TrimErrorForReason(reason);
 			const std::string shown = clean.empty() ? std::string("unavailable") : clean;
 			EmitThrottledWarn(gpu, 1u, "disabled for session: " + shown);
 			ReleaseResources();
 			{
 				std::lock_guard<std::mutex> lock(stateMutex);
-				sessionDisabled.store(true, std::memory_order_release);
+				if (sessionDisabled.load(std::memory_order_relaxed))
+					return;
 				sessionDisabledReason = shown;
 				lastExecuteError = shown;
 				statusText = "none: not available: " + shown;
+				sessionDisabled.store(true, std::memory_order_release);
 			}
 		}
 
@@ -1048,7 +1073,7 @@ namespace VpSceneCamera
 					const uint64_t errs = readbackErrorCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 					const std::string msg = FormatHr("async readback GetData failed", qhr);
 					EmitThrottledWarn(gpu, errs, msg + " (errors: " + std::to_string(errs) + ")");
-					if (IsFatalD3D11Hr(qhr))
+					if (IsFatalD3D11Hr(qhr) || (device && FAILED(device->GetDeviceRemovedReason())))
 					{
 						LatchSessionDisabled(msg);
 						return;
@@ -1067,7 +1092,7 @@ namespace VpSceneCamera
 					const uint64_t errs = readbackErrorCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 					const std::string msg = FormatHr("async readback Map(stagingHs) failed", hrHs);
 					EmitThrottledWarn(gpu, errs, msg + " (errors: " + std::to_string(errs) + ")");
-					if (IsFatalD3D11Hr(hrHs))
+					if (IsFatalD3D11Hr(hrHs) || (device && FAILED(device->GetDeviceRemovedReason())))
 					{
 						LatchSessionDisabled(msg);
 						return;
@@ -1089,7 +1114,7 @@ namespace VpSceneCamera
 					const uint64_t errs = readbackErrorCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 					const std::string msg = FormatHr("async readback Map(stagingSummary) failed", hrSum);
 					EmitThrottledWarn(gpu, errs, msg + " (errors: " + std::to_string(errs) + ")");
-					if (IsFatalD3D11Hr(hrSum))
+					if (IsFatalD3D11Hr(hrSum) || (device && FAILED(device->GetDeviceRemovedReason())))
 					{
 						LatchSessionDisabled(msg);
 						return;

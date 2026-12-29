@@ -790,7 +790,7 @@ namespace Dejudder
 			// H2's state belongs to the old settings (audit 2026-10-14).
 			if (value.holdHysteresis != settings.holdHysteresis || value.estSplit != settings.estSplit)
 				holdResetPending = true;
-			if (!value.sceneCamera && (sceneCameraEngine || sceneCameraAuxUp || snapSceneCameraAux))
+			if (!value.sceneCamera && (sceneCameraEngine || sceneCameraAuxUp || snapSceneCameraAux || inner))
 				ReleaseSceneCamera();
 			settings = value;
 		}
