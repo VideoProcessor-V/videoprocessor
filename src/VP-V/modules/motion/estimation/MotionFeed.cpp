@@ -165,6 +165,7 @@ namespace MotionAhead
 
 	void MotionFeed::SyncConfig(const Config& cfg)
 	{
+		std::vector<Entry> released;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			const uint64_t prevGen = cfg_.generation;
@@ -173,8 +174,26 @@ namespace MotionAhead
 			if (cfg_.queueCapacity < 4)
 				cfg_.queueCapacity = 4;
 			if (prevGen != 0 && cfg_.generation != 0 && cfg_.generation != prevGen)
+			{
 				ResetStreamStateLocked();
+				std::deque<Entry> kept;
+				for (Entry& e : entries_)
+				{
+					if (e.generation != cfg_.generation)
+					{
+						++stats_.staleDropped;
+						released.push_back(std::move(e));
+					}
+					else
+					{
+						kept.push_back(std::move(e));
+					}
+				}
+				entries_ = std::move(kept);
+				stats_.waiting = entries_.size();
+			}
 		}
+		released.clear();
 		PumpWithSideEffects();
 	}
 
@@ -566,9 +585,58 @@ namespace MotionAhead
 			return;
 
 		const uint64_t generation = cfg_.generation;
-		const size_t seqAhead = (!entries_.empty() && lastTakenSeq_ > 0 && entries_.back().seq > lastTakenSeq_)
-			? static_cast<size_t>(entries_.back().seq - lastTakenSeq_)
-			: 0u;
+		// Drain any stale-generation entries first (even when !engaged_ or activeDepth == 0) so old-stream
+		// sequence numbers can never inflate seqAhead or keep frame buffers pinned.
+		if (generation != 0 && !entries_.empty())
+		{
+			std::deque<Entry> kept;
+			bool anyStale = false;
+			for (const Entry& e : entries_)
+			{
+				if (e.generation != generation)
+				{
+					anyStale = true;
+					break;
+				}
+			}
+			if (anyStale)
+			{
+				for (Entry& e : entries_)
+				{
+					if (e.generation != generation)
+					{
+						++stats_.staleDropped;
+						releasedOut.push_back(std::move(e));
+					}
+					else
+					{
+						kept.push_back(std::move(e));
+					}
+				}
+				entries_ = std::move(kept);
+			}
+		}
+
+		// Look-ahead ceiling (DESIGN-4K-FEED.md section A, Doc 91 C): kMaxLead (6), or 1 on Games 1-ahead shallow queue.
+		// Never clamp newly arrived frames to the render thread's stale pre-arrival cfg_.queuedAhead snapshot, which
+		// would force frame N+4 at 200 ms (or under a render stall) to wait for OnTaken on the render thread.
+		const size_t allowedLead = (cfg_.queueAheadCapacity == 1)
+			? 1u
+			: static_cast<size_t>(MotionAhead::kMaxLead);
+
+		size_t seqAhead = 0u;
+		if (lastTakenSeq_ > 0)
+		{
+			for (auto it = entries_.rbegin(); it != entries_.rend(); ++it)
+			{
+				if (generation == 0 || it->generation == generation)
+				{
+					if (it->seq > lastTakenSeq_)
+						seqAhead = static_cast<size_t>(it->seq - lastTakenSeq_);
+					break;
+				}
+			}
+		}
 		const size_t effectiveQueuedAhead = (std::max)(cfg_.queuedAhead, (std::max)(entries_.size(), seqAhead));
 		const size_t engageAhead = cfg_.vectorDemandEnabled
 			? static_cast<size_t>(VectorDemand::EngageAhead(cfg_.configuredDepth, cfg_.queueAheadCapacity, cfg_.latencyMode))
@@ -588,20 +656,13 @@ namespace MotionAhead
 			engaged_ = true;
 			engagedGen_ = generation;
 			char buf[256];
-			std::snprintf(buf, sizeof(buf), "Motion ahead: engaged (%zu frames queued ahead, lead %d%s)", effectiveQueuedAhead,
-				MotionAhead::LeadFor(cfg_.activeDepth, effectiveQueuedAhead),
+			std::snprintf(buf, sizeof(buf), "Motion ahead: engaged (%zu frames queued ahead, lead %zu%s)", effectiveQueuedAhead,
+				allowedLead,
 				cfg_.lowLatencyAllowed ? "; vector engine: shallow queue" : "");
 			logsOut.emplace_back(buf);
 		}
 		if (!engaged_ || cfg_.activeDepth <= 0)
 			return;
-
-		// Look-ahead ceiling (DESIGN-4K-FEED.md section A, Doc 91 C): kMaxLead (6), or 1 on Games 1-ahead shallow queue.
-		// Never clamp newly arrived frames to the render thread's stale pre-arrival cfg_.queuedAhead snapshot, which
-		// would force frame N+4 at 200 ms (or under a render stall) to wait for OnTaken on the render thread.
-		const size_t allowedLead = (cfg_.queueAheadCapacity == 1)
-			? 1u
-			: static_cast<size_t>(MotionAhead::kMaxLead);
 		const double ticksPerMs = QpcTicksPerMs();
 
 		while (!entries_.empty())
