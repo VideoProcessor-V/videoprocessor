@@ -2344,7 +2344,8 @@ namespace LookAheadWalkTest
 						std::vector<FakeNativeQueued> retryBatch{ makeQueued(nextSeq) };
 						MotionAhead::AheadView<S4WalkImpl, FakeNativeQueued, FakeClock> retryView{ impl, retryBatch, &clock, rate };
 						MotionAhead::RunQueueWalk(retryView);
-						Assert::AreEqual(0, impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire),
+						Assert::AreEqual(uint64_t{ 0u },
+							static_cast<uint64_t>(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire)),
 							L"S4: successful post-Begin RunQueueWalk must clear motionAheadP1DeferStreak");
 					}
 

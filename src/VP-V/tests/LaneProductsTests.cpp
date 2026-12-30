@@ -1779,7 +1779,7 @@ namespace HalfLumaUnitTestsNs
 					{
 						for (bool full : { false, true })
 						{
-							std::vector<uint16_t> s12(size_t(w)), r12(size_t(w));
+							std::vector<uint16_t> s12(static_cast<size_t>(w)), r12(static_cast<size_t>(w));
 							VpvAnalysisLumaSource src{};
 							src.data = buf.data();
 							src.dataBytes = buf.size();
@@ -1791,7 +1791,7 @@ namespace HalfLumaUnitTestsNs
 							src.rgbBitAlignment = align;
 							src.limitedDomain = true;
 							src.fullRangeYuv = full;
-							std::vector<uint16_t> s10(size_t(w));
+							std::vector<uint16_t> s10(static_cast<size_t>(w));
 							for (int y = 0; y < h; ++y)
 							{
 								const uint8_t* rp = buf.data() + static_cast<size_t>(y) * rowBytes;

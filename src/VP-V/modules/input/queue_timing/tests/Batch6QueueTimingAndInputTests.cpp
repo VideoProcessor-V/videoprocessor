@@ -1933,6 +1933,7 @@ namespace VideoProcessorTest
 			// (d) BH1-6: bounded EWMA update for arrival-walk margin (alpha = 1 / DelayBudget::kDesignDepth = 0.25).
 			//     Ignores no-op walks (processedFrames == 0) and non-finite/negative samples; resets on epoch change.
 			{
+				using namespace VpQueueTiming;
 				ArrivalWalkEwmaState ewma;
 				const ArrivalWalkEwmaEpoch epoch1 = MakeMotionWalkEpoch(1u, 0u);
 				const ArrivalWalkEwmaEpoch epoch2 = MakeMotionWalkEpoch(2u, 0u);
