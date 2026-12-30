@@ -975,9 +975,13 @@ namespace Tests
 			runPlayerInvalidate();
 			Assert::IsTrue(snapshotLeaseEnded, L"player ApplyMotionInvalidate ends snapshot lease on FULL");
 			Assert::IsTrue(releaseDejudderCalled, L"player ApplyMotionInvalidate invokes releaseDejudder on FULL");
+			Assert::IsTrue(rig.real.motionResyncReaders.LastHistoryActionReleased(),
+				L"FULL must record release branch in motionResyncReaders.LastHistoryActionReleased()");
 			Assert::IsFalse(clearAheadCalled, L"FULL takes release branch (not non-release ForgetHistory branch)");
 			Assert::IsTrue(motionEngineWarmPending, L"FULL re-arms motionEngineWarmPending");
 			Assert::AreEqual<uint64_t>(0, dejudderEstimatedSequence, L"FULL resets dejudderEstimatedSequence");
+			Assert::AreEqual<uint64_t>(0, dejudderEstimatedEpoch, L"FULL resets dejudderEstimatedEpoch");
+			Assert::AreEqual<uint64_t>(0, dejudderLiveFieldFrom, L"FULL resets dejudderLiveFieldFrom");
 			Assert::AreEqual<uint64_t>(0, debander.HoldSequence(), L"FULL calls debander.ForgetHold()");
 			Assert::IsFalse(rig.real.SceneCameraOf(6, served),
 				L"FULL era move refuses pre-resync SceneCameraRecord in VectorEngine::SceneCameraOf");
@@ -999,6 +1003,8 @@ namespace Tests
 			clearAheadCalled = false;
 			motionEngineWarmPending = false;
 			dejudderEstimatedSequence = 8;
+			dejudderEstimatedEpoch = rig.real.motionValidity.Epoch();
+			dejudderLiveFieldFrom = 7;
 			dejudderExtras.dejudderMaskSequence[0] = 8;
 			debander.SetHoldSequenceForTest(8);
 
@@ -1009,6 +1015,8 @@ namespace Tests
 				L"negative control: steady frame 8 player ApplyMotionInvalidate must NOT reset");
 			Assert::AreEqual<uint64_t>(8, dejudderEstimatedSequence,
 				L"negative control: steady frame 8 leaves dejudderEstimatedSequence intact");
+			Assert::AreEqual<uint64_t>(7, dejudderLiveFieldFrom,
+				L"negative control: steady frame 8 leaves dejudderLiveFieldFrom intact");
 			Assert::AreEqual<uint64_t>(8, dejudderExtras.dejudderMaskSequence[0],
 				L"negative control: steady frame 8 leaves mask sequence intact");
 			Assert::AreEqual<uint64_t>(8, debander.HoldSequence(),
@@ -1018,9 +1026,13 @@ namespace Tests
 			Assert::IsTrue(rig.real.SceneCameraOf(8, served) && served.valid,
 				L"negative control: steady frame 8 in era+1 serves SceneCameraRecord");
 
-			// 3. Gap discontinuity before frame 9: moves FieldEra immediately, refuses pre-gap record,
-			//    player ApplyMotionInvalidate executes the non-release branch calling real dejudder->ForgetHistory(),
-			//    and SceneCameraEngine::PrepareForPair across the gap clears history back to "none: waiting".
+			// 3. Gap discontinuity before frame 9 (M-16): moves FieldEra immediately, refuses pre-gap record,
+			//    and real player ApplyMotionInvalidate executes the exact non-release branch
+			//    (LastHistoryActionReleased() == false, real warpRig.dejudder->ForgetHistory(),
+			//    dejudderAhead.Reset(), clearAheadPayload(), mask/sequence/liveField reset).
+			//    Note: warpRig.dejudder is backed by pl_gpu_dummy in this pure CPU test; the full GPU-backed
+			//    live Dejudder::MotionWarp + SceneCameraEngine GPU temporal-memory wipe through the exact same
+			//    ApplyMotionInvalidate call is verified in SceneCameraStep5GpuTests::Entry40_TestD_PlayerApplyMotionInvalidateCallsForgetHistory.
 			snapshotLeaseEnded = false;
 			releaseDejudderCalled = false;
 			clearAheadCalled = false;
@@ -1031,10 +1043,14 @@ namespace Tests
 			runPlayerInvalidate();
 			Assert::IsTrue(snapshotLeaseEnded, L"player ApplyMotionInvalidate ends snapshot lease on Gap");
 			Assert::IsFalse(releaseDejudderCalled, L"Gap must NOT invoke releaseDejudder");
+			Assert::IsFalse(rig.real.motionResyncReaders.LastHistoryActionReleased(),
+				L"M-16: Gap must take the exact non-release dejudder->ForgetHistory() branch");
 			Assert::IsTrue(clearAheadCalled,
 				L"player ApplyMotionInvalidate must execute the non-release branch (dejudder->ForgetHistory + clearAheadPayload) on Gap");
 			Assert::IsFalse(motionEngineWarmPending, L"Gap leaves motionEngineWarmPending false");
 			Assert::AreEqual<uint64_t>(0, dejudderEstimatedSequence, L"Gap resets dejudderEstimatedSequence");
+			Assert::AreEqual<uint64_t>(0, dejudderEstimatedEpoch, L"Gap resets dejudderEstimatedEpoch");
+			Assert::AreEqual<uint64_t>(0, dejudderLiveFieldFrom, L"Gap resets dejudderLiveFieldFrom");
 			Assert::AreEqual<uint64_t>(0, dejudderExtras.dejudderMaskSequence[0], L"Gap clears mask sequence");
 			Assert::AreEqual<uint64_t>(0, debander.HoldSequence(), L"Gap calls debander.ForgetHold()");
 			Assert::IsFalse(rig.real.SceneCameraOf(8, served),
