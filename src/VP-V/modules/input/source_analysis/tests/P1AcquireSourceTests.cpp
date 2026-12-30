@@ -1696,7 +1696,7 @@ namespace P1AcquireSourceTestsNs
 				std::vector<std::string> statusLines;
 				Vpv::Hub::ExtensionHub::Instance().OnStatus(statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
 				for (const std::string& line : statusLines)
-					Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 fell back") == std::string::npos,
+					Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 refused") == std::string::npos,
 						L"clean baseline: zero DV12 fallback status lines when no DV12 refusal occurred");
 			}
 		}
@@ -1808,7 +1808,7 @@ namespace P1AcquireSourceTestsNs
 							std::vector<std::string> statusLines;
 							Vpv::Hub::ExtensionHub::Instance().OnStatus(statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
 							for (const std::string& line : statusLines)
-								Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 fell back") == std::string::npos,
+								Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 refused") == std::string::npos,
 									L"A13: valid DV12 frame must not emit fallback status");
 
 							// Negative control: old 10-bit SourceViewOf path (msbShift == 6) loses bottom 2 bits of 12-bit luma and differs!
@@ -1941,7 +1941,7 @@ namespace P1AcquireSourceTestsNs
 				bool sawDv12Fallback = false;
 				for (const std::string& line : statusLines)
 				{
-					if (line.find("DV 12-bit ShareViewOf12 fell back") != std::string::npos)
+					if (line.find("DV 12-bit ShareViewOf12 refused; declined fill") != std::string::npos)
 						sawDv12Fallback = true;
 				}
 				Assert::IsTrue(sawDv12Fallback,
@@ -1973,7 +1973,7 @@ namespace P1AcquireSourceTestsNs
 					statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
 				for (const std::string& line : statusLines)
 				{
-					Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 fell back") == std::string::npos,
+					Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 refused") == std::string::npos,
 						L"M12 negative control: clean DV12 fill must emit 0 DV12 fallback status lines");
 				}
 			}

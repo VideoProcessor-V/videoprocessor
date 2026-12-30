@@ -3956,7 +3956,10 @@ namespace CutFadeJudgeFadeRunTestsNs
 			Assert::IsTrue(std::abs(maskedHits - activeHits) <= 2,
 				L"H2: masked letterboxed fade must match active-content-only fade detection");
 
-			// Negative control: unmasked bars dilute MeanCellDifference compared to the masked active rect.
+			// Negative control: unmasked bars dilute MeanCellDifference AND degrade fade detection inside Play().
+			const int unmaskedHits = Count(unmaskedRes, size_t(pre), size_t(pre + nFade));
+			Assert::AreEqual(0, Count(unmaskedRes, 1, size_t(pre)),
+				L"H2/H3: 0 false fades during static unmasked pre-roll");
 			Grid gMasked0, gMasked1, gUnmasked0, gUnmasked1;
 			GridOf(maskedRecs[size_t(pre)], &gMasked0);
 			GridOf(maskedRecs[size_t(pre + 10)], &gMasked1);
@@ -3966,7 +3969,8 @@ namespace CutFadeJudgeFadeRunTestsNs
 			const double diffUnmasked = MeanCellDifference(gUnmasked0, gUnmasked1);
 			Assert::IsTrue(diffMasked > diffUnmasked * 1.35,
 				L"H2 negative control: unmasked 40% black bars must measurably dilute MeanCellDifference vs masked active rect");
-			(void)unmaskedRes;
+			Assert::IsTrue(unmaskedHits < maskedHits,
+				L"H3: unmasked 40% static black bars must degrade fade detection inside Play() vs bar-masked active rect");
 		}
 	};
 }

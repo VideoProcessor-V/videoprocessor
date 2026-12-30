@@ -1507,17 +1507,36 @@ namespace VideoProcessorTest
 			std::ifstream in(captureImplPath, std::ios::binary);
 			Assert::IsTrue(in.is_open(), L"F105: could not open CaptureImpl.inl");
 			const std::string rawImpl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			const size_t disallowCall = rawImpl.find("EarlyUploadPolicy::HandleEarlyUploadDisallowed(");
+			// L2: strip C/C++ comments before checking live call sites so commented-out code cannot satisfy the assertion.
+			std::string liveImpl;
+			liveImpl.reserve(rawImpl.size());
+			for (size_t i = 0; i < rawImpl.size(); ++i)
+			{
+				if (rawImpl[i] == '/' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '/')
+				{
+					while (i < rawImpl.size() && rawImpl[i] != '\n') ++i;
+					liveImpl.push_back('\n');
+				}
+				else if (rawImpl[i] == '/' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < rawImpl.size() && !(rawImpl[i] == '*' && rawImpl[i + 1] == '/')) ++i;
+					++i;
+				}
+				else
+					liveImpl.push_back(rawImpl[i]);
+			}
+			const size_t disallowCall = liveImpl.find("EarlyUploadPolicy::HandleEarlyUploadDisallowed(");
 			Assert::IsTrue(disallowCall != std::string::npos,
 				L"M9: CaptureImpl.inl must route !decision.early through EarlyUploadPolicy::HandleEarlyUploadDisallowed");
-			const size_t closeVram = rawImpl.find("VpvCloseEarlyUploadVram(self);", disallowCall);
+			const size_t closeVram = liveImpl.find("VpvCloseEarlyUploadVram(self);", disallowCall);
 			Assert::IsTrue(closeVram != std::string::npos && (closeVram - disallowCall) < 600,
 				L"BH1-4: HandleEarlyUploadDisallowed closePool lambda must call VpvCloseEarlyUploadVram(self)");
-			const size_t unpackFn = rawImpl.find("VpvHostAccess::ImplState::UnpackRawPayload(");
+			const size_t unpackFn = liveImpl.find("VpvHostAccess::ImplState::UnpackRawPayload(");
 			Assert::IsTrue(unpackFn != std::string::npos, L"F105: UnpackRawPayload not found in CaptureImpl.inl");
-			const size_t finishCall = rawImpl.find("captureUnpack->FinishSession(", unpackFn);
+			const size_t finishCall = liveImpl.find("captureUnpack->FinishSession(", unpackFn);
 			Assert::IsTrue(finishCall != std::string::npos, L"F105: UnpackRawPayload must call captureUnpack->FinishSession");
-			const size_t engageCall = rawImpl.find("EngageFallback(id, reason);", finishCall);
+			const size_t engageCall = liveImpl.find("EngageFallback(id, reason);", finishCall);
 			Assert::IsTrue(engageCall != std::string::npos && (engageCall - finishCall) < 500,
 				L"F105: UnpackRawPayload FinishSession callback must engage fallback via EngageFallback(id, reason)");
 		}

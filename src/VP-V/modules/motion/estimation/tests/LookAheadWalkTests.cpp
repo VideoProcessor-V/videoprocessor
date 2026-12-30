@@ -2337,7 +2337,7 @@ namespace LookAheadWalkTest
 					//    observing the exact real unretried behavior without mutating production streak state.
 					if (enableS4PostBeginRetry && MotionAhead::ShouldRetryOneAheadAfterBegin(
 						impl.queueAheadCapacity.load(std::memory_order_acquire),
-						static_cast<int>(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire)),
+						impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire),
 						feed->HasWaitingAfter(n, 1u)))
 					{
 						++out.postBeginRetries;
@@ -2404,18 +2404,18 @@ namespace LookAheadWalkTest
 				L"S4: 0 P1-late drops with post-Begin retry active");
 
 			// M11 direct gate truth-table assertions & negative controls.
-			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 1, false),
+			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 1ull, false),
 				L"M11: 1-ahead with p1DeferStreak > 0 must retry");
-			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 0, true),
+			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 0ull, true),
 				L"M11: 1-ahead with waiting frame after source must retry");
-			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 2, true));
-			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 0, false),
+			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 2ull, true));
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 0ull, false),
 				L"M11 negative control: 1-ahead idle (streak=0, no waiting) must NOT retry");
-			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(2, 5, true),
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(2, 5ull, true),
 				L"M11 negative control: deep queue (aheadCap=2) must NOT retry");
-			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(0, 5, true),
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(0, 5ull, true),
 				L"M11 negative control: 0-ahead Competitive queue must NOT retry");
-			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(-1, 5, true),
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(-1, 5ull, true),
 				L"M11 negative control: unknown aheadCap (-1) must NOT retry");
 		}
 	};

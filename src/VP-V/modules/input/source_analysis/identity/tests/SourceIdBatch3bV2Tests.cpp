@@ -1040,22 +1040,29 @@ namespace Tests
 				mon.SetSaveSuspiciousClips(true, explicitDir);
 				Assert::IsTrue(mon.SaveSuspiciousClipsEnabled(),
 					L"H3: enabling with explicitDir must activate saver");
+				Assert::AreEqual(explicitDir, mon.SaveSuspiciousClipsDir(),
+					L"H3: explicitDir must be recorded as the active suspicious-clips directory");
 
-				// Transition explicit -> empty dir (must clear suspiciousClipsHadExplicitDir & stay active).
+				// Transition explicit -> empty dir (must clear suspiciousClipsHadExplicitDir & revert to envDir).
 				mon.SetSaveSuspiciousClips(true, std::string());
 				Assert::IsTrue(mon.SaveSuspiciousClipsEnabled(),
 					L"H3: reverting explicitDir -> empty env dir must keep saver enabled");
+				Assert::AreEqual(envDir, mon.SaveSuspiciousClipsDir(),
+					L"H2/H3: transitioning explicitDir -> empty must actually revert resolved dir to envDir");
 
-				// Repeated empty-dir calls hit the lock-free fast path cleanly without disabling or stalling.
+				// Repeated empty-dir calls hit the lock-free fast path cleanly without disabling or changing envDir.
 				for (int i = 0; i < 64; ++i)
 				{
 					mon.SetSaveSuspiciousClips(true, std::string());
 					Assert::IsTrue(mon.SaveSuspiciousClipsEnabled());
+					Assert::AreEqual(envDir, mon.SaveSuspiciousClipsDir());
 				}
 
 				mon.SetSaveSuspiciousClips(false);
 				Assert::IsFalse(mon.SaveSuspiciousClipsEnabled(),
 					L"H3: disabling must clear SaveSuspiciousClipsEnabled()");
+				Assert::IsTrue(mon.SaveSuspiciousClipsDir().empty(),
+					L"H3: disabling must clear SaveSuspiciousClipsDir()");
 				mon.SetSaveSuspiciousClips(false);
 				Assert::IsFalse(mon.SaveSuspiciousClipsEnabled());
 			}

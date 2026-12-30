@@ -467,12 +467,13 @@ namespace SourceResolutionRaiseConfirmTestsNs
 				return r;
 			};
 
-			const SourceResolution::FrameReading probe = makeSpecReading(0.750, 100, 0.70);
+			const SourceResolution::FrameReading probe = makeSpecReading(0.800, 100, 0.70);
 			const double dAt0667 = SourceResolution::DetailAbove(probe, 0.667);
 			const double dAt0750 = SourceResolution::DetailAbove(probe, 0.750);
-			Assert::IsTrue(std::isfinite(dAt0667) && std::isfinite(dAt0750));
-			Assert::IsTrue(std::fabs(dAt0667 - dAt0750) > 0.1,
-				L"L5 precondition: DetailAbove at confirmed 0.667 must differ materially from raw 0.750");
+			const double dAt0800 = SourceResolution::DetailAbove(probe, 0.800);
+			Assert::IsTrue(std::isfinite(dAt0667) && std::isfinite(dAt0750) && std::isfinite(dAt0800));
+			Assert::IsTrue(std::fabs(dAt0667 - dAt0750) > 0.1 && std::fabs(dAt0667 - dAt0800) > 0.1,
+				L"L5 precondition: DetailAbove at confirmed 0.667 must differ materially from raw 0.750 / 0.800");
 
 			SourceResolution::Tracker::Settings s;
 			s.minimumShots = 1;
@@ -491,6 +492,12 @@ namespace SourceResolutionRaiseConfirmTestsNs
 			t.Update(makeSpecReading(0.800, idx++, 0.70), now);
 			Assert::AreEqual(0.667, t.Ratio(), 1e-6,
 				L"L5: 0.667 -> 0.750 -> 0.800 confirms cleanly at conservative lower bound 0.667");
+			// H1/L5 discriminating assertions: pre-fix stored raw ratio (0.800) and raw DetailAbove(0.800),
+			// leaving ReferenceDetail(0.667) == +infinity and ReferenceDetail(0.800) finite.
+			Assert::AreEqual(dAt0667, t.ReferenceDetail(0.667), 1e-6,
+				L"L5: window must record confirmed ratio 0.667 with DetailAbove recomputed at 0.667");
+			Assert::IsTrue(std::isinf(t.ReferenceDetail(0.800)),
+				L"L5: raw unconfirmed ratio 0.800 must NOT be pushed into window/ReferenceDetail");
 		}
 	};
 }

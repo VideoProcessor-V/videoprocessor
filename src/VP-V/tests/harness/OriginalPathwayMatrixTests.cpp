@@ -3339,7 +3339,33 @@ namespace Tests
 				Assert::IsNull(nullOut);
 			}
 
-			const std::string entranceCode = readText(repoRoot + "src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
+			const std::string coreCode = readText(repoRoot + "src\\VP-V\\segments\\CoreSegments.inl");
+			auto stripComments = [](const std::string& src) -> std::string {
+				std::string out;
+				out.reserve(src.size());
+				for (size_t i = 0; i < src.size(); ++i)
+				{
+					if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/')
+					{
+						while (i < src.size() && src[i] != '\n') ++i;
+						out.push_back('\n');
+					}
+					else if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*')
+					{
+						i += 2;
+						while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+						++i;
+					}
+					else
+						out.push_back(src[i]);
+				}
+				return out;
+			};
+			const std::string liveCore = stripComments(coreCode);
+			Assert::IsTrue(liveCore.find("RouteNlsHookForPathway(") != std::string::npos,
+				L"M10/L2: CoreSegments.inl must route NLS hook selection through RouteNlsHookForPathway in live code");
+
+			const std::string entranceCode = stripComments(readText(repoRoot + "src\\VP-V\\host\\LvrHostRenderEntrance.cpp"));
 			Assert::IsTrue(entranceCode.find("Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(") != std::string::npos,
 				L"F9: LvrHostRenderEntrance.cpp must invoke StageVpNlsShaderSourceForWarmup in live code");
 		}
