@@ -973,6 +973,92 @@ namespace Tests
 				Assert::IsTrue(policy.Consider(drop, after, text), L"confirmed drop must fire notice once");
 				Assert::IsFalse(policy.Consider(drop, after, text), L"repeat drop in same title must not fire twice");
 			}
+
+			// H1 regression: in the ascending superCands roll-off loop (960 / 1440 / 1920 / 2880 on 3840),
+			// once curN advances 960 -> 1440, intermediate candidate 1920 fails IsSubHarmonicRatio(1440, 1920)
+			// (1440/1920 = 0.75). The loop MUST break rather than skipping 1920 and jumping 1440 -> 2880
+			// (1440/2880 = 0.50), which would wrongly attribute 1920's HF band energy to 2880.
+			TEST_METHOD(H1_ChainEstimator_AscendingRollOffStopsOnNonSubHarmonicCandidate)
+			{
+				// Structural predicate invariant backing H1 on 3840-wide ladders.
+				Assert::IsTrue(C::IsSubHarmonicRatio(960, 1440), L"H1 precondition: 960/1440 = 2/3");
+				Assert::IsTrue(C::IsSubHarmonicRatio(960, 1920), L"H1 precondition: 960/1920 = 1/2");
+				Assert::IsTrue(C::IsSubHarmonicRatio(960, 2880), L"H1 precondition: 960/2880 = 1/3");
+				Assert::IsFalse(C::IsSubHarmonicRatio(1440, 1920), L"H1 precondition: 1440/1920 = 3/4 is NOT sub-harmonic");
+				Assert::IsTrue(C::IsSubHarmonicRatio(1440, 2880), L"H1 hazard: 1440/2880 = 1/2 would jump over 1920 without break");
+
+				// Real ChainEstimator integration test (3840x2160, jointLatch OFF):
+				// Prime shot with 960x540 bilinear frames so 960 leads with {1440, 1920, 2880} as
+				// positive superCands, then deliver a broadband 1920x1080 Lanczos3 frame.
+				// Without H1's `break`, advancing 960 -> 1440 skips 1920 and attributes its HF energy to 2880!
+				constexpr int kLanczos3 = 5;
+				C::EstimatorSettings es;
+				es.evidence.minShotDwellSec = 0.0;
+				es.conventionDrivenProposals = true;
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(es, clock.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::Shadow);
+
+				for (int i = 0; i < 3; ++i)
+				{
+					clock.Set(static_cast<double>(i) * 1000.0);
+					const C::LineSnapshot snap960 = SidSynth::MakeSynthSnapshot(
+						SidSynth::kUhdW, SidSynth::kUhdH, 960, 540, SidSynth::kBilinear, 1,
+						static_cast<uint64_t>(i + 1), static_cast<int64_t>(i) * 1000000, 311ull, i == 0);
+					Assert::IsTrue(est.SubmitLines(snap960));
+				}
+
+				clock.Set(3000.0);
+				const C::LineSnapshot snap1920 = SidSynth::MakeSynthSnapshot(
+					SidSynth::kUhdW, SidSynth::kUhdH, 1920, 1080, kLanczos3, 1,
+					4u, 3000000, 412ull, false);
+				Assert::IsTrue(est.SubmitLines(snap1920));
+
+				G::Record rec;
+				Assert::IsTrue(est.Held().ReadLatest(0, rec));
+				Assert::IsTrue(std::abs(rec.measured[0].n - 2880) > 10,
+					L"H1: ChainEstimator must NOT skip non-sub-harmonic 1920 and jump 1440 -> 2880");
+				Assert::IsTrue(rec.measured[0].n <= 1920 + 2,
+					L"H1: horizontal estimate must not overshoot true 1920 broadband frame");
+				est.Stop();
+			}
+
+			// H3 regression: Monitor::SetSaveSuspiciousClips(true, explicitDir) -> (true, "") must
+			// transition cleanly back to the env dir (clearing suspiciousClipsHadExplicitDir), and
+			// repeated (true, "") fast-path calls must stay enabled without stalling.
+			TEST_METHOD(H3_Monitor_SetSaveSuspiciousClips_ExplicitToEnvDirTransitionAndFastPath)
+			{
+				const std::string envDir = UniqueTempBase("vpv_h3_env");
+				const std::string explicitDir = UniqueTempBase("vpv_h3_exp");
+				ScopedEnvVar envGuard("VP_SID_SUSPICIOUS_CLIPS_DIR", envDir);
+
+				SourceResolutionMonitor::Monitor mon;
+				Assert::IsFalse(mon.SaveSuspiciousClipsEnabled(),
+					L"H3 precondition: suspicious clips saver defaults off");
+
+				mon.SetSaveSuspiciousClips(true, explicitDir);
+				Assert::IsTrue(mon.SaveSuspiciousClipsEnabled(),
+					L"H3: enabling with explicitDir must activate saver");
+
+				// Transition explicit -> empty dir (must clear suspiciousClipsHadExplicitDir & stay active).
+				mon.SetSaveSuspiciousClips(true, std::string());
+				Assert::IsTrue(mon.SaveSuspiciousClipsEnabled(),
+					L"H3: reverting explicitDir -> empty env dir must keep saver enabled");
+
+				// Repeated empty-dir calls hit the lock-free fast path cleanly without disabling or stalling.
+				for (int i = 0; i < 64; ++i)
+				{
+					mon.SetSaveSuspiciousClips(true, std::string());
+					Assert::IsTrue(mon.SaveSuspiciousClipsEnabled());
+				}
+
+				mon.SetSaveSuspiciousClips(false);
+				Assert::IsFalse(mon.SaveSuspiciousClipsEnabled(),
+					L"H3: disabling must clear SaveSuspiciousClipsEnabled()");
+				mon.SetSaveSuspiciousClips(false);
+				Assert::IsFalse(mon.SaveSuspiciousClipsEnabled());
+			}
 		};
 	}
 }

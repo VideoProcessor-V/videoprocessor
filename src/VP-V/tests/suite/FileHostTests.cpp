@@ -412,6 +412,11 @@ namespace Tests
 				HostGuard hostGuard(host);
 				std::string error;
 				Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
+				Assert::IsTrue(error.empty(), L"L7: error must remain empty when Start() returns true");
+				Assert::IsFalse(host.LastSidecarWarning().empty(),
+					L"L7: LastSidecarWarning() must expose rejected sibling vpv.cfg warning on Start() == true");
+				Assert::IsTrue(host.LastSidecarWarning().find("vpv.cfg") != std::string::npos,
+					L"L7: LastSidecarWarning() must name vpv.cfg");
 				Assert::IsFalse(host.OriginalPathway(), L"corrupt sibling vpv.cfg at Start stays on VP-V pathway");
 				Assert::AreEqual(MainConfigSchema::FileAvOffsetDefaultMs, host.AvOffsetMs(), L"corrupt sibling vpv.cfg keeps VP-V default AvOffsetMs");
 				Assert::AreEqual(static_cast<uint32_t>(MainConfigSchema::FileLedHoldoverDefaultMs), host.LedHoldoverMs(), L"corrupt sibling vpv.cfg keeps VP-V default LedHoldoverMs");
@@ -419,6 +424,14 @@ namespace Tests
 				host.SetRenderer(&renderer);
 				Assert::AreEqual(1, renderer.applies, L"Bill's VideoProcessor.cfg must still apply when vpv.cfg is rejected");
 				Assert::AreEqual(std::string("everyday"), renderer.lastDisplay);
+
+				// Fixing vpv.cfg and reloading clears LastSidecarWarning().
+				writeText(dir.path + "\\vpv.cfg",
+					"[general]\nfile_av_offset_ms: -40\nfile_led_holdover_ms: 800\n");
+				std::string reloadErr;
+				Assert::IsTrue(host.ReloadIfChanged(reloadErr), FileHostWide(reloadErr).c_str());
+				Assert::IsTrue(host.LastSidecarWarning().empty(),
+					L"L7: valid vpv.cfg reload must clear LastSidecarWarning()");
 			}
 
 			// Part B: corrupt vpv.cfg edit during ReloadIfChanged() is rejected and preserves last valid state.
@@ -439,6 +452,8 @@ namespace Tests
 				HostGuard hostGuard(host);
 				std::string error;
 				Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
+				Assert::IsTrue(host.LastSidecarWarning().empty(),
+					L"L7 negative control: clean Start() with valid vpv.cfg must leave LastSidecarWarning() empty");
 				host.SetRenderer(&renderer);
 				Assert::AreEqual(-120, host.AvOffsetMs());
 				Assert::AreEqual(500u, host.LedHoldoverMs());

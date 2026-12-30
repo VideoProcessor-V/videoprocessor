@@ -3301,74 +3301,45 @@ namespace Tests
 					L"F9 negative control: non-NLS rule must never modify staged shader source");
 			}
 
-			// Verify real control-flow gating on comment-stripped CoreSegments.inl (no comment-string grep).
-			auto stripCppComments = [](const std::string& src) -> std::string {
-				std::string out;
-				out.reserve(src.size());
-				bool inLine = false, inBlock = false, inStr = false, inChar = false;
-				for (size_t i = 0; i < src.size(); ++i)
-				{
-					const char c = src[i];
-					const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
-					if (inLine) { if (c == '\n') { inLine = false; out.push_back(c); } continue; }
-					if (inBlock) { if (c == '*' && next == '/') { inBlock = false; ++i; } else if (c == '\n') { out.push_back(c); } continue; }
-					if (inStr) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '"') inStr = false; continue; }
-					if (inChar) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '\'') inChar = false; continue; }
-					if (c == '/' && next == '/') { inLine = true; ++i; continue; }
-					if (c == '/' && next == '*') { inBlock = true; ++i; continue; }
-					if (c == '"') { inStr = true; out.push_back(c); continue; }
-					if (c == '\'') { inChar = true; out.push_back(c); continue; }
-					out.push_back(c);
-				}
-				return out;
-			};
-			auto hasOriginalEarlyReturnBeforeResolve = [](const std::string& code) -> bool {
-				const size_t fnPos = code.find("VpvHostAccess::CollectFrameHooks(");
-				if (fnPos == std::string::npos)
-					return false;
-				const size_t bodyOpen = code.find('{', fnPos);
-				const size_t resolvePos = code.find("Vpv::RendererHost::ResolveVpNlsHook(", bodyOpen);
-				if (bodyOpen == std::string::npos || resolvePos == std::string::npos)
-					return false;
-				// Verify the enclosing function never closed before ResolveVpNlsHook.
-				int depth = 0;
-				for (size_t i = bodyOpen; i < resolvePos; ++i)
-				{
-					if (code[i] == '{') ++depth;
-					else if (code[i] == '}') { if (--depth == 0) return false; }
-				}
-				if (depth <= 0)
-					return false;
-				const size_t guardPos = code.find("if (OriginalPathwayOf(hostImpl))", bodyOpen);
-				if (guardPos == std::string::npos || guardPos >= resolvePos)
-					return false;
-				const size_t guardOpen = code.find('{', guardPos);
-				if (guardOpen == std::string::npos || guardOpen >= resolvePos)
-					return false;
-				int guardDepth = 0;
-				size_t guardClose = std::string::npos;
-				for (size_t i = guardOpen; i < resolvePos; ++i)
-				{
-					if (code[i] == '{') ++guardDepth;
-					else if (code[i] == '}') { if (--guardDepth == 0) { guardClose = i; break; } }
-				}
-				if (guardClose == std::string::npos)
-					return false;
-				const std::string guardBody = code.substr(guardOpen, guardClose - guardOpen + 1);
-				return guardBody.find("return VpvS3FrameGuard{};") != std::string::npos;
-			};
+			// M10 runtime seam: invoke Vpv::RendererHost::RouteNlsHookForPathway directly (no brace-counting text scan).
+			{
+				const auto* submittedHook = reinterpret_cast<const struct pl_hook*>(static_cast<uintptr_t>(0x1000u));
+				const auto* vpSubstituteHook = reinterpret_cast<const struct pl_hook*>(static_cast<uintptr_t>(0x2000u));
 
-			const std::string coreSegCode = stripCppComments(readText(repoRoot + "src\\VP-V\\segments\\CoreSegments.inl"));
-			Assert::IsTrue(hasOriginalEarlyReturnBeforeResolve(coreSegCode),
-				L"F9: CollectFrameHooks must unconditionally early-return on OriginalPathwayOf(hostImpl) before calling ResolveVpNlsHook");
-			// Negative control: same scanner must reject a CollectFrameHooks lacking the early return.
-			const std::string unguardedSample =
-				"VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(void* hostImpl) { "
-				"effectiveNls = Vpv::RendererHost::ResolveVpNlsHook(submittedNls); return VpvS3FrameGuard{}; }";
-			Assert::IsFalse(hasOriginalEarlyReturnBeforeResolve(unguardedSample),
-				L"F9 negative control: control-flow verifier must reject unguarded ResolveVpNlsHook");
+				int origCalls = 0;
+				const struct pl_hook* origOut = Vpv::RendererHost::RouteNlsHookForPathway(
+					true, submittedHook, [&]() -> const struct pl_hook* {
+						++origCalls;
+						return vpSubstituteHook;
+					});
+				Assert::AreEqual(0, origCalls,
+					L"M10: Original pathway must NEVER invoke resolveVpNls");
+				Assert::IsTrue(origOut == submittedHook,
+					L"M10: Original pathway must return submittedNls untouched");
 
-			const std::string entranceCode = stripCppComments(readText(repoRoot + "src\\VP-V\\host\\LvrHostRenderEntrance.cpp"));
+				int vpCalls = 0;
+				const struct pl_hook* vpOut = Vpv::RendererHost::RouteNlsHookForPathway(
+					false, submittedHook, [&]() -> const struct pl_hook* {
+						++vpCalls;
+						return vpSubstituteHook;
+					});
+				Assert::AreEqual(1, vpCalls,
+					L"M10: VP-V pathway must invoke resolveVpNls exactly once");
+				Assert::IsTrue(vpOut == vpSubstituteHook,
+					L"M10: VP-V pathway must return the resolved VP-V NLS substitute hook");
+
+				int nullCalls = 0;
+				const struct pl_hook* nullOut = Vpv::RendererHost::RouteNlsHookForPathway(
+					false, nullptr, [&]() -> const struct pl_hook* {
+						++nullCalls;
+						return vpSubstituteHook;
+					});
+				Assert::AreEqual(0, nullCalls,
+					L"M10 negative control: null submittedNls must not invoke resolveVpNls");
+				Assert::IsNull(nullOut);
+			}
+
+			const std::string entranceCode = readText(repoRoot + "src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
 			Assert::IsTrue(entranceCode.find("Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(") != std::string::npos,
 				L"F9: LvrHostRenderEntrance.cpp must invoke StageVpNlsShaderSourceForWarmup in live code");
 		}

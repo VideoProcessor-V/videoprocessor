@@ -12,6 +12,7 @@
 #include <VP-V/tests/SettingsTestSupport.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -1391,94 +1392,105 @@ namespace VideoProcessorTest
 					L"F105 negative control: healthy early upload must clear fallback entry");
 			}
 
-			// 2. Host-seam verification on comment-stripped CaptureImpl.inl.
-			auto stripCppComments = [](const std::string& src) -> std::string {
-				std::string out;
-				out.reserve(src.size());
-				bool inLine = false, inBlock = false, inStr = false, inChar = false;
-				for (size_t i = 0; i < src.size(); ++i)
-				{
-					const char c = src[i];
-					const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
-					if (inLine) { if (c == '\n') { inLine = false; out.push_back(c); } continue; }
-					if (inBlock) { if (c == '*' && next == '/') { inBlock = false; ++i; } else if (c == '\n') { out.push_back(c); } continue; }
-					if (inStr) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '"') inStr = false; continue; }
-					if (inChar) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '\'') inChar = false; continue; }
-					if (c == '/' && next == '/') { inLine = true; ++i; continue; }
-					if (c == '/' && next == '*') { inBlock = true; ++i; continue; }
-					if (c == '"') { inStr = true; out.push_back(c); continue; }
-					if (c == '\'') { inChar = true; out.push_back(c); continue; }
-					out.push_back(c);
-				}
-				return out;
-			};
+			// 2. M9 / L6 runtime seam: execute EarlyUploadPolicy::HandleEarlyUploadDisallowed directly.
+			{
+				EarlyUploadPolicy::Input failIn;
+				failIn.mode = EarlyUploadPolicy::Mode::Auto;
+				failIn.device = true;
+				failIn.slots = 6;
+				failIn.frameBytes = static_cast<size_t>(16u) << 20;
+				failIn.budgetBytes = static_cast<uint64_t>(8u) << 30;
+				failIn.usageBytes = static_cast<uint64_t>(1u) << 30;
+				failIn.openFailed = true;
+				const EarlyUploadPolicy::Decision failDecision = EarlyUploadPolicy::Decide(failIn);
+				Assert::IsFalse(failDecision.early);
 
-			auto verifyNotEarlyBranch = [](const std::string& code) -> bool {
-				const size_t fnPos = code.find("VpvHostAccess::ImplFn::SyncEarlyUpload(");
-				if (fnPos == std::string::npos)
-					return false;
-				const size_t ifPos = code.find("if (!decision.early)", fnPos);
-				if (ifPos == std::string::npos)
-					return false;
-				const size_t openPos = code.find('{', ifPos);
-				if (openPos == std::string::npos)
-					return false;
-				int depth = 0;
-				size_t closePos = std::string::npos;
-				for (size_t i = openPos; i < code.size(); ++i)
-				{
-					if (code[i] == '{') ++depth;
-					else if (code[i] == '}') { if (--depth == 0) { closePos = i; break; } }
-				}
-				if (closePos == std::string::npos)
-					return false;
-				const std::string body = code.substr(openPos, closePos - openPos + 1);
-				const size_t allowOff = body.find("self.earlyOpenAllowed.store(false");
-				const size_t drainPos = body.find("VpvDrainEarlyUploadWorker(&self);");
-				const size_t pendingOff = body.find("self.earlyOpenPending.store(false");
-				const size_t failedOff = body.find("self.earlyOpenFailedAsync.store(false");
-				const size_t syncNeededOff = body.find("self.earlyOpenSyncFallbackNeeded.store(false");
-				const size_t closePool = body.find("self.earlyUpload->Close();");
-				const size_t syncFb = body.find("self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));");
-				if (allowOff == std::string::npos || drainPos == std::string::npos ||
-					pendingOff == std::string::npos || failedOff == std::string::npos ||
-					syncNeededOff == std::string::npos || closePool == std::string::npos ||
-					syncFb == std::string::npos)
-					return false;
-				return allowOff < drainPos && drainPos < pendingOff &&
-					drainPos < failedOff && drainPos < syncNeededOff;
-			};
+				// (a) Normal !decision.early: disables allowed, drains worker strictly BEFORE clearing pending/
+				//     failed/syncFallbackNeeded, closes pool, invokes syncFallback with exact reason, does NOT
+				//     fire onAsyncFailure.
+				std::atomic<bool> earlyOpenAllowed{ true };
+				std::atomic<bool> earlyOpenPending{ true };
+				std::atomic<bool> earlyOpenFailedAsync{ false };
+				std::atomic<bool> earlyOpenSyncFallbackNeeded{ true };
+				bool drained = false;
+				bool allowedDuringDrain = true;
+				bool closed = false;
+				int asyncFailureCalls = 0;
+				std::string syncFallbackReason;
+				const bool hadAsyncFail = EarlyUploadPolicy::HandleEarlyUploadDisallowed(
+					failDecision,
+					earlyOpenAllowed,
+					earlyOpenPending,
+					earlyOpenFailedAsync,
+					earlyOpenSyncFallbackNeeded,
+					[&]() {
+						drained = true;
+						allowedDuringDrain = earlyOpenAllowed.load(std::memory_order_acquire);
+						Assert::IsTrue(earlyOpenPending.load(std::memory_order_acquire),
+							L"M9: earlyOpenPending must remain set until after drainWorker returns");
+					},
+					[&]() { closed = true; },
+					[&](const std::string& why) { syncFallbackReason = why; },
+					[&]() { ++asyncFailureCalls; });
+				Assert::IsFalse(hadAsyncFail, L"M9: no async failure occurred during normal drain");
+				Assert::IsTrue(drained && !allowedDuringDrain && closed);
+				Assert::IsFalse(earlyOpenAllowed.load(std::memory_order_acquire));
+				Assert::IsFalse(earlyOpenPending.load(std::memory_order_acquire));
+				Assert::IsFalse(earlyOpenFailedAsync.load(std::memory_order_acquire));
+				Assert::IsFalse(earlyOpenSyncFallbackNeeded.load(std::memory_order_acquire));
+				Assert::AreEqual(0, asyncFailureCalls, L"M9: onAsyncFailure must not fire when worker did not fail");
+				Assert::AreEqual(failDecision.FallbackReason(), syncFallbackReason);
 
+				// (b) L6: worker sets earlyOpenFailedAsync = true INSIDE drainWorker -> HandleEarlyUploadDisallowed
+				//     MUST preserve the failure via exchange(), invoke onAsyncFailure ONCE, clear earlyOpenFailedAsync,
+				//     and pass a non-empty failure reason to syncFallback (even if decision.FallbackReason() is empty).
+				EarlyUploadPolicy::Decision emptyReasonDecision;
+				emptyReasonDecision.early = false;
+				emptyReasonDecision.reason = EarlyUploadPolicy::Reason::SettingRender;
+				Assert::IsTrue(emptyReasonDecision.FallbackReason().empty());
+				earlyOpenAllowed.store(true, std::memory_order_release);
+				earlyOpenPending.store(true, std::memory_order_release);
+				earlyOpenFailedAsync.store(false, std::memory_order_release);
+				earlyOpenSyncFallbackNeeded.store(true, std::memory_order_release);
+				closed = false;
+				asyncFailureCalls = 0;
+				syncFallbackReason.clear();
+				const bool sawDrainFailure = EarlyUploadPolicy::HandleEarlyUploadDisallowed(
+					emptyReasonDecision,
+					earlyOpenAllowed,
+					earlyOpenPending,
+					earlyOpenFailedAsync,
+					earlyOpenSyncFallbackNeeded,
+					[&]() {
+						earlyOpenFailedAsync.store(true, std::memory_order_release);
+					},
+					[&]() { closed = true; },
+					[&](const std::string& why) { syncFallbackReason = why; },
+					[&]() { ++asyncFailureCalls; });
+				Assert::IsTrue(sawDrainFailure,
+					L"L6: async failure landing inside drainWorker must be returned and preserved");
+				Assert::IsTrue(closed);
+				Assert::AreEqual(1, asyncFailureCalls,
+					L"L6: onAsyncFailure must fire once when worker fails during drain");
+				Assert::IsFalse(earlyOpenFailedAsync.load(std::memory_order_acquire),
+					L"L6: earlyOpenFailedAsync must end false after exchange()");
+				Assert::AreEqual(std::string("the second upload device could not be opened"), syncFallbackReason,
+					L"L6: syncFallback must receive non-empty failure reason when worker failed during drain");
+			}
+
+			// Verify UnpackRawPayload wires FinishSession callback directly to EngageFallback.
 			const std::string captureImplPath = SettingsTestSupport::RepoRoot() +
 				"src\\VP-V\\modules\\input\\capture\\CaptureImpl.inl";
 			std::ifstream in(captureImplPath, std::ios::binary);
 			Assert::IsTrue(in.is_open(), L"F105: could not open CaptureImpl.inl");
 			const std::string rawImpl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			const std::string codeImpl = stripCppComments(rawImpl);
-
-			Assert::IsTrue(verifyNotEarlyBranch(codeImpl),
-				L"F105: CaptureImpl.inl SyncEarlyUpload !decision.early must drain worker, clear stale async flags, close pool, and call SyncFallback");
-
-			// Negative control: pre-fix !decision.early branch missing stale async flag clears must fail verifier.
-			const std::string preFixSnippet =
-				"void VpvHostAccess::ImplFn::SyncEarlyUpload(VpvHostAccess::ImplState& self, size_t frameBytes) { "
-				"if (!decision.early) { "
-				"self.earlyOpenAllowed.store(false, std::memory_order_release); "
-				"VpvDrainEarlyUploadWorker(&self); "
-				"self.earlyOpenPending.store(false, std::memory_order_release); "
-				"self.earlyUpload->Close(); "
-				"const std::string why = decision.FallbackReason(); "
-				"if (!why.empty()) self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why)); "
-				"return; } }";
-			Assert::IsFalse(verifyNotEarlyBranch(preFixSnippet),
-				L"F105 negative control: verifier must reject pre-fix branch missing earlyOpenFailedAsync/earlyOpenSyncFallbackNeeded clears");
-
-			// Verify UnpackRawPayload wires FinishSession callback directly to EngageFallback.
-			const size_t unpackFn = codeImpl.find("VpvHostAccess::ImplState::UnpackRawPayload(");
+			Assert::IsTrue(rawImpl.find("EarlyUploadPolicy::HandleEarlyUploadDisallowed(") != std::string::npos,
+				L"M9: CaptureImpl.inl must route !decision.early through EarlyUploadPolicy::HandleEarlyUploadDisallowed");
+			const size_t unpackFn = rawImpl.find("VpvHostAccess::ImplState::UnpackRawPayload(");
 			Assert::IsTrue(unpackFn != std::string::npos, L"F105: UnpackRawPayload not found in CaptureImpl.inl");
-			const size_t finishCall = codeImpl.find("captureUnpack->FinishSession(", unpackFn);
+			const size_t finishCall = rawImpl.find("captureUnpack->FinishSession(", unpackFn);
 			Assert::IsTrue(finishCall != std::string::npos, L"F105: UnpackRawPayload must call captureUnpack->FinishSession");
-			const size_t engageCall = codeImpl.find("EngageFallback(id, reason);", finishCall);
+			const size_t engageCall = rawImpl.find("EngageFallback(id, reason);", finishCall);
 			Assert::IsTrue(engageCall != std::string::npos && (engageCall - finishCall) < 500,
 				L"F105: UnpackRawPayload FinishSession callback must engage fallback via EngageFallback(id, reason)");
 		}

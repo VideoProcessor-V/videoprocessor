@@ -2331,14 +2331,14 @@ namespace LookAheadWalkTest
 					memo->OnSeal(n);
 					feed->OnTaken(n, 1u);
 
-					// 3. Post-Begin(N) retry step via the real MotionAhead::RunQueueWalk seam (no hand-reset of
-					//    motionAheadP1DeferStreak and no inline duplicated LvrHostQueueDispatch condition).
-					//    Negative control (enableS4PostBeginRetry == false): simply omits the post-Begin retry walk,
+					// 3. Post-Begin(N) retry step via the real MotionAhead::ShouldRetryOneAheadAfterBegin gate (M11)
+					//    and MotionAhead::RunQueueWalk seam (no hand-reset of motionAheadP1DeferStreak).
+					//    Negative control (enableS4PostBeginRetry == false): omits the post-Begin retry walk,
 					//    observing the exact real unretried behavior without mutating production streak state.
-					//    NOTE: LvrHostQueueDispatch.cpp is compiled strictly into VPRenderer*.dll (VpvRendererCommon.items.props:50)
-					//    with no exported test entrypoint for OnFrameDequeued's S4 retry gate; invoking that exact host gate
-					//    requires a Blue-Team production extraction/export.
-					if (enableS4PostBeginRetry)
+					if (enableS4PostBeginRetry && MotionAhead::ShouldRetryOneAheadAfterBegin(
+						impl.queueAheadCapacity.load(std::memory_order_acquire),
+						static_cast<int>(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire)),
+						feed->HasWaitingAfter(n, 1u)))
 					{
 						++out.postBeginRetries;
 						std::vector<FakeNativeQueued> retryBatch{ makeQueued(nextSeq) };
@@ -2402,6 +2402,21 @@ namespace LookAheadWalkTest
 				L"S4: post-Begin retry must deliver every 1-ahead pair (N -> N+1) in Games mode");
 			Assert::AreEqual<uint64_t>(0ull, afterS4.p1LateDrops,
 				L"S4: 0 P1-late drops with post-Begin retry active");
+
+			// M11 direct gate truth-table assertions & negative controls.
+			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 1, false),
+				L"M11: 1-ahead with p1DeferStreak > 0 must retry");
+			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 0, true),
+				L"M11: 1-ahead with waiting frame after source must retry");
+			Assert::IsTrue(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 2, true));
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(1, 0, false),
+				L"M11 negative control: 1-ahead idle (streak=0, no waiting) must NOT retry");
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(2, 5, true),
+				L"M11 negative control: deep queue (aheadCap=2) must NOT retry");
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(0, 5, true),
+				L"M11 negative control: 0-ahead Competitive queue must NOT retry");
+			Assert::IsFalse(MotionAhead::ShouldRetryOneAheadAfterBegin(-1, 5, true),
+				L"M11 negative control: unknown aheadCap (-1) must NOT retry");
 		}
 	};
 }

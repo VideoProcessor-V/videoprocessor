@@ -1480,7 +1480,9 @@ namespace VideoProcessorTest
 				Assert::AreEqual(static_cast<uint64_t>(0), exact24.Counters().totalSlips);
 			}
 
-			// 2. 24.0 -> 59.94 Hz (ratio = 2.4975025...): periodic 2-2 adjustments (no 3-3 repeat slip).
+			// 2. 24.0 -> 59.94 Hz (ratio = 2.4975025..., rel -0.001): periodic 2-2 Drop slip adjustments
+			//    (M4: symmetric with 23.976->60 3-3 Repeat slips), surfaced via SlipAction::Drop while
+			//    repeatPriorVsyncs stays 0.
 			{
 				LowLatencyScheduler sched;
 				FrameInput in;
@@ -1500,14 +1502,47 @@ namespace VideoProcessorTest
 						Assert::IsTrue(d.vsyncDelta == 2 || d.vsyncDelta == 3,
 							L"24->59.94 must stay on {2, 3} refresh cadence steps");
 						if (k > 1 && prevDelta == 2 && d.vsyncDelta == 2)
+						{
+							Assert::IsTrue(d.slip.action == SlipAction::Drop &&
+								d.slip.reason == SlipReason::SourceFasterThanDisplay &&
+								d.slip.count == 1u &&
+								!d.diagnosticNote.empty(),
+								L"M4: 24->59.94 2-2 adjustment must be surfaced and counted as a Drop slip");
 							++doubleTwoSteps;
+						}
 						prevDelta = d.vsyncDelta;
 					}
 				}
 				Assert::IsTrue(doubleTwoSteps >= 4u && doubleTwoSteps <= 6u,
-					L"24->59.94 over 2000 frames must produce ~5 periodic 2-2 cadence steps");
+					L"24->59.94 over 2000 frames must produce ~5 periodic 2-2 Drop slips");
 				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().repeats);
-				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().drops);
+				Assert::AreEqual(static_cast<uint64_t>(doubleTwoSteps), sched.Counters().drops);
+				Assert::AreEqual(static_cast<uint64_t>(doubleTwoSteps), sched.Counters().totalSlips);
+			}
+
+			// M4 exact half-integer & non-near-half negative controls: 23.976->59.94 (ratio=2.500000)
+			// and 24.0->70.0 (rel +0.167 outside kNearHalfPulldownMaxRelDrift) must both emit 0 slips.
+			{
+				const struct { double src; double disp; const wchar_t* label; } zeroSlipPairs[] = {
+					{ 24000.0 / 1001.0, 60000.0 / 1001.0, L"M4: exact 23.976->59.94 must produce 0 slips" },
+					{ 24.0, 70.0, L"M4: non-near-half 24->70 must produce 0 slips" }
+				};
+				for (const auto& pair : zeroSlipPairs)
+				{
+					LowLatencyScheduler sched;
+					FrameInput in;
+					in.sourceRateHz = pair.src;
+					in.displayRateHz = pair.disp;
+					in.mode = VpSkeleton::Admission::LatencyMode::Games;
+					for (int k = 0; k < kFrames; ++k)
+					{
+						in.sourceTimeSeconds = static_cast<double>(k) / pair.src;
+						const ScheduleDecision d = sched.ScheduleFrame(in);
+						Assert::IsTrue(d.valid && !d.dropFrame);
+						Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					}
+					Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().totalSlips, pair.label);
+				}
 			}
 
 			// 3. 23.976 -> 50.0 Hz (ratio = 2.0854...): outside integer cadence hysteresis -> {2, 3} steps, 0 slips.
@@ -1636,30 +1671,68 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(PendingDropChunks_DriftDropDoesNotDiscardAdjacentQueueOverflowDrop)
 		{
-			// Fixed LvrHostQueueDispatch.cpp:615 path passes driftDropDelta = 0u to BuildPendingDropChunks
-			// because m_sceneCorrectionDropCount increments AFTER OnFrameDequeued on an already-dequeued frame.
-			// Adjacent un-dequeued queue drops {101, 102} immediately before survivor 103 MUST both be emitted.
-			const std::vector<uint64_t> pending = { 101u, 102u };
-			const auto fixedChunks = Vpv::QueueFlight::BuildPendingDropChunks(pending, 103u, 0u);
-			Assert::AreEqual(size_t{ 1 }, fixedChunks.size());
-			Assert::AreEqual(uint64_t{ 103u }, fixedChunks[0].survivorSeq);
-			Assert::AreEqual(uint32_t{ 2u }, fixedChunks[0].count);
+			using Vpv::QueueFlight::BuildDequeueDropActions;
+			using Vpv::QueueFlight::DequeueDropAction;
 
-			// Negative control (pre-fix call passing driftDropDelta = 1u): silently strips adjacent drop 102!
-			const auto preFixChunks = Vpv::QueueFlight::BuildPendingDropChunks(pending, 103u, 1u);
-			Assert::AreEqual(size_t{ 1 }, preFixChunks.size());
-			Assert::AreEqual(uint64_t{ 102u }, preFixChunks[0].survivorSeq);
-			Assert::AreEqual(uint32_t{ 1u }, preFixChunks[0].count);
+			// H5 / M3 real runtime seam (BuildDequeueDropActions):
+			// Adjacent un-dequeued queue drops {101, 102} + driftDropDelta = 1u (prevSourceSequence = 100,
+			// sourceSequence = 103, same gen) MUST preserve {101, 102} intact AND target drift drop at
+			// live survivor 103 (NOT evicted 101!).
+			{
+				const std::vector<DequeueDropAction> actions = BuildDequeueDropActions(
+					{ 101u, 102u }, 0u, 1u, 103u, 100u, 1u, 1u, false, nullptr);
+				Assert::AreEqual(size_t{ 2 }, actions.size(),
+					L"H5: adjacent drops {101, 102} + driftDropDelta=1 must emit PendingDropChunk + DriftDrop");
+				Assert::IsTrue(actions[0].kind == DequeueDropAction::Kind::PendingDropChunk);
+				Assert::AreEqual(uint64_t{ 103u }, actions[0].survivorSeq);
+				Assert::AreEqual(uint32_t{ 2u }, actions[0].count);
+				Assert::IsTrue(actions[1].kind == DequeueDropAction::Kind::DriftDrop);
+				Assert::AreEqual(uint64_t{ 103u }, actions[1].survivorSeq,
+					L"M3: evicted prevSourceSequence+1 (101) must NEVER be emitted as the drift survivor");
+				Assert::AreEqual(uint32_t{ 1u }, actions[1].count);
+			}
 
-			// Single adjacent queue drop {102} before survivor 103 with driftDropDelta = 1u:
-			// pre-fix drops the entire notification; fixed preserves it intact.
-			const auto fixedSingle = Vpv::QueueFlight::BuildPendingDropChunks({ 102u }, 103u, 0u);
-			Assert::AreEqual(size_t{ 1 }, fixedSingle.size());
-			Assert::AreEqual(uint64_t{ 103u }, fixedSingle[0].survivorSeq);
-			Assert::AreEqual(uint32_t{ 1u }, fixedSingle[0].count);
-			const auto preFixSingle = Vpv::QueueFlight::BuildPendingDropChunks({ 102u }, 103u, 1u);
-			Assert::AreEqual(size_t{ 0 }, preFixSingle.size(),
-				L"Negative control: pre-fix drift-drop suffix subtraction discards adjacent queue drop 102");
+			// Negative control (M3): when prevSourceSequence + 1 (101) was NOT evicted, DriftDrop targets 101.
+			{
+				const std::vector<DequeueDropAction> actions = BuildDequeueDropActions(
+					{}, 0u, 1u, 103u, 100u, 1u, 1u, false, nullptr);
+				Assert::AreEqual(size_t{ 1 }, actions.size());
+				Assert::IsTrue(actions[0].kind == DequeueDropAction::Kind::DriftDrop);
+				Assert::AreEqual(uint64_t{ 101u }, actions[0].survivorSeq,
+					L"M3 negative control: non-evicted prevSourceSequence+1 (101) remains the drift survivor");
+				Assert::AreEqual(uint32_t{ 1u }, actions[0].count);
+			}
+
+			// Negative control (H5 pre-fix suffix subtraction): BuildPendingDropChunks(..., driftDropDelta=1u)
+			// silently drops adjacent queue drop 102; passing driftDropDelta=0u preserves {101, 102}.
+			{
+				const auto preFixChunks = Vpv::QueueFlight::BuildPendingDropChunks({ 101u, 102u }, 103u, 1u);
+				Assert::AreEqual(size_t{ 1 }, preFixChunks.size());
+				Assert::AreEqual(uint64_t{ 102u }, preFixChunks[0].survivorSeq);
+				Assert::AreEqual(uint32_t{ 1u }, preFixChunks[0].count);
+				const auto preFixSingle = Vpv::QueueFlight::BuildPendingDropChunks({ 102u }, 103u, 1u);
+				Assert::AreEqual(size_t{ 0 }, preFixSingle.size(),
+					L"Negative control: pre-fix drift-drop suffix subtraction discards adjacent queue drop 102");
+			}
+
+			// H5 overflow suppression: pendingDropOverflowCount > 0u emits ONLY OverflowGap and suppresses
+			// redundant pre-overflow PendingDropChunk / DriftDrop events.
+			{
+				const std::vector<DequeueDropAction> ovDefault = BuildDequeueDropActions(
+					{ 101u, 102u }, 3u, 1u, 103u, 100u, 1u, 1u, false, nullptr);
+				Assert::AreEqual(size_t{ 1 }, ovDefault.size(),
+					L"H5: overflow must emit only OverflowGap and suppress pre-overflow chunks/drift drops");
+				Assert::IsTrue(ovDefault[0].kind == DequeueDropAction::Kind::OverflowGap);
+				Assert::IsTrue(ovDefault[0].dropListOverflow);
+				Assert::AreEqual(std::string("queue drop tracker overflow"), std::string(ovDefault[0].gapCause));
+
+				const std::vector<DequeueDropAction> ovCustom = BuildDequeueDropActions(
+					{ 101u }, 1u, 1u, 103u, 100u, 1u, 1u, true, "custom gap");
+				Assert::AreEqual(size_t{ 1 }, ovCustom.size());
+				Assert::IsTrue(ovCustom[0].kind == DequeueDropAction::Kind::OverflowGap);
+				Assert::IsTrue(ovCustom[0].dropListOverflow);
+				Assert::AreEqual(std::string("custom gap"), std::string(ovCustom[0].gapCause));
+			}
 
 			// QueueFlightStateT overflow counter contract: > kMaxPendingDropSeqs records exact overflow count.
 			using FlightState = Vpv::QueueFlight::QueueFlightStateT<int>;
@@ -1671,32 +1744,169 @@ namespace VideoProcessorTest
 			Assert::AreEqual(uint64_t{ 4u }, flight.pendingDropSeqsOverflowCount);
 			flight.ResetLocked(FlightState::ResetMode::GenerationReset);
 			Assert::AreEqual(uint64_t{ 0u }, flight.pendingDropSeqsOverflowCount);
+
+			// L3 real runtime seam (IsSteadySubRateStream): requires >= kMinSteadySubRateFrames (3)
+			// consecutive non-repeat frames with uniform gapFrames > 0 and gapCause == "missed frames".
+			{
+				struct SimQueued { bool cadenceRepeat; const int* state; uint64_t sourceSequence; };
+				struct SimMeta { bool gapBefore; uint32_t gapFrames; const char* gapCause; };
+				const int liveState = 1;
+				auto runCheck = [&](const std::deque<SimQueued>& q, const std::unordered_map<uint64_t, SimMeta>& m) {
+					return Vpv::QueueFlight::IsSteadySubRateStream(q, m);
+				};
+				Assert::AreEqual(size_t{ 3 }, Vpv::QueueFlight::kMinSteadySubRateFrames);
+
+				// Negative control 1: shallow queue (< 3 non-repeat frames) returns false.
+				std::deque<SimQueued> q2 = {
+					{ false, &liveState, 1u }, { false, &liveState, 2u }
+				};
+				std::unordered_map<uint64_t, SimMeta> m2 = {
+					{ 1u, { true, 2u, "missed frames" } },
+					{ 2u, { true, 2u, "missed frames" } }
+				};
+				Assert::IsFalse(runCheck(q2, m2),
+					L"L3: 2 consecutive missed-frames gaps (< 3) must NOT be treated as steady sub-rate");
+
+				// Positive: 3 uniform "missed frames" frames returns true (and repeats do not distort count).
+				std::deque<SimQueued> q3 = {
+					{ false, &liveState, 1u }, { false, &liveState, 2u }, { false, &liveState, 3u }
+				};
+				std::unordered_map<uint64_t, SimMeta> m3 = {
+					{ 1u, { true, 2u, "missed frames" } },
+					{ 2u, { true, 2u, "missed frames" } },
+					{ 3u, { true, 2u, "missed frames" } }
+				};
+				Assert::IsTrue(runCheck(q3, m3),
+					L"L3: >= 3 uniform 'missed frames' gaps must return true");
+
+				// Negative control 2: mismatched gapFrames returns false.
+				m3[2u].gapFrames = 3u;
+				Assert::IsFalse(runCheck(q3, m3),
+					L"L3: mismatched gapFrames must return false");
+
+				// Negative control 3: non-"missed frames" gapCause returns false.
+				m3[2u].gapFrames = 2u;
+				m3[2u].gapCause = "queue overflow";
+				Assert::IsFalse(runCheck(q3, m3),
+					L"L3: non-'missed frames' gapCause must return false");
+
+				// Cadence repeat ignored: 2 real + 1 repeat -> false; 3 real + 1 repeat -> true.
+				q2.push_back({ true, &liveState, 2u });
+				Assert::IsFalse(runCheck(q2, m2),
+					L"L3: cadenceRepeat must not count toward kMinSteadySubRateFrames");
+				m3[2u].gapCause = "missed frames";
+				q3.push_back({ true, &liveState, 3u });
+				Assert::IsTrue(runCheck(q3, m3),
+					L"L3: 3 real uniform frames + cadenceRepeat must still return true");
+			}
 		}
 
 		TEST_METHOD(ArrivalWalkTimeMargin_LedOnlyTriggerAndStaleLedMeanExclusion)
 		{
-			// 1. LED-only walk (ledWanted && !motionRunning): ShouldTriggerArrivalMotionWalk with
-			//    lastSubmittedSeq = 0u triggers cleanly on any newly arrived frame without a motion producer.
-			Assert::IsTrue(VpQueueRules::ShouldTriggerArrivalMotionWalk(5u, 0u, 1u, 4u, 1u),
-				L"LED-only arrival walk must trigger when newestSeq advances even with no motion producer");
-			Assert::IsFalse(VpQueueRules::ShouldTriggerArrivalMotionWalk(5u, 5u, 1u, 4u, 1u),
-				L"Negative control: passing lastSubmittedSeq == newestSeq suppresses the arrival walk");
+			using VpQueueTiming::ArrivalWalkDecision;
+			using VpQueueTiming::ArrivalWalkMarginInput;
+			using VpQueueTiming::EvaluateArrivalWalk;
 
-			// 2. Stale meanLedMs exclusion when !ledWanted (matching QueueDelayHold.inl:321-340):
+			// 1. H6 real runtime seam (EvaluateArrivalWalk): LED-only walk (ledWanted && !motionRunning)
+			//    with producerLastSubmitted == newestSeq still triggers LED walk cleanly!
+			{
+				ArrivalWalkMarginInput in;
+				in.timeLeftMicros = 2000;
+				in.requireMargin = true;
+				in.motionRunning = false;
+				in.ledWanted = true;
+				in.ledWalkCount = 0;
+				in.ledWalkTotalMs = 0.0;
+				in.newestSeq = 5u;
+				in.producerLastSubmitted = 5u;
+				in.convertedReadyCount = 1u;
+				in.lastArrivalWalkedSeq = 4u;
+				in.lastArrivalWalkedReady = 1u;
+				const ArrivalWalkDecision d = EvaluateArrivalWalk(in);
+				Assert::IsTrue(d.allowedByMargin);
+				Assert::IsTrue(d.ledShouldWalk,
+					L"H6: LED-only walk must trigger even when producerLastSubmitted == newestSeq");
+				Assert::IsFalse(d.motionShouldWalk);
+				Assert::IsTrue(d.shouldWalk);
+				Assert::AreEqual(int64_t{ 1000 }, d.requiredMicros);
+			}
+
+			// Negative control: motion-only with producerLastSubmitted == newestSeq is suppressed.
+			{
+				ArrivalWalkMarginInput in;
+				in.timeLeftMicros = 2000;
+				in.requireMargin = true;
+				in.motionRunning = true;
+				in.ledWanted = false;
+				in.newestSeq = 5u;
+				in.producerLastSubmitted = 5u;
+				in.convertedReadyCount = 1u;
+				in.lastArrivalWalkedSeq = 4u;
+				in.lastArrivalWalkedReady = 1u;
+				const ArrivalWalkDecision d = EvaluateArrivalWalk(in);
+				Assert::IsTrue(d.allowedByMargin);
+				Assert::IsFalse(d.motionShouldWalk,
+					L"H6 negative control: motion walk must stay suppressed when producerLastSubmitted == newestSeq");
+				Assert::IsFalse(d.shouldWalk);
+			}
+
+			// 2. H6 stale meanLedMs exclusion when !ledWanted:
 			//    motionRunning=true (0.5 ms mean, 10 samples), stale ledMean=20.0 ms (10 samples), 2.0 ms remaining.
-			constexpr int64_t kTimeLeftUs = 2000;
-			constexpr double kMotionMeanMs = 0.5;
-			constexpr uint64_t kMotionCount = 10u;
-			constexpr double kStaleLedMeanMs = 20.0;
-			constexpr uint64_t kStaleLedCount = 10u;
-			const bool allowedWithoutStaleLed = VpQueueTiming::ArrivalWalkHasTimeMargin(
-				kTimeLeftUs, kMotionMeanMs, kMotionCount);
-			Assert::IsTrue(allowedWithoutStaleLed,
-				L"Excluding stale meanLedMs when !ledWanted must allow motion walk inside 2 ms margin");
-			const bool blockedWithStaleLed = VpQueueTiming::ArrivalWalkHasTimeMargin(
-				kTimeLeftUs, kMotionMeanMs + kStaleLedMeanMs, kMotionCount + kStaleLedCount);
-			Assert::IsFalse(blockedWithStaleLed,
-				L"Negative control: including stale 20 ms LED mean falsely blocks the 0.5 ms motion walk");
+			{
+				ArrivalWalkMarginInput in;
+				in.timeLeftMicros = 2000;
+				in.requireMargin = true;
+				in.motionRunning = true;
+				in.motionWalkCount = 10u;
+				in.motionWalkTotalMs = 5.0; // mean 0.5 ms = 500 us
+				in.ledWanted = false;
+				in.ledWalkCount = 10u;
+				in.ledWalkTotalMs = 200.0; // stale mean 20.0 ms
+				in.newestSeq = 6u;
+				in.producerLastSubmitted = 4u;
+				in.convertedReadyCount = 1u;
+				in.lastArrivalWalkedSeq = 4u;
+				in.lastArrivalWalkedReady = 1u;
+				const ArrivalWalkDecision dNoLed = EvaluateArrivalWalk(in);
+				Assert::AreEqual(int64_t{ 500 }, dNoLed.requiredMicros,
+					L"H6: stale LED mean must be excluded from requiredMicros when !ledWanted");
+				Assert::IsTrue(dNoLed.allowedByMargin && dNoLed.motionShouldWalk && dNoLed.shouldWalk);
+				Assert::IsFalse(dNoLed.ledShouldWalk);
+
+				// Negative control: when ledWanted == true, the 20 ms LED mean IS charged and blocks inside 2 ms.
+				in.ledWanted = true;
+				const ArrivalWalkDecision dWithLed = EvaluateArrivalWalk(in);
+				Assert::AreEqual(int64_t{ 20500 }, dWithLed.requiredMicros);
+				Assert::IsFalse(dWithLed.allowedByMargin || dWithLed.shouldWalk,
+					L"H6 negative control: active 20 ms LED mean blocks the walk inside 2 ms margin");
+			}
+
+			// 3. L4: measured motion walk (500 us) + active UNMEASURED LED walk MUST still charge the
+			//    1000 us cold-start floor for LED (total requiredMicros == 1500 us).
+			{
+				ArrivalWalkMarginInput in;
+				in.timeLeftMicros = 1200; // covers motion (500 us) alone, NOT motion + LED floor (1500 us)
+				in.requireMargin = true;
+				in.motionRunning = true;
+				in.motionWalkCount = 10u;
+				in.motionWalkTotalMs = 5.0; // 500 us
+				in.ledWanted = true;
+				in.ledWalkCount = 0u;
+				in.ledWalkTotalMs = 0.0; // unmeasured -> 1000 us cold-start floor
+				in.newestSeq = 6u;
+				in.producerLastSubmitted = 4u;
+				in.convertedReadyCount = 1u;
+				in.lastArrivalWalkedSeq = 4u;
+				in.lastArrivalWalkedReady = 1u;
+				const ArrivalWalkDecision dTight = EvaluateArrivalWalk(in);
+				Assert::AreEqual(int64_t{ 1500 }, dTight.requiredMicros,
+					L"L4: unmeasured active LED walk must still charge 1000 us cold-start floor alongside measured motion");
+				Assert::IsFalse(dTight.allowedByMargin || dTight.shouldWalk);
+
+				in.timeLeftMicros = 1600;
+				const ArrivalWalkDecision dOk = EvaluateArrivalWalk(in);
+				Assert::IsTrue(dOk.allowedByMargin && dOk.motionShouldWalk && dOk.ledShouldWalk && dOk.shouldWalk);
+			}
 		}
 	};
 }

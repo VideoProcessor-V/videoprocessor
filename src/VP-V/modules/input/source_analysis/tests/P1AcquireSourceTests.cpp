@@ -1827,5 +1827,156 @@ namespace P1AcquireSourceTestsNs
 				}
 			}
 		}
+
+		// M12 / M1: Force DV 12-bit ShareViewOf12 refusal via SetForceDv12FallbackForTesting(true)
+		// (RAII-reset to false) and assert:
+		//  - P1CpuFill declines cleanly (does NOT store shift-6 bytes under the shift-4 contract!)
+		//  - OnStatus(Fallbacks) emits the non-zero DV12 fallback line
+		//  - Negative control with force=false succeeds with exact shift-4 bytes and 0 fallback lines.
+		// Note on M2: exact deadline-boundary publication race inside P1CpuFill's WaitForLane is
+		// non-deterministic in a pure CPU unit test; the final ReadPublishedBytes check matches
+		// SkeletonAcquire.cpp and is exercised structurally under Part 3/4 load tests above.
+		TEST_METHOD(M12_M1_ForcedDv12FallbackDeclinesWithoutShift6AndEmitsFallbackStatus)
+		{
+			struct ForceDv12FallbackGuard
+			{
+				explicit ForceDv12FallbackGuard(bool enable)
+				{
+					Vpv::FrameAnalysis::SetForceDv12FallbackForTesting(enable);
+				}
+				~ForceDv12FallbackGuard()
+				{
+					Vpv::FrameAnalysis::SetForceDv12FallbackForTesting(false);
+				}
+				ForceDv12FallbackGuard(const ForceDv12FallbackGuard&) = delete;
+				ForceDv12FallbackGuard& operator=(const ForceDv12FallbackGuard&) = delete;
+			};
+			struct MemoBackedDemand : Vpv::Skeleton::IExternalDemand
+			{
+				SkeletonMemo* memo = nullptr;
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&,
+					const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				SkeletonMemo::Registration RegisterOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->RegisterOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::Registered;
+				}
+				bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit) override
+				{
+					return memo ? memo->UnregisterOwnerFill(id, form, unit) : true;
+				}
+			};
+			struct FakeSkeleton : Vpv::Hub::ISkeletonModule
+			{
+				MemoBackedDemand demand;
+				const char* Name() const override { return "test.p1_cpu_fill.m12_skeleton"; }
+				void* Query(const char* id) override
+				{
+					return id != nullptr && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
+				}
+			};
+			struct ScopedHub
+			{
+				int host = 0;
+				SkeletonMemo memo;
+				ScopedHub()
+				{
+					memo.SetHost(&host);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					std::unique_ptr<FakeSkeleton> sk(new FakeSkeleton());
+					sk->demand.memo = &memo;
+					Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(sk));
+					Vpv::FrameAnalysis::RegisterP1CpuModule();
+					Vpv::FrameAnalysis::NoteP1CpuDemand(&host, true);
+				}
+				~ScopedHub()
+				{
+					Vpv::FrameAnalysis::NoteP1CpuDemand(&host, false);
+					VpFrameAnalysis::ReleasePlanePool(&host);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			};
+
+			constexpr int kW = 64, kH = 48;
+			const size_t rowBytes = static_cast<size_t>(kW) * 4u;
+			std::vector<uint8_t> dvBuf(rowBytes * static_cast<size_t>(kH));
+			uint32_t seed = 0x12CAFE01u;
+			for (uint8_t& b : dvBuf)
+			{
+				seed = seed * 1664525u + 1013904223u;
+				b = static_cast<uint8_t>(seed >> 24);
+			}
+			VpvAnalysisLumaSource src{};
+			src.data = dvBuf.data();
+			src.dataBytes = dvBuf.size();
+			src.rowBytes = rowBytes;
+			src.width = kW;
+			src.height = kH;
+			src.encoding = VideoFrameEncoding::R210;
+			src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+			src.rgbBitAlignment = 1;
+			src.limitedDomain = true;
+			src.fullRangeYuv = false;
+
+			// 1. Forced DV12 ShareViewOf12 refusal (M12 / M1): must decline cleanly (NOT store shift-6
+			//    bytes under the shift-4 contract) and emit non-zero OnStatus(Fallbacks) DV12 line.
+			{
+				ScopedHub hub;
+				ForceDv12FallbackGuard forceGuard(true);
+				Vpv::FrameAnalysis::OfferP1CpuSource(&hub.host, 10u, src);
+				const AcquireResult acq = hub.memo.Acquire(kP1HalfLuma, 10u, AcquireForm::Cpu);
+				Assert::IsTrue(acq.status == AcquireStatus::Unavailable && acq.cause == AcquireCause::OwnerDeclined,
+					L"M1/M12: forced DV12 ShareViewOf12 refusal must decline instead of storing shift-6 bytes");
+				Assert::IsTrue(hub.memo.LastCause(kP1HalfLuma).find("dv12") != std::string::npos,
+					L"M12: decline reason must explicitly identify DV12 fallback");
+
+				RendererExtension::Context statusCtx{};
+				statusCtx.host = &hub.host;
+				std::vector<std::string> statusLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(
+					statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
+				bool sawDv12Fallback = false;
+				for (const std::string& line : statusLines)
+				{
+					if (line.find("DV 12-bit ShareViewOf12 fell back") != std::string::npos)
+						sawDv12Fallback = true;
+				}
+				Assert::IsTrue(sawDv12Fallback,
+					L"M12: forced DV12 fallback must emit visible DV12 fallback line on OnStatus(Fallbacks)");
+			}
+
+			// 2. Negative control (force=false): succeeds cleanly with exact shift-4 bytes & 0 fallback lines.
+			{
+				ScopedHub hub;
+				ForceDv12FallbackGuard forceGuard(false);
+				SourceFrameView view12;
+				Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(10u, src, view12, &hub.host));
+				Assert::AreEqual(uint8_t(4), view12.msbShift);
+				const Dims dvDims{ uint32_t(kW), uint32_t(kH) };
+				std::vector<uint8_t> wantBytes(VpLaneProducts::HalfLumaBytes(dvDims));
+				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view12, wantBytes.data(), wantBytes.size()));
+
+				Vpv::FrameAnalysis::OfferP1CpuSource(&hub.host, 10u, src);
+				const AcquireResult acq = hub.memo.Acquire(kP1HalfLuma, 10u, AcquireForm::Cpu);
+				Assert::IsTrue(acq.Ok() && acq.cpu != nullptr && acq.cpuBytes == wantBytes.size(),
+					L"M12 negative control: unforced DV12 P1CpuFill must succeed");
+				Assert::AreEqual(0, std::memcmp(wantBytes.data(), acq.cpu, wantBytes.size()),
+					L"M12 negative control: unforced DV12 P1CpuFill must match exact shift-4 bytes");
+
+				RendererExtension::Context statusCtx{};
+				statusCtx.host = &hub.host;
+				std::vector<std::string> statusLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(
+					statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
+				for (const std::string& line : statusLines)
+				{
+					Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 fell back") == std::string::npos,
+						L"M12 negative control: clean DV12 fill must emit 0 DV12 fallback status lines");
+				}
+			}
+		}
 	};
 }

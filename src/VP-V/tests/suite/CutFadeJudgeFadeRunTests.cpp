@@ -3855,5 +3855,118 @@ namespace CutFadeJudgeFadeRunTestsNs
 				L"48-frame pan + slow fade-in must hit >= 40/48 frames across multiple midP99 leapfrogs");
 			Assert::AreEqual(0, Count(res, size_t(pre + nIn), recs.size()), L"0 false fades during post-fade pure pan");
 		}
+
+		// H2 regression: validated matching black-bar (letterbox) active rectangles MUST be masked
+		// consistently across ClassifyEvents (PairEventsOf) and FoldFadeRun, matching active-content-only
+		// fade detection while an unmasked negative control (rectFound = 0) exposes the black-bar hazard
+		// (distorted MeanCellDifference / Flatness / missed or delayed fade).
+		TEST_METHOD(H2_LetterboxedFadeMatchesActiveContentOnlyWhileUnmaskedBarsDiverge)
+		{
+			using namespace VpUnit::CutFadeJudge;
+			constexpr uint32_t kBarRows = 18u; // 20% top + 20% bottom letterbox -> 60% active picture (>= 50% required)
+			constexpr uint32_t kActiveY0 = kBarRows;
+			constexpr uint32_t kActiveY1 = kH - kBarRows;
+			constexpr uint32_t kActiveH = kActiveY1 - kActiveY0;
+
+			auto makeLetterboxRecord = [&](double gain, uint32_t k, bool setBarRect) -> Record {
+				std::vector<uint16_t> half(size_t(kW) * kH, static_cast<uint16_t>(kBlack));
+				for (uint32_t y = kActiveY0; y < kActiveY1; ++y)
+				{
+					for (uint32_t x = 0; x < kW; ++x)
+					{
+						const int64_t base = 12288 + (int64_t(x) * 44000) / int64_t(kW - 1);
+						const double v = kBlack + gain * (double(base) - kBlack) + double(Noise(x, y, k));
+						half[size_t(y) * kW + x] = static_cast<uint16_t>(
+							(std::min)(65535.0, (std::max)(0.0, std::floor(v + 0.5))));
+					}
+				}
+				Record r = MakeRecordFromHalf(half);
+				if (setBarRect)
+				{
+					r.rectFound = 1u;
+					r.rectX0 = 0u;
+					r.rectX1 = kW;
+					r.rectY0 = kActiveY0;
+					r.rectY1 = kActiveY1;
+				}
+				else
+				{
+					r.rectFound = 0u;
+					r.rectX0 = 0u;
+					r.rectX1 = kW;
+					r.rectY0 = 0u;
+					r.rectY1 = kH;
+				}
+				return r;
+			};
+
+			auto makeActiveOnlyRecord = [&](double gain, uint32_t k) -> Record {
+				std::vector<uint16_t> active(size_t(kW) * kActiveH, static_cast<uint16_t>(kBlack));
+				for (uint32_t y = 0; y < kActiveH; ++y)
+				{
+					for (uint32_t x = 0; x < kW; ++x)
+					{
+						const int64_t base = 12288 + (int64_t(x) * 44000) / int64_t(kW - 1);
+						const double v = kBlack + gain * (double(base) - kBlack) + double(Noise(x, y + kActiveY0, k));
+						active[size_t(y) * kW + x] = static_cast<uint16_t>(
+							(std::min)(65535.0, (std::max)(0.0, std::floor(v + 0.5))));
+					}
+				}
+				std::vector<uint8_t> buf(VpUnit::SourceStats::kRecordBytes);
+				Record r;
+				Assert::IsTrue(VpUnit::SourceStats::ComputeRecord(active.data(), kW, kActiveH, buf.data(), buf.size()));
+				Assert::IsTrue(VpUnit::SourceStats::ReadRecord(buf.data(), buf.size(), &r));
+				r.rectFound = 0u;
+				return r;
+			};
+
+			const int pre = 8, nFade = 30, post = 8;
+			std::vector<Record> maskedRecs, unmaskedRecs, activeRecs;
+			uint32_t k = 0;
+			auto pushFrame = [&](double gain) {
+				maskedRecs.push_back(makeLetterboxRecord(gain, k, true));
+				unmaskedRecs.push_back(makeLetterboxRecord(gain, k, false));
+				activeRecs.push_back(makeActiveOnlyRecord(gain, k));
+				++k;
+			};
+			for (int i = 0; i < pre; ++i)
+				pushFrame(1.0);
+			for (int i = 1; i <= nFade; ++i)
+				pushFrame(1.0 - 0.75 * double(i) / double(nFade));
+			for (int i = 0; i < post; ++i)
+				pushFrame(0.25);
+
+			Assert::IsTrue(VpUnit::SourceStats::IsValidBarRect(maskedRecs[0]),
+				L"H2 precondition: letterbox record must carry a valid black-bar rect");
+			Assert::IsFalse(VpUnit::SourceStats::IsValidBarRect(unmaskedRecs[0]),
+				L"H2 negative-control precondition: unmasked record has no bar rect");
+
+			const std::vector<Pair> maskedRes = Play(maskedRecs);
+			const std::vector<Pair> unmaskedRes = Play(unmaskedRecs);
+			const std::vector<Pair> activeRes = Play(activeRecs);
+
+			// Masked letterbox matches active-content-only fade detection (0 false fades before, >= nFade-3 during).
+			Assert::AreEqual(0, Count(maskedRes, 1, size_t(pre)),
+				L"H2: 0 false fades during static letterboxed pre-roll");
+			Assert::AreEqual(0, Count(activeRes, 1, size_t(pre)));
+			const int maskedHits = Count(maskedRes, size_t(pre), size_t(pre + nFade));
+			const int activeHits = Count(activeRes, size_t(pre), size_t(pre + nFade));
+			Assert::IsTrue(maskedHits >= nFade - 3,
+				L"H2: masked letterboxed fade must be detected across active picture");
+			Assert::IsTrue(std::abs(maskedHits - activeHits) <= 2,
+				L"H2: masked letterboxed fade must match active-content-only fade detection");
+
+			// Negative control: unmasked bars dilute MeanCellDifference compared to the masked active rect.
+			Grid gMasked0, gMasked1, gUnmasked0, gUnmasked1;
+			GridOf(maskedRecs[size_t(pre)], &gMasked0);
+			GridOf(maskedRecs[size_t(pre + 10)], &gMasked1);
+			GridOf(unmaskedRecs[size_t(pre)], &gUnmasked0);
+			GridOf(unmaskedRecs[size_t(pre + 10)], &gUnmasked1);
+			const double diffMasked = MeanCellDifference(gMasked0, gMasked1);
+			const double diffUnmasked = MeanCellDifference(gUnmasked0, gUnmasked1);
+			Assert::IsTrue(diffMasked > diffUnmasked * 1.35,
+				L"H2 negative control: unmasked 40% black bars must measurably dilute MeanCellDifference vs masked active rect");
+			(void)unmaskedRes;
+		}
 	};
 }

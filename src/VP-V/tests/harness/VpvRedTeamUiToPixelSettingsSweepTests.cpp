@@ -3212,10 +3212,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						stDj05 + "' err=" + std::to_string(sDj05Anchor) +
 						", dj05ExtraShiftPx=" + std::to_string(sDj05ExtraShiftPx) +
 						", dj10='" + stDj10 + "' err=" + std::to_string(sDj10Anchor) + dj05HoldDiag + ")").c_str());
-				Assert::IsTrue(s10 > 1.5 && sCam > 1.5 &&
+				Assert::IsTrue(s10 > 1.5 && sCamMin > 1.5 &&
 					stInterp.find("interpolating") != std::string::npos,
 					SweepWide("Live subframe interpolation must shift same-sourceSequence bar centroid > 1.5 px (interp=" +
-						std::to_string(s10) + ", camFastObj=" + std::to_string(sCam) +
+						std::to_string(s10) + ", camFastObjMin=" + std::to_string(sCamMin) +
 						", status='" + stInterp + "')").c_str());
 			}
 

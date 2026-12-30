@@ -1566,5 +1566,148 @@ namespace VideoProcessorTest
 			Assert::IsTrue(sFinal.p1ToSubmitCount >= 1ull,
 				L"E2E: P1-to-Submit latency must be recorded from real broker publish timestamps");
 		}
+
+		// H7, M5, L8, M13 regressions:
+		//  - H7: stale gen-4 OnP1Published stamp never pollutes gen-5 OnArrival p1PublishedQpc latency;
+		//        queued gen-5 entry ignores stale gen-4 arrival and stays isolated across generation bumps.
+		//  - M5: BacklogFlush(seq <= 0) clears pendingGapSeqs_; pushing > queueCapacity distinct Gap seqs
+		//        bounds pendingGapSeqs_ and latches pendingForceBreak_ = true (suppressing cross-gap pair).
+		//  - L8 & M13: MotionFeed::OnArrival filters duplicate/non-monotonic arrivals cleanly before PumpLocked
+		//        (duplicateSubmits == 0 through MotionFeed, defense-in-depth in PumpLocked + Producer::Submit
+		//        ring tested directly); MotionFeed::StatusSegment() guard includes duplicateSubmits.
+		BEGIN_TEST_METHOD_ATTRIBUTE(H7_M5_L8_M13_StaleGenP1Stamp_GapBound_AndDupStatusCoverage)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(H7_M5_L8_M13_StaleGenP1Stamp_GapBound_AndDupStatusCoverage)
+		{
+			auto buf = std::make_shared<std::vector<uint8_t>>(64u * 48u * 3u, 72u);
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->job = [](uint64_t, uint64_t) { return true; };
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			struct StopGuard { std::shared_ptr<MotionAhead::Producer> p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer };
+			Assert::IsTrue(producer->StartForTest(seam));
+			auto hasPair = [&](uint64_t a, uint64_t b) -> bool { return producer->Take(a, b) != nullptr; };
+
+			// ---- H7: stale gen-4 OnP1Published stamp must NOT pollute gen-5 OnArrival ----
+			{
+				auto feed = std::make_shared<MotionAhead::MotionFeed>();
+				std::atomic<int> ready{ 1 };
+				feed->SetTestP1Hooks([&](uint64_t) { return ready.load(std::memory_order_acquire); }, nullptr);
+				feed->Attach(nullptr, producer);
+				struct FeedGuard { std::shared_ptr<MotionAhead::MotionFeed> f; ~FeedGuard() { if (f) { f->DetachSignal(); f->Close(); } } } fg{ feed };
+
+				feed->SyncConfig(DefaultFeedConfig(4u));
+				feed->OnP1Published(10u); // stamps earlyP1_ at gen 4
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				feed->SyncConfig(DefaultFeedConfig(5u)); // bumps to gen 5 (must not inherit gen-4 stamp)
+				feed->OnArrival(MakeFeedEntry(10u, 5u, buf));
+				const auto st = feed->SnapshotStats();
+				Assert::AreEqual(1ull, st.submits, L"H7: gen-5 frame 10 submits immediately when P1 is ready");
+				Assert::AreEqual(0ull, st.p1ToSubmitCount,
+					L"H7: gen-5 arrival must NOT inherit stale gen-4 OnP1Published QPC stamp");
+				Assert::AreEqual(0.0, st.p1ToSubmitMaxMs, 1e-9,
+					L"H7: p1ToSubmitMaxMs must stay 0.0 (unpolluted by 15 ms gen-4 gap)");
+
+				// Queued gen-5 entry waiting for P1 must ignore a stale gen-4 entry & OnP1Published wake-up.
+				ready.store(0, std::memory_order_release);
+				auto ka11 = std::make_shared<int>(11);
+				std::weak_ptr<int> w11 = ka11;
+				feed->OnArrival(MakeFeedEntry(11u, 5u, buf, ka11));
+				ka11.reset();
+				const uint64_t staleBefore = feed->SnapshotStats().staleDropped;
+				feed->OnArrival(MakeFeedEntry(11u, 4u, buf));
+				Assert::AreEqual(staleBefore + 1u, feed->SnapshotStats().staleDropped,
+					L"H7: stale gen-4 entry arriving while gen==5 must be counted in staleDropped");
+				feed->OnP1Published(11u);
+				Assert::IsFalse(w11.expired(),
+					L"H7: gen-5 waiting entry 11 must remain queued until P1 slot is genuinely ready");
+				ready.store(1, std::memory_order_release);
+				feed->OnP1Published(11u);
+				Assert::IsTrue(w11.expired(),
+					L"H7: gen-5 waiting entry 11 submits once P1 slot becomes ready");
+			}
+
+			// ---- M5: BacklogFlush(seq <= 0) clears pendingGapSeqs_; > queueCapacity Gap seqs bounded + force break ----
+			{
+				auto feed = std::make_shared<MotionAhead::MotionFeed>();
+				std::atomic<int> ready{ 1 };
+				feed->SetTestP1Hooks([&](uint64_t) { return ready.load(std::memory_order_acquire); }, nullptr);
+				feed->Attach(nullptr, producer);
+				struct FeedGuard { std::shared_ptr<MotionAhead::MotionFeed> f; ~FeedGuard() { if (f) { f->DetachSignal(); f->Close(); } } } fg{ feed };
+
+				MotionAhead::MotionFeed::Config cfg = DefaultFeedConfig(7u);
+				cfg.queueCapacity = 4u;
+				feed->SyncConfig(cfg);
+
+				// (a) Queue a Gap(50) barrier, then BacklogFlush(seq = -1) -> barrier MUST be cleared so seq 50 submits cleanly!
+				RendererExtension::QueueFacts g50;
+				g50.kind = RendererExtension::QueueEvent::Gap;
+				g50.seq = 50;
+				feed->OnQueueEvent(g50);
+				RendererExtension::QueueFacts flushAll;
+				flushAll.kind = RendererExtension::QueueEvent::BacklogFlush;
+				flushAll.seq = -1;
+				feed->OnQueueEvent(flushAll);
+				const uint64_t subsBefore50 = feed->SnapshotStats().submits;
+				feed->OnArrival(MakeFeedEntry(50u, 7u, buf));
+				Assert::AreEqual(subsBefore50 + 1u, feed->SnapshotStats().submits,
+					L"M5: BacklogFlush(seq <= 0) must clear pendingGapSeqs_ so post-flush frame 50 is not stuck behind stale gap barrier");
+
+				// (b) Establish pair (50 -> 51), then push > queueCapacity (6 > 4) distinct Gap seqs far ahead (200..205).
+				//     Evicting older barrier(s) MUST latch pendingForceBreak_ so next consecutive frame 52 breaks (51 -> 52 absent)!
+				feed->OnArrival(MakeFeedEntry(51u, 7u, buf));
+				const auto wait50_51 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (!hasPair(50u, 51u) && std::chrono::steady_clock::now() < wait50_51)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assert::IsTrue(hasPair(50u, 51u), L"M5 precondition: (50->51) published");
+				feed->OnTaken(50u, 7u);
+
+				for (int64_t gs = 200; gs < 206; ++gs)
+				{
+					RendererExtension::QueueFacts gf;
+					gf.kind = RendererExtension::QueueEvent::Gap;
+					gf.seq = gs;
+					feed->OnQueueEvent(gf);
+				}
+				feed->OnArrival(MakeFeedEntry(52u, 7u, buf));
+				feed->OnArrival(MakeFeedEntry(53u, 7u, buf));
+				const auto wait52_53 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (!hasPair(52u, 53u) && std::chrono::steady_clock::now() < wait52_53)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assert::IsFalse(hasPair(51u, 52u),
+					L"M5: overflowing pendingGapSeqs_ past queueCapacity must latch pendingForceBreak_ so (51->52) is ABSENT");
+				Assert::IsTrue(hasPair(52u, 53u),
+					L"M5: fresh pair (52->53) must resume cleanly after bounded gap overflow");
+			}
+
+			// ---- M13 / L8: OnArrival dedup guard vs Producer::Submit duplicate ring ----
+			// Note: MotionFeed::OnArrival drops already-submitted seqs before enqueue, keeping MotionFeed::duplicateSubmits == 0
+			// on normal callers; PumpLocked's submittedRing_ check is defense-in-depth (reached only if an entry bypasses OnArrival),
+			// and MotionFeed::StatusSegment() includes s.duplicateSubmits == 0 in its empty-return guard (L8).
+			{
+				auto feed = std::make_shared<MotionAhead::MotionFeed>();
+				feed->SetTestP1Hooks([](uint64_t) { return 1; }, nullptr);
+				feed->Attach(nullptr, producer);
+				struct FeedGuard { std::shared_ptr<MotionAhead::MotionFeed> f; ~FeedGuard() { if (f) { f->DetachSignal(); f->Close(); } } } fg{ feed };
+				feed->SyncConfig(DefaultFeedConfig(8u));
+				feed->OnArrival(MakeFeedEntry(80u, 8u, buf));
+				const uint64_t subs80 = feed->SnapshotStats().submits;
+				feed->OnArrival(MakeFeedEntry(80u, 8u, buf));
+				feed->OnArrival(MakeFeedEntry(79u, 8u, buf));
+				Assert::AreEqual(subs80, feed->SnapshotStats().submits,
+					L"M13: OnArrival filters duplicate/non-monotonic seqs before PumpLocked");
+				Assert::AreEqual(0ull, feed->SnapshotStats().duplicateSubmits);
+				Assert::AreEqual(0ull, feed->SnapshotStats().nonMonotonicSubmits);
+				// Direct Producer::Submit duplicate check catches non-monotonic seq 79 (< 80).
+				const auto wait80 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+				while (producer->GetStats().submits == 0 && std::chrono::steady_clock::now() < wait80)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				const uint64_t prodDupBefore = producer->GetStats().duplicateSubmits;
+				AnalysisLumaSource emptySrc;
+				producer->Submit(79u, 8u, emptySrc);
+				Assert::AreEqual(prodDupBefore + 1u, producer->GetStats().duplicateSubmits,
+					L"M13: Producer::Submit ring catches duplicate/non-monotonic submit directly");
+			}
+		}
 	};
 }

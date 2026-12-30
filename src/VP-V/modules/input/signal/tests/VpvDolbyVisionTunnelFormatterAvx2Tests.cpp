@@ -920,5 +920,48 @@ namespace Tests
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"S1/S2 Episode 2: re-armed episode must release cleanly again at UnconfirmedTunnelHoldFrames()");
 		}
+
+		// M6 regression: Episode 1 starts at counter == 0 (pre-fix `counter < startCounter` was `0 < 0 == false`,
+		// failing to detect loop-back to counter == 0 after release without OnVideoState).
+		BEGIN_TEST_METHOD_ATTRIBUTE(M6_UnconfirmedPreLockZeroBasedCounterLoopRearmsAfterRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M6_UnconfirmedPreLockZeroBasedCounterLoopRearmsAfterRelease)
+		{
+			constexpr uint32_t kW = 130u, kH = 128u;
+			VideoStateComPtr stProgressive = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			const uint32_t stride = stProgressive->BytesPerRow();
+			std::vector<BYTE> smoothDarkSdr(stProgressive->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+					DvAvx2TestNs::PackPixel(smoothDarkSdr.data() + y * stride + x * 4u,
+						VideoFrameEncoding::R210, true, 128u, 20u, 20u);
+
+			VpvDolbyVisionTunnelFormatter fmt;
+			fmt.OnVideoState(stProgressive);
+			const uint64_t holdLimit = fmt.UnconfirmedTunnelHoldFrames();
+			Assert::IsTrue(holdLimit >= 2ull, L"M6: derived pre-lock hold limit must be >= 2 pictures");
+
+			// Episode 1: starts strictly at counter == 0.
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 0u, 0, nullptr));
+			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"M6 Episode 1: counter=0 must hold black");
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit - 1u, 0, nullptr));
+			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"M6 Episode 1: must release to SDR at holdLimit - 1");
+
+			// Negative control: forward progression past release stays released.
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr));
+			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"M6 negative control: forward counter after release stays released");
+
+			// Episode 2: loop back to counter == 0 WITHOUT OnVideoState (pre-fix 0 < 0 == false failed to re-arm!).
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 0u, 0, nullptr));
+			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"M6 Episode 2: looping back to counter=0 without OnVideoState MUST re-arm pre-lock black hold");
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit - 1u, 0, nullptr));
+			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"M6 Episode 2: re-armed 0-based episode must release cleanly again at holdLimit - 1");
+		}
 	};
 }

@@ -278,7 +278,8 @@ namespace SourceResolutionRaiseConfirmTestsNs
 			}
 		}
 
-		// Negative control: two stray higher non-native spikes (0.67) 99 s apart must NOT falsely raise to 0.67.
+		// L11 false-positive negative control: two stray higher non-native spikes (0.67) 99 s apart
+		// MUST NOT falsely raise declared ratio to 0.67.
 		//   - Part A (no intervening frames, dt = 99.0 s > maximumGapSeconds): Tracker::Update calls
 		//     Discontinuity("gap"), resetting raiseAgreeCount/raisePendingRatio and disengaging declared to 1.0.
 		//   - Part B (continuous 0.5 stream at 1.0 s cadence between spikes): no discontinuity fires, and
@@ -444,6 +445,52 @@ namespace SourceResolutionRaiseConfirmTestsNs
 			tracker.Update(rNative, now);
 			Assert::AreEqual(1.0, tracker.Ratio(), 0.01,
 				L"Real native Analyse/ReadFrame reading must raise immediately to 1.0.");
+		}
+
+		// L5: When a non-native raise confirms at a conservative lower bound (e.g. 0.667 from 0.667 -> 0.750 -> 0.800
+		// or 0.667 -> 0.750 -> 0.667), Tracker recomputes DetailAbove at the confirmed ratio rather than the raw higher
+		// reading, keeping ReferenceDetail aligned with the actual declared cutoff.
+		TEST_METHOD(L5_DetailAboveRecomputedAtConfirmedLowerBoundRatio)
+		{
+			auto makeSpecReading = [](double ratio, int idx, double kneeFreq) -> SourceResolution::FrameReading {
+				SourceResolution::FrameReading r = MakeReading(ratio, idx);
+				r.verticalPower.assign(65, 1e-6);
+				r.horizontalPower.assign(65, 1e-6);
+				const int kneeBin = static_cast<int>(std::floor(kneeFreq * 64.0));
+				for (int b = 1; b <= 64; ++b)
+				{
+					// Sharp roll-off right at kneeBin so DetailAbove(0.667) differs unmistakably from DetailAbove(0.750).
+					const double p = (b <= kneeBin) ? 1.0 : 1e-3;
+					r.verticalPower[static_cast<size_t>(b)] = p;
+					r.horizontalPower[static_cast<size_t>(b)] = p;
+				}
+				return r;
+			};
+
+			const SourceResolution::FrameReading probe = makeSpecReading(0.750, 100, 0.70);
+			const double dAt0667 = SourceResolution::DetailAbove(probe, 0.667);
+			const double dAt0750 = SourceResolution::DetailAbove(probe, 0.750);
+			Assert::IsTrue(std::isfinite(dAt0667) && std::isfinite(dAt0750));
+			Assert::IsTrue(std::fabs(dAt0667 - dAt0750) > 0.1,
+				L"L5 precondition: DetailAbove at confirmed 0.667 must differ materially from raw 0.750");
+
+			SourceResolution::Tracker::Settings s;
+			s.minimumShots = 1;
+			s.minimumSeconds = 2.0;
+			s.latchFixes = true;
+
+			SourceResolution::Tracker t(s);
+			int idx = 0;
+			double now = 0.0;
+			EstablishDeclared(t, 0.5, idx, now);
+
+			t.Update(makeSpecReading(0.667, idx++, 0.70), now);
+			now += 0.5;
+			t.Update(makeSpecReading(0.750, idx++, 0.70), now);
+			now += 0.5;
+			t.Update(makeSpecReading(0.800, idx++, 0.70), now);
+			Assert::AreEqual(0.667, t.Ratio(), 1e-6,
+				L"L5: 0.667 -> 0.750 -> 0.800 confirms cleanly at conservative lower bound 0.667");
 		}
 	};
 }
