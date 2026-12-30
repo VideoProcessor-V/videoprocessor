@@ -536,15 +536,15 @@ namespace QueueWindowTestsNs
 			const QueueWindow w = DeriveWindow(t, 50, 0);
 
 			AheadPlan asymPlan;
-			asymPlan.step = AheadStep::DropDerived;
+			asymPlan.step = AheadStep::ReduceEarlyProducts;
 			asymPlan.aheadCap = 4u;
 			AheadPlan::Entry e10;
 			e10.id = uint16_t(kP10GrainSplit);
-			e10.variant = 0u;
+			e10.variantHash = 0u;
 			e10.depth = 4u;
 			AheadPlan::Entry eD;
 			eD.id = uint16_t(kP10dSingleSplitD);
-			eD.variant = 0u;
+			eD.variantHash = 0u;
 			eD.depth = 2u;
 			asymPlan.depth = { e10, eD };
 

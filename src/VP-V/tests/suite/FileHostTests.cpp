@@ -458,8 +458,8 @@ namespace Tests
 				std::string failErr;
 				host.Stop();
 				// Re-start with a removed primary config on the same host instance so Start() fails.
-				std::error_code ec;
-				std::filesystem::remove(dir.path + "\\VideoProcessor.cfg", ec);
+				Assert::AreEqual(0, std::remove((dir.path + "\\VideoProcessor.cfg").c_str()),
+					L"F2-04 precondition: remove VideoProcessor.cfg must succeed");
 				Assert::IsFalse(host.Start(failErr, false),
 					L"F2-04 precondition: Start() with removed VideoProcessor.cfg must return false");
 				Assert::IsTrue(host.LastSidecarWarning().empty(),
