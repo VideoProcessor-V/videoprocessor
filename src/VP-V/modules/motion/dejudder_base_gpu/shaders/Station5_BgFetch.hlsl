@@ -28,7 +28,7 @@ cbuffer BgFetchParams : register(b0) {
     uint gPrefilterMask;   // bitmask of slots [0..3] with valid prefilter textures
     uint gTilesX;          // ceil(gW4 / 16)
     uint gTilesY;          // ceil(gH4 / 16)
-    uint gPad0;
+    uint gWriteP4;         // 1 when parity p4 dump UAV (u1) is bound during CSBgFetchLuma
     uint gPad1;
 };
 
@@ -94,6 +94,7 @@ RWTexture2D<unorm float2> uFracOut : register(u1);
 RWStructuredBuffer<uint> uTileUnseen : register(u2);
 
 RWTexture2D<unorm float> uOutY : register(u0);
+RWTexture2D<float2> uP4Out : register(u1);
 RWTexture2D<unorm float2> uOutUV : register(u0);
 
 // -----------------------------------------------------------------------------
@@ -448,11 +449,17 @@ void CSBgFetchLuma(uint3 id : SV_DispatchThreadID) {
     uint slot = UnpackSlot(packed);
     if (slot > 3u) {
         uOutY[id.xy] = 0.0f;
+        if (gWriteP4 != 0u) {
+            uP4Out[id.xy] = float2(-1.0f, -1.0f);
+        }
         return;
     }
     uint flatIdx = UnpackFlatIdx(packed);
     int2 ixiy = int2(int(flatIdx % gW4), int(flatIdx / gW4));
     float2 frac = tFracIn.Load(int3(int2(id.xy), 0)).xy;
+    if (gWriteP4 != 0u) {
+        uP4Out[id.xy] = float2(ixiy) + frac;
+    }
     uOutY[id.xy] = EncodeUnormToUnorm16Exact(FetchSlotY(slot, ixiy, frac, int2(int(gW4), int(gH4))));
 }
 

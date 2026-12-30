@@ -186,10 +186,21 @@ std::string QueryDeviceAdapterName(ID3D11Device* dev) {
     return "Unknown";
 }
 
-ComPtr<IDXGIAdapter1> SelectHighPerfHardwareAdapter() {
+std::vector<ComPtr<IDXGIAdapter1>> EnumerateHighPerfHardwareAdapters() {
+    std::vector<ComPtr<IDXGIAdapter1>> out;
+    std::vector<LUID> seenLuids;
+    auto hasLuid = [&](const LUID& luid) -> bool {
+        for (const LUID& s : seenLuids) {
+            if (s.LowPart == luid.LowPart && s.HighPart == luid.HighPart) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     ComPtr<IDXGIFactory1> factory1;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory1.GetAddressOf()))) || !factory1) {
-        return nullptr;
+        return out;
     }
 
     // Prefer DXGI 1.6 high-performance GPU enumeration (selects discrete dGPU over iGPU).
@@ -211,34 +222,93 @@ ComPtr<IDXGIAdapter1> SelectHighPerfHardwareAdapter() {
             if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
                 continue;
             }
-            return cand;
+            if (hasLuid(desc.AdapterLuid)) {
+                continue;
+            }
+            seenLuids.push_back(desc.AdapterLuid);
+            out.push_back(std::move(cand));
         }
     }
 
-    // Fallback: pick non-software adapter with largest DedicatedVideoMemory.
-    ComPtr<IDXGIAdapter1> best;
-    SIZE_T bestVram = 0;
-    bool haveBest = false;
-    for (UINT idx = 0; ; ++idx) {
-        ComPtr<IDXGIAdapter1> cand;
-        const HRESULT hr = factory1->EnumAdapters1(idx, cand.GetAddressOf());
-        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
-            break;
+    // Fallback: enumerate all non-software adapters sorted descending by DedicatedVideoMemory.
+    if (out.empty()) {
+        struct AdapterEntry {
+            ComPtr<IDXGIAdapter1> adapter;
+            SIZE_T dedicatedVram = 0;
+            LUID luid{};
+        };
+        std::vector<AdapterEntry> fallback;
+        for (UINT idx = 0; ; ++idx) {
+            ComPtr<IDXGIAdapter1> cand;
+            const HRESULT hr = factory1->EnumAdapters1(idx, cand.GetAddressOf());
+            if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(cand->GetDesc1(&desc))) {
+                continue;
+            }
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+                continue;
+            }
+            if (hasLuid(desc.AdapterLuid)) {
+                continue;
+            }
+            seenLuids.push_back(desc.AdapterLuid);
+            fallback.push_back({ std::move(cand), desc.DedicatedVideoMemory, desc.AdapterLuid });
         }
-        DXGI_ADAPTER_DESC1 desc{};
-        if (FAILED(cand->GetDesc1(&desc))) {
-            continue;
-        }
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
-            continue;
-        }
-        if (!haveBest || desc.DedicatedVideoMemory > bestVram) {
-            best = cand;
-            bestVram = desc.DedicatedVideoMemory;
-            haveBest = true;
+        std::stable_sort(fallback.begin(), fallback.end(), [](const AdapterEntry& a, const AdapterEntry& b) {
+            return a.dedicatedVram > b.dedicatedVram;
+        });
+        out.reserve(fallback.size());
+        for (auto& e : fallback) {
+            out.push_back(std::move(e.adapter));
         }
     }
-    return best;
+    return out;
+}
+
+bool ValidateDjTensorView(
+    const DjPackTensorView* tv,
+    const char* name,
+    uint32_t expected_fmt,
+    uint32_t expected_w,
+    uint32_t expected_h,
+    std::string* out_error) {
+    if (!tv) {
+        if (out_error) {
+            *out_error = std::string("Missing tensor: ") + name;
+        }
+        return false;
+    }
+    if (!tv->raw_bytes) {
+        if (out_error) {
+            *out_error = std::string("Null raw_bytes pointer on tensor: ") + name;
+        }
+        return false;
+    }
+    if (tv->dxgi_format != expected_fmt || tv->width != expected_w || tv->height != expected_h) {
+        if (out_error) {
+            std::ostringstream ss;
+            ss << "Tensor '" << name << "' format/dims mismatch: got fmt=" << tv->dxgi_format
+               << " (" << tv->width << "x" << tv->height << "), want fmt=" << expected_fmt
+               << " (" << expected_w << "x" << expected_h << ")";
+            *out_error = ss.str();
+        }
+        return false;
+    }
+    const uint32_t bpp = BytesPerTexelForDjFormat(expected_fmt);
+    const uint64_t minPitch = static_cast<uint64_t>(expected_w) * static_cast<uint64_t>(bpp);
+    if (bpp == 0u || static_cast<uint64_t>(tv->row_pitch) < minPitch) {
+        if (out_error) {
+            std::ostringstream ss;
+            ss << "Tensor '" << name << "' row_pitch insufficient: got " << tv->row_pitch
+               << ", want >= " << minPitch;
+            *out_error = ss.str();
+        }
+        return false;
+    }
+    return true;
 }
 
 // Constant buffer structs matching HLSL cbuffers (16-byte aligned).
@@ -264,8 +334,9 @@ struct alignas(16) CbBgFetch {
     float sEff, scMax;
     uint32_t availMask, skipA;
     uint32_t useAgree, useCoveredBg, partPixelLuma, prefilterMask;
-    uint32_t tilesX, tilesY, pad0, pad1;
+    uint32_t tilesX, tilesY, writeP4, pad1;
 };
+static_assert(sizeof(CbBgFetch) == 64, "CbBgFetch must be 64 bytes (4x 16-byte vectors)");
 
 struct alignas(16) CbPrefilter {
     uint32_t W, H, pad0, pad1;
@@ -284,15 +355,16 @@ struct alignas(16) CbDraw {
     float sEff;
     uint32_t useSoftShare, useOpt5, useKeep;
     uint32_t partPixelLuma, hasPrefilterA, hasPrefilterB, hasWo;
-    uint32_t opt4Hold, waterMode, pad0, pad1;
+    uint32_t opt4Hold, waterMode, writeP4, pad1;
 };
+static_assert(sizeof(CbDraw) == 64, "CbDraw must be 64 bytes (4x 16-byte vectors)");
 
 struct alignas(16) CbStation7 {
     uint32_t W4, H4, W, H;
     uint32_t useOpt2, hasL12Bar, availMask, hasAgreeBad;
     int32_t barBox4[4];
     uint32_t useRepaired, repValidMask, cellTrustMask, waterHoldFilm;
-    uint32_t WC, HC, repHasUnMarkMask, pad1;
+    uint32_t WC, HC, repHasUnMarkMask, doubtValidMask;
 };
 static_assert(sizeof(CbStation7) == 80, "CbStation7 must be 80 bytes (5x 16-byte vectors)");
 
@@ -397,6 +469,7 @@ struct DjBaseGpuPipeline::Impl {
     std::array<std::array<bool, 2>, 2> packHasRepSide{ { { false, false }, { false, false } } };
     std::array<Tex2DRes, 4> fgZoneUn;
     std::array<Tex2DRes, 4> doubtFlags;
+    std::array<bool, 4> doubtFlagsValid{ false, false, false, false };
     std::array<Tex2DRes, 4> repFlags;
     std::array<bool, 4> repFlagsValid{ false, false, false, false };
     std::array<bool, 4> repHasUnMark{ false, false, false, false };
@@ -491,6 +564,11 @@ struct DjBaseGpuPipeline::Impl {
     ComPtr<ID3D11Texture2D> readbackYStaging;
     ComPtr<ID3D11Texture2D> readbackUVStaging;
     ComPtr<ID3D11Texture2D> readbackFrIdxStaging;
+    // Parity-only p4 dump resources (allocated strictly when enableParityP4Dump == true).
+    bool enableParityP4Dump = false;
+    bool p4OutAllocated = false;
+    Tex2DRes p4Out;
+    ComPtr<ID3D11Texture2D> readbackP4Staging;
 
     // GPU timestamp queries (enabled from pass 1).
     ComPtr<ID3D11Query> disjointQuery;
@@ -1183,6 +1261,7 @@ struct DjBaseGpuPipeline::Impl {
         cb.prefilterMask = preMask;
         cb.tilesX = tilesX;
         cb.tilesY = tilesY;
+        cb.writeP4 = (p4OutAllocated && !skipA) ? 1u : 0u;
 
         if (runAgree) {
             if (recordStageBTimestamps) MarkPassStart(GpuPassId::B1_BgAgree);
@@ -1279,10 +1358,15 @@ struct DjBaseGpuPipeline::Impl {
                 srcY[s0].srv.Get(), srcY[s1].srv.Get(), srcY[s2].srv.Get(), srcY[s3].srv.Get(),
                 preY[s0].srv.Get(), preY[s1].srv.Get(), preY[s2].srv.Get(), preY[s3].srv.Get()
             };
-            ID3D11UnorderedAccessView* uavsY[1] = { dstY->uav.Get() };
             ctx->CSSetShader(csBgFetchLuma.Get(), nullptr, 0);
             ctx->CSSetShaderResources(11, 11, srvsY);
-            ctx->CSSetUnorderedAccessViews(0, 1, uavsY, nullptr);
+            if (cb.writeP4 != 0u) {
+                ID3D11UnorderedAccessView* uavsY[2] = { dstY->uav.Get(), p4Out.uav.Get() };
+                ctx->CSSetUnorderedAccessViews(0, 2, uavsY, nullptr);
+            } else {
+                ID3D11UnorderedAccessView* uavsY[1] = { dstY->uav.Get() };
+                ctx->CSSetUnorderedAccessViews(0, 1, uavsY, nullptr);
+            }
             ctx->Dispatch(DivUp(W4, 8u), DivUp(H4, 8u), 1u);
             ClearComputeBindings();
 
@@ -1767,6 +1851,7 @@ struct DjBaseGpuPipeline::Impl {
             cellGValid[i] = false;
             fgZoneUn[i].Reset();
             doubtFlags[i].Reset();
+            doubtFlagsValid[i] = false;
             repFlags[i].Reset();
             repFlagsValid[i] = false;
             repHasUnMark[i] = false;
@@ -1849,6 +1934,9 @@ struct DjBaseGpuPipeline::Impl {
         readbackYStaging.Reset();
         readbackUVStaging.Reset();
         readbackFrIdxStaging.Reset();
+        p4Out.Reset();
+        readbackP4Staging.Reset();
+        p4OutAllocated = false;
         vram = VramBudgetBreakdown{};
         configured = false;
     }
@@ -1892,25 +1980,63 @@ bool DjBaseGpuPipeline::Initialize(
         impl_->ctx = external_context;
         impl_->owns_device = false;
     } else {
-        ComPtr<IDXGIAdapter1> hwAdapter;
-        if (!prefer_warp) {
-            hwAdapter = SelectHighPerfHardwareAdapter();
-        }
-        const D3D_DRIVER_TYPE drv = prefer_warp
-            ? D3D_DRIVER_TYPE_WARP
-            : (hwAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE);
         const D3D_FEATURE_LEVEL reqLevels[1] = { D3D_FEATURE_LEVEL_11_0 };
         D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
-        HRESULT hr = D3D11CreateDevice(
-            hwAdapter.Get(), drv, nullptr, 0, reqLevels, 1, D3D11_SDK_VERSION,
-            impl_->device.GetAddressOf(), &gotLevel, impl_->ctx.GetAddressOf());
-        if (FAILED(hr)) {
-            if (out_error) {
-                std::ostringstream ss;
-                ss << "D3D11CreateDevice failed (hr=0x" << std::hex << hr << ")";
-                *out_error = ss.str();
+        if (prefer_warp) {
+            HRESULT hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, reqLevels, 1, D3D11_SDK_VERSION,
+                impl_->device.GetAddressOf(), &gotLevel, impl_->ctx.GetAddressOf());
+            if (FAILED(hr)) {
+                if (out_error) {
+                    std::ostringstream ss;
+                    ss << "D3D11CreateDevice (WARP) failed (hr=0x" << std::hex << hr << ")";
+                    *out_error = ss.str();
+                }
+                return false;
             }
-            return false;
+        } else {
+            const auto candidates = EnumerateHighPerfHardwareAdapters();
+            std::ostringstream failLog;
+            bool created = false;
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                impl_->ctx.Reset();
+                impl_->device.Reset();
+                HRESULT hr = D3D11CreateDevice(
+                    candidates[i].Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, reqLevels, 1, D3D11_SDK_VERSION,
+                    impl_->device.GetAddressOf(), &gotLevel, impl_->ctx.GetAddressOf());
+                if (SUCCEEDED(hr) && impl_->device && impl_->ctx) {
+                    created = true;
+                    break;
+                }
+                DXGI_ADAPTER_DESC1 desc{};
+                const char* sep = (failLog.tellp() > 0) ? "; " : "";
+                if (SUCCEEDED(candidates[i]->GetDesc1(&desc))) {
+                    failLog << sep << "adapter[" << i << "] '" << WideDescToUtf8(desc.Description)
+                            << "' hr=0x" << std::hex << hr << std::dec;
+                } else {
+                    failLog << sep << "adapter[" << i << "] hr=0x" << std::hex << hr << std::dec;
+                }
+            }
+            if (!created) {
+                impl_->ctx.Reset();
+                impl_->device.Reset();
+                HRESULT hr = D3D11CreateDevice(
+                    nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, reqLevels, 1, D3D11_SDK_VERSION,
+                    impl_->device.GetAddressOf(), &gotLevel, impl_->ctx.GetAddressOf());
+                if (SUCCEEDED(hr) && impl_->device && impl_->ctx) {
+                    created = true;
+                } else {
+                    const char* sep = (failLog.tellp() > 0) ? "; " : "";
+                    failLog << sep << "default hardware hr=0x" << std::hex << hr << std::dec;
+                }
+            }
+            if (!created) {
+                if (out_error) {
+                    *out_error = "D3D11CreateDevice failed on all hardware adapters (no WARP fallback): "
+                        + failLog.str();
+                }
+                return false;
+            }
         }
         impl_->owns_device = true;
     }
@@ -2232,6 +2358,14 @@ bool DjBaseGpuPipeline::Configure(
         if (out_error) *out_error = "CreateTexture2D (staging readback) failed";
         return false;
     }
+    if (impl_->enableParityP4Dump) {
+        if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, true, &impl_->p4Out, &v.transient_scratch_bytes)
+            || !mkStaging(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, &impl_->readbackP4Staging)) {
+            if (out_error) *out_error = "Failed to allocate parity p4 dump buffers";
+            return false;
+        }
+        impl_->p4OutAllocated = true;
+    }
 
     v.total_standalone_bytes = v.source_ring_bytes + v.half_yuv_bytes + v.prefilter_bytes
         + v.motion_cells_bytes + v.masks_bytes + v.motion_fields_bytes + v.rim_data_bytes
@@ -2287,6 +2421,10 @@ bool DjBaseGpuPipeline::UploadSourceFrame(
     impl_->cellValid[ring_slot] = false;
     impl_->cellFValid[ring_slot] = false;
     impl_->cellGValid[ring_slot] = false;
+    const UINT zero4[4] = { 0u, 0u, 0u, 0u };
+    impl_->ctx->ClearUnorderedAccessViewUint(impl_->doubtFlags[ring_slot].uav.Get(), zero4);
+    impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
+    impl_->doubtFlagsValid[ring_slot] = false;
     impl_->repFlagsValid[ring_slot] = false;
     impl_->repHasUnMark[ring_slot] = false;
 
@@ -2352,7 +2490,14 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
         return false;
     }
 
-    auto uploadOpt = [&](const char* name, Tex2DRes* dst, bool required) -> bool {
+    const UINT zero4[4] = { 0u, 0u, 0u, 0u };
+    auto uploadOpt = [&](
+        const char* name,
+        Tex2DRes* dst,
+        uint32_t expected_fmt,
+        uint32_t expected_w,
+        uint32_t expected_h,
+        bool required) -> bool {
         const DjPackTensorView* tv = pack.FindTensor(name);
         if (!tv) {
             if (required && out_error) {
@@ -2360,27 +2505,38 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
             }
             return !required;
         }
+        if (!ValidateDjTensorView(tv, name, expected_fmt, expected_w, expected_h, out_error)) {
+            return false;
+        }
         impl_->ctx->UpdateSubresource(dst->tex.Get(), 0, nullptr, tv->raw_bytes, tv->row_pitch, 0);
         return true;
     };
 
-    if (!uploadOpt("fg_zone_un", &impl_->fgZoneUn[ring_slot], true)) {
+    if (!uploadOpt("fg_zone_un", &impl_->fgZoneUn[ring_slot], DjDxgiFormat::kR8_UINT, impl_->W, impl_->H, true)) {
+        impl_->ctx->ClearUnorderedAccessViewUint(impl_->doubtFlags[ring_slot].uav.Get(), zero4);
+        impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
+        impl_->doubtFlagsValid[ring_slot] = false;
+        impl_->repFlagsValid[ring_slot] = false;
+        impl_->repHasUnMark[ring_slot] = false;
         return false;
     }
 
-    const UINT zero4[4] = { 0u, 0u, 0u, 0u };
-    if (const DjPackTensorView* dTv = pack.FindTensor("doubt_flags")) {
-        if (dTv->dxgi_format != DjDxgiFormat::kR8_UINT || dTv->width != impl_->W || dTv->height != impl_->H) {
-            if (out_error) *out_error = "doubt_flags tensor format/dims mismatch in UploadDjPackFrame";
+    if (pack.FindTensor("doubt_flags") != nullptr) {
+        if (!uploadOpt("doubt_flags", &impl_->doubtFlags[ring_slot],
+                DjDxgiFormat::kR8_UINT, impl_->W, impl_->H, true)) {
+            impl_->ctx->ClearUnorderedAccessViewUint(impl_->doubtFlags[ring_slot].uav.Get(), zero4);
+            impl_->doubtFlagsValid[ring_slot] = false;
             return false;
         }
-        impl_->ctx->UpdateSubresource(impl_->doubtFlags[ring_slot].tex.Get(), 0, nullptr, dTv->raw_bytes, dTv->row_pitch, 0);
+        impl_->doubtFlagsValid[ring_slot] = true;
     } else {
         impl_->ctx->ClearUnorderedAccessViewUint(impl_->doubtFlags[ring_slot].uav.Get(), zero4);
+        impl_->doubtFlagsValid[ring_slot] = false;
     }
 
     if ((pack.header.flags & DjPackFlags::kHasRepaired) != 0u) {
-        if (!uploadOpt("rep_flags", &impl_->repFlags[ring_slot], true)) {
+        if (!uploadOpt("rep_flags", &impl_->repFlags[ring_slot],
+                DjDxgiFormat::kR8_UINT, impl_->W, impl_->H, true)) {
             impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
             impl_->repFlagsValid[ring_slot] = false;
             impl_->repHasUnMark[ring_slot] = false;
@@ -2395,24 +2551,33 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
     }
 
     if (pair_slot >= 0) {
-        if (!uploadOpt("fg4_pre_pull", &impl_->fg4Pre[pair_slot], true)
-            || !uploadOpt("wa_wb", &impl_->waWb[pair_slot], true)
-            || !uploadOpt("va_vb", &impl_->vaVb[pair_slot], true)
-            || !uploadOpt("ma_mb", &impl_->maMb[pair_slot], true)
-            || !uploadOpt("T_mat", &impl_->tMat[pair_slot], true)) {
+        if (!uploadOpt("fg4_pre_pull", &impl_->fg4Pre[pair_slot],
+                DjDxgiFormat::kR8_UINT, impl_->W4, impl_->H4, true)
+            || !uploadOpt("wa_wb", &impl_->waWb[pair_slot],
+                DjDxgiFormat::kR32G32B32A32_FLOAT, impl_->W, impl_->H, true)
+            || !uploadOpt("va_vb", &impl_->vaVb[pair_slot],
+                DjDxgiFormat::kR32G32B32A32_FLOAT, impl_->W, impl_->H, true)
+            || !uploadOpt("ma_mb", &impl_->maMb[pair_slot],
+                DjDxgiFormat::kR32G32B32A32_FLOAT, impl_->W, impl_->H, true)
+            || !uploadOpt("T_mat", &impl_->tMat[pair_slot],
+                DjDxgiFormat::kR32_FLOAT, impl_->W, impl_->H, true)) {
             return false;
         }
         impl_->djPackWaWbValid[pair_slot] = true;
         if ((pack.header.flags & DjPackFlags::kHasFixBg) != 0u) {
-            if (!uploadOpt("fix_Y0", &impl_->fixY0[pair_slot], true)
-                || !uploadOpt("fix_C0", &impl_->fixC0[pair_slot], true)) {
+            if (!uploadOpt("fix_Y0", &impl_->fixY0[pair_slot],
+                    DjDxgiFormat::kR16_UNORM, impl_->W4, impl_->H4, true)
+                || !uploadOpt("fix_C0", &impl_->fixC0[pair_slot],
+                    DjDxgiFormat::kR16G16_UNORM, impl_->W, impl_->H, true)) {
                 return false;
             }
         }
         impl_->packHasRepSide[pair_slot] = { false, false };
         if ((pack.header.flags & DjPackFlags::kHasRepaired) != 0u) {
-            if (!uploadOpt("rep_a_v", &impl_->repAV[pair_slot], true)
-                || !uploadOpt("rep_b_v", &impl_->repBV[pair_slot], true)) {
+            if (!uploadOpt("rep_a_v", &impl_->repAV[pair_slot],
+                    DjDxgiFormat::kR32G32_FLOAT, impl_->W, impl_->H, true)
+                || !uploadOpt("rep_b_v", &impl_->repBV[pair_slot],
+                    DjDxgiFormat::kR32G32_FLOAT, impl_->W, impl_->H, true)) {
                 return false;
             }
             const bool extA = (pack.header.flags_ext & DjPackFlagsExt::kHasRepairedA) != 0u;
@@ -2453,8 +2618,9 @@ bool DjBaseGpuPipeline::UploadDjPairSidecar(const LoadedDjPair& pair_sidecar, st
         const DjPackTensorView* oF = pair_sidecar.FindTensor("O_F");
         const DjPackTensorView* cF = pair_sidecar.FindTensor("C_F");
         const DjPackTensorView* frF = pair_sidecar.FindTensor("fr_F");
-        if (!oF || !cF || !frF) {
-            if (out_error) *out_error = "Missing O_F / C_F / fr_F in UploadDjPairSidecar";
+        if (!ValidateDjTensorView(oF, "O_F", DjDxgiFormat::kR16_UNORM, impl_->W4, impl_->H4, out_error)
+            || !ValidateDjTensorView(cF, "C_F", DjDxgiFormat::kR16G16_UNORM, impl_->W, impl_->H, out_error)
+            || !ValidateDjTensorView(frF, "fr_F", DjDxgiFormat::kR8_UINT, impl_->W4, impl_->H4, out_error)) {
             return false;
         }
         impl_->ctx->UpdateSubresource(impl_->sidecarOF.tex.Get(), 0, nullptr, oF->raw_bytes, oF->row_pitch, 0);
@@ -2463,6 +2629,9 @@ bool DjBaseGpuPipeline::UploadDjPairSidecar(const LoadedDjPair& pair_sidecar, st
 
         const DjPackTensorView* idxF = pair_sidecar.FindTensor("idx_F");
         if (idxF) {
+            if (!ValidateDjTensorView(idxF, "idx_F", DjDxgiFormat::kR32_UINT, impl_->W4, impl_->H4, out_error)) {
+                return false;
+            }
             impl_->ctx->UpdateSubresource(impl_->sidecarIdxF.tex.Get(), 0, nullptr, idxF->raw_bytes, idxF->row_pitch, 0);
             impl_->hasSidecarIdxF = true;
         } else {
@@ -2639,6 +2808,11 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     const float sEff = static_cast<float>(inputs.moment.s_eff);
     const float scMax = std::max(inputs.sc_A, inputs.sc_B);
 
+    if (impl_->p4OutAllocated) {
+        const float negOne4[4] = { -1.0f, -1.0f, 0.0f, 0.0f };
+        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->p4Out.uav.Get(), negOne4);
+    }
+
     impl_->RunBackgroundAssemblyAndFetch(
         slots, availMask, sEff, scMax, false, impl_->sw.part_pixel_luma,
         &impl_->frIdxBg, &impl_->bgY, &impl_->bgUV, true);
@@ -2664,6 +2838,7 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     cbd.opt4Hold = impl_->sw.opt4_hold ? 1u : 0u;
     cbd.waterMode = (impl_->sw.opt3_water_alone && inputs.has_water)
         ? (inputs.water_hold_film ? 2u : 1u) : 0u;
+    cbd.writeP4 = impl_->p4OutAllocated ? 1u : 0u;
 
     ID3D11SamplerState* smp[1] = { impl_->linearClampSampler.Get() };
     impl_->ctx->CSSetSamplers(0, 1, smp);
@@ -2680,14 +2855,25 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
         srvs[8] = impl_->fg4Post[0].srv.Get();
         srvs[9] = impl_->fg4Post[1].srv.Get();
         srvs[11] = impl_->maMb[1].srv.Get();
-        ID3D11UnorderedAccessView* uavs[3] = {
-            impl_->ActiveOutYUav(), impl_->ActiveOutUVUav(), impl_->frIdxB.uav.Get()
-        };
         impl_->ctx->CSSetShader(impl_->csPasteBLuma.Get(), nullptr, 0);
         impl_->ctx->CSSetShaderResources(0, 12, srvs);
-        impl_->ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+        if (impl_->p4OutAllocated) {
+            ID3D11UnorderedAccessView* uavsL[5] = {
+                impl_->ActiveOutYUav(), impl_->ActiveOutUVUav(), impl_->frIdxB.uav.Get(), nullptr, impl_->p4Out.uav.Get()
+            };
+            impl_->ctx->CSSetUnorderedAccessViews(0, 5, uavsL, nullptr);
+        } else {
+            ID3D11UnorderedAccessView* uavsL[3] = {
+                impl_->ActiveOutYUav(), impl_->ActiveOutUVUav(), impl_->frIdxB.uav.Get()
+            };
+            impl_->ctx->CSSetUnorderedAccessViews(0, 3, uavsL, nullptr);
+        }
         impl_->ctx->Dispatch(DivUp(impl_->W4, 8u), DivUp(impl_->H4, 8u), 1u);
 
+        if (impl_->p4OutAllocated) {
+            ID3D11UnorderedAccessView* nullUav = nullptr;
+            impl_->ctx->CSSetUnorderedAccessViews(4, 1, &nullUav, nullptr);
+        }
         impl_->ctx->CSSetShader(impl_->csPasteBChroma.Get(), nullptr, 0);
         impl_->ctx->Dispatch(DivUp(impl_->W, 8u), DivUp(impl_->H, 8u), 1u);
         impl_->ClearComputeBindings();
@@ -2713,12 +2899,19 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
         srvsL[16] = impl_->fgBounds4KSel.srv.Get();
         srvsL[17] = impl_->rimGMap.srv.Get();
         srvsL[19] = impl_->snapY.srv.Get();
-        ID3D11UnorderedAccessView* uavsL[4] = {
-            impl_->ActiveOutYUav(), nullptr, impl_->frIdxB.uav.Get(), impl_->shownAlphaA.uav.Get()
-        };
         impl_->ctx->CSSetShader(impl_->csPasteALuma.Get(), nullptr, 0);
         impl_->ctx->CSSetShaderResources(0, 21, srvsL);
-        impl_->ctx->CSSetUnorderedAccessViews(0, 4, uavsL, nullptr);
+        if (impl_->p4OutAllocated) {
+            ID3D11UnorderedAccessView* uavsL[5] = {
+                impl_->ActiveOutYUav(), nullptr, impl_->frIdxB.uav.Get(), impl_->shownAlphaA.uav.Get(), impl_->p4Out.uav.Get()
+            };
+            impl_->ctx->CSSetUnorderedAccessViews(0, 5, uavsL, nullptr);
+        } else {
+            ID3D11UnorderedAccessView* uavsL[4] = {
+                impl_->ActiveOutYUav(), nullptr, impl_->frIdxB.uav.Get(), impl_->shownAlphaA.uav.Get()
+            };
+            impl_->ctx->CSSetUnorderedAccessViews(0, 4, uavsL, nullptr);
+        }
         impl_->ctx->Dispatch(DivUp(impl_->W4, 8u), DivUp(impl_->H4, 8u), 1u);
         impl_->ClearComputeBindings();
 
@@ -2797,11 +2990,17 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
 
     uint32_t repValidMask = 0u;
     uint32_t repHasUnMarkMask = 0u;
+    uint32_t doubtValidMask = 0u;
     for (uint32_t c = 0u; c < 4u; ++c) {
-        if (((availMask & (1u << c)) != 0u) && impl_->repFlagsValid[boundSlots[c]]) {
-            repValidMask |= (1u << c);
-            if (impl_->repHasUnMark[boundSlots[c]]) {
-                repHasUnMarkMask |= (1u << c);
+        if ((availMask & (1u << c)) != 0u) {
+            if (impl_->repFlagsValid[boundSlots[c]]) {
+                repValidMask |= (1u << c);
+                if (impl_->repHasUnMark[boundSlots[c]]) {
+                    repHasUnMarkMask |= (1u << c);
+                }
+            }
+            if (impl_->doubtFlagsValid[boundSlots[c]]) {
+                doubtValidMask |= (1u << c);
             }
         }
     }
@@ -2831,6 +3030,7 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     cb7.WC = impl_->WC;
     cb7.HC = impl_->HC;
     cb7.repHasUnMarkMask = repHasUnMarkMask;
+    cb7.doubtValidMask = doubtValidMask;
 
     if (cb7.useOpt2 != 0u || cb7.hasL12Bar != 0u) {
         impl_->MarkPassStart(GpuPassId::B4_BarClampLock);
@@ -3056,6 +3256,37 @@ bool DjBaseGpuPipeline::ReadbackBackgroundPlate(
             static_cast<size_t>(impl_->W) * 2u * sizeof(uint16_t));
     }
     impl_->ctx->Unmap(impl_->readbackUVStaging.Get(), 0);
+    return true;
+}
+
+void DjBaseGpuPipeline::SetEnableParityP4Dump(bool enable) {
+    if (!impl_) return;
+    impl_->enableParityP4Dump = enable;
+}
+
+bool DjBaseGpuPipeline::ReadbackP4Out(std::vector<float>* out_p4_xy, std::string* out_error) {
+    if (!impl_->configured || !impl_->p4OutAllocated || !out_p4_xy) {
+        if (out_error) {
+            *out_error = "Invalid state, p4 dump disabled, or null output in ReadbackP4Out";
+        }
+        return false;
+    }
+    impl_->ctx->CopyResource(impl_->readbackP4Staging.Get(), impl_->p4Out.tex.Get());
+    D3D11_MAPPED_SUBRESOURCE mapP4{};
+    if (FAILED(impl_->ctx->Map(impl_->readbackP4Staging.Get(), 0, D3D11_MAP_READ, 0, &mapP4))) {
+        if (out_error) *out_error = "Map failed on readbackP4Staging";
+        return false;
+    }
+    out_p4_xy->resize(static_cast<size_t>(impl_->W4) * static_cast<size_t>(impl_->H4) * 2u);
+    const auto* rawBytes = static_cast<const uint8_t*>(mapP4.pData);
+    const size_t rowBytes = static_cast<size_t>(impl_->W4) * 2u * sizeof(float);
+    for (uint32_t y = 0; y < impl_->H4; ++y) {
+        std::memcpy(
+            out_p4_xy->data() + static_cast<size_t>(y) * impl_->W4 * 2u,
+            rawBytes + static_cast<size_t>(y) * mapP4.RowPitch,
+            rowBytes);
+    }
+    impl_->ctx->Unmap(impl_->readbackP4Staging.Get(), 0);
     return true;
 }
 

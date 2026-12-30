@@ -78,7 +78,7 @@ void CSPrefilterLumaV(uint3 id : SV_DispatchThreadID) {
         acc.x += v.x * kBSplineW[k];
         acc.y += v.y * kBSplineT[k];
     }
-    uPreY[id.xy] = clamp((acc - kPrefilterOffset) * kPrefilterInvScale, -1.0f, 1.0f);
+    uPreY[id.xy] = EncodeSnorm16Exact((acc - kPrefilterOffset) * kPrefilterInvScale);
 }
 
 [numthreads(8, 8, 1)]
@@ -114,5 +114,5 @@ void CSPrefilterChromaV(uint3 id : SV_DispatchThreadID) {
         acc.xy += v.xy * kBSplineW[k];
         acc.zw += v.zw * kBSplineT[k];
     }
-    uPreUV[id.xy] = clamp((acc - kPrefilterOffset) * kPrefilterInvScale, -1.0f, 1.0f);
+    uPreUV[id.xy] = EncodeSnorm16Exact((acc - kPrefilterOffset) * kPrefilterInvScale);
 }

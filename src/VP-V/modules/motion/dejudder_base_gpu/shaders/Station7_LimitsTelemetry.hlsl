@@ -32,7 +32,7 @@ cbuffer Station7Params : register(b0) {
     uint gWC;              // cell grid width (W / 4)
     uint gHC;              // cell grid height (H / 4)
     uint gRepHasUnMarkMask; // bit0..3 set when slot rep_flags carries explicit rep.un_mark (suppress kBitRepUnScene fallback)
-    uint gPad1;
+    uint gDoubtValidMask;   // bit0..3 set when slot has valid doubt_flags uploaded
 };
 
 // Source 4-slot raw planes for active-box clamped re-fetch (non-overlapping t0..t29!).
@@ -132,7 +132,7 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
         bool inBar = IsBar4Pixel(xy4);
         if (inBar) {
             uOutY[id.xy] = tBarRefY.Load(int3(xy4, 0));
-            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf));
+            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf | kFrFlagIdxInvalid));
             return;
         }
         // Active pixel: if source index touched the bar, re-fetch strictly clamped inside bar_box4.
@@ -155,7 +155,7 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
     } else if (gHasL12Bar != 0u) {
         if ((tMask0.Load(int3(xy4 >> 1, 0)) & kBitBar) != 0u) {
             uOutY[id.xy] = tSrcY0.Load(int3(xy4, 0));
-            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf));
+            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf | kFrFlagIdxInvalid));
         }
     }
 }
@@ -233,9 +233,10 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
             float barFrac = float(barCnt) * 0.25f;
             float2 cCode = uvCur * kUnormToCode10;
             float2 straddle = (1.0f - barFrac) * cCode + barFrac * float2(kStudioUvNeutral, kStudioUvNeutral);
-            uvCur = EncodeCode10ToUnorm16Exact(straddle);
+            uOutUV[id.xy] = EncodeCode10ToUnorm16Exact(straddle);
+        } else {
+            uOutUV[id.xy] = EncodeUnormToUnorm16Exact(uvCur);
         }
-        uOutUV[id.xy] = EncodeUnormToUnorm16Exact(uvCur);
     } else if (gHasL12Bar != 0u) {
         if ((tMask0.Load(int3(hxy, 0)) & kBitBar) != 0u) {
             uOutUV[id.xy] = tSrcUV0.Load(int3(hxy, 0)).xy;
@@ -317,7 +318,9 @@ void CSReduceUnsureCounters(uint3 id : SV_DispatchThreadID, uint gidx : SV_Group
             uint srcDoubt = 0u;
             if (slotAvail) {
                 srcHalf = int2(int((flatIdx % gW4) >> 1), int((flatIdx / gW4) >> 1));
-                srcDoubt = LoadSlotDoubt(slot, srcHalf);
+                if ((gDoubtValidMask & (1u << slot)) != 0u) {
+                    srcDoubt = LoadSlotDoubt(slot, srcHalf);
+                }
             }
 
             uint fg4PreA = tFg4PreA.Load(int3(xy4, 0));

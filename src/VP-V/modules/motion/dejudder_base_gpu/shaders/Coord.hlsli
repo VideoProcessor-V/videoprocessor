@@ -41,6 +41,16 @@ float2 EncodeUnormToUnorm16Exact(float2 u) {
     return saturate(round(saturate(u) * 65535.0f) * (1.0f / 65535.0f));
 }
 
+// Exact IEEE-754 round-to-nearest-even SNORM16 pre-rounding encoders.
+// Neutralizes hardware SUST SNORM16 packer bias (matching EncodeCode10ToUnorm16Exact).
+float2 EncodeSnorm16Exact(float2 s) {
+    return round(clamp(s, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f);
+}
+
+float4 EncodeSnorm16Exact(float4 s) {
+    return round(clamp(s, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f);
+}
+
 // 2-copy B-spline SNORM storage law: store (val - 0.5) / 10.0, decode 0.5 + 10.0 * s.
 static const float kPrefilterOffset = 0.5f;
 static const float kPrefilterScale = 10.0f;

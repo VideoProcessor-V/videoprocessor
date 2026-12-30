@@ -272,6 +272,14 @@ public:
         std::vector<uint16_t>* out_uv_bg_u16,
         std::string* out_error);
 
+    // Parity-only diagnostic: enable GPU p4 coordinate UAV dump before Configure().
+    // Allocates zero bytes when disabled (default false; zero playback/benchmark overhead).
+    void SetEnableParityP4Dump(bool enable);
+
+    // Optional readback of final GPU source coordinates (2 * W4 * H4 interleaved float32 (p4_x, p4_y)).
+    // Requires SetEnableParityP4Dump(true) before Configure().
+    bool ReadbackP4Out(std::vector<float>* out_p4_xy, std::string* out_error);
+
     // Query resolved GPU timestamps from the last Stage A + Stage B execution.
     StationTimingsMs GetStationTimingsMs() const;
 

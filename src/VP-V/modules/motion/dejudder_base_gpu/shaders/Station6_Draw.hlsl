@@ -26,7 +26,7 @@ cbuffer DrawParams : register(b0) {
     uint gHasWo;           // 1 if Wo_Y0/C0 valid
     uint gOpt4Hold;        // 1 if opt4_hold active
     uint gWaterMode;       // 0 = off, 1 = BaseF sidecar, 2 = hold_film
-    uint gPad0;
+    uint gWriteP4;         // 1 when parity p4 dump UAV (u4) is bound during PasteB/PasteA luma
     uint gPad1;
 };
 
@@ -72,6 +72,7 @@ RWTexture2D<unorm float> uOutY : register(u0);
 RWTexture2D<unorm float2> uOutUV : register(u1);
 RWTexture2D<uint> uFrIdx : register(u2);
 RWTexture2D<float> uShownAlphaA : register(u3); // stores shown 4K aa (R32_FLOAT) for exact opt5 avg2x2(aa) al2
+RWTexture2D<float2> uP4Out : register(u4);       // optional parity p4 dump (R32G32_FLOAT, bound only when gWriteP4!=0)
 
 // Helper: 3x3 dilate of bit0 on fg4 (PLAIN_D0["grow"] = 1).
 bool DilateFg4Grow1(Texture2D<uint> fgTex, int2 p, int2 fullDim) {
@@ -107,6 +108,9 @@ void CSPasteBLuma(uint3 id : SV_DispatchThreadID) {
     float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, tB, halfDim);
     float2 vq = SampleThingMotion(tMaMbQ, true, pq, halfDim);
     float2 pa = pq + vq;
+    if (AnyNonFiniteF32(pq) || AnyNonFiniteF32(pa)) {
+        return;
+    }
 
     bool outQ = (pa.x < 1.0f) || (pa.x > float(gW) - 1.0f)
         || (pa.y < 1.0f) || (pa.y > float(gH) - 1.0f);
@@ -124,6 +128,9 @@ void CSPasteBLuma(uint3 id : SV_DispatchThreadID) {
     }
     if (!DilateFg4Grow1(tFg4Q, ixy, fullDim)) {
         return;
+    }
+    if (gWriteP4 != 0u) {
+        uP4Out[id.xy] = p4;
     }
 
     float yVal = SamplePrefilterY(
@@ -153,6 +160,9 @@ void CSPasteBChroma(uint3 id : SV_DispatchThreadID) {
     float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, tB, halfDim);
     float2 vq = SampleThingMotion(tMaMbQ, true, pq, halfDim);
     float2 pa = pq + vq;
+    if (AnyNonFiniteF32(pq) || AnyNonFiniteF32(pa)) {
+        return;
+    }
 
     bool outQ = (pa.x < 1.0f) || (pa.x > float(gW) - 1.0f)
         || (pa.y < 1.0f) || (pa.y > float(gH) - 1.0f);
@@ -191,6 +201,10 @@ void CSPasteALuma(uint3 id : SV_DispatchThreadID) {
     float2 xyh = PixelCenterHalfFrom4K(int2(id.xy));
 
     float2 pp = BackLookbackThing5(tMaMbP, false, xyh, gSEff, halfDim);
+    if (AnyNonFiniteF32(pp)) {
+        uShownAlphaA[id.xy] = 0.0f;
+        return;
+    }
     float2 p4 = 2.0f * pp;
     int2 ixy = int2(floor(p4));
     bool ins = (ixy.x >= 0 && ixy.x < fullDim.x && ixy.y >= 0 && ixy.y < fullDim.y);
@@ -204,6 +218,9 @@ void CSPasteALuma(uint3 id : SV_DispatchThreadID) {
     if (!on) {
         uShownAlphaA[id.xy] = 0.0f;
         return;
+    }
+    if (gWriteP4 != 0u) {
+        uP4Out[id.xy] = p4;
     }
 
     float aa = (gUseSoftShare != 0u) ? aQ : ((aQ > 0.999f) ? 1.0f : aQ);
@@ -289,6 +306,9 @@ void CSPasteAChroma(uint3 id : SV_DispatchThreadID) {
     float2 xyh = PixelCenterHalfFrom4K(xy4);
 
     float2 pp = BackLookbackThing5(tMaMbP, false, xyh, gSEff, halfDim);
+    if (AnyNonFiniteF32(pp)) {
+        return;
+    }
     float2 p4 = 2.0f * pp;
     int2 ixy = int2(floor(p4));
     if (ixy.x < 0 || ixy.x >= fullDim.x || ixy.y < 0 || ixy.y >= fullDim.y) {
@@ -421,12 +441,14 @@ void CSApplyOpt4MaskAndHold(uint3 id : SV_DispatchThreadID) {
 
     float2 pp = BackLookbackThing5(tMaMbP, false, xyh, gSEff, halfDim);
     int2 ixp = int2(floor(2.0f * pp));
-    bool markP = (ixp.x >= 0 && ixp.x < fullDim.x && ixp.y >= 0 && ixp.y < fullDim.y)
+    bool markP = !AnyNonFiniteF32(pp)
+        && (ixp.x >= 0 && ixp.x < fullDim.x && ixp.y >= 0 && ixp.y < fullDim.y)
         && ((tFg4P.Load(int3(ixp, 0)) & kBitOpt4Unconf4) != 0u);
 
     float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, 1.0f - gSEff, halfDim);
     int2 ixq = int2(floor(2.0f * pq));
     bool markQ = (curSlot == 1u)
+        && !AnyNonFiniteF32(pq)
         && (ixq.x >= 0 && ixq.x < fullDim.x && ixq.y >= 0 && ixq.y < fullDim.y)
         && ((tFg4Q.Load(int3(ixq, 0)) & kBitOpt4Unconf4) != 0u);
 

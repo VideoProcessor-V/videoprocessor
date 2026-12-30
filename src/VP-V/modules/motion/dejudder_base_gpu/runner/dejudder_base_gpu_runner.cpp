@@ -186,6 +186,10 @@ bool ReadYuv420p10Frame(
     std::vector<uint16_t>* out_y_msb,
     std::vector<uint16_t>* out_uv_msb,
     std::string* err) {
+    if (raw_index < 0) {
+        if (err) *err = "Negative frame index (" + std::to_string(raw_index) + ") reading " + path;
+        return false;
+    }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
     const uint64_t frameWords = nY + 2u * nC;
@@ -232,6 +236,10 @@ bool ReadYuv420p16MsbFrame(
     std::vector<uint16_t>* out_y_msb,
     std::vector<uint16_t>* out_uv_msb,
     std::string* err) {
+    if (raw_index < 0) {
+        if (err) *err = "Negative frame index (" + std::to_string(raw_index) + ") reading " + path;
+        return false;
+    }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
     const uint64_t frameWords = nY + 2u * nC;
@@ -272,6 +280,10 @@ bool ReadYuv420p8Frame(
     std::vector<uint16_t>* out_y_msb,
     std::vector<uint16_t>* out_uv_msb,
     std::string* err) {
+    if (raw_index < 0) {
+        if (err) *err = "Negative frame index (" + std::to_string(raw_index) + ") reading " + path;
+        return false;
+    }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
     const uint64_t frameBytes = nY + 2u * nC;
@@ -528,6 +540,9 @@ int main(int argc, char** argv) {
               << " part_pixel_luma=" << (sw.part_pixel_luma ? "true" : "false")
               << " switch_hash_s1_s4=0x" << std::hex << expectedHash << std::dec
               << " adapter=" << pipe.GetAdapterName() << "\n";
+    if (opt.mode == "parity" && !opt.out_dir.empty()) {
+        pipe.SetEnableParityP4Dump(true);
+    }
     if (!pipe.Configure(opt.dim_x, opt.dim_y, sw, &err)) {
         std::cerr << "Pipeline Configure failed: " << err << "\n";
         return 3;
@@ -560,6 +575,7 @@ int main(int argc, char** argv) {
         std::vector<uint16_t>* outBgY,
         std::vector<uint16_t>* outBgUV,
         std::vector<uint32_t>* outFrIdx,
+        std::vector<float>* outP4,
         StationTimingsMs* outTimings,
         FallbackTelemetry* outTel) -> bool {
         const Station1TimeDecision td = ResolveStation1Time(
@@ -712,6 +728,11 @@ int main(int argc, char** argv) {
                 return false;
             }
         }
+        if (outP4 && !td.passthrough) {
+            if (!pipe.ReadbackP4Out(outP4, &err)) {
+                return false;
+            }
+        }
         return true;
     };
 
@@ -720,18 +741,24 @@ int main(int argc, char** argv) {
             std::cerr << "Parity mode requires positive --source-hz (or --film-hz) and --display-hz.\n";
             return 2;
         }
+        if (opt.input_is_msb16) {
+            std::cout << "[Parity] Note: Step 1 and GPU evaluated on identical MSB-16 inputs (--msb16).\n";
+        }
         // Parity mode: corner label is strictly disabled (empty string)!
         Station1Clock parityClock(opt.film_rate, opt.display_rate, 0.01, 0.5, 12, 2.5e-3, sw.time_tolerance_ms);
         const int32_t parityGridNum = parityClock.HasGrid() ? parityClock.GridNum() : 0;
         std::vector<uint16_t> outY, outUV, bgY, bgUV;
         std::vector<uint32_t> frIdx;
+        std::vector<float> p4Out;
         std::vector<StationTimingsMs> samples;
         FallbackTelemetry tel{};
         for (int rep = 0; rep < opt.repeats_timing; ++rep) {
             resetSlotCaches();
             StationTimingsMs tm{};
             if (!loadAndExecuteOnePicture(
-                    opt.pair_k, opt.shift_s, "direct", parityGridNum, "", false, &outY, &outUV, &bgY, &bgUV, &frIdx, &tm, &tel)) {
+                    opt.pair_k, opt.shift_s, "direct", parityGridNum, "", false,
+                    &outY, &outUV, &bgY, &bgUV, &frIdx,
+                    opt.out_dir.empty() ? nullptr : &p4Out, &tm, &tel)) {
                 std::cerr << "Parity run failed: " << err << "\n";
                 return 4;
             }
@@ -742,11 +769,16 @@ int main(int argc, char** argv) {
 
         if (!opt.out_dir.empty()) {
             const std::string pfx = opt.out_dir + ((opt.out_dir.back() == '\\' || opt.out_dir.back() == '/') ? "" : "\\");
-            WriteBinaryFile(pfx + "out_Y.u16", outY.data(), outY.size() * sizeof(uint16_t));
-            WriteBinaryFile(pfx + "out_UV.u16", outUV.data(), outUV.size() * sizeof(uint16_t));
-            if (!bgY.empty()) WriteBinaryFile(pfx + "bg_Y.u16", bgY.data(), bgY.size() * sizeof(uint16_t));
-            if (!bgUV.empty()) WriteBinaryFile(pfx + "bg_UV.u16", bgUV.data(), bgUV.size() * sizeof(uint16_t));
-            if (!frIdx.empty()) WriteBinaryFile(pfx + "fr_idx.u32", frIdx.data(), frIdx.size() * sizeof(uint32_t));
+            bool wroteOk = WriteBinaryFile(pfx + "out_Y.u16", outY.data(), outY.size() * sizeof(uint16_t))
+                && WriteBinaryFile(pfx + "out_UV.u16", outUV.data(), outUV.size() * sizeof(uint16_t));
+            if (wroteOk && !bgY.empty()) wroteOk = WriteBinaryFile(pfx + "bg_Y.u16", bgY.data(), bgY.size() * sizeof(uint16_t));
+            if (wroteOk && !bgUV.empty()) wroteOk = WriteBinaryFile(pfx + "bg_UV.u16", bgUV.data(), bgUV.size() * sizeof(uint16_t));
+            if (wroteOk && !frIdx.empty()) wroteOk = WriteBinaryFile(pfx + "fr_idx.u32", frIdx.data(), frIdx.size() * sizeof(uint32_t));
+            if (wroteOk && !p4Out.empty()) wroteOk = WriteBinaryFile(pfx + "p4_out.f32", p4Out.data(), p4Out.size() * sizeof(float));
+            if (!wroteOk) {
+                std::cerr << "Parity error: failed to write one or more readback binaries to " << opt.out_dir << "\n";
+                return 4;
+            }
             std::cout << "[Parity] Wrote readback binaries to " << opt.out_dir << "\n";
         }
         return 0;
@@ -800,7 +832,7 @@ int main(int argc, char** argv) {
             FallbackTelemetry tel{};
             const int32_t clipGridNum = clock.HasGrid() ? clock.GridNum() : 0;
             if (!loadAndExecuteOnePicture(
-                    kCur, sCur, clockStateCur, clipGridNum, opt.corner_label, true, &outY, &outUV, nullptr, nullptr, nullptr, &tm, &tel)) {
+                    kCur, sCur, clockStateCur, clipGridNum, opt.corner_label, true, &outY, &outUV, nullptr, nullptr, nullptr, nullptr, &tm, &tel)) {
                 std::cerr << "Clip frame " << shownIdx << " (k=" << kCur << ", s=" << sCur << ") failed: " << err << "\n";
                 _pclose(ffPipe);
                 return 4;
