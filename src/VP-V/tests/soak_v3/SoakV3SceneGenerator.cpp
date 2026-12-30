@@ -1336,6 +1336,27 @@ bool SoakV3SceneGenerator::ExtractLumaPlaneForStampDecode(const GeneratedFrame& 
     }
     const uint32_t w = frame.width;
     const uint32_t h = frame.height;
+    uint64_t minRowBytes = 0u;
+    switch (frame.format) {
+        case PixelFormat::NV12: minRowBytes = static_cast<uint64_t>(w); break;
+        case PixelFormat::BGRA8:
+        case PixelFormat::R210: minRowBytes = static_cast<uint64_t>(w) * 4u; break;
+        case PixelFormat::P010:
+        case PixelFormat::P210: minRowBytes = static_cast<uint64_t>(w) * 2u; break;
+        case PixelFormat::R12B:
+        case PixelFormat::R12L:
+            // R12B/R12L pack 8 RGB12 pixels per 36-byte group (round width up to whole groups).
+            minRowBytes = ((static_cast<uint64_t>(w) + 7u) / 8u) * 36u;
+            break;
+        default: return false;
+    }
+    if (frame.strideBytes < minRowBytes) {
+        return false;
+    }
+    const uint64_t requiredBytes = static_cast<uint64_t>(h - 1u) * static_cast<uint64_t>(frame.strideBytes) + minRowBytes;
+    if (static_cast<uint64_t>(frame.data.size()) < requiredBytes) {
+        return false;
+    }
     outLuma.assign(static_cast<size_t>(w) * h, 0u);
 
     switch (frame.format) {
@@ -1454,7 +1475,18 @@ bool SoakV3SceneGenerator::ReadPreparedSequenceFrameRecords(
 
     std::ifstream in(sequenceBinPath, std::ios::binary);
     if (!in.is_open()) return false;
-    in.seekg(static_cast<std::streamoff>(hdr.frameTableOffset));
+    in.seekg(0, std::ios::end);
+    const std::streampos endPos = in.tellg();
+    if (endPos < 0) return false;
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    if (hdr.frameTableOffset > fileSize) return false;
+    const uint64_t maxRecords =
+        (fileSize - hdr.frameTableOffset) / PreparedSequenceHeader::kFrameRecordSizeBytes;
+    // Cap at 10M records (~46h @ 60 fps; ~640 MB table) to prevent pathological header reserves.
+    constexpr uint64_t kMaxSaneFrameRecords = 10'000'000ull;
+    if (hdr.frameCount > maxRecords || hdr.frameCount > kMaxSaneFrameRecords) return false;
+
+    in.seekg(static_cast<std::streamoff>(hdr.frameTableOffset), std::ios::beg);
     if (!in.good()) return false;
 
     outRecords.reserve(static_cast<size_t>(hdr.frameCount));

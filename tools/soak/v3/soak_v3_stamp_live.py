@@ -486,8 +486,15 @@ def read_vpvocap1(path: str) -> Tuple[int, List[CapturedOutputFrame]]:
                 f"Invalid VPVOCAP1 luma_bytes={luma_bytes} (expected {expected_luma_bytes} "
                 f"for {width}x{height} uint16) at frame {len(frames)}"
             )
+        if int(luma_bits) not in (8, 10, 12, 16):
+            raise ValueError(
+                f"Invalid VPVOCAP1 luma_bits={luma_bits} (expected one of 8, 10, 12, 16) at frame {len(frames)}"
+            )
         if pos + luma_bytes > total:
-            break
+            raise ValueError(
+                f"Truncated VPVOCAP1 frame payload at frame {len(frames)}: "
+                f"need {luma_bytes} bytes at offset {pos}, only {total - pos} remaining"
+            )
         luma = array.array("H")
         luma.frombytes(data[pos : pos + luma_bytes])
         if sys.byteorder != "little":
@@ -510,6 +517,11 @@ def read_vpvocap1(path: str) -> Tuple[int, List[CapturedOutputFrame]]:
                 luma_bits=int(luma_bits),
                 luma=luma,
             )
+        )
+    if pos != total:
+        raise ValueError(
+            f"Truncated VPVOCAP1 trailing frame header at frame {len(frames)}: "
+            f"{total - pos} trailing byte(s) (< {VPVOCAP_FRAME_HEADER_STRUCT.size})"
         )
     return int(qpc_freq), frames
 
@@ -771,6 +783,7 @@ def check_captured_output_sequence(
     min_decoded: int = 12,
     max_late_sec: Optional[float] = None,
     manifest_src_boxes: Optional[Sequence[Rect]] = None,
+    manifest_src_boxes_per_frame: Optional[Sequence[Sequence[Rect]]] = None,
 ) -> Dict[str, object]:
     """Decode every captured output frame and verify monotonicity, zero freeze,
     zero drop, zero mix, zero decode fault, and real QPC present cadence."""
@@ -803,20 +816,31 @@ def check_captured_output_sequence(
             "captured_count": 0,
             "counts": counts,
             "faults": faults,
+            "faults_all": faults,
+            "faults_truncated": False,
             "fault_kinds": ["EmptyCapture"],
             "decoded_ids": [],
             "max_gap_ms": 0.0,
             "max_lateness_ms": 0.0,
         }
 
+    if manifest_src_boxes_per_frame is not None and len(manifest_src_boxes_per_frame) != len(frames):
+        raise ValueError(
+            f"manifest_src_boxes_per_frame length ({len(manifest_src_boxes_per_frame)}) "
+            f"must match frames length ({len(frames)})"
+        )
     outcomes: List[DecodeOutcome] = [
         decode_dual_stamp_from_output(
             fr,
             src_width_override=src_width,
             src_height_override=src_height,
-            manifest_src_boxes=manifest_src_boxes,
+            manifest_src_boxes=(
+                manifest_src_boxes_per_frame[idx]
+                if (manifest_src_boxes_per_frame is not None and idx < len(manifest_src_boxes_per_frame))
+                else manifest_src_boxes
+            ),
         )
-        for fr in frames
+        for idx, fr in enumerate(frames)
     ]
 
     # Allow at most 2 leading unrevealed/black frames before the first valid decoded frame;
@@ -956,11 +980,13 @@ def check_captured_output_sequence(
         if dec.status == "Mixed":
             counts["mixed"] += 1
             unreadable_since_prev_valid += 1
+            is_trailing_inferred = idx in trailing_inferred_slots
             faults.append({
                 "kind": "MixedFrame",
                 "slot": idx,
                 "inferred_frame_id": inferred_ids.get(idx),
-                "trailing_inferred": idx in trailing_inferred_slots,
+                "trailing_inferred": is_trailing_inferred,
+                "unbracketed_trailing": is_trailing_inferred,
                 "copy_a_deadband": dec.copy_a.deadband_cells,
                 "copy_b_deadband": dec.copy_b.deadband_cells,
                 "copy_a_occluded": copy_a_occluded,
@@ -977,10 +1003,13 @@ def check_captured_output_sequence(
         if not dec.is_clean_valid() or dec.resolved is None:
             counts["decode_failure"] += 1
             unreadable_since_prev_valid += 1
+            is_trailing_inferred = idx in trailing_inferred_slots
             faults.append({
                 "kind": "DecodeFailure",
                 "slot": idx,
                 "inferred_frame_id": inferred_ids.get(idx),
+                "trailing_inferred": is_trailing_inferred,
+                "unbracketed_trailing": is_trailing_inferred,
                 "copy_a_occluded": copy_a_occluded,
                 "copy_b_occluded": copy_b_occluded,
                 "detail": f"status={dec.status}",
@@ -1091,7 +1120,8 @@ def check_captured_output_sequence(
         "copy_b_occluded": copy_b_occluded,
         "counts": counts,
         "faults": faults[:30],
-        "faults_all": faults[:200],
+        "faults_all": list(faults),
+        "faults_truncated": False,
         "fault_kinds": fault_kinds,
         "decoded_ids": decoded_ids,
         "decoded_ids_head": decoded_ids[:20],

@@ -203,9 +203,11 @@ def export_vpvocap_frames(
     zoom: int = 1,
     rgba: bool = False,
     prefix: str = "frame",
+    frames: Optional[Sequence[_stamp_live.CapturedOutputFrame]] = None,
 ) -> List[str]:
     # M31: Reuse read_vpvocap1_sessions so multi-gen `.gen<N>` captures are exported seamlessly.
-    _qpc_freq, frames, _sessions = _lifecycle.read_vpvocap1_sessions(vpvocap_path)
+    if frames is None:
+        _qpc_freq, frames, _sessions = _lifecycle.read_vpvocap1_sessions(vpvocap_path)
     out_of_range = find_out_of_range_indices(len(frames), indices)
     if out_of_range:
         raise IndexError(
@@ -404,6 +406,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         zoom=args.zoom,
         rgba=args.rgba,
         prefix=args.prefix,
+        frames=frames,
     )
     print(
         f"Exported {len(written)} PNG(s) from {len(frames)} captured frame(s) "

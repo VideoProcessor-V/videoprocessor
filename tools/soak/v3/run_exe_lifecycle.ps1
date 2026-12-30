@@ -74,5 +74,20 @@ $pyArgs += @("--max-drop-ratio", "$MaxDropRatio")
 if ($AllowUnverifiedDev) { $pyArgs += @("--allow-unverified-dev") }
 if ($AllowDirtyDev) { $pyArgs += @("--allow-dirty-dev") }
 
+# F4-04: Clear inherited soak/override env vars unless explicitly set by this script / child harness.
+foreach ($envName in @(
+    "VP_TEST_ADAPTER",
+    "VP_VIRTUAL_CAPTURE_CONFIG",
+    "VP_VPV_SOAK_OUTPUT_CAPTURE_PATH",
+    "VP_VPV_SOAK_OUTPUT_CAPTURE_MAX_FRAMES",
+    "VP_TEST_SHADER_CACHE_DIR"
+)) {
+    Remove-Item -Path "Env:$envName" -ErrorAction SilentlyContinue
+}
+
 & $pythonExe @pyArgs
-exit $LASTEXITCODE
+if ($null -eq $LASTEXITCODE) {
+    exit 1
+} else {
+    exit $LASTEXITCODE
+}

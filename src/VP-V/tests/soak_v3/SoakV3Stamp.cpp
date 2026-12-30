@@ -51,7 +51,7 @@ double SampleCell(const uint16_t* luma, uint32_t stridePx, uint32_t frameW, uint
     const double cellY0 = static_cast<double>(copyRect.y + row * uPx);
     const double lo = StampLayout::kInnerLo * static_cast<double>(uPx);
     const double hi = StampLayout::kInnerHi * static_cast<double>(uPx);
-    const double step = std::max(0.5, 0.25 * static_cast<double>(uPx));
+    const double step = (std::max)(0.5, 0.25 * static_cast<double>(uPx));
 
     double sum = 0.0;
     int count = 0;
@@ -60,8 +60,21 @@ double SampleCell(const uint16_t* luma, uint32_t stridePx, uint32_t frameW, uint
             double fx = cellX0 + dx;
             double fy = cellY0 + dy;
             xform.MapSourceToFrame(cellX0 + dx, cellY0 + dy, frameW, frameH, fx, fy);
-            const int64_t ix = static_cast<int64_t>(std::floor(fx));
-            const int64_t iy = static_cast<int64_t>(std::floor(fy));
+            if (!std::isfinite(fx) || !std::isfinite(fy) ||
+                fx < 0.0 || fy < 0.0 ||
+                fx >= static_cast<double>(frameW) || fy >= static_cast<double>(frameH)) {
+                ok = false;
+                return 0.0;
+            }
+            const double floorX = std::floor(fx);
+            const double floorY = std::floor(fy);
+            if (floorX < 0.0 || floorY < 0.0 ||
+                floorX >= static_cast<double>(frameW) || floorY >= static_cast<double>(frameH)) {
+                ok = false;
+                return 0.0;
+            }
+            const int64_t ix = static_cast<int64_t>(floorX);
+            const int64_t iy = static_cast<int64_t>(floorY);
             if (ix < 0 || iy < 0 ||
                 static_cast<uint64_t>(ix) >= frameW || static_cast<uint64_t>(iy) >= frameH) {
                 ok = false;
@@ -123,12 +136,12 @@ CopyDecodeResult ReadCopy(const uint16_t* luma, uint32_t stridePx, uint32_t fram
                 // Cell sits strictly inside the inter-rail deadband -> mixed/blended frame!
                 ++res.deadbandCellCount;
                 res.mixed = true;
-                dev = std::min(std::abs(v - res.measuredLow), std::abs(v - res.measuredHi)) / res.contrast;
+                dev = (std::min)(std::abs(v - res.measuredLow), std::abs(v - res.measuredHi)) / res.contrast;
                 bit = (v >= 0.5 * (res.measuredLow + res.measuredHi)) ? 1u : 0u;
             } else {
                 // Wildly outside [lo - outerTol, hi + outerTol] (clipped / corrupted).
                 ++res.outOfBandCellCount;
-                dev = std::min(std::abs(v - res.measuredLow), std::abs(v - res.measuredHi)) / res.contrast;
+                dev = (std::min)(std::abs(v - res.measuredLow), std::abs(v - res.measuredHi)) / res.contrast;
                 bit = (v >= 0.5 * (res.measuredLow + res.measuredHi)) ? 1u : 0u;
             }
             if (dev > res.maxBitDeviationFrac) {
@@ -230,7 +243,7 @@ bool MakeStampLayout(uint32_t frameW, uint32_t frameH, StampLayout& out) noexcep
         return false;
     }
     // Cell size derived from 1080p baseline (4 px / 1080 = 1 / 270; yields 4 at 1080p, 8 at 4K).
-    out.uPx = std::max(4u, (frameH + 135u) / 270u);
+    out.uPx = (std::max)(4u, (frameH + 135u) / 270u);
 
     // General 4:3 (Academy pillarbox) ∩ 2.39:1 (Scope letterbox) common active area.
     constexpr double kAcademy43 = 4.0 / 3.0;
@@ -281,7 +294,7 @@ void GetExcludedRois(const StampLayout& layout, uint32_t frameW, uint32_t frameH
 }
 
 bool IsSubstantiallyOccluded(const Rect& copyRect, uint32_t uPx,
-                             const std::vector<ManifestBox>& manifest) noexcept {
+                             const std::vector<ManifestBox>& manifest) {
     const uint64_t stampArea = copyRect.Area();
     if (stampArea == 0u || manifest.empty()) return false;
     const Rect syncRect{
@@ -375,7 +388,7 @@ double NlsMap(double coordinate, double effectiveRatio, double curve,
         const double t5 = t4 * t;
         const double startPosition = centerProtection * effectiveRatio;
         const double startSlope = effectiveRatio;
-        const double edgeSlope = std::max(0.20, 1.0 - 0.5 * (effectiveRatio - 1.0) * curve);
+        const double edgeSlope = (std::max)(0.20, 1.0 - 0.5 * (effectiveRatio - 1.0) * curve);
         const double h00 = 1.0 - 10.0 * t3 + 15.0 * t4 - 6.0 * t5;
         const double h10 = t - 6.0 * t3 + 8.0 * t4 - 3.0 * t5;
         const double h01 = 10.0 * t3 - 15.0 * t4 + 6.0 * t5;
@@ -411,9 +424,9 @@ void CoordTransform::MapSourceToFrame(double sx, double sy, uint32_t frameW, uin
             fy = sy * rebase.scaleY + rebase.offsetY;
             break;
         case CoordTransformKind::Nls: {
-            const double span = std::max(1e-9, nls.activeHi - nls.activeLo);
-            const double uSrc = sx / std::max(1.0, sw);
-            const double vSrc = sy / std::max(1.0, sh);
+            const double span = (std::max)(1e-9, nls.activeHi - nls.activeLo);
+            const double uSrc = sx / (std::max)(1.0, sw);
+            const double vSrc = sy / (std::max)(1.0, sh);
             // Shader samples out(u_out) = src(NlsMap(u_out)); invert NlsMap to find where u_src landed.
             if (nls.warpAxis == 0) {
                 const double target = std::clamp((uSrc - nls.activeLo) / span, 0.0, 1.0);
@@ -431,8 +444,8 @@ void CoordTransform::MapSourceToFrame(double sx, double sy, uint32_t frameW, uin
             break;
         }
         case CoordTransformKind::Anamorphic: {
-            const double scaledX = (sx / std::max(1.0, sw)) * fw;
-            const double scaledY = (sy / std::max(1.0, sh)) * fh;
+            const double scaledX = (sx / (std::max)(1.0, sw)) * fw;
+            const double scaledY = (sy / (std::max)(1.0, sh)) * fh;
             fx = scaledX;
             fy = scaledY;
             if (!ValidAnamorphicLens(anamorphic.lens)) break;
@@ -441,7 +454,7 @@ void CoordTransform::MapSourceToFrame(double sx, double sy, uint32_t frameW, uin
                 anamorphic.outputAspect, anamorphic.lens);
             const double rasterAspect = physicalTarget / anamorphic.lens;
             const double srcOverRaster = (anamorphic.sourceAspect / anamorphic.lens) /
-                                         std::max(1e-9, rasterAspect);
+                                         (std::max)(1e-9, rasterAspect);
             const double cx = 0.5 * fw;
             const double cy = 0.5 * fh;
             if (srcOverRaster >= 1.0) {
@@ -527,7 +540,7 @@ DecodeOutcome DecodeDualStampLuma(const uint16_t* luma, uint32_t stridePx,
 }
 
 SequenceCheckReport SoakV3SequenceChecker::Verify(const SequenceSpec& spec,
-                                                  const std::vector<ObservedFrame>& observed) noexcept {
+                                                  const std::vector<ObservedFrame>& observed) {
     SequenceCheckReport rep{};
     const size_t expectedN = spec.expectedFrames.size();
     const size_t observedN = observed.size();
@@ -740,7 +753,7 @@ ActivePictureMetrics ComputeActivePictureMetrics(const uint16_t* curr,
                                                  const Rect* exclA,
                                                  const Rect* exclB) noexcept {
     ActivePictureMetrics m{};
-    if (!curr || frameW == 0u || frameH == 0u) return m;
+    if (!curr || frameW == 0u || frameH == 0u || stridePx < frameW) return m;
 
     double sumLuma = 0.0;
     double sumAbsDiff = 0.0;

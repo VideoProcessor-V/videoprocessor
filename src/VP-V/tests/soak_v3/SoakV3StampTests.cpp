@@ -889,4 +889,32 @@ public:
             Assert::AreEqual(1u, rep.decodeFailureCount);
         }
     }
+
+    TEST_METHOD(RectUint32OverflowSafe) {
+        const uint32_t kMax = 0xFFFFFFFFu;
+        const Rect nearMax{ kMax - 10u, kMax - 10u, 20u, 20u };
+        const Rect low{ 0u, 0u, 50u, 50u };
+        // Without uint64_t edge math, x + w wraps to 9 and falsely overlaps low.
+        Assert::IsFalse(nearMax.Overlaps(low));
+        Assert::IsFalse(low.Overlaps(nearMax));
+        Assert::IsTrue(nearMax.Intersect(low).Empty());
+
+        const Rect overlapMax{ kMax - 5u, kMax - 5u, 20u, 20u };
+        Assert::IsTrue(nearMax.Overlaps(overlapMax));
+        const Rect inter = nearMax.Intersect(overlapMax);
+        Assert::AreEqual(kMax - 5u, inter.x);
+        Assert::AreEqual(kMax - 5u, inter.y);
+        Assert::AreEqual(15u, inter.w);
+        Assert::AreEqual(15u, inter.h);
+
+        const Rect exp = nearMax.Expand(100u, kMax, kMax);
+        Assert::AreEqual(kMax - 110u, exp.x);
+        Assert::AreEqual(kMax - 110u, exp.y);
+        Assert::AreEqual(110u, exp.w);
+        Assert::AreEqual(110u, exp.h);
+
+        Assert::IsTrue(nearMax.ContainsPoint(kMax, kMax));
+        Assert::IsFalse(nearMax.ContainsPoint(0u, 0u));
+        Assert::IsFalse(nearMax.ContainsPoint(5u, 5u));
+    }
 };

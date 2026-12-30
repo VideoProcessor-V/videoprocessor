@@ -26,29 +26,43 @@ struct Rect {
     }
     bool Overlaps(const Rect& o) const noexcept {
         if (Empty() || o.Empty()) return false;
-        return !(x + w <= o.x || o.x + o.w <= x || y + h <= o.y || o.y + o.h <= y);
+        const uint64_t r0 = static_cast<uint64_t>(x) + static_cast<uint64_t>(w);
+        const uint64_t r1 = static_cast<uint64_t>(o.x) + static_cast<uint64_t>(o.w);
+        const uint64_t b0 = static_cast<uint64_t>(y) + static_cast<uint64_t>(h);
+        const uint64_t b1 = static_cast<uint64_t>(o.y) + static_cast<uint64_t>(o.h);
+        return !(r0 <= o.x || r1 <= x || b0 <= o.y || b1 <= y);
     }
     Rect Intersect(const Rect& o) const noexcept {
         if (!Overlaps(o)) return Rect{};
-        const uint32_t x0 = (x > o.x) ? x : o.x;
-        const uint32_t y0 = (y > o.y) ? y : o.y;
-        const uint32_t r0 = x + w;
-        const uint32_t r1 = o.x + o.w;
-        const uint32_t b0 = y + h;
-        const uint32_t b1 = o.y + o.h;
-        const uint32_t x1 = (r0 < r1) ? r0 : r1;
-        const uint32_t y1 = (b0 < b1) ? b0 : b1;
-        return (x1 > x0 && y1 > y0) ? Rect{ x0, y0, x1 - x0, y1 - y0 } : Rect{};
+        const uint64_t x0 = (x > o.x) ? x : o.x;
+        const uint64_t y0 = (y > o.y) ? y : o.y;
+        const uint64_t r0 = static_cast<uint64_t>(x) + static_cast<uint64_t>(w);
+        const uint64_t r1 = static_cast<uint64_t>(o.x) + static_cast<uint64_t>(o.w);
+        const uint64_t b0 = static_cast<uint64_t>(y) + static_cast<uint64_t>(h);
+        const uint64_t b1 = static_cast<uint64_t>(o.y) + static_cast<uint64_t>(o.h);
+        const uint64_t x1 = (r0 < r1) ? r0 : r1;
+        const uint64_t y1 = (b0 < b1) ? b0 : b1;
+        return (x1 > x0 && y1 > y0)
+            ? Rect{ static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+                    static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0) }
+            : Rect{};
     }
     Rect Expand(uint32_t guard, uint32_t maxW, uint32_t maxH) const noexcept {
-        const uint32_t x0 = (x > guard) ? (x - guard) : 0u;
-        const uint32_t y0 = (y > guard) ? (y - guard) : 0u;
-        const uint32_t x1 = (x + w + guard < maxW) ? (x + w + guard) : maxW;
-        const uint32_t y1 = (y + h + guard < maxH) ? (y + h + guard) : maxH;
-        return Rect{ x0, y0, x1 - x0, y1 - y0 };
+        const uint64_t x0 = (x > guard) ? (static_cast<uint64_t>(x) - guard) : 0u;
+        const uint64_t y0 = (y > guard) ? (static_cast<uint64_t>(y) - guard) : 0u;
+        const uint64_t rx = static_cast<uint64_t>(x) + static_cast<uint64_t>(w) + static_cast<uint64_t>(guard);
+        const uint64_t by = static_cast<uint64_t>(y) + static_cast<uint64_t>(h) + static_cast<uint64_t>(guard);
+        const uint64_t x1 = (rx < maxW) ? rx : static_cast<uint64_t>(maxW);
+        const uint64_t y1 = (by < maxH) ? by : static_cast<uint64_t>(maxH);
+        if (x1 <= x0 || y1 <= y0) return Rect{};
+        return Rect{ static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+                     static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0) };
     }
     bool ContainsPoint(uint32_t px, uint32_t py) const noexcept {
-        return !Empty() && px >= x && px < (x + w) && py >= y && py < (y + h);
+        if (Empty()) return false;
+        const uint64_t r = static_cast<uint64_t>(x) + static_cast<uint64_t>(w);
+        const uint64_t b = static_cast<uint64_t>(y) + static_cast<uint64_t>(h);
+        return px >= x && static_cast<uint64_t>(px) < r && py >= y && static_cast<uint64_t>(py) < b;
     }
 };
 
@@ -108,8 +122,9 @@ struct StampLayout {
     static constexpr double   kInnerLo    = 0.25;
     static constexpr double   kInnerHi    = 0.75;
 
-    // Substantial occlusion thresholds (Defect #1 fix):
-    // Require >= 25% overlap of the full stamp box OR >= 10% overlap of payload cells.
+    // Substantial occlusion thresholds (Defect #1 + R4 sync_sub fix):
+    // Require >= 25% overlap of the full stamp box OR >= 10% overlap of the alternating sync row
+    // OR >= 10% overlap of payload cells.
     static constexpr uint64_t kOcclusionBoxNumerator     = 1;
     static constexpr uint64_t kOcclusionBoxDenominator   = 4;
     static constexpr uint64_t kOcclusionDataNumerator    = 1;
@@ -285,13 +300,13 @@ struct SequenceCheckReport {
 class SoakV3SequenceChecker {
 public:
     static SequenceCheckReport Verify(const SequenceSpec& spec,
-                                      const std::vector<ObservedFrame>& observed) noexcept;
+                                      const std::vector<ObservedFrame>& observed);
 };
 
 // Returns true iff `manifest` substantially occludes `copyRect`
-// (intersection >= 25% of stamp area OR >= 10% of payload data-cell area).
+// (intersection >= 25% of stamp area OR >= 10% of sync row OR >= 10% of payload data-cell area).
 bool IsSubstantiallyOccluded(const Rect& copyRect, uint32_t uPx,
-                             const std::vector<ManifestBox>& manifest) noexcept;
+                             const std::vector<ManifestBox>& manifest);
 
 void EncodeDualStampLuma(uint16_t* luma, uint32_t stridePx, uint32_t frameW, uint32_t frameH,
                          BitDepth depth, RangeMode range,

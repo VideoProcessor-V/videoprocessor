@@ -1107,6 +1107,7 @@ class Bh2RegressionTests(unittest.TestCase):
             self.assertEqual(len(mixed_faults), 1)
             self.assertEqual(mixed_faults[0]["inferred_frame_id"], 12)
             self.assertTrue(mixed_faults[0]["trailing_inferred"])
+            self.assertTrue(mixed_faults[0]["unbracketed_trailing"])
             ok, errs, _ = lifecycle.verify_fault_leg_exact_frames("neg_mixed_frame", summary, [12])
             self.assertTrue(ok, f"Trailing injected Mixed frame must pass: {errs}")
             ok_neg, _, _ = lifecycle.verify_fault_leg_exact_frames("neg_mixed_frame", summary, [6])
@@ -1196,6 +1197,194 @@ class Bh2RegressionTests(unittest.TestCase):
             any("COLD CACHE AMBIGUOUS" in e and "ambiguous_compile_events=1" in e for e in errs),
             f"Expected explicit ambiguous diagnostic, got: {errs}",
         )
+
+    def test_f3_01_neg_late_frame_requires_positive_drain_rate_on_tail(self):
+        # Tail frames exist (24, 25, 26) after injected 23, but no positive drain delta -> MUST FAIL.
+        bad_summary = {
+            "decoded_ids": list(range(0, 48)),
+            "faults_truncated": False,
+            "faults_all": [
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 23, "lateness_ms": 200.0, "slot": 23},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 24, "lateness_ms": 200.0, "slot": 24},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 25, "lateness_ms": 200.0, "slot": 25},
+            ],
+        }
+        ok_bad, errs_bad, det_bad = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame", bad_summary, [23], late_delay_ms=200.0, expected_fps=30.0
+        )
+        self.assertFalse(ok_bad)
+        self.assertEqual(det_bad["measured_drain_ms_per_frame"], 0.0)
+        self.assertTrue(any("measured_drain_ms_per_frame" in e for e in errs_bad), f"Unexpected errs: {errs_bad}")
+
+        # Same tail with positive drain deltas -> MUST PASS.
+        good_summary = {
+            "decoded_ids": list(range(0, 48)),
+            "faults_truncated": False,
+            "faults_all": [
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 23, "lateness_ms": 200.0, "slot": 23},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 24, "lateness_ms": 183.3, "slot": 24},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 25, "lateness_ms": 166.7, "slot": 25},
+            ],
+        }
+        ok_good, errs_good, det_good = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame", good_summary, [23], late_delay_ms=200.0, expected_fps=30.0
+        )
+        self.assertTrue(ok_good, f"Expected pass, got: {errs_good}")
+        self.assertGreater(det_good["measured_drain_ms_per_frame"], 0.0)
+
+    def test_f3_02_faults_all_untruncated_and_fail_closed_on_truncated(self):
+        # Verify verify_fault_leg_exact_frames fails closed when faults_truncated=True.
+        ok, errs, _ = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame",
+            {"decoded_ids": [0, 1, 2], "faults_truncated": True, "faults_all": []},
+            [1],
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("truncated" in e.lower() for e in errs), f"Unexpected errs: {errs}")
+
+        # Verify check_captured_output_sequence emits >200 faults untruncated with faults_truncated=False.
+        w, h = 640, 360
+        luma = array.array("H", (0,)) * (w * h)
+        frames = [
+            stamp_live.CapturedOutputFrame(
+                present_qpc=i * 333333,
+                frame_generation=1,
+                source_sequence=i + 1,
+                pathway=0,
+                width=w,
+                height=h,
+                crop_x0=0.0,
+                crop_y0=0.0,
+                crop_x1=float(w),
+                crop_y1=float(h),
+                src_width=w,
+                src_height=h,
+                luma_bits=10,
+                luma=luma,
+            )
+            for i in range(215)
+        ]
+        # Give frame 0 a valid stamp so loop inspects all 214 remaining blank frames.
+        _qf_tmp, clean_fr = _make_clean_frames(1, width=w, height=h, fps=30)
+        frames[0] = clean_fr[0]
+        res = stamp_live.check_captured_output_sequence(10_000_000, frames, expected_fps=30.0)
+        self.assertFalse(res["faults_truncated"])
+        self.assertGreater(len(res["faults_all"]), 200)
+
+    def test_f3_03_vc_min_window_fps_none_sentinel_catches_zero_fps_stall(self):
+        # No periodic sample -> None sentinel (does not trigger false dip).
+        pol_empty = lifecycle.parse_proof_of_life(
+            "12:00:00.000 VirtualCaptureDevice: delivery stats phase=complete delivered=30 "
+            "achieved_fps=30.000 expected_fps=30.000 window_s=1.000 missed=0 injected_drops=0 "
+            "pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=2 ring_size=32\n"
+        )
+        self.assertIsNone(pol_empty["vc_min_window_fps"])
+
+        # Real 0.0 FPS periodic sample -> preserved as 0.0 and flagged as hard error.
+        pol_stall = lifecycle.parse_proof_of_life(
+            "12:00:00.000 VirtualCaptureDevice: delivery stats phase=periodic delivered=30 "
+            "achieved_fps=0.000 expected_fps=30.000 window_s=1.000 missed=0 injected_drops=0 "
+            "pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=2 ring_size=32\n"
+        )
+        self.assertEqual(pol_stall["vc_min_window_fps"], 0.0)
+        rr = _make_run_result(
+            vc_delivered=30,
+            vc_achieved_fps=30.0,
+            vc_expected_fps=30.0,
+            vc_window_s=1.0,
+            vc_min_window_fps=0.0,
+        )
+        hard_errs, _, _ = lifecycle.check_drop_and_rate_health(rr)
+        self.assertTrue(any("min_window_fps=0.000" in e for e in hard_errs), f"Expected stall error, got: {hard_errs}")
+
+    def test_f3_05_read_vpvocap1_rejects_truncated_tail_and_bad_luma_bits(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "cap.vpvocap1")
+            file_hdr = stamp_live.VPVOCAP_FILE_HEADER_STRUCT.pack(
+                b"VPVOCAP1", 1, stamp_live.VPVOCAP_FILE_HEADER_STRUCT.size, 10_000_000
+            )
+            # Valid luma_bytes=32, but only 16 bytes written -> truncated trailing frame.
+            trunc_hdr = stamp_live.VPVOCAP_FRAME_HEADER_STRUCT.pack(
+                1000, 1, 1, 0, 4, 4, 0.0, 0.0, 4.0, 4.0, 4, 4, 10, 32, 0
+            )
+            with open(p, "wb") as f:
+                f.write(file_hdr + trunc_hdr + b"\x00" * 16)
+            with self.assertRaises(ValueError):
+                stamp_live.read_vpvocap1(p)
+
+            # Invalid luma_bits=7.
+            bad_bits_hdr = stamp_live.VPVOCAP_FRAME_HEADER_STRUCT.pack(
+                1000, 1, 1, 0, 4, 4, 0.0, 0.0, 4.0, 4.0, 4, 4, 7, 32, 0
+            )
+            with open(p, "wb") as f:
+                f.write(file_hdr + bad_bits_hdr + b"\x00" * 32)
+            with self.assertRaises(ValueError):
+                stamp_live.read_vpvocap1(p)
+
+            # R3-02: Truncated trailing frame header (fewer bytes than header struct size).
+            with open(p, "wb") as f:
+                f.write(file_hdr + b"\x01" * 10)
+            with self.assertRaises(ValueError):
+                stamp_live.read_vpvocap1(p)
+
+    def test_f4_01_keep_failed_1f_artifacts_clears_stale_gen_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            rep = os.path.join(td, "report.json")
+            seq = os.path.join(td, "neg_late_frame.vpvseq")
+            cap = os.path.join(td, "neg_late_frame.vpvocap1")
+            for p in (seq, cap):
+                with open(p, "wb") as f:
+                    f.write(b"fresh")
+            dst_dir = os.path.join(td, "report_artifacts", "1f_neg_late_frame")
+            os.makedirs(dst_dir, exist_ok=True)
+            stale_gen = os.path.join(dst_dir, "neg_late_frame.vpvocap1.gen99")
+            with open(stale_gen, "wb") as f:
+                f.write(b"stale")
+            log_text = f"SoakV3OutputCapture: closed path={cap} frames_captured=10 errors=0 session=0\n"
+            lifecycle._keep_failed_1f_artifacts(rep, "neg_late_frame", seq, cap, log_text=log_text)
+            self.assertFalse(os.path.exists(stale_gen), "Stale .gen99 artifact must be deleted")
+            self.assertTrue(os.path.isfile(os.path.join(dst_dir, "neg_late_frame.vpvocap1")))
+
+    def test_f4_04_build_child_env_strips_inherited_vp_test_adapter(self):
+        old_val = os.environ.get("VP_TEST_ADAPTER")
+        try:
+            os.environ["VP_TEST_ADAPTER"] = "stale_gpu"
+            env = lifecycle.build_child_env("vc.json", gpu_adapter="")
+            self.assertNotIn("VP_TEST_ADAPTER", env)
+            env_set = lifecycle.build_child_env("vc.json", gpu_adapter="RTX 4090")
+            self.assertEqual(env_set["VP_TEST_ADAPTER"], "RTX 4090")
+        finally:
+            if old_val is None:
+                os.environ.pop("VP_TEST_ADAPTER", None)
+            else:
+                os.environ["VP_TEST_ADAPTER"] = old_val
+
+    def test_r3_01_worsening_tail_with_tiny_jitter_fails(self):
+        worsening = {
+            "decoded_ids": list(range(0, 48)),
+            "faults_truncated": False,
+            "faults_all": [
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 23, "lateness_ms": 200.0, "slot": 23},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 24, "lateness_ms": 250.0, "slot": 24},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 25, "lateness_ms": 300.0, "slot": 25},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 26, "lateness_ms": 350.0, "slot": 26},
+                {"kind": "LateFrame", "late_kind": "cumulative", "frame_id": 27, "lateness_ms": 349.9, "slot": 27},
+            ],
+        }
+        ok, errs, det = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame", worsening, [23], late_delay_ms=200.0, expected_fps=30.0
+        )
+        self.assertFalse(ok)
+        self.assertLess(det["measured_drain_ms_per_frame"], 0.0)
+        self.assertTrue(any("measured_drain_ms_per_frame" in e for e in errs), f"Unexpected errs: {errs}")
+
+    def test_r2_03_no_session_line_counts_errors_not_session(self):
+        pol = lifecycle.parse_proof_of_life(
+            "12:00:00.000 SoakV3OutputCapture: closed (no_session) path=C:\\tmp\\cap.vpvocap1 "
+            "frames_captured=0 errors=3 session=0\n"
+        )
+        self.assertEqual(pol["output_capture_closed_count"], 0)
+        self.assertEqual(pol["output_capture_errors"], 3)
 
 
 if __name__ == "__main__":
