@@ -167,7 +167,7 @@ namespace VpQueueTiming
 		{
 			if (in.timeLeftMicros <= 0)
 				return out;
-			constexpr int64_t kColdStartFloorUs = DelayBudget::kOsTimerMinSleepUs;
+			static constexpr int64_t kColdStartFloorUs = DelayBudget::kOsTimerMinSleepUs;
 			auto subsystemRequiredUs = [](uint64_t count, double totalMs) -> int64_t {
 				if (count == 0)
 					return kColdStartFloorUs;
