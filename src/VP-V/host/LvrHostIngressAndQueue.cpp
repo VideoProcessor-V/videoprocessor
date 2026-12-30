@@ -1660,17 +1660,8 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			const uint64_t motionEpoch =
 				(s->publishedFrameGeneration.load(std::memory_order_acquire) << 4) ^
 				static_cast<uint64_t>(s->EffectiveLatencyMode());
-			VpQueueTiming::ArrivalWalkEwmaState ewma{
-				s->motionWalkEwmaMs.load(std::memory_order_relaxed),
-				s->motionWalkEwmaValid.load(std::memory_order_relaxed),
-				s->motionWalkEwmaEpoch.load(std::memory_order_relaxed)
-			};
-			if (VpQueueTiming::UpdateArrivalWalkEwma(ewma, motionEpoch, motionWalkedCount, handoffMs))
-			{
-				s->motionWalkEwmaMs.store(ewma.ms, std::memory_order_relaxed);
-				s->motionWalkEwmaEpoch.store(ewma.epoch, std::memory_order_relaxed);
-				s->motionWalkEwmaValid.store(ewma.valid, std::memory_order_relaxed);
-			}
+			std::lock_guard<std::mutex> ewmaLock(s->arrivalWalkEwmaMutex);
+			(void)VpQueueTiming::UpdateArrivalWalkEwma(s->motionWalkEwma, motionEpoch, motionWalkedCount, handoffMs);
 		}
 	}
 
@@ -1799,17 +1790,8 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			const uint64_t ledEpoch =
 				(s->publishedFrameGeneration.load(std::memory_order_acquire) << 8) ^
 				static_cast<uint64_t>(wantedFuture & 0xFFu);
-			VpQueueTiming::ArrivalWalkEwmaState ewma{
-				s->ledWalkEwmaMs.load(std::memory_order_relaxed),
-				s->ledWalkEwmaValid.load(std::memory_order_relaxed),
-				s->ledWalkEwmaEpoch.load(std::memory_order_relaxed)
-			};
-			if (VpQueueTiming::UpdateArrivalWalkEwma(ewma, ledEpoch, ledProcessedFrames, ledWalkMs))
-			{
-				s->ledWalkEwmaMs.store(ewma.ms, std::memory_order_relaxed);
-				s->ledWalkEwmaEpoch.store(ewma.epoch, std::memory_order_relaxed);
-				s->ledWalkEwmaValid.store(ewma.valid, std::memory_order_relaxed);
-			}
+			std::lock_guard<std::mutex> ewmaLock(s->arrivalWalkEwmaMutex);
+			(void)VpQueueTiming::UpdateArrivalWalkEwma(s->ledWalkEwma, ledEpoch, ledProcessedFrames, ledWalkMs);
 		}
 	}
 	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark

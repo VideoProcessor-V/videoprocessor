@@ -662,10 +662,10 @@ namespace MotionAhead
 	// advances lastSeal_. Never run on deep queues where the background lane worker produces P1 ahead.
 	inline bool ShouldRetryOneAheadAfterBegin(
 		int queueAheadCapacity,
-		int p1DeferStreak,
+		unsigned long long p1DeferStreak,
 		bool feedHasWaitingAfterSource) noexcept
 	{
-		return queueAheadCapacity == 1 && (p1DeferStreak > 0 || feedHasWaitingAfterSource);
+		return queueAheadCapacity == 1 && (p1DeferStreak > 0ull || feedHasWaitingAfterSource);
 	}
 
 	template <class Impl, class Queued, class Clock>

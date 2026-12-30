@@ -135,13 +135,21 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		const size_t activeTarget = QueuePolicy().QueueTarget(targetCtx);
 		impl->renderAheadPresenter.activeQueueTarget.store(
 			activeTarget, std::memory_order_release);
-		// Owner 2026-12-25 (F34 point 5) + BH1-7: follow the active delay budget target directly
-		// (capped to queueCapacity) instead of latching upward permanently when budget shrinks.
+		// Owner 2026-12-25 (F34 point 5) + BH1-7 + L1: follow the active delay budget target directly
+		// (capped to queueCapacity), including reverting back to baseline depth when hold turns off.
 		if (next.active && activeTarget > 0)
 		{
 			const size_t wantEarly = (std::min)(
 				context.queueCapacity > 0 ? context.queueCapacity : (activeTarget + 1),
 				activeTarget + 1);
+			impl->earlyUploadQueueTarget.store(wantEarly, std::memory_order_release);
+		}
+		else if (!next.active)
+		{
+			const size_t baseDepth = activeTarget > 0 ? (activeTarget + 1) : (AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH + 1);
+			const size_t wantEarly = context.queueCapacity > 0
+				? (std::min)(context.queueCapacity, baseDepth)
+				: baseDepth;
 			impl->earlyUploadQueueTarget.store(wantEarly, std::memory_order_release);
 		}
 		if (budgetNote.empty())
@@ -342,14 +350,21 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		walkIn.requireMargin = requireMargin;
 		walkIn.motionRunning = motionRunning;
 		const uint64_t curFrameGen = impl->publishedFrameGeneration.load(std::memory_order_acquire);
+		VpQueueTiming::ArrivalWalkEwmaState motionSnap;
+		VpQueueTiming::ArrivalWalkEwmaState ledSnap;
+		if (motionRunning || ledWanted)
+		{
+			std::lock_guard<std::mutex> ewmaLock(impl->arrivalWalkEwmaMutex);
+			motionSnap = impl->motionWalkEwma;
+			ledSnap = impl->ledWalkEwma;
+		}
 		if (motionRunning)
 		{
 			const uint64_t motionEpoch =
 				(curFrameGen << 4) ^ static_cast<uint64_t>(impl->EffectiveLatencyMode());
-			const bool valid = impl->motionWalkEwmaValid.load(std::memory_order_relaxed) &&
-				impl->motionWalkEwmaEpoch.load(std::memory_order_relaxed) == motionEpoch;
+			const bool valid = motionSnap.valid && motionSnap.epoch == motionEpoch;
 			walkIn.motionWalkCount = valid ? 1u : 0u;
-			walkIn.motionWalkTotalMs = valid ? impl->motionWalkEwmaMs.load(std::memory_order_relaxed) : 0.0;
+			walkIn.motionWalkTotalMs = valid ? motionSnap.ms : 0.0;
 			walkIn.producerLastSubmitted = producer->LastSubmitted();
 		}
 		walkIn.ledWanted = ledWanted;
@@ -357,10 +372,9 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		{
 			const uint64_t ledEpoch =
 				(curFrameGen << 8) ^ static_cast<uint64_t>(ledWantedFrames & 0xFFu);
-			const bool valid = impl->ledWalkEwmaValid.load(std::memory_order_relaxed) &&
-				impl->ledWalkEwmaEpoch.load(std::memory_order_relaxed) == ledEpoch;
+			const bool valid = ledSnap.valid && ledSnap.epoch == ledEpoch;
 			walkIn.ledWalkCount = valid ? 1u : 0u;
-			walkIn.ledWalkTotalMs = valid ? impl->ledWalkEwmaMs.load(std::memory_order_relaxed) : 0.0;
+			walkIn.ledWalkTotalMs = valid ? ledSnap.ms : 0.0;
 		}
 		walkIn.newestSeq = newestSeq;
 		walkIn.convertedReadyCount = convertedReadyCount;

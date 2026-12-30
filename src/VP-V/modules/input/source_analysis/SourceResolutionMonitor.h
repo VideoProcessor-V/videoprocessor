@@ -549,6 +549,11 @@ namespace SourceResolutionMonitor
 		// SID-44: opt-in suspicious source-ID diagnostic clip saver (source_id_save_suspicious_clips, default false = zero disk writes).
 		void SetSaveSuspiciousClips(bool enabled, const std::string& localDir = std::string());
 		bool SaveSuspiciousClipsEnabled() const { return saveSuspiciousClipsRequested.load(std::memory_order_acquire); }
+		std::string SaveSuspiciousClipsDir() const
+		{
+			std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+			return suspiciousClipsPendingDir;
+		}
 		// Tests: reads every analysed frame as a mixed screen (a menu / overlay episode) for the chain window policy ONLY; the trackers and the
 		// classical decision are not affected. Off in every ordinary run.
 		void SetMixedForTest(bool mixed) { mixedForTest.store(mixed, std::memory_order_release); }

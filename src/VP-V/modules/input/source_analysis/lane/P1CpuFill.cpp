@@ -996,7 +996,7 @@ namespace Vpv
 					const uint64_t n = state_->Dv12Fallbacks();
 					if (n != 0)
 					{
-						lines.push_back("p1_cpu: DV 12-bit ShareViewOf12 fell back to 10-bit DecodeSharedLuma ("
+						lines.push_back("p1_cpu: DV 12-bit ShareViewOf12 refused; declined fill ("
 							+ std::to_string(n) + " fill(s))");
 					}
 				}

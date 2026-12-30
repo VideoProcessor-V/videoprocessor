@@ -350,6 +350,8 @@ namespace FileSource
 			configLoaded = true;
 			configIdentity = config.GetContentIdentity();
 			vpvConfigIdentity = nextVpvIdentity;
+			// B1: clear stale sidecar warning once a valid vpv.cfg reload is accepted.
+			lastSidecarWarning.clear();
 			TakeSettingsLocked(config, vpvConfig);
 			if (runtime.IsInitialized())
 			{
