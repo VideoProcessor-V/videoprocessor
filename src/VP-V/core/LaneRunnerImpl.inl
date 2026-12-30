@@ -584,6 +584,7 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
         *out = StepOutcome::WaitingDiscontinuity;
         return false;
     }
+    hdr.seq = st.seq;   // F182: refresh slot header seq on ring-slot reuse so GPU dispatch never trips stale takeover stamp
     hdr.costUs = 0;
 
     LaneJobContext& job = st.job;
