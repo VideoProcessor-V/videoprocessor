@@ -236,10 +236,10 @@ void solve(inout float M[9][10], int n) {
 }
 [numthreads(64,1,1)] void Red(int3 g : SV_GroupID, int t : SV_GroupIndex) { float s = 0; [loop] for (int j = 0; j < P0i; j++) s += Ps[(P1i + g.y*P0i + j)*64 + t]; Ps[(P1i ? 2040 : 2048 + g.y)*64 + t] = s; }
 [numthreads(1,1,1)] void ShSolve() {
-  int i, j, n = 0, o = 2040*64; if (Ps[o + 55] < 400) return; float c = Ps[o + 45]/max(Ps[o + 55], 1);
+  int i, j, n = 0, o = 2040*64; if (!(Ps[o + 55] >= 400)) return; float c = Ps[o + 45]/max(Ps[o + 55], 1);
   if (c < Hs[9] && abs(Hs[28]) > 1e-30 && isfinite(Hs[28])) { Hs[9] = c; [loop] for (i = 0; i < 9; i++) Hs[i] = Hs[20 + i]/Hs[28]; }
   if (P1i) return;
-  float M[9][10]; [loop] for (i = 0; i < 9; i++) [loop] for (j = i; j < 9; j++) { M[i][j] = Ps[o + n]; M[j][i] = Ps[o + n]; n++; } [loop] for (i = 0; i < 9; i++) { M[i][9] = Ps[o + 46 + i]; M[i][i] = M[i][i]*1.001 + 1e-9; } solve(M, 9); float sc = .5*W; Hs[31] = max(1.25*Ps[o + 56]/max(Ps[o + 57], 1), .5); Hs[30] -= M[8][9];
+  float M[9][10]; [loop] for (i = 0; i < 9; i++) [loop] for (j = i; j < 9; j++) { M[i][j] = Ps[o + n]; M[j][i] = Ps[o + n]; n++; } [loop] for (i = 0; i < 9; i++) { M[i][9] = Ps[o + 46 + i]; M[i][i] = M[i][i]*1.001 + 1e-9; } solve(M, 9); float sc = .5*W; float newS = 1.25*Ps[o + 56]/max(Ps[o + 57], 1); if (isfinite(newS)) Hs[31] = max(newS, .5); float newOff = Hs[30] - M[8][9]; if (isfinite(newOff)) Hs[30] = newOff;
   float G[9] = { Hs[20], Hs[21], Hs[22]/sc, Hs[23], Hs[24], Hs[25]/sc, Hs[26]*sc, Hs[27]*sc, Hs[28] }; [loop] for (i = 0; i < 8; i++) G[i] -= M[i][9];
   if (abs(G[8]) > 1e-30 && isfinite(G[8])) { float k = 1/G[8]; Hs[20] = G[0]*k; Hs[21] = G[1]*k; Hs[22] = G[2]*k*sc; Hs[23] = G[3]*k; Hs[24] = G[4]*k; Hs[25] = G[5]*k*sc; Hs[26] = G[6]*k/sc; Hs[27] = G[7]*k/sc; Hs[28] = 1; }
 }
@@ -254,14 +254,23 @@ void solve(inout float M[9][10], int n) {
     h[i] = Hs[i];
     if (!isfinite(h[i])) ok = false;
   }
-  if (!(abs(h[8]) > 1e-30)) ok = false;
+  if (isfinite(h[8]) && abs(h[8]) > 1e-30) {
+    float invK = 1.0 / h[8];
+    [loop] for (i = 0; i < 9; i++) {
+      h[i] *= invK;
+      if (!isfinite(h[i])) ok = false;
+    }
+    h[8] = 1.0;
+  } else {
+    ok = false;
+  }
   float a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7], k = h[8];
   float m[9] = { e*k - f*hh, c*hh - b*k, b*f - c*e, f*g - d*k, a*k - c*g, c*d - a*f, d*hh - e*g, b*g - a*hh, a*e - b*d };
   // M-08: reject singular/rank-deficient 3x3 homographies using the exact cofactor determinant.
   // Valid homographies with h[8]=1 and scale within +/-25% satisfy |detH| >= 0.56 >> 1e-12 (Rule-1 singularity guard).
   float detH = a*m[0] + b*m[3] + c*m[6];
   if (!(abs(detH) > 1e-12) || !isfinite(detH)) ok = false;
-  if (!(abs(m[8]) > 1e-30) || !isfinite(m[8])) ok = false;
+  if (!(abs(m[8]) > 1e-12) || !isfinite(m[8])) ok = false;
   float invH[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
   if (ok) {
     [loop] for (i = 0; i < 9; i++) {
@@ -308,7 +317,7 @@ float3 info(float3 g, float c, float q) { float k = KN/4/((KC*c)*(KC*c) + KSN*KS
 [numthreads(8,8,1)] void Past(int3 p : SV_DispatchThreadID) {
   if (!inGrid(p.xy)) return;
   int b = id(p.xy);
-  if (!inb(p.xy) || silentOut != 0 || Hs[49] <= 0.0) { Rg[4*NB + b] = float4(0, 0, 0, 0); return; }
+  if (!inb(p.xy) || silentOut != 0 || !(Hs[49] > 0.0)) { Rg[4*NB + b] = float4(0, 0, 0, 0); return; }
   float4 q = Bm[NB + b];
   float2 rv = q.xy + cam(50, ctr(p.xy));
   Rg[4*NB + b] = (isfinite(rv.x) && isfinite(rv.y) && isfinite(q.z)) ? float4(rv, q.z, 0) : float4(0, 0, 0, 0);
@@ -361,7 +370,7 @@ groupshared float g6[64][6];
   float pp = clamp(pow(max(a/max(bb, 1e-6), 1e-6), PGAM), .01, .99), l1 = pp*exp(-.5*min(q1, 60))/sqrt(det(c1)), l2 = (1 - pp)*exp(-.5*min(x2, 60))/sqrt(det(c2)), p1 = l1/max(l1 + l2, 1e-30);
   float3 v1 = inv(J.xyz + float3(1/s1, 0, 1/s1)); float2 o1 = mv(v1, jr); float dd = dot(o1 - o, o1 - o), e1 = v1.x + v1.z + (1 - p1)*(dd + sd2), e2 = sd2 + p1*dd;
   bool pl = e1 < e2; if (pl) o = o1; if (pl && J.w >= MQ*MQ) lim = max(lim, PMH*saturate((Hs[65] - PG0)/(PG1 - PG0)));
-  float sd = sqrt(pl ? e1 : e2); float2 v = cam(0, ctr(p.xy)) + o; float c = cost(p.xy, v);
+  float rawE = pl ? e1 : e2; float sd = isfinite(rawE) ? sqrt(max(rawE, 0.0)) : 9.0; float2 v = cam(0, ctr(p.xy)) + o; float c = cost(p.xy, v);
   bool take = S[2*NB + 68] > 0 && c <= Co[b].x*(1 + VA) + VB && sd <= lim;
   Out[b] = float4(take ? v : Ui[b].xy, sd, (take ? 1 : 0) + (pl ? 2 : 0));
 }
@@ -393,7 +402,7 @@ groupshared float g6[64][6];
     return;
   }
   SummaryOut.InterlockedAdd(0u, 1u);
-  if (silentOut != 0 || Hs[124] <= 0.0 || P0i == 0) {
+  if (silentOut != 0 || !(Hs[124] > 0.0) || P0i == 0) {
     FieldOut[p.xy] = orig;
     AuxOut[p.xy] = float4(9.0, 0.0, 0.0, 0.0);
     return;

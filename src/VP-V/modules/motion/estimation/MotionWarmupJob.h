@@ -1079,6 +1079,7 @@ namespace VpMotionWarmup
 
 			// Fast read-only disk-cache lookup (zero mutation of pl_cache, zero D3DCompile on cache hit).
 			// M-01/M-17: never re-probe an already-invalidated cache entry every frame while republishing.
+			bool probedCacheMiss = false;
 			if (!VpSceneCamera::AreSceneCameraShadersReady() && context.cacheEnabled && context.cache &&
 				!sceneCameraCacheProbedInvalid)
 			{
@@ -1098,11 +1099,15 @@ namespace VpMotionWarmup
 					sceneCameraCachePublished = false;
 					DebugLog::Log("Scene camera shaders: cached DXBC bundle invalid (%s); recompiling in background", cacheErr.c_str());
 				}
+				else
+				{
+					probedCacheMiss = true;
+				}
 			}
 
 			const bool inPlCache = sceneCameraCachePublished
 				? true
-				: ((context.cacheEnabled && context.cache && !sceneCameraCacheProbedInvalid && !sceneCameraCachePublishSubmitted)
+				: ((context.cacheEnabled && context.cache && !sceneCameraCacheProbedInvalid && !sceneCameraCachePublishSubmitted && !probedCacheMiss)
 					? VpSceneCamera::HasSceneCameraShadersInPlCache(context.cache, context.device)
 					: false);
 			if (inPlCache)

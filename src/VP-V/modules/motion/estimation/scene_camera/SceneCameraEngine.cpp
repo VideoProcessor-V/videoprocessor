@@ -188,12 +188,19 @@ namespace VpSceneCamera
 			uint64_t h = Fnv1aCString("d3dcompiler", 14695981039346656037ULL);
 			const uint32_t compilerVer = static_cast<uint32_t>(D3D_COMPILER_VERSION);
 			h = Fnv1aBytes(&compilerVer, sizeof(compilerVer), h);
-			const HMODULE mod = GetModuleHandleW(L"d3dcompiler_47.dll");
+			HMODULE mod = GetModuleHandleW(L"d3dcompiler_47.dll");
+			bool loadedMod = false;
+			if (!mod)
+			{
+				mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_AS_DATAFILE);
+				loadedMod = (mod != nullptr);
+			}
 			if (mod)
 			{
-				const uint8_t* const base = reinterpret_cast<const uint8_t*>(mod);
+				const uint8_t* const base = reinterpret_cast<const uint8_t*>(
+					reinterpret_cast<uintptr_t>(mod) & ~static_cast<uintptr_t>(3u));
 				const IMAGE_DOS_HEADER* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-				if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 4096)
+				if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && static_cast<size_t>(dos->e_lfanew) <= 4096u - sizeof(IMAGE_NT_HEADERS))
 				{
 					const IMAGE_NT_HEADERS* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
 					if (nt->Signature == IMAGE_NT_SIGNATURE)
@@ -204,6 +211,8 @@ namespace VpSceneCamera
 						h = Fnv1aBytes(&cs, sizeof(cs), h);
 					}
 				}
+				if (loadedMod)
+					FreeLibrary(mod);
 			}
 			return h;
 		}
@@ -309,6 +318,16 @@ namespace VpSceneCamera
 			{
 				if (outError) *outError = "VPVSCAM1 payload byte length mismatch";
 				return false;
+			}
+			const uint8_t* cursor = data + minBytes;
+			for (int i = 0; i < kEngineShaderCount; ++i)
+			{
+				if (outSizes[i] < 4u || std::memcmp(cursor, "DXBC", 4u) != 0)
+				{
+					if (outError) *outError = "VPVSCAM1 entry missing DXBC magic";
+					return false;
+				}
+				cursor += outSizes[i];
 			}
 			return true;
 		}
