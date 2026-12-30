@@ -1476,16 +1476,43 @@ namespace VideoProcessorTest
 					L"L6: earlyOpenFailedAsync must end false after exchange()");
 				Assert::AreEqual(std::string("the second upload device could not be opened"), syncFallbackReason,
 					L"L6: syncFallback must receive non-empty failure reason when worker failed during drain");
+
+				// (c) decision.early == true guard: HandleEarlyUploadDisallowed must return false without
+				//     draining, closing the pool, or altering any state flags.
+				EarlyUploadPolicy::Decision earlyOk;
+				earlyOk.early = true;
+				earlyOk.reason = EarlyUploadPolicy::Reason::Active;
+				earlyOpenAllowed.store(true, std::memory_order_release);
+				earlyOpenPending.store(true, std::memory_order_release);
+				earlyOpenFailedAsync.store(false, std::memory_order_release);
+				earlyOpenSyncFallbackNeeded.store(false, std::memory_order_release);
+				bool drainedOnOk = false, closedOnOk = false, syncOnOk = false, asyncOnOk = false;
+				Assert::IsFalse(EarlyUploadPolicy::HandleEarlyUploadDisallowed(
+					earlyOk,
+					earlyOpenAllowed, earlyOpenPending, earlyOpenFailedAsync, earlyOpenSyncFallbackNeeded,
+					[&]() { drainedOnOk = true; },
+					[&]() { closedOnOk = true; },
+					[&](const std::string&) { syncOnOk = true; },
+					[&]() { asyncOnOk = true; }));
+				Assert::IsFalse(drainedOnOk || closedOnOk || syncOnOk || asyncOnOk,
+					L"HandleEarlyUploadDisallowed must be a no-op when decision.early == true");
+				Assert::IsTrue(earlyOpenAllowed.load(std::memory_order_acquire) &&
+					earlyOpenPending.load(std::memory_order_acquire));
 			}
 
-			// Verify UnpackRawPayload wires FinishSession callback directly to EngageFallback.
+			// Verify UnpackRawPayload wires FinishSession callback directly to EngageFallback,
+			// and HandleEarlyUploadDisallowed closePool releases early-upload VRAM (BH1-4).
 			const std::string captureImplPath = SettingsTestSupport::RepoRoot() +
 				"src\\VP-V\\modules\\input\\capture\\CaptureImpl.inl";
 			std::ifstream in(captureImplPath, std::ios::binary);
 			Assert::IsTrue(in.is_open(), L"F105: could not open CaptureImpl.inl");
 			const std::string rawImpl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			Assert::IsTrue(rawImpl.find("EarlyUploadPolicy::HandleEarlyUploadDisallowed(") != std::string::npos,
+			const size_t disallowCall = rawImpl.find("EarlyUploadPolicy::HandleEarlyUploadDisallowed(");
+			Assert::IsTrue(disallowCall != std::string::npos,
 				L"M9: CaptureImpl.inl must route !decision.early through EarlyUploadPolicy::HandleEarlyUploadDisallowed");
+			const size_t closeVram = rawImpl.find("VpvCloseEarlyUploadVram(self);", disallowCall);
+			Assert::IsTrue(closeVram != std::string::npos && (closeVram - disallowCall) < 600,
+				L"BH1-4: HandleEarlyUploadDisallowed closePool lambda must call VpvCloseEarlyUploadVram(self)");
 			const size_t unpackFn = rawImpl.find("VpvHostAccess::ImplState::UnpackRawPayload(");
 			Assert::IsTrue(unpackFn != std::string::npos, L"F105: UnpackRawPayload not found in CaptureImpl.inl");
 			const size_t finishCall = rawImpl.find("captureUnpack->FinishSession(", unpackFn);

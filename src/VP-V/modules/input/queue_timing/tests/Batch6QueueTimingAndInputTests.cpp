@@ -1907,6 +1907,33 @@ namespace VideoProcessorTest
 				const ArrivalWalkDecision dOk = EvaluateArrivalWalk(in);
 				Assert::IsTrue(dOk.allowedByMargin && dOk.motionShouldWalk && dOk.ledShouldWalk && dOk.shouldWalk);
 			}
+
+			// (d) BH1-6: bounded EWMA update for arrival-walk margin (alpha = 1 / DelayBudget::kDesignDepth = 0.25).
+			//     Ignores no-op walks (processedFrames == 0) and non-finite/negative samples; resets on epoch change.
+			{
+				ArrivalWalkEwmaState ewma;
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 0u, 5.0),
+					L"BH1-6: no-op walk (0 frames) must not initialize or pollute EWMA");
+				Assert::IsFalse(ewma.valid);
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 2u, -1.0),
+					L"BH1-6: negative sample must be ignored");
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 2u, std::numeric_limits<double>::quiet_NaN()),
+					L"BH1-6: NaN sample must be ignored");
+				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, 1u, 2u, 4.0));
+				Assert::IsTrue(ewma.valid);
+				Assert::AreEqual(4.0, ewma.ms, 1e-9);
+				// Second sample with alpha = 1 / DelayBudget::kDesignDepth (0.25): 4.0 + 0.25 * (8.0 - 4.0) = 5.0.
+				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, 1u, 1u, 8.0));
+				const double expected = 4.0 + (1.0 / static_cast<double>(DelayBudget::kDesignDepth)) * (8.0 - 4.0);
+				Assert::AreEqual(expected, ewma.ms, 1e-9);
+				// No-op walk leaves EWMA unchanged.
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 0u, 99.0));
+				Assert::AreEqual(expected, ewma.ms, 1e-9);
+				// Epoch change resets immediately without blending stale old-mode timing.
+				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, 2u, 1u, 1.5));
+				Assert::AreEqual(uint64_t{ 2u }, ewma.epoch);
+				Assert::AreEqual(1.5, ewma.ms, 1e-9);
+			}
 		}
 	};
 }

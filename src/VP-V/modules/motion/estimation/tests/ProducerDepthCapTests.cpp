@@ -1005,6 +1005,69 @@ namespace VideoProcessorTest
 					Assert::AreEqual(1ull, prodUp->GetStats().duplicateSubmits,
 						L"T4 dup negative control: direct Producer::Submit of older seq 21 must increment duplicateSubmits");
 				}
+				// ---- BH1-1: QueueEvent::Gap(f.seq = -1) while N is queued in entries_ MUST latch pendingForceBreak_
+				//      so OnTaken(N) popping N cannot discard forceBreakBefore before N+1 arrives. ----
+				{
+					auto seamBh = std::make_shared<MotionAhead::Producer::TestEngine>();
+					seamBh->job = [](uint64_t, uint64_t) { return true; };
+					auto prodBh = std::make_shared<MotionAhead::Producer>();
+					struct BhStopGuard
+					{
+						std::shared_ptr<MotionAhead::Producer> p;
+						~BhStopGuard() { if (p) p->Stop(); }
+					} bhStopGuard{ prodBh };
+					Assert::IsTrue(prodBh->StartForTest(seamBh));
+					auto hasBhPair = [&](uint64_t a, uint64_t b) -> bool {
+						return prodBh->Take(a, b) != nullptr;
+					};
+
+					auto feedBh = std::make_shared<MotionAhead::MotionFeed>();
+					std::atomic<int> bhReady{ 1 };
+					feedBh->SetTestP1Hooks([&](uint64_t) { return bhReady.load(std::memory_order_acquire); }, nullptr);
+					feedBh->Attach(nullptr, prodBh);
+					struct BhFeedGuard
+					{
+						std::shared_ptr<MotionAhead::MotionFeed> f;
+						~BhFeedGuard() { if (f) { f->DetachSignal(); f->Close(); } }
+					} bhFeedGuard{ feedBh };
+					feedBh->SyncConfig(DefaultFeedConfig(9u));
+
+					// Establish run (30 -> 31).
+					feedBh->OnArrival(MakeFeedEntry(30u, 9u, buf));
+					feedBh->OnArrival(MakeFeedEntry(31u, 9u, buf));
+					const auto wait30_31 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasBhPair(30u, 31u) && std::chrono::steady_clock::now() < wait30_31)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsTrue(hasBhPair(30u, 31u), L"BH1-1 precondition: (30->31) published");
+					feedBh->OnTaken(30u, 9u);
+
+					// Hold frame 32 in entries_ (non-empty!), fire Gap(-1) before OnTaken(32), then pop 32.
+					bhReady.store(0, std::memory_order_release);
+					feedBh->OnArrival(MakeFeedEntry(32u, 9u, buf));
+					Assert::AreEqual<size_t>(1u, feedBh->SnapshotStats().waiting,
+						L"BH1-1 precondition: frame 32 must be queued in entries_ when Gap(-1) fires");
+					RendererExtension::QueueFacts gapNeg;
+					gapNeg.kind = RendererExtension::QueueEvent::Gap;
+					gapNeg.seq = -1;
+					feedBh->OnQueueEvent(gapNeg);
+					feedBh->OnTaken(32u, 9u);
+
+					// Release P1 and deliver 33 & 34: pair across the gap (31->33 / 32->33) MUST be absent, (33->34) MUST publish.
+					bhReady.store(1, std::memory_order_release);
+					feedBh->OnArrival(MakeFeedEntry(33u, 9u, buf));
+					feedBh->OnArrival(MakeFeedEntry(34u, 9u, buf));
+					const auto wait33_34 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasBhPair(33u, 34u) && std::chrono::steady_clock::now() < wait33_34)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsFalse(hasBhPair(31u, 33u),
+						L"BH1-1: Gap(-1) while frame 32 is queued must not bridge (31->33) across the gap");
+					Assert::IsFalse(hasBhPair(32u, 33u),
+						L"BH1-1: Gap(-1) must not bridge (32->33) across the gap");
+					Assert::IsTrue(hasBhPair(33u, 34u),
+						L"BH1-1: fresh pair (33->34) must resume cleanly after the gap");
+					Assert::AreEqual(uint64_t{ 4u }, feedBh->SnapshotStats().submits,
+						L"BH1-1: frames 30, 31, 33, 34 submit cleanly (32 taken before P1)");
+				}
 				feed->DetachSignal();
 				feed->Close();
 				producer->Stop();
