@@ -65,6 +65,9 @@ namespace CaptureDeliveryHook
 {
 	using Registry = std::vector<std::unique_ptr<ICaptureObserver>>;
 
+	// Single-module DLL-only invariant (M26): in production, ONLY VpvGuiHost.cpp (VideoProcessor.exe)
+	// registers/dispatches observers; HookLayerTests.cpp includes this header directly inside
+	// VideoProcessor-TestBeta.dll without linking renderer host TUs. Do NOT call from renderer DLLs.
 	inline Registry& Observers() { static Registry registry; return registry; }
 	inline void Register(std::unique_ptr<ICaptureObserver> observer)
 	{

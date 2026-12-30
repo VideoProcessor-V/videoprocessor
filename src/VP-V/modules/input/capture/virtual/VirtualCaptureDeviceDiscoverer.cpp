@@ -85,8 +85,10 @@ void VirtualCaptureDeviceDiscoverer::Start() {
     created.Attach(rawDevice);
     if (!rawDevice->CanCapture()) {
         DebugLog::Log(
-            "VirtualCaptureDeviceDiscoverer::Start: created device cannot capture (error=%s)",
+            "VirtualCaptureDeviceDiscoverer::Start: created device cannot capture (error=%s); "
+            "device NOT announced",
             rawDevice->LastFailureError().c_str());
+        return;
     }
     m_device = created;
     m_started = true;

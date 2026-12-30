@@ -107,6 +107,16 @@ inline int64_t SignedMsToQpcTicks(double ms, int64_t qpcFreq) noexcept {
     return static_cast<int64_t>(std::llround(clamped));
 }
 
+inline int64_t SaturatingAddInt64(int64_t a, int64_t b) noexcept {
+    if (b > 0 && a > ((std::numeric_limits<int64_t>::max)() - b)) {
+        return (std::numeric_limits<int64_t>::max)();
+    }
+    if (b < 0 && a < ((std::numeric_limits<int64_t>::min)() - b)) {
+        return (std::numeric_limits<int64_t>::min)();
+    }
+    return a + b;
+}
+
 // Log every occurrence for the first 10 events, then every 60th (1 second at 60 Hz)
 // so single/rare faults are always immediately visible without flooding logs on sustained stalls.
 inline bool ShouldLogPeriodicEvent(uint64_t eventCount) noexcept {
@@ -286,9 +296,16 @@ VirtualCaptureDevice::VirtualCaptureDevice(const VirtualCaptureConfig& config)
         return;
     }
 
-    const uint32_t poolCount = (m_config.ringBufferCount < VirtualCaptureLimits::kMinRingBufferCount)
-        ? VirtualCaptureLimits::kMinRingBufferCount
-        : m_config.ringBufferCount;
+    uint32_t poolCount = m_config.ringBufferCount;
+    if (poolCount < VirtualCaptureLimits::kMinRingBufferCount) {
+        try {
+            DebugLog::Log(
+                "VirtualCaptureDevice: clamped ring_buffer_count=%u to minimum %u",
+                poolCount,
+                VirtualCaptureLimits::kMinRingBufferCount);
+        } catch (...) {}
+        poolCount = VirtualCaptureLimits::kMinRingBufferCount;
+    }
     if (!IsRingPoolWithinMemoryBudget(poolCount, requiredMaxBytes)) {
         const uint64_t requestedBytes =
             (requiredMaxBytes <= ((std::numeric_limits<uint64_t>::max)() / poolCount))
@@ -419,6 +436,10 @@ bool VirtualCaptureDevice::LoadPreparedSequence(size_t& outMaxSlotBytes, std::st
         return fail(headerErr);
     }
 
+    if (hdr.frameCount > VirtualCaptureLimits::kMaxSequenceFrames) {
+        return fail("sequence_file frameCount exceeds kMaxSequenceFrames=" +
+                    std::to_string(VirtualCaptureLimits::kMaxSequenceFrames));
+    }
     const size_t count = static_cast<size_t>(hdr.frameCount);
     m_sequenceFrames.resize(count);
     std::memcpy(m_sequenceFrames.data(),
@@ -892,7 +913,13 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
 
     try {
         const int64_t qpcFreq = static_cast<int64_t>(m_timingClock.TimingClockTicksPerSecond());
-        const double safeFreq = static_cast<double>((std::max)(int64_t{ 1 }, qpcFreq));
+        if (qpcFreq < 1000) {
+            ReportDeliveryFault(
+                "invalid QPC frequency (" + std::to_string(qpcFreq) + " Hz; expected >= 1000 Hz)");
+            m_stopRequested.store(true, std::memory_order_release);
+            return;
+        }
+        const double safeFreq = static_cast<double>(qpcFreq);
         const int64_t hwLatencyTicks = MsToQpcTicks(m_config.hwLatencyMs, qpcFreq);
         const int64_t lateDelayTicks = MsToQpcTicks(m_config.lateDelayMs, qpcFreq);
         const bool useSequence = !m_sequenceFrames.empty() && (m_seqMappedBase != nullptr);
@@ -959,6 +986,9 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
         uint64_t frameIndex = 0u;
         size_t ringIdx = 0u;
         bool reachedNaturalEnd = false;
+        bool havePrevDelivery = false;
+        int64_t prevDeliveryQpc = 0;
+        int64_t lastPeriodTicks = 1;
 
         while (!m_stopRequested.load(std::memory_order_acquire)) {
             if (m_config.maxFrames > 0u && frameIndex >= m_config.maxFrames) {
@@ -1028,9 +1058,19 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
             const int64_t jitterTicks = (injectMiss || injectDrop)
                 ? int64_t{ 0 }
                 : NextJitterTicks(qpcFreq, rngState);
-            int64_t deliveryTargetQpc = frameNominalDeliveryQpc + jitterTicks;
-            if (injectLate) {
-                deliveryTargetQpc += lateDelayTicks;
+            int64_t deliveryTargetQpc = SaturatingAddInt64(frameNominalDeliveryQpc, jitterTicks);
+            if (injectLate && lateDelayTicks > 0) {
+                deliveryTargetQpc = SaturatingAddInt64(deliveryTargetQpc, lateDelayTicks);
+            } else if (!injectMiss && !injectDrop && havePrevDelivery) {
+                // M1: Prevent zero-sleep catch-up bursts after an injected late frame WITHOUT
+                // shifting baseDeliveryQpc permanently. Enforce an elementary 2x catch-up rate
+                // ceiling (minimum inter-frame gap = periodTicks / 2), draining any injected
+                // stall smoothly back onto the nominal +0 ms schedule.
+                const int64_t minRecoveryGap = (std::max)(int64_t{ 1 }, lastPeriodTicks / 2);
+                const int64_t earliestNext = SaturatingAddInt64(prevDeliveryQpc, minRecoveryGap);
+                if (deliveryTargetQpc < earliestNext) {
+                    deliveryTargetQpc = earliestNext;
+                }
             }
 
             SleepUntilQpc(deliveryTargetQpc, qpcFreq);
@@ -1056,29 +1096,24 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
             }
 
             const int64_t periodTicks = stepper.NextPeriodTicks();
-            scheduledCaptureTs += periodTicks;
+            lastPeriodTicks = periodTicks;
+            scheduledCaptureTs = SaturatingAddInt64(scheduledCaptureTs, periodTicks);
             if (m_config.clockDriftPpm == 0.0) {
-                baseDeliveryQpc += periodTicks;
+                baseDeliveryQpc = SaturatingAddInt64(baseDeliveryQpc, periodTicks);
             } else {
                 const double scaled = static_cast<double>(periodTicks) * driftScale + driftTickRemainder;
                 const int64_t whole = static_cast<int64_t>(std::floor(scaled));
                 driftTickRemainder = scaled - static_cast<double>(whole);
-                baseDeliveryQpc += (whole > 0) ? whole : 1;
-            }
-            if (injectLate && lateDelayTicks > 0) {
-                // Shift wall-clock delivery baseline by the injected delay while keeping
-                // scheduledCaptureTs stepping strictly by periodTicks so subsequent
-                // non-injected frames stay paced instead of bursting with zero sleep.
-                if (baseDeliveryQpc <= (std::numeric_limits<int64_t>::max)() - lateDelayTicks) {
-                    baseDeliveryQpc += lateDelayTicks;
-                } else {
-                    baseDeliveryQpc = (std::numeric_limits<int64_t>::max)();
-                }
+                baseDeliveryQpc = SaturatingAddInt64(baseDeliveryQpc, (whole > 0) ? whole : 1);
             }
 
+            const int64_t wakeQpc = static_cast<int64_t>(m_timingClock.TimingClockNow());
+            if (!injectMiss && !injectDrop) {
+                havePrevDelivery = true;
+                prevDeliveryQpc = (wakeQpc > deliveryTargetQpc) ? wakeQpc : deliveryTargetQpc;
+            }
             if (!injectLate && !injectMiss && !injectDrop) {
-                const int64_t wakeQpc = static_cast<int64_t>(m_timingClock.TimingClockNow());
-                if (wakeQpc > (deliveryTargetQpc + periodTicks)) {
+                if (wakeQpc > SaturatingAddInt64(deliveryTargetQpc, periodTicks)) {
                     m_behindCount.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -1107,7 +1142,7 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 ++frameIndex;
                 continue;
             }
-            if (injectLate) {
+            if (injectLate && lateDelayTicks > 0) {
                 m_lateCount.fetch_add(1, std::memory_order_relaxed);
             }
 
@@ -1156,7 +1191,7 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 static_cast<double>(m_frameOffsetMs.load(std::memory_order_acquire)), qpcFreq);
             const timingclocktime_t captureTs = static_cast<timingclocktime_t>(frameCaptureTs);
             const timingclocktime_t frameTs = static_cast<timingclocktime_t>(
-                (std::max)(int64_t{ 0 }, frameCaptureTs + offsetTicks));
+                (std::max)(int64_t{ 0 }, SaturatingAddInt64(frameCaptureTs, offsetTicks)));
 
             VideoFrame frame(slot->Data(), frameIndex, frameTs, slot, captureTs);
 
@@ -1192,11 +1227,13 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                     m_deliveryStats.recentMissedFrames = windowMissed;
                     m_deliveryStats.losslessRgb24Capture = false;
                 }
+                // Note: delivered= is cumulative callback handoffs for this run;
+                // achieved_fps= and window_s= are per-5s-window on phase=periodic.
                 DebugLog::Log(
                     "VirtualCaptureDevice: delivery stats phase=periodic delivered=%llu "
                     "achieved_fps=%.3f expected_fps=%.3f window_s=%.3f missed=%llu "
                     "injected_drops=%llu pool_exhausted_drops=%llu late=%llu behind_frames=%llu "
-                    "max_held_buffers=%llu ring_size=%zu mode=%s",
+                    "max_held_buffers=%llu ring_size=%zu mode=%s run=%llu",
                     static_cast<unsigned long long>(m_capturedCount.load(std::memory_order_relaxed)),
                     achievedFps,
                     activeFps.Hz(),
@@ -1208,7 +1245,8 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                     static_cast<unsigned long long>(m_behindCount.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(MaxHeldBufferCount()),
                     m_ringPool.size(),
-                    useSequence ? "sequence" : "synthetic");
+                    useSequence ? "sequence" : "synthetic",
+                    static_cast<unsigned long long>(runToken));
                 windowStartQpc = nowQpc;
                 windowDelivered = 0u;
                 windowMissed = 0u;
@@ -1233,11 +1271,13 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
             m_deliveryStats.recentMissedFrames = VideoFrameMissedCount();
             m_deliveryStats.losslessRgb24Capture = false;
         }
+        // Note: delivered= is cumulative callback handoffs for this run;
+        // achieved_fps= and window_s= are cumulative run averages on phase=complete/stop.
         DebugLog::Log(
             "VirtualCaptureDevice: delivery stats phase=%s delivered=%llu "
             "achieved_fps=%.3f expected_fps=%.3f window_s=%.3f missed=%llu "
             "injected_drops=%llu pool_exhausted_drops=%llu late=%llu behind_frames=%llu "
-            "max_held_buffers=%llu ring_size=%zu mode=%s",
+            "max_held_buffers=%llu ring_size=%zu mode=%s run=%llu",
             reachedNaturalEnd ? "complete" : "stop",
             static_cast<unsigned long long>(totalDelivered),
             totalAchievedFps,
@@ -1250,7 +1290,8 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
             static_cast<unsigned long long>(m_behindCount.load(std::memory_order_acquire)),
             static_cast<unsigned long long>(MaxHeldBufferCount()),
             m_ringPool.size(),
-            useSequence ? "sequence" : "synthetic");
+            useSequence ? "sequence" : "synthetic",
+            static_cast<unsigned long long>(runToken));
     } catch (const std::exception& ex) {
         ReportDeliveryFault(std::string("exception: ") + ex.what());
         m_stopRequested.store(true, std::memory_order_release);

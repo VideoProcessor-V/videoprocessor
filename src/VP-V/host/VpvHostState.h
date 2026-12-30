@@ -1172,10 +1172,16 @@ struct VpvHostAccess::ImplState
 	std::atomic<uint64_t> lastPresentedGeneration{ 0 };
 	std::atomic<bool> lastPresentedPathwayOriginal{ false };
 	std::atomic<bool> presentedSummaryLoggedAny{ false };
-	std::atomic<uint64_t> soakStopDroppedTotal{ 0 };
-	std::atomic<uint64_t> soakStopQueueDepth{ 0 };
-	std::atomic<uint64_t> soakStopSceneRepeats{ 0 };
-	std::atomic<bool> soakStopSnapshotCaptured{ false };
+	struct SoakStopSnapshot
+	{
+		bool captured = false;
+		bool postJoin = false;
+		uint64_t droppedTotal = 0;
+		uint64_t queueDepth = 0;
+		uint64_t sceneRepeats = 0;
+	};
+	std::mutex soakStopSnapshotMutex;
+	SoakStopSnapshot soakStopSnapshot;
 	Vpv::SoakV3::SoakOutputCapture soakOutputCapture;
 	std::function<bool()> dejudderNextFrameArrived;
 
@@ -1695,7 +1701,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 		const LibplaceboVideoRenderer& billRenderer,
 		uint64_t& droppedTotal,
 		uint64_t& sceneRepeats) noexcept;
-	static void CaptureSoakStopSnapshot(
+	static bool CaptureSoakStopSnapshot(
 		LibplaceboVideoRenderer& billRenderer,
 		uint64_t& droppedTotal,
 		uint64_t& queueDepth,

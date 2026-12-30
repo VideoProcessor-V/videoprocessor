@@ -48,11 +48,17 @@ namespace
 
 	std::string Timestamp()
 	{
-		std::time_t now = std::time(nullptr);
-		std::tm local{};
-		localtime_s(&local, &now);
-		char text[32];
-		std::strftime(text, sizeof(text), "%Y%m%d-%H%M%S", &local);
+		SYSTEMTIME st{};
+		GetLocalTime(&st);
+		char text[40];
+		snprintf(text, sizeof(text), "%04u%02u%02u-%02u%02u%02u.%03u",
+			static_cast<unsigned>(st.wYear),
+			static_cast<unsigned>(st.wMonth),
+			static_cast<unsigned>(st.wDay),
+			static_cast<unsigned>(st.wHour),
+			static_cast<unsigned>(st.wMinute),
+			static_cast<unsigned>(st.wSecond),
+			static_cast<unsigned>(st.wMilliseconds));
 		return text;
 	}
 
@@ -265,7 +271,13 @@ void RawCaptureRecorder::BeginSegmentLocked(const char* kind)
 {
 	if (m_session.empty())
 	{
-		m_session = m_options.root + "\\" + Timestamp() + "-" + kind;
+		static std::atomic<uint64_t> s_sessionCounter{ 0u };
+		const uint64_t sessionSeq = s_sessionCounter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		char suffix[64];
+		snprintf(suffix, sizeof(suffix), "-p%lu-s%llu",
+			static_cast<unsigned long>(GetCurrentProcessId()),
+			static_cast<unsigned long long>(sessionSeq));
+		m_session = m_options.root + "\\" + Timestamp() + "-" + kind + suffix;
 		m_segment = 0;
 	}
 	char name[16];

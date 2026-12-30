@@ -43,15 +43,22 @@
 #include <DebugLog.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace Vpv { namespace SoakV3 {
+
+// Process-wide session index registry implemented out-of-line in LvrHostTeardown.cpp
+// so GPU device recreates and ImplState rebuilds never reset `.gen<N>` to 0.
+uint32_t AllocateNextSoakCaptureSession(const std::wstring& baseOutputPath);
+void ResetSoakCaptureSessionRegistryForTest(const std::wstring& baseOutputPath);
 
 struct SoakCaptureFileHeader {
     char     magic[8];
@@ -84,8 +91,17 @@ static_assert(sizeof(SoakCapturedFrameHeader) == 72u,
 
 class SoakOutputCapture {
 public:
-    static constexpr uint32_t kDefaultMaxFrames = 300u;
-    static constexpr uint32_t kMaxFramesCeiling = 2000u;
+    // Derived from 5 s at 60 Hz (300 frames, ~1.16 GiB at 1080p uint16_t luma).
+    static constexpr uint32_t kDefaultCaptureSeconds = 5u;
+    static constexpr uint32_t kRefCaptureFpsHz = 60u;
+    static constexpr uint64_t kRef1080pLumaFrameBytes = 1920ull * 1080ull * sizeof(uint16_t);
+    static constexpr uint64_t kMaxCaptureByteBudget = 8ull * 1024ull * 1024ull * 1024ull; // 8 GiB
+    static constexpr uint32_t kDefaultMaxFrames = kDefaultCaptureSeconds * kRefCaptureFpsHz;
+    static constexpr uint32_t kMaxFramesCeiling =
+        static_cast<uint32_t>(kMaxCaptureByteBudget / kRef1080pLumaFrameBytes);
+    // Derived minimum free disk headroom: 16 frames of 4K uint16_t luma (~253 MiB), rounded to 256 MiB,
+    // or at least 2x current frame bytes for larger rasters.
+    static constexpr uint64_t kMinFreeDiskBytes = 256ull * 1024ull * 1024ull;
 
     SoakOutputCapture() noexcept {
         try {
@@ -113,13 +129,12 @@ public:
             const DWORD maxLen = GetEnvironmentVariableA(
                 "VP_VPV_SOAK_OUTPUT_CAPTURE_MAX_FRAMES", maxBuf, static_cast<DWORD>(sizeof(maxBuf)));
             if (maxLen > 0u && maxLen < sizeof(maxBuf)) {
-                char* endPtr = nullptr;
-                unsigned long parsed = std::strtoul(maxBuf, &endPtr, 10);
-                if (endPtr && *endPtr == '\0' && parsed >= 1ul) {
-                    if (parsed > static_cast<unsigned long>(kMaxFramesCeiling)) {
-                        parsed = static_cast<unsigned long>(kMaxFramesCeiling);
+                uint32_t parsed = 0u;
+                if (ParseStrictUint32(maxBuf, parsed) && parsed >= 1u) {
+                    if (parsed > kMaxFramesCeiling) {
+                        parsed = kMaxFramesCeiling;
                     }
-                    m_maxFrames = static_cast<uint32_t>(parsed);
+                    m_maxFrames = parsed;
                 }
             }
 
@@ -149,10 +164,18 @@ public:
         pl_swapchain swapchain,
         IDXGISwapChain1* vpOwnedSwapchain) noexcept
     {
-        if (!m_armed || m_framesWritten >= m_maxFrames) return;
+        if (!m_armed || m_framesWritten >= m_maxFrames || m_writeFailed || m_sessionOpenFailed) return;
         m_stagedValid = false;
-        if (!d3d11 || !d3d11->device || !d3d11->gpu) return;
-        m_hasActiveSession = true;
+        if (!d3d11 || !d3d11->device || !d3d11->gpu) {
+            if (!m_loggedNullD3d11) {
+                m_loggedNullD3d11 = true;
+                try {
+                    DebugLog::Log("SoakV3OutputCapture: StageRenderedBackbuffer skipped (d3d11/device/gpu null)");
+                } catch (...) {}
+            }
+            ++m_errors;
+            return;
+        }
 
         try {
             pl_gpu_flush(d3d11->gpu);
@@ -240,15 +263,26 @@ public:
         if (!m_armed) return;
         const bool wasStaged = m_stagedValid;
         m_stagedValid = false;
-        if (!wasStaged || !m_stagingTex || !d3d11 || !d3d11->device || m_framesWritten >= m_maxFrames) {
+        if (!wasStaged || !m_stagingTex || !d3d11 || !d3d11->device ||
+            m_framesWritten >= m_maxFrames || m_writeFailed || m_sessionOpenFailed) {
             return;
         }
 
         try {
-            if (!EnsureFileOpen()) {
+            const uint32_t w = m_stagedDesc.Width;
+            const uint32_t h = m_stagedDesc.Height;
+            const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+            const uint64_t expectedFrameBytes =
+                static_cast<uint64_t>(sizeof(SoakCapturedFrameHeader)) +
+                static_cast<uint64_t>(pixelCount) * sizeof(uint16_t);
+
+            if (!EnsureFileOpen(expectedFrameBytes)) {
                 ++m_errors;
                 return;
             }
+
+            // M15: Resize m_lumaBuf strictly BEFORE Map() so bad_alloc/exception can never leak a mapped texture.
+            m_lumaBuf.resize(pixelCount);
 
             CComPtr<ID3D11DeviceContext> context;
             d3d11->device->GetImmediateContext(&context);
@@ -262,23 +296,37 @@ public:
                 ++m_errors;
                 return;
             }
+            struct ScopedTextureUnmap {
+                ID3D11DeviceContext* ctx = nullptr;
+                ID3D11Resource* res = nullptr;
+                ~ScopedTextureUnmap() noexcept {
+                    if (ctx && res) ctx->Unmap(res, 0);
+                }
+            } unmapGuard{ context, m_stagingTex };
 
-            const uint32_t w = m_stagedDesc.Width;
-            const uint32_t h = m_stagedDesc.Height;
             const uint32_t lumaBits = (m_stagedDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                        m_stagedDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
                 ? 8u
                 : 10u;
-            const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
-            m_lumaBuf.resize(pixelCount);
 
+            uint64_t nonFiniteCount = 0u;
             for (uint32_t y = 0u; y < h; ++y) {
                 const uint8_t* srcRow =
                     static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
                 uint16_t* dstRow = m_lumaBuf.data() + static_cast<size_t>(y) * w;
-                ExtractLumaRow(srcRow, dstRow, w, m_stagedDesc.Format);
+                ExtractLumaRow(srcRow, dstRow, w, m_stagedDesc.Format, nonFiniteCount);
             }
-            context->Unmap(m_stagingTex, 0);
+            if (nonFiniteCount > 0u) {
+                m_errors += nonFiniteCount;
+                if (!m_loggedNonFinite) {
+                    m_loggedNonFinite = true;
+                    try {
+                        DebugLog::Log(
+                            "SoakV3OutputCapture: non-finite FP16 pixel(s) detected (count=%llu); emitted 0",
+                            static_cast<unsigned long long>(nonFiniteCount));
+                    } catch (...) {}
+                }
+            }
 
             uint32_t srcW = 0u;
             uint32_t srcH = 0u;
@@ -311,12 +359,16 @@ public:
             m_file.write(reinterpret_cast<const char*>(m_lumaBuf.data()),
                          static_cast<std::streamsize>(fh.lumaBytes));
             if (!m_file.good()) {
-                ++m_errors;
+                LatchWriteFailure("frame_write_failed");
                 return;
             }
             ++m_framesWritten;
             if ((m_framesWritten % 15u) == 0u) {
                 m_file.flush();
+                if (!m_file.good()) {
+                    LatchWriteFailure("periodic_flush_failed");
+                    return;
+                }
             }
         } catch (...) {
             ++m_errors;
@@ -330,8 +382,13 @@ public:
         if (m_file.is_open()) {
             try {
                 m_file.flush();
+                if (!m_file.good()) {
+                    LatchWriteFailure("release_flush_failed");
+                }
                 m_file.close();
-            } catch (...) {}
+            } catch (...) {
+                LatchWriteFailure("release_close_exception");
+            }
         }
         if (m_armed && (m_hasActiveSession || !m_everLogged)) {
             m_everLogged = true;
@@ -347,14 +404,15 @@ public:
                     m_sessionIndex);
             } catch (...) {}
         }
-        if (m_hasActiveSession) {
-            // Reset per-GPU-session state so a device recreate on the same ImplState opens
-            // a distinct `.gen<N>` capture file instead of truncating the prior session.
-            ++m_sessionIndex;
+        if (m_hasActiveSession || m_sessionOpenFailed || m_writeFailed) {
             m_activeOutputPath.clear();
             m_framesWritten = 0ull;
             m_errors = 0ull;
             m_hasActiveSession = false;
+            m_sessionOpenFailed = false;
+            m_writeFailed = false;
+            m_loggedNullD3d11 = false;
+            m_loggedNonFinite = false;
         }
         m_lumaBuf.clear();
         m_lumaBuf.shrink_to_fit();
@@ -395,7 +453,31 @@ private:
         return out;
     }
 
-    static void ExtractLumaRow(const uint8_t* srcRow, uint16_t* dstRow, uint32_t w, DXGI_FORMAT fmt) noexcept {
+    static bool ParseStrictUint32(const char* raw, uint32_t& out) noexcept {
+        if (!raw) return false;
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+        if (*raw == '\0' || *raw == '-' || *raw == '+') return false;
+        for (const char* p = raw; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') return false;
+        }
+        errno = 0;
+        char* endPtr = nullptr;
+        const unsigned long long v = std::strtoull(raw, &endPtr, 10);
+        if (errno != 0 || endPtr == raw || *endPtr != '\0' ||
+            v > static_cast<unsigned long long>((std::numeric_limits<uint32_t>::max)())) {
+            return false;
+        }
+        out = static_cast<uint32_t>(v);
+        return true;
+    }
+
+    static void ExtractLumaRow(
+        const uint8_t* srcRow,
+        uint16_t* dstRow,
+        uint32_t w,
+        DXGI_FORMAT fmt,
+        uint64_t& nonFiniteErrors) noexcept
+    {
         // ITU-R BT.709 luma weights (exact standard coefficients).
         constexpr double kWr = 0.2126;
         constexpr double kWg = 0.7152;
@@ -433,15 +515,46 @@ private:
             }
             return;
         }
-        // DXGI_FORMAT_R16G16B16A16_FLOAT
+        // DXGI_FORMAT_R16G16B16A16_FLOAT:
+        // M13: Reject NaN/±Inf explicitly (emit 0, increment nonFiniteErrors) so NaN is never
+        // clamped to 1023 peak white. Finite HDR linear values > 1.0 are intentionally clamped
+        // to [0, 1] -> [0, 1023] for 10-bit PQ/stamp preview extraction.
         const uint16_t* px = reinterpret_cast<const uint16_t*>(srcRow);
         for (uint32_t x = 0u; x < w; ++x) {
-            const double r = (std::max)(0.0, (std::min)(1.0, static_cast<double>(HalfToFloat(px[x * 4u + 0u]))));
-            const double g = (std::max)(0.0, (std::min)(1.0, static_cast<double>(HalfToFloat(px[x * 4u + 1u]))));
-            const double b = (std::max)(0.0, (std::min)(1.0, static_cast<double>(HalfToFloat(px[x * 4u + 2u]))));
+            const float fr = HalfToFloat(px[x * 4u + 0u]);
+            const float fg = HalfToFloat(px[x * 4u + 1u]);
+            const float fb = HalfToFloat(px[x * 4u + 2u]);
+            if (!std::isfinite(fr) || !std::isfinite(fg) || !std::isfinite(fb)) {
+                ++nonFiniteErrors;
+                dstRow[x] = 0u;
+                continue;
+            }
+            const double r = (std::max)(0.0, (std::min)(1.0, static_cast<double>(fr)));
+            const double g = (std::max)(0.0, (std::min)(1.0, static_cast<double>(fg)));
+            const double b = (std::max)(0.0, (std::min)(1.0, static_cast<double>(fb)));
             const long y = std::lround((kWr * r + kWg * g + kWb * b) * 1023.0);
             dstRow[x] = static_cast<uint16_t>((std::max)(0L, (std::min)(1023L, y)));
         }
+    }
+
+    void LatchWriteFailure(const char* reason) noexcept {
+        ++m_errors;
+        if (m_writeFailed) return;
+        m_writeFailed = true;
+        try {
+            DebugLog::Log(
+                "SoakV3OutputCapture: write_failed path=%s session=%u reason=%s",
+                WidePathToUtf8(m_activeOutputPath).c_str(),
+                m_sessionIndex,
+                reason ? reason : "unknown");
+        } catch (...) {}
+    }
+
+    static std::wstring ParentDirectoryOf(const std::wstring& path) {
+        const size_t pos = path.find_last_of(L"\\/");
+        if (pos == std::wstring::npos) return L".";
+        if (pos == 2u && path[1] == L':') return path.substr(0u, 3u);
+        return path.substr(0u, pos);
     }
 
     // Session 0 uses baseOutputPath verbatim for backward compatibility with single-session
@@ -465,11 +578,46 @@ private:
         return utf8;
     }
 
-    bool EnsureFileOpen() {
+    bool EnsureFileOpen(uint64_t expectedFrameBytes) {
         if (m_file.is_open()) return true;
+        if (m_sessionOpenFailed) return false;
+
+        // M4: Allocate session index from process-wide registry (never resets to 0 on ImplState rebuild).
+        m_sessionIndex = AllocateNextSoakCaptureSession(m_baseOutputPath);
         m_activeOutputPath = SessionOutputPath(m_sessionIndex);
+
+        // M14: Check free disk headroom BEFORE creating/opening the output capture file.
+        const uint64_t requiredFree = (std::max)(kMinFreeDiskBytes, expectedFrameBytes * 2ull);
+        const std::wstring parentDir = ParentDirectoryOf(m_activeOutputPath);
+        ULARGE_INTEGER freeBytes{};
+        if (!GetDiskFreeSpaceExW(parentDir.c_str(), &freeBytes, nullptr, nullptr)) {
+            m_sessionOpenFailed = true;
+            try {
+                DebugLog::Log(
+                    "SoakV3OutputCapture: open_failed path=%s session=%u reason=disk_free_query_failed win32_error=%lu",
+                    WidePathToUtf8(m_activeOutputPath).c_str(),
+                    m_sessionIndex,
+                    static_cast<unsigned long>(GetLastError()));
+            } catch (...) {}
+            return false;
+        }
+        if (freeBytes.QuadPart < requiredFree) {
+            m_sessionOpenFailed = true;
+            try {
+                DebugLog::Log(
+                    "SoakV3OutputCapture: open_failed path=%s session=%u reason=insufficient_disk_space "
+                    "free_bytes=%llu required_bytes=%llu",
+                    WidePathToUtf8(m_activeOutputPath).c_str(),
+                    m_sessionIndex,
+                    static_cast<unsigned long long>(freeBytes.QuadPart),
+                    static_cast<unsigned long long>(requiredFree));
+            } catch (...) {}
+            return false;
+        }
+
         m_file.open(m_activeOutputPath, std::ios::binary | std::ios::trunc);
         if (!m_file.is_open()) {
+            m_sessionOpenFailed = true;
             try {
                 DebugLog::Log(
                     "SoakV3OutputCapture: open_failed path=%s session=%u",
@@ -478,16 +626,18 @@ private:
             } catch (...) {}
             return false;
         }
-        m_hasActiveSession = true;
         SoakCaptureFileHeader hdr{};
         std::memcpy(hdr.magic, "VPVOCAP1", 8u);
         hdr.version = 1u;
         hdr.headerSize = sizeof(SoakCaptureFileHeader);
         hdr.qpcFrequency = m_qpcFreq;
         m_file.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        m_file.flush();
         if (!m_file.good()) {
+            m_sessionOpenFailed = true;
             try {
                 m_file.close();
+                DeleteFileW(m_activeOutputPath.c_str());
                 DebugLog::Log(
                     "SoakV3OutputCapture: open_failed path=%s session=%u reason=header_write_failed",
                     WidePathToUtf8(m_activeOutputPath).c_str(),
@@ -495,6 +645,8 @@ private:
             } catch (...) {}
             return false;
         }
+        // M14: Mark session active strictly AFTER header write + flush succeed.
+        m_hasActiveSession = true;
         try {
             DebugLog::Log(
                 "SoakV3OutputCapture: opened path=%s session=%u",
@@ -507,6 +659,10 @@ private:
     bool m_armed = false;
     bool m_stagedValid = false;
     bool m_hasActiveSession = false;
+    bool m_sessionOpenFailed = false;
+    bool m_writeFailed = false;
+    bool m_loggedNullD3d11 = false;
+    bool m_loggedNonFinite = false;
     bool m_everLogged = false;
     uint32_t m_sessionIndex = 0u;
     std::wstring m_baseOutputPath;

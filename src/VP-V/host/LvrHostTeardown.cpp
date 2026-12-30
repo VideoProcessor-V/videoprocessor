@@ -58,9 +58,71 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/host/LvrHostInternal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cwctype>
 #include <exception>
+#include <mutex>
+#include <unordered_map>
+
+namespace Vpv { namespace SoakV3 {
+
+namespace
+{
+	std::mutex& SoakCaptureSessionMutex() noexcept
+	{
+		static std::mutex m;
+		return m;
+	}
+
+	std::unordered_map<std::wstring, uint32_t>& SoakCaptureSessionCounts()
+	{
+		static std::unordered_map<std::wstring, uint32_t> counts;
+		return counts;
+	}
+
+	std::wstring CanonicalizeSoakCaptureKey(const std::wstring& path)
+	{
+		if (path.empty()) return {};
+		std::wstring key = path;
+		const DWORD needed = GetFullPathNameW(path.c_str(), 0u, nullptr, nullptr);
+		if (needed > 1u && needed <= 32768u)
+		{
+			std::wstring full(static_cast<size_t>(needed), L'\0');
+			const DWORD got = GetFullPathNameW(path.c_str(), needed, &full[0], nullptr);
+			if (got > 0u && got < needed)
+			{
+				full.resize(static_cast<size_t>(got));
+				key = std::move(full);
+			}
+		}
+		std::transform(key.begin(), key.end(), key.begin(),
+			[](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+		return key;
+	}
+}
+
+uint32_t AllocateNextSoakCaptureSession(const std::wstring& baseOutputPath)
+{
+	const std::wstring key = CanonicalizeSoakCaptureKey(baseOutputPath);
+	std::lock_guard<std::mutex> lock(SoakCaptureSessionMutex());
+	uint32_t& next = SoakCaptureSessionCounts()[key];
+	return next++;
+}
+
+void ResetSoakCaptureSessionRegistryForTest(const std::wstring& baseOutputPath)
+{
+	std::lock_guard<std::mutex> lock(SoakCaptureSessionMutex());
+	if (baseOutputPath.empty())
+	{
+		SoakCaptureSessionCounts().clear();
+		return;
+	}
+	SoakCaptureSessionCounts().erase(CanonicalizeSoakCaptureKey(baseOutputPath));
+}
+
+} } // namespace Vpv::SoakV3
 
 namespace
 {
@@ -96,20 +158,35 @@ namespace
 			return;
 		s.presentedSummaryLoggedAny.store(true, std::memory_order_release);
 
-		// Acquire before reading payload fields published before release in CaptureSoakStopSnapshot
-		// (or cleared before release in OnQueueFlush).
-		const bool haveSnapshot = s.soakStopSnapshotCaptured.load(std::memory_order_acquire);
-		uint64_t droppedTotal = s.soakStopDroppedTotal.load(std::memory_order_relaxed);
-		uint64_t queueDepth = s.soakStopQueueDepth.load(std::memory_order_relaxed);
-		uint64_t sceneRepeats = s.soakStopSceneRepeats.load(std::memory_order_relaxed);
-		if (!haveSnapshot && allowLiveRendererLookup && s.ownerRenderer)
+		// Copy mutex-guarded snapshot coherently (M5/M6): OnQueueFlush only clears queueDepth
+		// and snapshot validity while preserving cumulative droppedTotal/sceneRepeats.
+		VpvHostAccess::ImplState::SoakStopSnapshot snap{};
+		{
+			std::lock_guard<std::mutex> snapGuard(s.soakStopSnapshotMutex);
+			snap = s.soakStopSnapshot;
+		}
+		bool snapshotValid = snap.captured;
+		uint64_t droppedTotal = snap.droppedTotal;
+		uint64_t queueDepth = snap.queueDepth;
+		uint64_t sceneRepeats = snap.sceneRepeats;
+		if (!snapshotValid && allowLiveRendererLookup && s.ownerRenderer)
 		{
 			if (VpvHostAccess::RendererState* const rs = VpvHostStore::FindRenderer(s.ownerRenderer))
 			{
 				// Safe post-join / non-queue-locked path (RetireOutput runs without m_queueMutex):
-				// refresh all three counters coherently so queueDepth is never left stale after OnQueueFlush.
-				VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
-					rs->bill, droppedTotal, queueDepth, sceneRepeats);
+				// refresh all three counters coherently while preserving monotonic floor.
+				uint64_t liveDrop = 0u;
+				uint64_t liveQueue = 0u;
+				uint64_t liveSceneRep = 0u;
+				const bool ok = VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
+					rs->bill, liveDrop, liveQueue, liveSceneRep);
+				if (ok)
+				{
+					droppedTotal = (std::max)(droppedTotal, liveDrop);
+					sceneRepeats = (std::max)(sceneRepeats, liveSceneRep);
+					queueDepth = liveQueue;
+					snapshotValid = true;
+				}
 			}
 		}
 		try
@@ -123,14 +200,17 @@ namespace
 				   s.pipelineSlots.OriginalPathway());
 			DebugLog::Log(
 				"SoakV3PresentSummary: presented_frames=%llu pathway=%s generation=%llu "
-				"dropped_total=%llu queue_depth=%llu repeated_frames=%llu scene_repeats=%llu",
+				"dropped_total=%llu queue_depth=%llu repeated_frames=%llu scene_repeats=%llu "
+				"snapshot_valid=%d post_join=%d",
 				static_cast<unsigned long long>(delta),
 				isOriginal ? "original" : "vpv",
 				static_cast<unsigned long long>(gen),
 				static_cast<unsigned long long>(droppedTotal),
 				static_cast<unsigned long long>(queueDepth),
 				static_cast<unsigned long long>(repeatDelta),
-				static_cast<unsigned long long>(sceneRepeats));
+				static_cast<unsigned long long>(sceneRepeats),
+				snapshotValid ? 1 : 0,
+				snap.postJoin ? 1 : 0);
 		}
 		catch (...) {}
 	}
@@ -161,7 +241,7 @@ void VpvHostAccess::RendererState::ReadSoakAtomicCounters(
 	sceneRepeats = billRenderer.m_sceneCorrectionRepeatCount.load(std::memory_order_acquire);
 }
 
-void VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
+bool VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
 	LibplaceboVideoRenderer& billRenderer,
 	uint64_t& droppedTotal,
 	uint64_t& queueDepth,
@@ -173,11 +253,21 @@ void VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
 		std::lock_guard<std::mutex> guard(billRenderer.m_queueMutex);
 		ReadSoakAtomicCounters(billRenderer, droppedTotal, sceneRepeats);
 		queueDepth = static_cast<uint64_t>(billRenderer.m_frameQueue.size());
+		return true;
+	}
+	catch (const std::exception& ex)
+	{
+		LogTeardownException("CaptureSoakStopSnapshot", ex.what());
+		ReadSoakAtomicCounters(billRenderer, droppedTotal, sceneRepeats);
+		queueDepth = 0u;
+		return false;
 	}
 	catch (...)
 	{
+		LogTeardownException("CaptureSoakStopSnapshot", "unknown exception");
 		ReadSoakAtomicCounters(billRenderer, droppedTotal, sceneRepeats);
 		queueDepth = 0u;
+		return false;
 	}
 }
 
@@ -264,16 +354,21 @@ namespace VpvHostTeardown
 				{
 					if (ctx.renderer)
 					{
-						// Capture pre-join snapshot (overwritable — refreshed post-join in RendererDestroying)
-						// and publish payload fields strictly BEFORE soakStopSnapshotCaptured release store.
+						// Capture pre-join snapshot (never overwrites an already-captured post-join snapshot).
 						uint64_t droppedTotal = 0u;
 						uint64_t queueDepth = 0u;
 						uint64_t sceneRepeats = 0u;
-						RendererState::CaptureSoakStopSnapshot(*ctx.renderer, droppedTotal, queueDepth, sceneRepeats);
-						s->soakStopDroppedTotal.store(droppedTotal, std::memory_order_relaxed);
-						s->soakStopQueueDepth.store(queueDepth, std::memory_order_relaxed);
-						s->soakStopSceneRepeats.store(sceneRepeats, std::memory_order_relaxed);
-						s->soakStopSnapshotCaptured.store(true, std::memory_order_release);
+						const bool ok = RendererState::CaptureSoakStopSnapshot(
+							*ctx.renderer, droppedTotal, queueDepth, sceneRepeats);
+						std::lock_guard<std::mutex> snapGuard(s->soakStopSnapshotMutex);
+						if (!s->soakStopSnapshot.postJoin)
+						{
+							s->soakStopSnapshot.captured = ok;
+							s->soakStopSnapshot.postJoin = false;
+							s->soakStopSnapshot.droppedTotal = (std::max)(s->soakStopSnapshot.droppedTotal, droppedTotal);
+							s->soakStopSnapshot.queueDepth = queueDepth;
+							s->soakStopSnapshot.sceneRepeats = (std::max)(s->soakStopSnapshot.sceneRepeats, sceneRepeats);
+						}
 					}
 					s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 					s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
@@ -314,11 +409,16 @@ namespace VpvHostTeardown
 							uint64_t droppedTotal = 0u;
 							uint64_t queueDepth = 0u;
 							uint64_t sceneRepeats = 0u;
-							RendererState::CaptureSoakStopSnapshot(*ctx.renderer, droppedTotal, queueDepth, sceneRepeats);
-							bound->soakStopDroppedTotal.store(droppedTotal, std::memory_order_relaxed);
-							bound->soakStopQueueDepth.store(queueDepth, std::memory_order_relaxed);
-							bound->soakStopSceneRepeats.store(sceneRepeats, std::memory_order_relaxed);
-							bound->soakStopSnapshotCaptured.store(true, std::memory_order_release);
+							const bool ok = RendererState::CaptureSoakStopSnapshot(
+								*ctx.renderer, droppedTotal, queueDepth, sceneRepeats);
+							{
+								std::lock_guard<std::mutex> snapGuard(bound->soakStopSnapshotMutex);
+								bound->soakStopSnapshot.captured = ok;
+								bound->soakStopSnapshot.postJoin = true;
+								bound->soakStopSnapshot.droppedTotal = (std::max)(bound->soakStopSnapshot.droppedTotal, droppedTotal);
+								bound->soakStopSnapshot.queueDepth = queueDepth;
+								bound->soakStopSnapshot.sceneRepeats = (std::max)(bound->soakStopSnapshot.sceneRepeats, sceneRepeats);
+							}
 							VpvHostInternal::ClearSceneSeamDemand(bound->vpv.sourceAnalysis, bound);
 						}
 					}

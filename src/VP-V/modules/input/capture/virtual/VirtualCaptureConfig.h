@@ -114,7 +114,7 @@ struct VirtualCaptureConfig {
     std::wstring inputName = L"Virtual HDMI 1";
 
     uint32_t width = 1920;
-    uint32_t height = 1080;
+    uint32_t height = 1080; // GENERAL-REF: default synthetic test-feeder raster (overridden by config or sequence)
     filesource::RationalRate fps{ 60000, 1001 };
     VirtualPixelFormat pixelFormat = VirtualPixelFormat::BGRA8;
 
@@ -138,8 +138,8 @@ struct VirtualCaptureConfig {
     // Mid-stream format switch for synthetic mode (0 = disabled).
     uint64_t formatSwitchAfterFrames = 0;
     uint32_t switchWidth = 1280;
-    uint32_t switchHeight = 720;
-    filesource::RationalRate switchFps{ 60, 1 };
+    uint32_t switchHeight = 720; // GENERAL-REF: default synthetic format-switch test target (overridden by config)
+    filesource::RationalRate switchFps{ 60, 1 }; // GENERAL-REF: default synthetic format-switch test rate (overridden by config)
     bool hasSwitchPixelFormat = false;
     VirtualPixelFormat switchPixelFormat = VirtualPixelFormat::BGRA8;
 
@@ -174,9 +174,14 @@ struct VirtualCaptureLimits {
     static constexpr uint32_t kMinDimension = 100u;
     static constexpr uint32_t kMaxDimension = 7680u;
     static constexpr double kMinFpsHz = 23.0;
-    static constexpr double kMaxFpsHz = 120.0;
+    static constexpr double kMaxFpsHz = 120.0; // GENERAL-REF: matches DisplayMode::DisplayMode upper bound (23..120 Hz)
     // +/-1% oscillator tolerance ceiling (10,000 ppm) so (1 + ppm * 1e-6) stays strictly in [0.99, 1.01].
     static constexpr double kMaxClockDriftPpm = 10000.0;
+    // Derived upper bounds for injected fault/timing delays (prevents absurd sleeps or QPC overflow):
+    // 10,000 ms = 2 * DeckLinkCaptureDelivery's 5.0 s stats window; 1,000 ms jitter exceeds 23 frames at 23 Hz.
+    static constexpr double kMaxHwLatencyMs = 10000.0;
+    static constexpr double kMaxJitterMs = 1000.0;
+    static constexpr double kMaxLateDelayMs = 10000.0;
     // Derived ring pool upper bound: 64 frames (>1 s at 60 Hz) bounds upfront slot count.
     static constexpr uint32_t kMinRingBufferCount = 2u;
     static constexpr uint32_t kMaxRingBufferCount = 64u;
@@ -185,13 +190,20 @@ struct VirtualCaptureLimits {
     // 64 * ((3840 * 2160 * 36) / 8) = 2,388,787,200 bytes (~2.22 GiB).
     // Admits every 1080p/4K format up to 64 frames and smaller 8K pools (e.g., 8K BGRA8 x 16 = 2.12 GB),
     // while deterministically rejecting extreme allocations (e.g., 8K BGRA8 x 48 = 6.37 GB).
+    // GENERAL-REF: reference raster used ONLY to derive the ring-pool RAM ceiling, NOT a resolution limit.
     static constexpr uint32_t kRefUhdWidth = 3840u;
+    // GENERAL-REF: reference raster used ONLY to derive the ring-pool RAM ceiling, NOT a resolution limit.
     static constexpr uint32_t kRefUhdHeight = 2160u;
     static constexpr uint64_t kMaxRingPoolBytes =
         static_cast<uint64_t>(kMaxRingBufferCount) *
         ((static_cast<uint64_t>(kRefUhdWidth) * static_cast<uint64_t>(kRefUhdHeight) * 36ull) / 8ull);
     // Derived metadata text read limit (16 MiB) preventing accidental multi-GB binary file ingestion as config/manifest.
     static constexpr uint64_t kMaxConfigFileBytes = 16ull * 1024ull * 1024ull;
+    // Derived VPVSEQ01 frame-table memory ceiling: 4 * kMaxConfigFileBytes (64 MiB) -> 1,048,576 frame records
+    // (~2.4 hours at 120 fps, ~4.85 hours at 60 fps), preventing OOM on forged frameCount headers.
+    static constexpr uint64_t kMaxSequenceFrameTableBytes = 4ull * kMaxConfigFileBytes;
+    static constexpr uint64_t kMaxSequenceFrames =
+        kMaxSequenceFrameTableBytes / sizeof(VirtualSequenceFrameRecord);
 };
 
 inline bool IsValidVirtualDimension(uint32_t width,
@@ -330,9 +342,12 @@ inline bool IsValidVirtualCaptureConfig(const VirtualCaptureConfig& cfg) noexcep
             ? VirtualCaptureLimits::kMinRingBufferCount
             : cfg.ringBufferCount;
     if (!IsRingPoolWithinMemoryBudget(effectivePoolCount, maxFrameBytes)) return false;
-    if (!std::isfinite(cfg.hwLatencyMs) || cfg.hwLatencyMs < 0.0) return false;
-    if (!std::isfinite(cfg.jitterMs) || cfg.jitterMs < 0.0) return false;
-    if (!std::isfinite(cfg.lateDelayMs) || cfg.lateDelayMs < 0.0) return false;
+    if (!std::isfinite(cfg.hwLatencyMs) || cfg.hwLatencyMs < 0.0 ||
+        cfg.hwLatencyMs > VirtualCaptureLimits::kMaxHwLatencyMs) return false;
+    if (!std::isfinite(cfg.jitterMs) || cfg.jitterMs < 0.0 ||
+        cfg.jitterMs > VirtualCaptureLimits::kMaxJitterMs) return false;
+    if (!std::isfinite(cfg.lateDelayMs) || cfg.lateDelayMs < 0.0 ||
+        cfg.lateDelayMs > VirtualCaptureLimits::kMaxLateDelayMs) return false;
     if (!std::isfinite(cfg.clockDriftPpm) ||
         std::fabs(cfg.clockDriftPpm) > VirtualCaptureLimits::kMaxClockDriftPpm) {
         return false;
@@ -687,16 +702,20 @@ inline void ApplyKeyValue(VirtualCaptureConfig& cfg,
             track.Fail("invalid ring_buffer_count: " + val);
             return;
         }
-        cfg.ringBufferCount = (tmp < VirtualCaptureLimits::kMinRingBufferCount)
-            ? VirtualCaptureLimits::kMinRingBufferCount
-            : tmp;
+        cfg.ringBufferCount = tmp;
     } else if (key == "hw_latency_ms") {
         double tmp = 0.0;
-        if (!ParseDouble(val, tmp) || tmp < 0.0) { track.Fail("invalid hw_latency_ms: " + val); return; }
+        if (!ParseDouble(val, tmp) || tmp < 0.0 || tmp > VirtualCaptureLimits::kMaxHwLatencyMs) {
+            track.Fail("invalid hw_latency_ms: " + val);
+            return;
+        }
         cfg.hwLatencyMs = tmp;
     } else if (key == "jitter_ms") {
         double tmp = 0.0;
-        if (!ParseDouble(val, tmp) || tmp < 0.0) { track.Fail("invalid jitter_ms: " + val); return; }
+        if (!ParseDouble(val, tmp) || tmp < 0.0 || tmp > VirtualCaptureLimits::kMaxJitterMs) {
+            track.Fail("invalid jitter_ms: " + val);
+            return;
+        }
         cfg.jitterMs = tmp;
     } else if (key == "drop_every_n") {
         uint64_t tmp = 0;
@@ -712,7 +731,10 @@ inline void ApplyKeyValue(VirtualCaptureConfig& cfg,
         cfg.lateEveryN = tmp;
     } else if (key == "late_delay_ms") {
         double tmp = 0.0;
-        if (!ParseDouble(val, tmp) || tmp < 0.0) { track.Fail("invalid late_delay_ms: " + val); return; }
+        if (!ParseDouble(val, tmp) || tmp < 0.0 || tmp > VirtualCaptureLimits::kMaxLateDelayMs) {
+            track.Fail("invalid late_delay_ms: " + val);
+            return;
+        }
         cfg.lateDelayMs = tmp;
     } else if (key == "format_switch_after_frames") {
         uint64_t tmp = 0;
@@ -941,6 +963,11 @@ inline bool ValidateVirtualSequenceHeaderMemory(const uint8_t* data,
     }
     if (outHeader.frameCount == 0u) {
         setDiag("sequence_file frameCount is 0");
+        return false;
+    }
+    if (outHeader.frameCount > VirtualCaptureLimits::kMaxSequenceFrames) {
+        setDiag("sequence_file frameCount exceeds kMaxSequenceFrames=" +
+                std::to_string(VirtualCaptureLimits::kMaxSequenceFrames));
         return false;
     }
     if (outHeader.frameTableOffset < outHeader.headerSize ||
@@ -1211,9 +1238,8 @@ inline bool LoadVirtualCaptureConfigFromEnv(VirtualCaptureConfig& outConfig,
         return false;
     }
 
-    if (cfg.ringBufferCount < VirtualCaptureLimits::kMinRingBufferCount) {
-        cfg.ringBufferCount = VirtualCaptureLimits::kMinRingBufferCount;
-    }
+    // Leave ringBufferCount < kMinRingBufferCount unclamped here so VirtualCaptureDevice logs
+    // the explicit clamp warning before clamping its backing pool to kMinRingBufferCount (2).
     if (!IsValidVirtualCaptureConfig(cfg)) {
         if (outDiagnostic) {
             *outDiagnostic = "invalid config values (dimensions/fps/ring_buffer_count/ring_pool_ram_budget/latency/jitter/clock_drift_ppm out of bounds)";
