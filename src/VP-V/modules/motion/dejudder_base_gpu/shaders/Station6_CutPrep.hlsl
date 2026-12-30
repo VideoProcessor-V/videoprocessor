@@ -6,7 +6,7 @@
 //   2. Rim soft-share prep (independent of s):
 //      - Speed-adaptive blur width h = clamp(1.5 + |ma|*0.5, 0, 16) -> G (or G_eff for opt5).
 //      - Interior mask & Tc pyramid init (filled via Station5_BgMotion pyramid passes).
-//      - Colour projection est + along(1,2,4) isophote smoothing -> a_ (R16_UNORM).
+//      - Colour projection est + along(1,2,4) isophote smoothing -> a_ (R32_FLOAT).
 //      - Local foreground min/max bounds for keep (r=3) and opt5_rim_limits cascaded bounds.
 
 #include "Access.hlsli"
@@ -46,7 +46,6 @@ Texture2D<uint> tWoFrIdx : register(t11);      // Wo fr_idx (bit26 = Wo_seen)
 RWTexture2D<float4> uOutF4 : register(u0);
 RWTexture2D<float4> uOutF4B : register(u1);
 RWTexture2D<float> uOutF1 : register(u0);
-RWTexture2D<unorm float> uOutUnorm1 : register(u0);
 RWTexture2D<uint> uOutU8 : register(u0);
 
 // -----------------------------------------------------------------------------
@@ -178,7 +177,6 @@ void CSAlongStep(uint3 id : SV_DispatchThreadID) {
     int r = gRadius;
     float a0 = tScalar0.Load(int3(int2(id.xy), 0));
     float g0 = tScalar1.Load(int3(int2(id.xy), 0));
-    float invWd = 1.0f / max(gAlongWd, 1e-6f);
 
     static const int2 kN8[8] = {
         int2(-1, -1), int2(0, -1), int2(1, -1),
@@ -192,7 +190,7 @@ void CSAlongStep(uint3 id : SV_DispatchThreadID) {
     for (int k = 0; k < 8; ++k) {
         int2 p = clamp(int2(id.xy) + kN8[k] * r, int2(0, 0), max4);
         float gn = tScalar1.Load(int3(p, 0));
-        float d = (gn - g0) * invWd;
+        float d = (gn - g0) / max(gAlongWd, 1e-6f);
         float w = exp(-(d * d));
         z += w * tScalar0.Load(int3(p, 0));
         n += w;
@@ -478,7 +476,7 @@ void CSRimEstInit(uint3 id : SV_DispatchThreadID) {
     uOutF1[id.xy] = saturate(est);
 }
 
-// Finalize 4K rim soft share a_ (R16_UNORM) for standard L12 soft_share OR opt5_rim_limits.
+// Finalize 4K rim soft share a_ (R32_FLOAT) for standard L12 soft_share OR opt5_rim_limits.
 // tScalar0 = smoothed est (or box5(dilate(fg4)) when !soft_share), tScalar1 = G (or G_eff),
 // tWork0 = Tc (W x H), tWoFrIdx = Wo fr_idx (bit26 = Wo_seen).
 [numthreads(8, 8, 1)]
@@ -491,7 +489,7 @@ void CSRimAlphaFinalize(uint3 id : SV_DispatchThreadID) {
 
     if (gUseSoftShare == 0u) {
         float aBox = saturate(tScalar0.Load(int3(int2(id.xy), 0)));
-        uOutUnorm1[id.xy] = (aBox > 0.999f) ? 1.0f : aBox;
+        uOutF1[id.xy] = (aBox > 0.999f) ? 1.0f : aBox;
         return;
     }
 
@@ -525,7 +523,7 @@ void CSRimAlphaFinalize(uint3 id : SV_DispatchThreadID) {
         aSrc = (aSrc < 0.03f) ? 0.0f : ((aSrc > 0.97f) ? 1.0f : aSrc);
         aOut = aSrc;
     }
-    uOutUnorm1[id.xy] = aOut;
+    uOutF1[id.xy] = aOut;
 }
 
 // -----------------------------------------------------------------------------

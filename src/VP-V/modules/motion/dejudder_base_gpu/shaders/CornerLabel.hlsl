@@ -103,11 +103,11 @@ void CSDrawCornerLabel(uint3 id : SV_DispatchThreadID) {
     float curY = tSnapY.Load(int3(int2(id.xy), 0)) * kUnormToCode10;
     float bgY = lerp(curY, 80.0f, 0.72f);
     float outY = lit ? 940.0f : bgY;
-    uOutY[id.xy] = saturate(outY * kCode10ToUnorm);
+    uOutY[id.xy] = EncodeCode10ToUnorm16Exact(outY);
 
     if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
         float2 curUV = tSnapUV.Load(int3(int2(id.xy / 2u), 0)).xy * kUnormToCode10;
         float2 outUV = lerp(curUV, float2(kStudioUvNeutral, kStudioUvNeutral), 0.72f);
-        uOutUV[id.xy / 2u] = saturate(outUV * kCode10ToUnorm);
+        uOutUV[id.xy / 2u] = EncodeCode10ToUnorm16Exact(outUV);
     }
 }

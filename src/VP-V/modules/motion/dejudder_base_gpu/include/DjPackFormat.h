@@ -77,12 +77,18 @@ constexpr uint64_t kThingStiffReferee = 1ULL << 13;
 constexpr uint64_t kFutureRounds = 1ULL << 14;
 constexpr uint64_t kFutureFrontFixed = 1ULL << 15;
 constexpr uint64_t kFutureSeeThrough = 1ULL << 16;
+constexpr uint64_t kOpt6bScale = 1ULL << 17;
+constexpr uint64_t kOpt6fScale = 1ULL << 18;
+constexpr uint64_t kOpt6nThr = 1ULL << 19;
+constexpr uint64_t kBendSmooth = 1ULL << 20;
+constexpr uint64_t kBendSmoothScale = 1ULL << 21;
 
 constexpr uint64_t kStation2All = kMotionSource | kOpt4UnsureNoVote | kOpt4Scale | kOpt4Hold;
-constexpr uint64_t kStation3CutAll = kOpt6bPieceChecks | kOpt6fFoldRule | kOpt6nBorrow
-    | kFutureRounds | kFutureFrontFixed | kFutureSeeThrough;
+constexpr uint64_t kStation3CutAll = kOpt6bPieceChecks | kOpt6bScale | kOpt6fFoldRule | kOpt6fScale
+    | kOpt6nBorrow | kOpt6nThr | kFutureRounds | kFutureFrontFixed | kFutureSeeThrough;
 constexpr uint64_t kStation3WaterAll = kOpt3WaterAlone | kOpt3Scale | kOpt3Hold;
-constexpr uint64_t kStation4All = kThingOutlierRule | kBgNoVoteInThing | kThingStiffReferee;
+constexpr uint64_t kStation4All = kThingOutlierRule | kBgNoVoteInThing | kThingStiffReferee
+    | kBendSmooth | kBendSmoothScale;
 } // namespace DjSwitchDepMask
 
 // Bit masks inside R8_UINT tensor `fg_zone_un` (W x H).

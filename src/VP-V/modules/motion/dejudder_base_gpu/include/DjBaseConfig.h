@@ -33,8 +33,11 @@ struct DjBaseSwitches {
     // Station 3 — Things and order (executed in Step 1 Python; read via .djpack/.djpair)
     bool opt6_v5c_check_a = false; // state='out' — MUST stay false
     bool opt6b_piece_checks = false;
+    float opt6b_scale = 1.0f;
     bool opt6f_fold_rule = false;
+    float opt6f_scale = 1.0f;
     bool opt6n_borrow = false;
+    float opt6n_thr = 0.5f;
     bool opt3_water_alone = false;
     float opt3_scale = 1.0f;
     bool opt3_hold = false;
@@ -43,6 +46,8 @@ struct DjBaseSwitches {
     bool thing_outlier_rule = true;
     bool bg_no_vote_in_thing = true;
     bool thing_stiff_referee = true;
+    bool bend_smooth = false;
+    float bend_smooth_scale = 1.0f;
 
     // Station 5 — Background
     bool bg_frame_agreement = true;

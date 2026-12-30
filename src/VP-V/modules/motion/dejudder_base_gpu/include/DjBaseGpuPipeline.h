@@ -287,6 +287,9 @@ public:
     uint64_t GetAllocatedVramBytes() const;
     VramBudgetBreakdown GetVramBudgetBreakdown() const;
 
+    // Active D3D11 adapter description (e.g. discrete GPU name or WARP driver).
+    std::string GetAdapterName() const;
+
     // Current configured geometry & switches.
     uint32_t FullW() const;
     uint32_t FullH() const;

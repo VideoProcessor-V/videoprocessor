@@ -50,7 +50,7 @@ Texture2D<float4> tMaMbQ : register(t11);     // (ma_Q.xy, mb_Q.xy)
 Texture2D<float> tWoY0 : register(t12);       // Wo_Y0 (R16_UNORM)
 Texture2D<float2> tWoC0 : register(t13);      // Wo_C0 (R16G16_UNORM)
 Texture2D<uint> tWoFrIdx : register(t14);     // Wo fr_idx (bit26 = Wo_seen)
-Texture2D<float> tAlphaA : register(t15);     // a_ (R16_UNORM 4K)
+Texture2D<float> tAlphaA : register(t15);     // a_ (R32_FLOAT 4K)
 
 // Extra SRVs bound on specific passes (t16..t21; D3D11 supports up to 128 SRVs!).
 Texture2D<float4> tFgBounds : register(t16);  // (-lo, hi) for Y (4K) or (-loU, hiU, -loV, hiV) for UV (half)
@@ -71,7 +71,7 @@ SamplerState sLinearClamp : register(s0);
 RWTexture2D<unorm float> uOutY : register(u0);
 RWTexture2D<unorm float2> uOutUV : register(u1);
 RWTexture2D<uint> uFrIdx : register(u2);
-RWTexture2D<unorm float> uShownAlphaA : register(u3); // stores shown 4K aa for exact opt5 avg2x2(aa) al2
+RWTexture2D<float> uShownAlphaA : register(u3); // stores shown 4K aa (R32_FLOAT) for exact opt5 avg2x2(aa) al2
 
 // Helper: 3x3 dilate of bit0 on fg4 (PLAIN_D0["grow"] = 1).
 bool DilateFg4Grow1(Texture2D<uint> fgTex, int2 p, int2 fullDim) {
@@ -132,7 +132,7 @@ void CSPasteBLuma(uint3 id : SV_DispatchThreadID) {
     uint flatQ = uint(ixy.y) * gW4 + uint(ixy.x);
     uint oldPack = uFrIdx[id.xy];
     uint seenBit = oldPack & kFrFlagSeen;
-    uOutY[id.xy] = yVal;
+    uOutY[id.xy] = EncodeUnormToUnorm16Exact(yVal);
     uFrIdx[id.xy] = PackFrIdx(flatQ, 1u, seenBit | kFrFlagPastedFg);
 }
 
@@ -174,7 +174,7 @@ void CSPasteBChroma(uint3 id : SV_DispatchThreadID) {
     float2 uvVal = SamplePrefilterUV(
         tSrcUVB, tPreUVB, sLinearClamp, int2(id.xy), ixy - xy4, p4, halfDim,
         gPartPixelLuma != 0u, gHasPrefilterB != 0u);
-    uOutUV[id.xy] = uvVal;
+    uOutUV[id.xy] = EncodeUnormToUnorm16Exact(uvVal);
 }
 
 // -----------------------------------------------------------------------------
@@ -270,7 +270,7 @@ void CSPasteALuma(uint3 id : SV_DispatchThreadID) {
     uint flatQ = uint(ixy.y) * gW4 + uint(ixy.x);
     uint oldPack = uFrIdx[id.xy];
     uint seenBit = oldPack & kFrFlagSeen;
-    uOutY[id.xy] = saturate(yCode * kCode10ToUnorm);
+    uOutY[id.xy] = EncodeCode10ToUnorm16Exact(yCode);
     uFrIdx[id.xy] = PackFrIdx(flatQ, 0u, seenBit | kFrFlagPastedFg);
 }
 
@@ -400,7 +400,7 @@ void CSPasteAChroma(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    uOutUV[id.xy] = saturate(cCode * kCode10ToUnorm);
+    uOutUV[id.xy] = EncodeCode10ToUnorm16Exact(cCode);
 }
 
 // -----------------------------------------------------------------------------

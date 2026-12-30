@@ -132,8 +132,7 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
         bool inBar = IsBar4Pixel(xy4);
         if (inBar) {
             uOutY[id.xy] = tBarRefY.Load(int3(xy4, 0));
-            uint flatSelf = id.y * gW4 + id.x;
-            uFrIdx[id.xy] = PackFrIdx(flatSelf, 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf));
+            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf));
             return;
         }
         // Active pixel: if source index touched the bar, re-fetch strictly clamped inside bar_box4.
@@ -156,8 +155,7 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
     } else if (gHasL12Bar != 0u) {
         if ((tMask0.Load(int3(xy4 >> 1, 0)) & kBitBar) != 0u) {
             uOutY[id.xy] = tSrcY0.Load(int3(xy4, 0));
-            uint flatSelf = id.y * gW4 + id.x;
-            uFrIdx[id.xy] = PackFrIdx(flatSelf, 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf));
+            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf));
         }
     }
 }
@@ -235,9 +233,9 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
             float barFrac = float(barCnt) * 0.25f;
             float2 cCode = uvCur * kUnormToCode10;
             float2 straddle = (1.0f - barFrac) * cCode + barFrac * float2(kStudioUvNeutral, kStudioUvNeutral);
-            uvCur = saturate(straddle * kCode10ToUnorm);
+            uvCur = EncodeCode10ToUnorm16Exact(straddle);
         }
-        uOutUV[id.xy] = uvCur;
+        uOutUV[id.xy] = EncodeUnormToUnorm16Exact(uvCur);
     } else if (gHasL12Bar != 0u) {
         if ((tMask0.Load(int3(hxy, 0)) & kBitBar) != 0u) {
             uOutUV[id.xy] = tSrcUV0.Load(int3(hxy, 0)).xy;

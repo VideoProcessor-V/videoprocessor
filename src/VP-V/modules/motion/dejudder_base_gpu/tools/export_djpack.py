@@ -77,11 +77,22 @@ DEP_THING_STIFF_REFEREE = 1 << 13
 DEP_FUTURE_ROUNDS = 1 << 14
 DEP_FUTURE_FRONT_FIXED = 1 << 15
 DEP_FUTURE_SEE_THROUGH = 1 << 16
+DEP_OPT6B_SCALE = 1 << 17
+DEP_OPT6F_SCALE = 1 << 18
+DEP_OPT6N_THR = 1 << 19
+DEP_BEND_SMOOTH = 1 << 20
+DEP_BEND_SMOOTH_SCALE = 1 << 21
 
 DEP_S2_ALL = DEP_MOTION_SOURCE | DEP_OPT4_UNSURE_NO_VOTE | DEP_OPT4_SCALE | DEP_OPT4_HOLD
-DEP_S3_CUT = DEP_OPT6B_PIECE_CHECKS | DEP_OPT6F_FOLD_RULE | DEP_OPT6N_BORROW | DEP_FUTURE_ROUNDS | DEP_FUTURE_FRONT_FIXED | DEP_FUTURE_SEE_THROUGH
+DEP_S3_CUT = (
+    DEP_OPT6B_PIECE_CHECKS | DEP_OPT6B_SCALE | DEP_OPT6F_FOLD_RULE | DEP_OPT6F_SCALE
+    | DEP_OPT6N_BORROW | DEP_OPT6N_THR | DEP_FUTURE_ROUNDS | DEP_FUTURE_FRONT_FIXED | DEP_FUTURE_SEE_THROUGH
+)
 DEP_S3_WATER = DEP_OPT3_WATER_ALONE | DEP_OPT3_SCALE | DEP_OPT3_HOLD
-DEP_S4_ALL = DEP_THING_OUTLIER_RULE | DEP_BG_NO_VOTE_IN_THING | DEP_THING_STIFF_REFEREE
+DEP_S4_ALL = (
+    DEP_THING_OUTLIER_RULE | DEP_BG_NO_VOTE_IN_THING | DEP_THING_STIFF_REFEREE
+    | DEP_BEND_SMOOTH | DEP_BEND_SMOOTH_SCALE
+)
 
 TENSOR_DEP_MASKS: Dict[str, int] = {
     "fg_zone_un": DEP_S2_ALL | DEP_S3_CUT | DEP_S3_WATER,
@@ -109,14 +120,19 @@ SWITCH_NAME_TO_DEP_BIT: Dict[str, int] = {
     "opt4_scale": DEP_OPT4_SCALE,
     "opt4_hold": DEP_OPT4_HOLD,
     "opt6b_piece_checks": DEP_OPT6B_PIECE_CHECKS,
+    "opt6b_scale": DEP_OPT6B_SCALE,
     "opt6f_fold_rule": DEP_OPT6F_FOLD_RULE,
+    "opt6f_scale": DEP_OPT6F_SCALE,
     "opt6n_borrow": DEP_OPT6N_BORROW,
+    "opt6n_thr": DEP_OPT6N_THR,
     "opt3_water_alone": DEP_OPT3_WATER_ALONE,
     "opt3_scale": DEP_OPT3_SCALE,
     "opt3_hold": DEP_OPT3_HOLD,
     "thing_outlier_rule": DEP_THING_OUTLIER_RULE,
     "bg_no_vote_in_thing": DEP_BG_NO_VOTE_IN_THING,
     "thing_stiff_referee": DEP_THING_STIFF_REFEREE,
+    "bend_smooth": DEP_BEND_SMOOTH,
+    "bend_smooth_scale": DEP_BEND_SMOOTH_SCALE,
     "rounds": DEP_FUTURE_ROUNDS,
     "front_fixed": DEP_FUTURE_FRONT_FIXED,
     "see_through": DEP_FUTURE_SEE_THROUGH,
@@ -148,6 +164,8 @@ def _fmt_f4(val: float) -> str:
 def canonical_switch_json_s1_s4(switches: Dict[str, Any]) -> str:
     """Exact byte-for-byte parity with C++ DjBaseConfig::CanonicalSwitchJsonS1ToS4."""
     fields: Dict[str, str] = {
+        "bend_smooth": "true" if bool(switches.get("bend_smooth", False)) else "false",
+        "bend_smooth_scale": _fmt_f4(float(switches.get("bend_smooth_scale", 1.0))),
         "bg_no_vote_in_thing": "true" if bool(switches.get("bg_no_vote_in_thing", True)) else "false",
         "motion_source": json.dumps(str(switches.get("motion_source", "raw"))),
         "opt3_hold": "true" if bool(switches.get("opt3_hold", False)) else "false",
@@ -157,8 +175,11 @@ def canonical_switch_json_s1_s4(switches: Dict[str, Any]) -> str:
         "opt4_scale": _fmt_f4(float(switches.get("opt4_scale", 1.0))),
         "opt4_unsure_no_vote": "true" if bool(switches.get("opt4_unsure_no_vote", False)) else "false",
         "opt6b_piece_checks": "true" if bool(switches.get("opt6b_piece_checks", False)) else "false",
+        "opt6b_scale": _fmt_f4(float(switches.get("opt6b_scale", 1.0))),
         "opt6f_fold_rule": "true" if bool(switches.get("opt6f_fold_rule", False)) else "false",
+        "opt6f_scale": _fmt_f4(float(switches.get("opt6f_scale", 1.0))),
         "opt6n_borrow": "true" if bool(switches.get("opt6n_borrow", False)) else "false",
+        "opt6n_thr": _fmt_f4(float(switches.get("opt6n_thr", 0.5))),
         "thing_outlier_rule": "true" if bool(switches.get("thing_outlier_rule", True)) else "false",
         "thing_stiff_referee": "true" if bool(switches.get("thing_stiff_referee", True)) else "false",
         "time_tolerance_ms": _fmt_f4(float(switches.get("time_tolerance_ms", 4.0))),
@@ -400,8 +421,37 @@ def export_pair_from_dj_base(
     clip_tag: str,
     device_str: str = "cpu",
     export_refs: bool = False,
+    source_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run Step 1 Python Stations 1..4 (and optional 5..7 refs) read-only and emit .djpack/.djpair."""
+    owned_src: List[Any] = []
+    try:
+        return _export_pair_from_dj_base_impl(
+            dj_base_dir, case_group, case_id, pair_k, s_req, preset,
+            overrides, out_dir, clip_tag, device_str, export_refs,
+            source_override, owned_src,
+        )
+    finally:
+        for s in owned_src:
+            if hasattr(s, "clear_buffers"):
+                s.clear_buffers()
+
+
+def _export_pair_from_dj_base_impl(
+    dj_base_dir: str,
+    case_group: str,
+    case_id: str,
+    pair_k: int,
+    s_req: float,
+    preset: str,
+    overrides: Dict[str, Any],
+    out_dir: str,
+    clip_tag: str,
+    device_str: str,
+    export_refs: bool,
+    source_override: Optional[Any],
+    owned_src: List[Any],
+) -> Dict[str, Any]:
     import torch
 
     if dj_base_dir not in sys.path:
@@ -439,20 +489,23 @@ def export_pair_from_dj_base(
     changed_mask = compute_changed_switch_mask(prev_sw, sw)
 
     # Resolve source from dj-base manifest (read-only).
+    owns_src = source_override is None
     if case_group == "races":
         spec = next(r for r in manifest["full"]["races"] if r["id"] == case_id)
-        src = RaceCutoutSource(spec, manifest, device)
+        src = source_override if not owns_src else RaceCutoutSource(spec, manifest, device)
         film_hz = float(spec["film_hz"])
     elif case_group == "film_places":
         spec = next(p for p in manifest["full"]["film_places"] if p["id"] == case_id)
-        src = FilmPlaceSource(spec, manifest, device)
+        src = source_override if not owns_src else FilmPlaceSource(spec, manifest, device)
         film_hz = 24000.0 / 1001.0
     elif case_group == "made_figures":
         spec = next(f for f in manifest["full"]["made_figures"] if f["id"] == case_id)
-        src = MadeFigureSource(spec["kind"], manifest, device)
+        src = source_override if not owns_src else MadeFigureSource(spec["kind"], manifest, device)
         film_hz = 24000.0 / 1001.0
     else:
         raise ValueError(f"Unsupported group {case_group!r}")
+    if owns_src:
+        owned_src.append(src)
 
     time_out, eff_src = run_station1_time(src, pair_k, s_req, sw, film_hz=film_hz)
     motion_in = run_station2_motion_in(eff_src, time_out, sw, device)

@@ -70,6 +70,7 @@ struct CliOptions {
     bool prefer_warp = false;
     bool verify_switch_hash = true;
     bool input_is_8bit = false;
+    bool input_is_msb16 = false;
     std::vector<double> explicit_shifts;
     std::unordered_map<std::string, std::string> overrides;
 };
@@ -84,8 +85,9 @@ void PrintUsage() {
         << "  --set <key=val>                    Override switch (repeatable)\n"
         << "  --part-pixel-luma <0|1>            0=whole-px L12 parity, 1=2-copy B-spline part-px\n"
         << "  --pack-dir <dir> --clip-tag <tag>  Directory and prefix for .djpack / .djpair files\n"
-        << "  --input-yuv <file.yuv>             Raw 10-bit yuv420p10le source clip (or 8-bit yuv420p with --8bit)\n"
+        << "  --input-yuv <file.yuv>             Raw 10-bit yuv420p10le source clip (or 8-bit/--msb16)\n"
         << "  --8bit                             Read 8-bit yuv420p source and promote to 10-bit MSB on upload\n"
+        << "  --msb16                            Read planar 4:2:0 MSB-16 uint16 (code10 * 64) source directly\n"
         << "  --start-idx <n> --source-step <s>  First source picture index and step between film frames\n"
         << "  --source-lo <lo> --source-hi <hi>  Film index range [lo..hi]\n"
         << "  --pair-k <k> --s <shift>           Single pair index & shift (parity mode)\n"
@@ -165,6 +167,7 @@ bool ParseCli(int argc, char** argv, CliOptions* o) {
         else if (a == "--warp") { o->prefer_warp = true; }
         else if (a == "--no-hash-check") { o->verify_switch_hash = false; }
         else if (a == "--8bit") { o->input_is_8bit = true; }
+        else if (a == "--msb16") { o->input_is_msb16 = true; }
         else {
             std::cerr << "Unknown option: " << a << "\n";
             return false;
@@ -214,6 +217,47 @@ bool ReadYuv420p10Frame(
         const uint32_t v10 = std::min<uint32_t>(1023u, vSrc[i]);
         (*out_uv_msb)[2u * i + 0u] = static_cast<uint16_t>(u10 * 64u);
         (*out_uv_msb)[2u * i + 1u] = static_cast<uint16_t>(v10 * 64u);
+    }
+    return true;
+}
+
+// Read one planar 4:2:0 MSB-16 little-endian uint16 (code10 * 64) source frame directly
+// into host uint16 buffers matching R16_UNORM (Y) and R16G16_UNORM (interleaved UV)
+// without truncating fractional 10-bit precision.
+bool ReadYuv420p16MsbFrame(
+    const std::string& path,
+    int64_t raw_index,
+    uint32_t dim_x,
+    uint32_t dim_y,
+    std::vector<uint16_t>* out_y_msb,
+    std::vector<uint16_t>* out_uv_msb,
+    std::string* err) {
+    const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
+    const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
+    const uint64_t frameWords = nY + 2u * nC;
+    const uint64_t byteOffset = static_cast<uint64_t>(raw_index) * frameWords * sizeof(uint16_t);
+
+    std::ifstream fh(path, std::ios::binary);
+    if (!fh) {
+        if (err) *err = "Unable to open raw MSB-16 YUV file: " + path;
+        return false;
+    }
+    fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg);
+    std::vector<uint16_t> rawBuf(static_cast<size_t>(frameWords));
+    if (!fh.read(reinterpret_cast<char*>(rawBuf.data()), static_cast<std::streamsize>(frameWords * sizeof(uint16_t)))) {
+        if (err) *err = "Short read on raw MSB-16 YUV file at index " + std::to_string(raw_index);
+        return false;
+    }
+
+    out_y_msb->resize(static_cast<size_t>(nY));
+    std::memcpy(out_y_msb->data(), rawBuf.data(), static_cast<size_t>(nY) * sizeof(uint16_t));
+
+    out_uv_msb->resize(static_cast<size_t>(2u * nC));
+    const uint16_t* uSrc = rawBuf.data() + static_cast<size_t>(nY);
+    const uint16_t* vSrc = uSrc + static_cast<size_t>(nC);
+    for (size_t i = 0; i < static_cast<size_t>(nC); ++i) {
+        (*out_uv_msb)[2u * i + 0u] = uSrc[i];
+        (*out_uv_msb)[2u * i + 1u] = vSrc[i];
     }
     return true;
 }
@@ -440,6 +484,10 @@ int main(int argc, char** argv) {
         std::cerr << "Error: --width and --height must be specified.\n";
         return 2;
     }
+    if (opt.input_is_8bit && opt.input_is_msb16) {
+        std::cerr << "Error: --8bit and --msb16 are mutually exclusive.\n";
+        return 2;
+    }
 
     // Resolve switches from settings.json or built-in preset.
     const bool defaultPartPx = (opt.mode == "clip");
@@ -470,15 +518,16 @@ int main(int argc, char** argv) {
     }
 
     const uint64_t expectedHash = ComputeSwitchHashS1ToS4(sw);
-    std::cout << "[Config] mode=" << opt.mode << " preset=" << opt.preset
-              << " part_pixel_luma=" << (sw.part_pixel_luma ? "true" : "false")
-              << " switch_hash_s1_s4=0x" << std::hex << expectedHash << std::dec << "\n";
 
     DjBaseGpuPipeline pipe;
     if (!pipe.Initialize(nullptr, nullptr, opt.shader_dir, opt.prefer_warp, &err)) {
         std::cerr << "Pipeline Initialize failed: " << err << "\n";
         return 3;
     }
+    std::cout << "[Config] mode=" << opt.mode << " preset=" << opt.preset
+              << " part_pixel_luma=" << (sw.part_pixel_luma ? "true" : "false")
+              << " switch_hash_s1_s4=0x" << std::hex << expectedHash << std::dec
+              << " adapter=" << pipe.GetAdapterName() << "\n";
     if (!pipe.Configure(opt.dim_x, opt.dim_y, sw, &err)) {
         std::cerr << "Pipeline Configure failed: " << err << "\n";
         return 3;
@@ -531,9 +580,14 @@ int main(int argc, char** argv) {
             const int64_t rawIdx = static_cast<int64_t>(opt.start_source_idx)
                 + static_cast<int64_t>(physIdx) * static_cast<int64_t>(opt.source_step);
             if (!allowReuseCache || cachedSlotRawIdx[static_cast<size_t>(slot)] != rawIdx) {
-                const bool readOk = opt.input_is_8bit
-                    ? ReadYuv420p8Frame(opt.input_yuv, rawIdx, opt.dim_x, opt.dim_y, &hostY, &hostUV, &err)
-                    : ReadYuv420p10Frame(opt.input_yuv, rawIdx, opt.dim_x, opt.dim_y, &hostY, &hostUV, &err);
+                bool readOk = false;
+                if (opt.input_is_8bit) {
+                    readOk = ReadYuv420p8Frame(opt.input_yuv, rawIdx, opt.dim_x, opt.dim_y, &hostY, &hostUV, &err);
+                } else if (opt.input_is_msb16) {
+                    readOk = ReadYuv420p16MsbFrame(opt.input_yuv, rawIdx, opt.dim_x, opt.dim_y, &hostY, &hostUV, &err);
+                } else {
+                    readOk = ReadYuv420p10Frame(opt.input_yuv, rawIdx, opt.dim_x, opt.dim_y, &hostY, &hostUV, &err);
+                }
                 if (!readOk) {
                     return false;
                 }

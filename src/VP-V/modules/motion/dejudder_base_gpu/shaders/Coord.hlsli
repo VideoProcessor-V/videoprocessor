@@ -22,6 +22,25 @@
 static const float kUnormToCode10 = 65535.0f / 64.0f;
 static const float kCode10ToUnorm = 64.0f / 65535.0f;
 
+// Exact IEEE-754 round-to-nearest-even UNORM16 pre-rounding encoders.
+// Neutralizes hardware SUST UNORM16 packer bias (e.g. NVIDIA Ampere rounding .52 down)
+// while preserving bit-exact 0 ULP round-trip on integer R16_UNORM texel copies.
+float EncodeCode10ToUnorm16Exact(float code10) {
+    return saturate(round(code10 * 64.0f) * (1.0f / 65535.0f));
+}
+
+float2 EncodeCode10ToUnorm16Exact(float2 code10) {
+    return saturate(round(code10 * 64.0f) * (1.0f / 65535.0f));
+}
+
+float EncodeUnormToUnorm16Exact(float u) {
+    return saturate(round(saturate(u) * 65535.0f) * (1.0f / 65535.0f));
+}
+
+float2 EncodeUnormToUnorm16Exact(float2 u) {
+    return saturate(round(saturate(u) * 65535.0f) * (1.0f / 65535.0f));
+}
+
 // 2-copy B-spline SNORM storage law: store (val - 0.5) / 10.0, decode 0.5 + 10.0 * s.
 static const float kPrefilterOffset = 0.5f;
 static const float kPrefilterScale = 10.0f;
@@ -271,19 +290,30 @@ float SamplePartPixelBSplineYUnorm(
         float2 w1 = 0.5f * f3 - f2 + (2.0f / 3.0f);
         float2 w3 = f3 * (1.0f / 6.0f);
         float2 w2 = 1.0f - w0 - w1 - w3;
-        float2 g0 = w0 + w1;
-        float2 g1 = w2 + w3;
 
-        float2 invDim = 1.0f / float2(dim4);
-        float2 baseC = fl + 0.5f;
-        float2 u = (baseC - 1.0f + w1 / g0) * invDim;
-        float2 v = (baseC + 1.0f + w3 / g1) * invDim;
+        float wx[4] = { w0.x, w1.x, w2.x, w3.x };
+        float wy[4] = { w0.y, w1.y, w2.y, w3.y };
+        int2 flI = int2(clamp(fl, float2(-2.0f, -2.0f), float2(dim4) + 1.0f));
+        int cx[4];
+        int cy[4];
+        [unroll]
+        for (int d = 0; d < 4; ++d) {
+            cx[d] = clamp(flI.x + d - 1, 0, dim4.x - 1);
+            cy[d] = clamp(flI.y + d - 1, 0, dim4.y - 1);
+        }
 
-        float2 s00 = preY.SampleLevel(linearClamp, float2(u.x, u.y), 0.0f);
-        float2 s10 = preY.SampleLevel(linearClamp, float2(v.x, u.y), 0.0f);
-        float2 s01 = preY.SampleLevel(linearClamp, float2(u.x, v.y), 0.0f);
-        float2 s11 = preY.SampleLevel(linearClamp, float2(v.x, v.y), 0.0f);
-        float2 r = g0.y * (g0.x * s00 + g1.x * s10) + g1.y * (g0.x * s01 + g1.x * s11);
+        // Exact FP32 separable 4x4 prefilter fetch (avoids D3D11 8-bit 1/256 HW bilinear
+        // quantization on 10x-scaled R16G16_SNORM prefilter coefficients).
+        float2 r = float2(0.0f, 0.0f);
+        [unroll]
+        for (int j = 0; j < 4; ++j) {
+            float2 row = float2(0.0f, 0.0f);
+            [unroll]
+            for (int i = 0; i < 4; ++i) {
+                row += preY.Load(int3(cx[i], cy[j], 0)) * wx[i];
+            }
+            r += row * wy[j];
+        }
 
         float2 h = 4.0f * f * g;
         h *= sqrt(max(h, 0.0f));
@@ -327,19 +357,30 @@ float2 SamplePartPixelBSplineUVUnorm(
         float2 w1 = 0.5f * f3 - f2 + (2.0f / 3.0f);
         float2 w3 = f3 * (1.0f / 6.0f);
         float2 w2 = 1.0f - w0 - w1 - w3;
-        float2 g0 = w0 + w1;
-        float2 g1 = w2 + w3;
 
-        float2 invDim = 1.0f / float2(dimHalf);
-        float2 baseC = fl + 0.5f;
-        float2 u = (baseC - 1.0f + w1 / g0) * invDim;
-        float2 v = (baseC + 1.0f + w3 / g1) * invDim;
+        float wx[4] = { w0.x, w1.x, w2.x, w3.x };
+        float wy[4] = { w0.y, w1.y, w2.y, w3.y };
+        int2 flI = int2(clamp(fl, float2(-2.0f, -2.0f), float2(dimHalf) + 1.0f));
+        int cx[4];
+        int cy[4];
+        [unroll]
+        for (int d = 0; d < 4; ++d) {
+            cx[d] = clamp(flI.x + d - 1, 0, dimHalf.x - 1);
+            cy[d] = clamp(flI.y + d - 1, 0, dimHalf.y - 1);
+        }
 
-        float4 s00 = preUV.SampleLevel(linearClamp, float2(u.x, u.y), 0.0f);
-        float4 s10 = preUV.SampleLevel(linearClamp, float2(v.x, u.y), 0.0f);
-        float4 s01 = preUV.SampleLevel(linearClamp, float2(u.x, v.y), 0.0f);
-        float4 s11 = preUV.SampleLevel(linearClamp, float2(v.x, v.y), 0.0f);
-        float4 r = g0.y * (g0.x * s00 + g1.x * s10) + g1.y * (g0.x * s01 + g1.x * s11);
+        // Exact FP32 separable 4x4 prefilter fetch (avoids D3D11 8-bit 1/256 HW bilinear
+        // quantization on 10x-scaled R16G16B16A16_SNORM prefilter coefficients).
+        float4 r = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        [unroll]
+        for (int j = 0; j < 4; ++j) {
+            float4 row = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            [unroll]
+            for (int i = 0; i < 4; ++i) {
+                row += preUV.Load(int3(cx[i], cy[j], 0)) * wx[i];
+            }
+            r += row * wy[j];
+        }
 
         float2 h = 4.0f * f * g;
         h *= sqrt(max(h, 0.0f));

@@ -387,14 +387,19 @@ bool ApplyOneSwitch(DjBaseSwitches* sw, const std::string& key, const std::strin
     if (key == "opt4_hold") return parse_b(&sw->opt4_hold);
     if (key == "opt6_v5c_check_a") return parse_b(&sw->opt6_v5c_check_a);
     if (key == "opt6b_piece_checks") return parse_b(&sw->opt6b_piece_checks);
+    if (key == "opt6b_scale") return parse_f(&sw->opt6b_scale);
     if (key == "opt6f_fold_rule") return parse_b(&sw->opt6f_fold_rule);
+    if (key == "opt6f_scale") return parse_f(&sw->opt6f_scale);
     if (key == "opt6n_borrow") return parse_b(&sw->opt6n_borrow);
+    if (key == "opt6n_thr") return parse_f(&sw->opt6n_thr);
     if (key == "opt3_water_alone") return parse_b(&sw->opt3_water_alone);
     if (key == "opt3_scale") return parse_f(&sw->opt3_scale);
     if (key == "opt3_hold") return parse_b(&sw->opt3_hold);
     if (key == "thing_outlier_rule") return parse_b(&sw->thing_outlier_rule);
     if (key == "bg_no_vote_in_thing") return parse_b(&sw->bg_no_vote_in_thing);
     if (key == "thing_stiff_referee") return parse_b(&sw->thing_stiff_referee);
+    if (key == "bend_smooth") return parse_b(&sw->bend_smooth);
+    if (key == "bend_smooth_scale") return parse_f(&sw->bend_smooth_scale);
     if (key == "bg_frame_agreement") return parse_b(&sw->bg_frame_agreement);
     if (key == "bg_covered_stays_bg") return parse_b(&sw->bg_covered_stays_bg);
     if (key == "soft_share") return parse_b(&sw->soft_share);
@@ -432,14 +437,19 @@ DjBaseSwitches MakeL12Switches(bool part_pixel_luma) {
     sw.opt4_hold = false;
     sw.opt6_v5c_check_a = false;
     sw.opt6b_piece_checks = false;
+    sw.opt6b_scale = 1.0f;
     sw.opt6f_fold_rule = false;
+    sw.opt6f_scale = 1.0f;
     sw.opt6n_borrow = false;
+    sw.opt6n_thr = 0.5f;
     sw.opt3_water_alone = false;
     sw.opt3_scale = 1.0f;
     sw.opt3_hold = false;
     sw.thing_outlier_rule = true;
     sw.bg_no_vote_in_thing = true;
     sw.thing_stiff_referee = true;
+    sw.bend_smooth = false;
+    sw.bend_smooth_scale = 1.0f;
     sw.bg_frame_agreement = true;
     sw.bg_covered_stays_bg = true;
     sw.soft_share = true;
@@ -502,15 +512,27 @@ bool ValidateSwitches(
         }
         return false;
     }
-    const float scales[5] = { sw.opt4_scale, sw.opt3_scale, sw.opt5_scale, sw.opt2_scale, sw.opt1_scale };
-    const char* names[5] = { "opt4_scale", "opt3_scale", "opt5_scale", "opt2_scale", "opt1_scale" };
-    for (int i = 0; i < 5; ++i) {
+    const float scales[8] = {
+        sw.opt4_scale, sw.opt6b_scale, sw.opt6f_scale, sw.opt3_scale,
+        sw.bend_smooth_scale, sw.opt5_scale, sw.opt2_scale, sw.opt1_scale
+    };
+    const char* names[8] = {
+        "opt4_scale", "opt6b_scale", "opt6f_scale", "opt3_scale",
+        "bend_smooth_scale", "opt5_scale", "opt2_scale", "opt1_scale"
+    };
+    for (int i = 0; i < 8; ++i) {
         if (!std::isfinite(scales[i]) || scales[i] <= 0.0f) {
             if (out_error) {
                 *out_error = std::string(names[i]) + " must be finite and > 0.";
             }
             return false;
         }
+    }
+    if (!std::isfinite(sw.opt6n_thr) || sw.opt6n_thr <= 0.0f || sw.opt6n_thr > 1.0f) {
+        if (out_error) {
+            *out_error = "opt6n_thr must be finite, > 0, and <= 1.";
+        }
+        return false;
     }
     return true;
 }
@@ -631,6 +653,8 @@ DjBaseConfigResult LoadPresetFromSettingsJson(
 std::string CanonicalSwitchJsonS1ToS4(const DjBaseSwitches& sw) {
     // Sorted key map ensuring exact byte-for-byte parity with Python tools/export_djpack.py.
     std::map<std::string, std::string> fields;
+    fields["bend_smooth"] = sw.bend_smooth ? "true" : "false";
+    fields["bend_smooth_scale"] = FormatFloat4(sw.bend_smooth_scale);
     fields["bg_no_vote_in_thing"] = sw.bg_no_vote_in_thing ? "true" : "false";
     fields["motion_source"] = (sw.motion_source == MotionSourceKind::Repaired) ? "\"repaired\"" : "\"raw\"";
     fields["opt3_hold"] = sw.opt3_hold ? "true" : "false";
@@ -640,8 +664,11 @@ std::string CanonicalSwitchJsonS1ToS4(const DjBaseSwitches& sw) {
     fields["opt4_scale"] = FormatFloat4(sw.opt4_scale);
     fields["opt4_unsure_no_vote"] = sw.opt4_unsure_no_vote ? "true" : "false";
     fields["opt6b_piece_checks"] = sw.opt6b_piece_checks ? "true" : "false";
+    fields["opt6b_scale"] = FormatFloat4(sw.opt6b_scale);
     fields["opt6f_fold_rule"] = sw.opt6f_fold_rule ? "true" : "false";
+    fields["opt6f_scale"] = FormatFloat4(sw.opt6f_scale);
     fields["opt6n_borrow"] = sw.opt6n_borrow ? "true" : "false";
+    fields["opt6n_thr"] = FormatFloat4(sw.opt6n_thr);
     fields["thing_outlier_rule"] = sw.thing_outlier_rule ? "true" : "false";
     fields["thing_stiff_referee"] = sw.thing_stiff_referee ? "true" : "false";
     fields["time_tolerance_ms"] = FormatFloat4(sw.time_tolerance_ms);

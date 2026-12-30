@@ -453,7 +453,7 @@ void CSBgFetchLuma(uint3 id : SV_DispatchThreadID) {
     uint flatIdx = UnpackFlatIdx(packed);
     int2 ixiy = int2(int(flatIdx % gW4), int(flatIdx / gW4));
     float2 frac = tFracIn.Load(int3(int2(id.xy), 0)).xy;
-    uOutY[id.xy] = FetchSlotY(slot, ixiy, frac, int2(int(gW4), int(gH4)));
+    uOutY[id.xy] = EncodeUnormToUnorm16Exact(FetchSlotY(slot, ixiy, frac, int2(int(gW4), int(gH4))));
 }
 
 // -----------------------------------------------------------------------------
@@ -488,5 +488,5 @@ void CSBgFetchChroma(uint3 id : SV_DispatchThreadID) {
     int2 dxdy4K = ixiy - xy4;
     float2 frac = tFracIn.Load(int3(xy4, 0)).xy;
     float2 p4Even = float2(ixiy) + frac;
-    uOutUV[id.xy] = saturate(FetchSlotUV(slot, int2(id.xy), dxdy4K, p4Even, int2(int(gW), int(gH))));
+    uOutUV[id.xy] = EncodeUnormToUnorm16Exact(FetchSlotUV(slot, int2(id.xy), dxdy4K, p4Even, int2(int(gW), int(gH))));
 }

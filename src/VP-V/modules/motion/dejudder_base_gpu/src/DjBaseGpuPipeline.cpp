@@ -7,7 +7,7 @@
 #endif
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -143,6 +143,104 @@ std::wstring ToWide(const std::string& s) {
     return std::wstring(s.begin(), s.end());
 }
 
+std::string WideDescToUtf8(const wchar_t* wstr) {
+    if (!wstr || wstr[0] == L'\0') {
+        return "Unknown";
+    }
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) {
+        std::string fallback;
+        for (const wchar_t* p = wstr; *p != L'\0'; ++p) {
+            fallback.push_back((*p < 128) ? static_cast<char>(*p) : '?');
+        }
+        return fallback.empty() ? "Unknown" : fallback;
+    }
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &out[0], needed, nullptr, nullptr);
+    return out;
+}
+
+std::string QueryDeviceAdapterName(ID3D11Device* dev) {
+    if (!dev) {
+        return "Unknown";
+    }
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(dxgiDev.GetAddressOf()))) || !dxgiDev) {
+        return "Unknown";
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgiDev->GetAdapter(adapter.GetAddressOf())) || !adapter) {
+        return "Unknown";
+    }
+    ComPtr<IDXGIAdapter1> adapter1;
+    if (SUCCEEDED(adapter.As(&adapter1)) && adapter1) {
+        DXGI_ADAPTER_DESC1 desc1{};
+        if (SUCCEEDED(adapter1->GetDesc1(&desc1))) {
+            return WideDescToUtf8(desc1.Description);
+        }
+    }
+    DXGI_ADAPTER_DESC desc{};
+    if (SUCCEEDED(adapter->GetDesc(&desc))) {
+        return WideDescToUtf8(desc.Description);
+    }
+    return "Unknown";
+}
+
+ComPtr<IDXGIAdapter1> SelectHighPerfHardwareAdapter() {
+    ComPtr<IDXGIFactory1> factory1;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory1.GetAddressOf()))) || !factory1) {
+        return nullptr;
+    }
+
+    // Prefer DXGI 1.6 high-performance GPU enumeration (selects discrete dGPU over iGPU).
+    ComPtr<IDXGIFactory6> factory6;
+    if (SUCCEEDED(factory1.As(&factory6)) && factory6) {
+        for (UINT idx = 0; ; ++idx) {
+            ComPtr<IDXGIAdapter1> cand;
+            const HRESULT hr = factory6->EnumAdapterByGpuPreference(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                IID_PPV_ARGS(cand.GetAddressOf()));
+            if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(cand->GetDesc1(&desc))) {
+                continue;
+            }
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+                continue;
+            }
+            return cand;
+        }
+    }
+
+    // Fallback: pick non-software adapter with largest DedicatedVideoMemory.
+    ComPtr<IDXGIAdapter1> best;
+    SIZE_T bestVram = 0;
+    bool haveBest = false;
+    for (UINT idx = 0; ; ++idx) {
+        ComPtr<IDXGIAdapter1> cand;
+        const HRESULT hr = factory1->EnumAdapters1(idx, cand.GetAddressOf());
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(cand->GetDesc1(&desc))) {
+            continue;
+        }
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            continue;
+        }
+        if (!haveBest || desc.DedicatedVideoMemory > bestVram) {
+            best = cand;
+            bestVram = desc.DedicatedVideoMemory;
+            haveBest = true;
+        }
+    }
+    return best;
+}
+
 // Constant buffer structs matching HLSL cbuffers (16-byte aligned).
 struct alignas(16) CbStation1 {
     uint32_t W4, H4, W, H;
@@ -211,6 +309,7 @@ struct DjBaseGpuPipeline::Impl {
     ComPtr<ID3D11DeviceContext> ctx;
     bool owns_device = false;
     std::string shader_dir;
+    std::string adapter_name;
 
     bool initialized = false;
     bool configured = false;
@@ -1552,7 +1651,7 @@ struct DjBaseGpuPipeline::Impl {
                 }
             }
 
-            // 7. CSRimAlphaFinalize -> rimAlphaA (R16_UNORM).
+            // 7. CSRimAlphaFinalize -> rimAlphaA (R32_FLOAT).
             UpdateCb(cb);
             {
                 ID3D11ShaderResourceView* srvs[12] = {};
@@ -1775,6 +1874,7 @@ void DjBaseGpuPipeline::Reset() {
     impl_->linearClampSampler.Reset();
     impl_->ctx.Reset();
     impl_->device.Reset();
+    impl_->adapter_name.clear();
     impl_->initialized = false;
 }
 
@@ -1792,11 +1892,17 @@ bool DjBaseGpuPipeline::Initialize(
         impl_->ctx = external_context;
         impl_->owns_device = false;
     } else {
-        const D3D_DRIVER_TYPE drv = prefer_warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+        ComPtr<IDXGIAdapter1> hwAdapter;
+        if (!prefer_warp) {
+            hwAdapter = SelectHighPerfHardwareAdapter();
+        }
+        const D3D_DRIVER_TYPE drv = prefer_warp
+            ? D3D_DRIVER_TYPE_WARP
+            : (hwAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE);
         const D3D_FEATURE_LEVEL reqLevels[1] = { D3D_FEATURE_LEVEL_11_0 };
         D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
         HRESULT hr = D3D11CreateDevice(
-            nullptr, drv, nullptr, 0, reqLevels, 1, D3D11_SDK_VERSION,
+            hwAdapter.Get(), drv, nullptr, 0, reqLevels, 1, D3D11_SDK_VERSION,
             impl_->device.GetAddressOf(), &gotLevel, impl_->ctx.GetAddressOf());
         if (FAILED(hr)) {
             if (out_error) {
@@ -1808,6 +1914,7 @@ bool DjBaseGpuPipeline::Initialize(
         }
         impl_->owns_device = true;
     }
+    impl_->adapter_name = QueryDeviceAdapterName(impl_->device.Get());
 
     // Create linear clamp sampler for B-spline prefilter fetch.
     {
@@ -2002,7 +2109,7 @@ bool DjBaseGpuPipeline::Configure(
     if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->woY0, &v.rim_data_bytes)
         || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, true, &impl_->woC0, &v.rim_data_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_UINT, true, &impl_->woFrIdx, &v.rim_data_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->rimAlphaA, &v.rim_data_bytes)
+        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_FLOAT, true, &impl_->rimAlphaA, &v.rim_data_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_FLOAT, true, &impl_->rimGMap, &v.rim_data_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_FLOAT, true, &impl_->rimHMap, &v.rim_data_bytes)
         || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->rimHalfMasksA, &v.transient_scratch_bytes)
@@ -2014,7 +2121,7 @@ bool DjBaseGpuPipeline::Configure(
         || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalf, &v.transient_scratch_bytes)
         || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalfTmp, &v.transient_scratch_bytes)
         || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalfSel, &v.rim_data_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->shownAlphaA, &v.transient_scratch_bytes)) {
+        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_FLOAT, true, &impl_->shownAlphaA, &v.transient_scratch_bytes)) {
         return false;
     }
 
@@ -2966,6 +3073,10 @@ uint64_t DjBaseGpuPipeline::GetAllocatedVramBytes() const {
 
 VramBudgetBreakdown DjBaseGpuPipeline::GetVramBudgetBreakdown() const {
     return impl_->vram;
+}
+
+std::string DjBaseGpuPipeline::GetAdapterName() const {
+    return impl_ ? impl_->adapter_name : std::string();
 }
 
 uint32_t DjBaseGpuPipeline::FullW() const { return impl_->W4; }
