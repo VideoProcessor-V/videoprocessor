@@ -51,6 +51,7 @@ TOL_L12_C_1CODE_PCT = 99.95
 TOL_ALLOFF_O_EXACT_PCT = 99.98
 TOL_ALLOFF_C_1CODE_PCT = 99.98
 TOL_PARTPX_MAX_CODE = 0.61
+TOL_WHOLE_MATCHED_MAX_CODE = 1.0
 TOL_FALLBACK_PP = 0.02
 
 # Exact off_value overrides matching MakeAllOffSwitches() and dj-base/settings.json.
@@ -84,6 +85,9 @@ class ModeParityReport:
     out_c_max_abs: float = 0.0
     out_o_matched_max_abs: float = 0.0
     out_c_matched_max_abs: float = 0.0
+    out_o_matched_nonrim_max_ulp: int = 0
+    bg_partpx_o_max_abs: float = 0.0
+    bg_partpx_c_max_abs: float = 0.0
     bar_max_ulp: int = 0
     bar_y_max_ulp: int = 0
     bar_c_max_ulp: int = 0
@@ -300,7 +304,9 @@ def compute_step1_extra_refs_and_partpx_fp64(
     thing_motion = run_station4_thing_motion(eff_src, time_out, motion_in, things_out, sw, device)
     bg_out = run_station5_background(eff_src, time_out, motion_in, things_out, sw, device)
     draw_out = run_station6_drawing(eff_src, time_out, motion_in, things_out, thing_motion, bg_out, sw, device)
-    final_out = run_station7_limits_checks(eff_src, time_out, things_out, thing_motion, bg_out, draw_out, sw, device)
+    final_out = run_station7_limits_checks(
+        eff_src, time_out, things_out, thing_motion, bg_out, draw_out, sw, device, motion_in=motion_in
+    )
 
     passthrough = time_out.passthrough_frame_idx is not None
     ref_fr = final_out.fr.detach().cpu().numpy().astype(np.int64)
@@ -311,11 +317,58 @@ def compute_step1_extra_refs_and_partpx_fp64(
         "ref_fr": ref_fr,
         "ref_idx": ref_idx,
         "bar_mask4": None,
+        "soft_rim_mask4": None,
+        "ref_partpx_bg_o": None,
+        "ref_partpx_bg_c": None,
         "ref_partpx_o": None,
         "ref_partpx_c": None,
     }
     if final_out.bar_box4 is None and things_out.cuts_final[time_out.pair_k].barp:
         result["bar_mask4"] = ops.u2(things_out.cuts_final[time_out.pair_k].bar).detach().cpu().numpy().astype(bool)
+
+    if not passthrough:
+        k_cur = time_out.pair_k
+        s_cur = float(time_out.s_eff)
+        P_cut_cur = things_out.cuts_final[k_cur]
+        P_tm_cur = thing_motion.motions[k_cur]
+        H_cur, W_cur = P_cut_cur.fg.shape[-2:]
+        H4_cur, W4_cur = 2 * H_cur, 2 * W_cur
+        grid_cur = ops.get_grid(H_cur, W_cur, device)
+        F0_cur = tuple(t.to(device) for t in eff_src.frame(k_cur))
+        use_pull_cur = bool(sw.get("outline_pull", True))
+        fg4_P_cur = _apply_outline_pull(P_cut_cur, F0_cur, grid_cur) if use_pull_cur else P_cut_cur.fg4_pre_pull
+        xp_cur, yp_cur = ops.back(P_tm_cur.ma, s_cur, grid_cur)
+        ixp_cur, iyp_cur = (2.0 * xp_cur).floor().long(), (2.0 * yp_cur).floor().long()
+        ins_p_cur = (ixp_cur >= 0) & (ixp_cur < W4_cur) & (iyp_cur >= 0) & (iyp_cur < H4_cur)
+        if bool(sw.get("soft_share", True)):
+            h_map_cur = ops.u2(1.5 + P_tm_cur.ma.norm(dim=0) * ops.PLAIN_D0["shut"]).clamp(max=16.0)
+            g4_cur = fg4_P_cur.float()
+            G_map_cur = torch.zeros_like(g4_cur)
+            for r_b, lo_, hi_ in ((2, 0.0, 3.0), (4, 3.0, 6.0), (8, 6.0, 12.0), (16, 12.0, 99.0)):
+                G_map_cur = torch.where(
+                    (h_map_cur >= lo_) & (h_map_cur < hi_),
+                    Fn.avg_pool2d(Fn.pad(g4_cur[None, None], (r_b,) * 4, mode="replicate"), 2 * r_b + 1, 1)[0, 0],
+                    G_map_cur,
+                )
+            g_at_p = ops.rd4(G_map_cur, ixp_cur, iyp_cur)
+            rim_t = ins_p_cur & (g_at_p > 0.001) & (g_at_p < 0.999)
+        else:
+            al_cur = fg4_P_cur.float()
+            if ops.PLAIN_D0["grow"]:
+                al_cur = Fn.max_pool2d(al_cur[None, None], 2 * ops.PLAIN_D0["grow"] + 1, 1, ops.PLAIN_D0["grow"])[0, 0]
+            a_box_cur = Fn.avg_pool2d(al_cur[None, None], 5, 1, 2)[0, 0]
+            a_at_p = ops.rd4(a_box_cur, ixp_cur, iyp_cur)
+            rim_t = ins_p_cur & (ops.rd4(al_cur, ixp_cur, iyp_cur) > 0.0) & (a_at_p > 0.0) & (a_at_p < 0.999)
+        rim_np = rim_t.detach().cpu().numpy().astype(bool)
+        if result["bar_mask4"] is not None:
+            rim_np = rim_np & (~result["bar_mask4"])
+        elif final_out.bar_box4 is not None:
+            bx0, by0, bx1, by1 = (int(v) for v in final_out.bar_box4)
+            active_box_m = np.zeros((H4_cur, W4_cur), dtype=bool)
+            active_box_m[max(0, by0) : min(H4_cur, by1), max(0, bx0) : min(W4_cur, bx1)] = True
+            rim_np = rim_np & active_box_m
+        result["soft_rim_mask4"] = rim_np
+
     if not need_partpx_ref:
         src.clear_buffers()
         return result
@@ -437,6 +490,10 @@ def compute_step1_extra_refs_and_partpx_fp64(
     fb_c = fb_np[0::2, 0::2]
     for slot in range(4):
         _eval_slot_y_and_uv(slot, p4_bg_x, p4_bg_y, fb_np == slot, fb_c == slot, O_part, C_part)
+
+    # Snapshot independent FP64 Station 5 background plate before Station 6 foreground pastes.
+    result["ref_partpx_bg_o"] = O_part.copy().astype(np.float32)
+    result["ref_partpx_bg_c"] = C_part.copy().astype(np.float32)
 
     # 2. Station 6 foreground pastes (B then A with exact L12 Wo rim exchange + keep).
     o = dict(ops.PLAIN_D0)
@@ -578,8 +635,11 @@ def evaluate_parity(
     ref_fallback_pct: float,
     bar_box4: Optional[Tuple[int, int, int, int]] = None,
     bar_mask4: Optional[np.ndarray] = None,
+    soft_rim_mask4: Optional[np.ndarray] = None,
     ref_partpx_o_f32: Optional[np.ndarray] = None,
     ref_partpx_c_f32: Optional[np.ndarray] = None,
+    ref_partpx_bg_o_f32: Optional[np.ndarray] = None,
+    ref_partpx_bg_c_f32: Optional[np.ndarray] = None,
     gpu_fr_idx_u32: Optional[np.ndarray] = None,
     ref_fr_i64: Optional[np.ndarray] = None,
     ref_idx_i64: Optional[np.ndarray] = None,
@@ -717,11 +777,39 @@ def evaluate_parity(
                     )
 
         out_o_exact = gpu_o_u16_2d == ref_o_u16
+        diff_o_abs = np.abs(gpu_o - ref_o)
         diff_c_abs = np.abs(gpu_c - ref_c)
         rep.out_o_zero_ulp_pct = 100.0 * float(out_o_exact.mean())
         rep.out_c_le1_pct = 100.0 * float((diff_c_abs <= 1.0001).mean())
-        rep.out_o_max_abs = float(np.abs(gpu_o - ref_o).max())
+        rep.out_o_max_abs = float(diff_o_abs.max())
         rep.out_c_max_abs = float(diff_c_abs.max())
+
+        if fr_idx_match is not None and np.any(fr_idx_match):
+            rep.out_o_matched_max_abs = float(diff_o_abs[fr_idx_match].max())
+            fr_idx_match_c = fr_idx_match[0::2, 0::2]
+            rep.out_c_matched_max_abs = (
+                float(diff_c_abs[:, fr_idx_match_c].max()) if np.any(fr_idx_match_c) else 0.0
+            )
+            if rep.out_o_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
+                rep.passed = False
+                rep.reasons.append(
+                    f"{mode} fr/idx-matched luma max abs {rep.out_o_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes"
+                )
+            if soft_rim_mask4 is not None:
+                rim_bool = np.asarray(soft_rim_mask4, dtype=bool).reshape(h4, w4)
+                nonrim_matched = fr_idx_match & (~rim_bool)
+            else:
+                nonrim_matched = fr_idx_match
+            if np.any(nonrim_matched):
+                nonrim_ulp = np.abs(
+                    gpu_o_u16_2d[nonrim_matched].astype(np.int64) - ref_o_u16[nonrim_matched].astype(np.int64)
+                )
+                rep.out_o_matched_nonrim_max_ulp = int(nonrim_ulp.max())
+                if rep.out_o_matched_nonrim_max_ulp != 0:
+                    rep.passed = False
+                    rep.reasons.append(
+                        f"{mode} fr/idx-matched non-rim luma max MSB-16 ULP delta {rep.out_o_matched_nonrim_max_ulp} != 0"
+                    )
 
         req_o_pct = 100.0 if passthrough else (TOL_ALLOFF_O_EXACT_PCT if mode == "ALL_OFF" else TOL_L12_O_EXACT_PCT)
         req_c_pct = 100.0 if passthrough else (TOL_ALLOFF_C_1CODE_PCT if mode == "ALL_OFF" else TOL_L12_C_1CODE_PCT)
@@ -737,6 +825,64 @@ def evaluate_parity(
             )
 
     elif mode == "L12_partpx":
+        # Station 5 part-pixel background plate check (fail-closed on non-passthrough frames!).
+        if passthrough:
+            rep.bg_o_zero_ulp_pct = 100.0
+            rep.bg_c_le1_pct = 100.0
+        else:
+            if (
+                gpu_bg_o_u16 is None
+                or gpu_bg_c_u16 is None
+                or ref_partpx_bg_o_f32 is None
+                or ref_partpx_bg_c_f32 is None
+            ):
+                rep.passed = False
+                rep.reasons.append(
+                    "L12_partpx non-passthrough requires Station 5 bg_Y.u16, bg_UV.u16, ref_partpx_bg_o_f32, and ref_partpx_bg_c_f32; fail-closed"
+                )
+            else:
+                gpu_bg_o = msb16_to_code10(gpu_bg_o_u16.reshape(h4, w4))
+                gpu_bg_c = np.transpose(msb16_to_code10(gpu_bg_c_u16.reshape(h, w, 2)), (2, 0, 1))
+                diff_bg_o = np.abs(gpu_bg_o - ref_partpx_bg_o_f32.astype(np.float64))
+                diff_bg_c = np.abs(gpu_bg_c - ref_partpx_bg_c_f32.astype(np.float64))
+                rep.bg_o_zero_ulp_pct = 100.0 * float((diff_bg_o <= TOL_PARTPX_MAX_CODE).mean())
+                rep.bg_c_le1_pct = 100.0 * float((diff_bg_c <= TOL_PARTPX_MAX_CODE).mean())
+
+                bg_matched: Optional[np.ndarray] = fr_idx_match
+                if bg_matched is not None and gpu_fr_idx_u32 is not None:
+                    fg_or_water = (gpu_fr_idx_u32.reshape(h4, w4) & ((1 << 27) | (1 << 28))) != 0
+                    bg_matched = bg_matched & (~fg_or_water)
+                if bg_matched is not None and np.any(bg_matched):
+                    rep.bg_partpx_o_max_abs = float(diff_bg_o[bg_matched].max())
+                    bg_matched_c = bg_matched[0::2, 0::2]
+                    rep.bg_partpx_c_max_abs = (
+                        float(diff_bg_c[:, bg_matched_c].max()) if np.any(bg_matched_c) else 0.0
+                    )
+                else:
+                    rep.bg_partpx_o_max_abs = float(diff_bg_o.max())
+                    rep.bg_partpx_c_max_abs = float(diff_bg_c.max())
+
+                if rep.bg_partpx_o_max_abs > TOL_PARTPX_MAX_CODE:
+                    rep.passed = False
+                    rep.reasons.append(
+                        f"L12_partpx St.5 bg_Y matched max abs {rep.bg_partpx_o_max_abs:.4f} codes > {TOL_PARTPX_MAX_CODE:.2f} codes"
+                    )
+                if rep.bg_partpx_c_max_abs > TOL_PARTPX_MAX_CODE:
+                    rep.passed = False
+                    rep.reasons.append(
+                        f"L12_partpx St.5 bg_UV matched max abs {rep.bg_partpx_c_max_abs:.4f} codes > {TOL_PARTPX_MAX_CODE:.2f} codes"
+                    )
+                if rep.bg_o_zero_ulp_pct < TOL_BG_O_EXACT_PCT:
+                    rep.passed = False
+                    rep.reasons.append(
+                        f"L12_partpx St.5 bg_Y <= {TOL_PARTPX_MAX_CODE:.2f} codes share {rep.bg_o_zero_ulp_pct:.4f}% < {TOL_BG_O_EXACT_PCT:.2f}%"
+                    )
+                if rep.bg_c_le1_pct < TOL_BG_C_1CODE_PCT:
+                    rep.passed = False
+                    rep.reasons.append(
+                        f"L12_partpx St.5 bg_UV <= {TOL_PARTPX_MAX_CODE:.2f} codes share {rep.bg_c_le1_pct:.4f}% < {TOL_BG_C_1CODE_PCT:.2f}%"
+                    )
+
         # Fail closed unless an independent FP64 2-copy B-spline reference for BOTH luma & chroma is supplied!
         if ref_partpx_o_f32 is None or ref_partpx_c_f32 is None:
             rep.passed = False
@@ -958,13 +1104,14 @@ def run_self_check() -> int:
     )
     assert not r_bad_fb.passed, "NegControl 0.03 pp fallback mismatch should FAIL"
 
-    # 7. Negative controls (MUST-FIX #1): L12_partpx fails closed on None ref, and rejects 0.65-code luma OR chroma!
+    # 7. Negative controls (MUST-FIX #1 + T3-F5): L12_partpx fails closed on None out OR bg refs, and rejects 0.65-code spikes!
     r_part_ok = evaluate_parity(
         case_id="self_part_ok", mode="L12_partpx",
         gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
-        gpu_bg_o_u16=None, gpu_bg_c_u16=None, ref_bg_o_f32=None, ref_bg_c_f32=None,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
         gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
         ref_partpx_o_f32=ref_o, ref_partpx_c_f32=ref_c,
+        ref_partpx_bg_o_f32=ref_o, ref_partpx_bg_c_f32=ref_c,
         gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
     )
     assert r_part_ok.passed, f"Expected exact L12_partpx PASS, got {r_part_ok.reasons}"
@@ -972,21 +1119,41 @@ def run_self_check() -> int:
     r_part_none = evaluate_parity(
         case_id="self_neg_part_none", mode="L12_partpx",
         gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
-        gpu_bg_o_u16=None, gpu_bg_c_u16=None, ref_bg_o_f32=None, ref_bg_c_f32=None,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
         gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
         ref_partpx_o_f32=None, ref_partpx_c_f32=None,
+        ref_partpx_bg_o_f32=ref_o, ref_partpx_bg_c_f32=ref_c,
         gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
     )
     assert not r_part_none.passed, "NegControl L12_partpx with None ref MUST fail closed"
+
+    # Fail-closed when gpu_bg_o_u16 / gpu_bg_c_u16 / ref_partpx_bg_o_f32 / ref_partpx_bg_c_f32 is missing on non-passthrough L12_partpx!
+    for miss_tag, bg_kw in (
+        ("miss_gpu_bgy", {"gpu_bg_o_u16": None, "gpu_bg_c_u16": gpu_c, "ref_partpx_bg_o_f32": ref_o, "ref_partpx_bg_c_f32": ref_c}),
+        ("miss_gpu_bgc", {"gpu_bg_o_u16": gpu_o, "gpu_bg_c_u16": None, "ref_partpx_bg_o_f32": ref_o, "ref_partpx_bg_c_f32": ref_c}),
+        ("miss_ref_bgy", {"gpu_bg_o_u16": gpu_o, "gpu_bg_c_u16": gpu_c, "ref_partpx_bg_o_f32": None, "ref_partpx_bg_c_f32": ref_c}),
+        ("miss_ref_bgc", {"gpu_bg_o_u16": gpu_o, "gpu_bg_c_u16": gpu_c, "ref_partpx_bg_o_f32": ref_o, "ref_partpx_bg_c_f32": None}),
+    ):
+        r_miss_bg_part = evaluate_parity(
+            case_id=f"self_neg_part_{miss_tag}", mode="L12_partpx",
+            gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+            ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+            gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
+            ref_partpx_o_f32=ref_o, ref_partpx_c_f32=ref_c,
+            gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx, passthrough=False,
+            **bg_kw,
+        )
+        assert not r_miss_bg_part.passed, f"NegControl L12_partpx {miss_tag} MUST fail closed"
 
     ref_part_bad_o = ref_o.copy()
     ref_part_bad_o[50, 50] += 0.65
     r_bad_part_o = evaluate_parity(
         case_id="self_neg_partpx_o", mode="L12_partpx",
         gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
-        gpu_bg_o_u16=None, gpu_bg_c_u16=None, ref_bg_o_f32=None, ref_bg_c_f32=None,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
         gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
         ref_partpx_o_f32=ref_part_bad_o, ref_partpx_c_f32=ref_c,
+        ref_partpx_bg_o_f32=ref_o, ref_partpx_bg_c_f32=ref_c,
         gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
     )
     assert not r_bad_part_o.passed, "NegControl L12_partpx 0.65-code luma error should FAIL"
@@ -996,12 +1163,102 @@ def run_self_check() -> int:
     r_bad_part_c = evaluate_parity(
         case_id="self_neg_partpx_c", mode="L12_partpx",
         gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
-        gpu_bg_o_u16=None, gpu_bg_c_u16=None, ref_bg_o_f32=None, ref_bg_c_f32=None,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
         gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
         ref_partpx_o_f32=ref_o, ref_partpx_c_f32=ref_part_bad_c,
+        ref_partpx_bg_o_f32=ref_o, ref_partpx_bg_c_f32=ref_c,
         gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
     )
     assert not r_bad_part_c.passed, "NegControl L12_partpx 0.65-code chroma error should FAIL"
+
+    # Single 0.65-code spike on Station 5 bg_Y OR bg_UV in L12_partpx MUST also be rejected!
+    r_bad_part_bgo = evaluate_parity(
+        case_id="self_neg_partpx_bgo", mode="L12_partpx",
+        gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
+        ref_partpx_o_f32=ref_o, ref_partpx_c_f32=ref_c,
+        ref_partpx_bg_o_f32=ref_part_bad_o, ref_partpx_bg_c_f32=ref_c,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+    )
+    assert not r_bad_part_bgo.passed and r_bad_part_bgo.bg_partpx_o_max_abs > TOL_PARTPX_MAX_CODE, (
+        "NegControl L12_partpx 0.65-code St.5 bg_Y spike should FAIL"
+    )
+
+    r_bad_part_bgc = evaluate_parity(
+        case_id="self_neg_partpx_bgc", mode="L12_partpx",
+        gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25,
+        ref_partpx_o_f32=ref_o, ref_partpx_c_f32=ref_c,
+        ref_partpx_bg_o_f32=ref_o, ref_partpx_bg_c_f32=ref_part_bad_c,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+    )
+    assert not r_bad_part_bgc.passed and r_bad_part_bgc.bg_partpx_c_max_abs > TOL_PARTPX_MAX_CODE, (
+        "NegControl L12_partpx 0.65-code St.5 bg_UV spike should FAIL"
+    )
+
+    # 7b. T3-F5 Negative Controls for single-pixel spikes & 1-LSB non-rim errors in L12_whole and ALL_OFF!
+    rim_mask = np.zeros((h4, w4), dtype=bool)
+    rim_mask[40, 40:44] = True  # 4-pixel soft rim (< 0.05% of 10,000 px)
+
+    # Sub-1-code (0.25 code = 16 ULP) soft-rim rounding on 2 rim pixels in L12_whole is allowed,
+    # provided non-rim matched pixels are exact 0 ULP and matched max abs <= 1.0 code:
+    rim_sub1_o = gpu_o.copy()
+    rim_idx0 = 40 * w4 + 40
+    rim_sub1_o[rim_idx0] = np.clip(int(rim_sub1_o[rim_idx0]) + 16, 0, 65535).astype(np.uint16)
+    r_rim_ok = evaluate_parity(
+        case_id="self_rim_sub1_ok", mode="L12_whole",
+        gpu_o_u16=rim_sub1_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=rim_mask,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+    )
+    assert r_rim_ok.passed and r_rim_ok.out_o_matched_nonrim_max_ulp == 0, (
+        f"Expected sub-1-code soft-rim rounding PASS, got {r_rim_ok.reasons}"
+    )
+
+    # Single +50-code spike on 1 fr_idx-matched pixel INSIDE soft_rim_mask4 MUST be rejected!
+    bad_spike_rim = gpu_o.copy()
+    bad_spike_rim[rim_idx0] = np.clip(int(bad_spike_rim[rim_idx0]) + 50 * 64, 0, 65535).astype(np.uint16)
+    r_spike_rim = evaluate_parity(
+        case_id="self_neg_spike50_rim", mode="L12_whole",
+        gpu_o_u16=bad_spike_rim, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=rim_mask,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+    )
+    assert not r_spike_rim.passed and r_spike_rim.out_o_matched_max_abs >= 49.0, (
+        "NegControl single +50-code spike inside soft_rim_mask4 MUST FAIL"
+    )
+
+    # Single +50-code spike on 1 fr_idx-matched pixel OUTSIDE soft_rim_mask4 MUST be rejected!
+    nonrim_idx = 55 * w4 + 55
+    bad_spike_nonrim = gpu_o.copy()
+    bad_spike_nonrim[nonrim_idx] = np.clip(int(bad_spike_nonrim[nonrim_idx]) + 50 * 64, 0, 65535).astype(np.uint16)
+    r_spike_nonrim = evaluate_parity(
+        case_id="self_neg_spike50_nonrim", mode="L12_whole",
+        gpu_o_u16=bad_spike_nonrim, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=rim_mask,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+    )
+    assert not r_spike_nonrim.passed, "NegControl single +50-code spike outside soft_rim_mask4 MUST FAIL"
+
+    # Single +1-LSB (+1 uint16) error on 1 fr_idx-matched non-rim pixel MUST be rejected in BOTH L12_whole and ALL_OFF!
+    bad_single_1lsb = gpu_o.copy()
+    bad_single_1lsb[nonrim_idx] = np.clip(int(bad_single_1lsb[nonrim_idx]) + 1, 0, 65535).astype(np.uint16)
+    for m_chk in ("L12_whole", "ALL_OFF"):
+        r_1px_1lsb = evaluate_parity(
+            case_id=f"self_neg_1px_1lsb_{m_chk}", mode=m_chk,
+            gpu_o_u16=bad_single_1lsb, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+            gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+            gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=rim_mask,
+            gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+        )
+        assert not r_1px_1lsb.passed and r_1px_1lsb.out_o_matched_nonrim_max_ulp == 1, (
+            f"NegControl single +1-LSB non-rim error in {m_chk} MUST FAIL"
+        )
 
     # 8. Pure-FP64 2-copy B-spline evaluator math check: exact 0 error on whole shift AND linear ramp midpoint!
     yy, xx = np.mgrid[0:64, 0:64].astype(np.float64)
@@ -1256,8 +1513,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         ref_fallback_pct=ref_fb,
                         bar_box4=bar_box4,
                         bar_mask4=extra_refs["bar_mask4"],
+                        soft_rim_mask4=extra_refs["soft_rim_mask4"],
                         ref_partpx_o_f32=extra_refs["ref_partpx_o"],
                         ref_partpx_c_f32=extra_refs["ref_partpx_c"],
+                        ref_partpx_bg_o_f32=extra_refs["ref_partpx_bg_o"],
+                        ref_partpx_bg_c_f32=extra_refs["ref_partpx_bg_c"],
                         gpu_fr_idx_u32=gpu_fr_idx_u32,
                         ref_fr_i64=extra_refs["ref_fr"],
                         ref_idx_i64=extra_refs["ref_idx"],
