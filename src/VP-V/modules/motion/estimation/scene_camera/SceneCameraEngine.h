@@ -192,6 +192,8 @@ namespace VpSceneCamera
 	bool PrecompileAllSceneCameraShaders(std::string* outError = nullptr);
 	bool AreSceneCameraShadersReady() noexcept;
 	bool DidSceneCameraShaderCompileFail(std::string* outError = nullptr);
+	// Test-only reset of the process-wide precompiled shader blob cache (NEVER called in production).
+	void ResetSceneCameraShaderCacheForTest();
 
 	struct PairInput
 	{

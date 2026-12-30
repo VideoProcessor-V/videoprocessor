@@ -583,7 +583,7 @@ namespace Vpv
 		const CameraLink::CameraLane* CameraExtension::LaneOf(const void* host) const
 		{
 			const std::shared_ptr<CameraHostState> st = StateOf(host);
-			return st ? &st->lane : nullptr;
+			return (st && st->liveBuilt) ? &st->lane : nullptr;
 		}
 		CameraLink::CameraGuidanceAdapter* CameraExtension::AdapterOf(const void* host) const
 		{

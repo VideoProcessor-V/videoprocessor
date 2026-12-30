@@ -271,6 +271,7 @@ namespace VpvLvrHelpers
 		{
 			effectiveVpv = RendererSettingsExtension{};
 			effectiveVpv.pipelineOriginalPathway = true;
+			effectiveVpv.sceneCameraModel = false;
 		}
 		else
 		{
@@ -969,6 +970,7 @@ void VpvHostAccess::OnSettingsLoaded(
 		staging.matchedRules.clear();
 		RendererSettingsExtension ext{};
 		ext.pipelineOriginalPathway = true;
+		ext.sceneCameraModel = false;
 		staging.lastLoaded = ext;
 		staging.customShaderParams.reset();
 		staging.hasLastLoaded = true;
@@ -1036,7 +1038,9 @@ void VpvHostAccess::OnSettingsLoaded(
 	else
 	{
 		// F6 (Owner 2026-12-24): damaged vpv.cfg stays in VP-V with VP-V defaults (never drops to Original).
+		// CAMERA-BUILD-SPEC-2 s2.4/s9.3: unreadable settings file explicitly sets camera_model off (never inherits default on).
 		ext.pipelineOriginalPathway = false;
+		ext.sceneCameraModel = false;
 		if (sidecarErr.empty())
 		{
 			const std::string detail("vpv.cfg: failed to load sidecar configuration");
@@ -1469,7 +1473,10 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 		initBillDebandExplicit(true);
 		std::atomic_store(&s.customShaderParams,
 			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
-		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
+		RendererSettingsExtension lockedExt{};
+		lockedExt.pipelineOriginalPathway = true;
+		lockedExt.sceneCameraModel = false;
+		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, lockedExt);
 	}
 	else if (staging.hasLastLoaded)
 	{
@@ -1493,7 +1500,9 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 		initBillDebandExplicit(true);
 		std::atomic_store(&s.customShaderParams,
 			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
-		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
+		RendererSettingsExtension unloadedExt{};
+		unloadedExt.sceneCameraModel = false;
+		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, unloadedExt);
 	}
 	staging.hasPreOverrideBillSettings = false;
 
@@ -2441,6 +2450,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		Vpv::ProfileRules::WrapLookup(chainedBaseLookup, activeRuleVars);
 
 	RendererSettingsExtension candidateVpv{};
+	candidateVpv.sceneCameraModel = false;
 	bool candidateBillDebandExplicit = true;
 	bool hasCandidateBillDebandExplicit = false;
 	bool hasExplicitPathway = false;
@@ -2537,6 +2547,7 @@ void VpvHostAccess::OnApplyApplicationState(
 	{
 		candidateVpv = RendererSettingsExtension{};
 		candidateVpv.pipelineOriginalPathway = true;
+		candidateVpv.sceneCameraModel = false;
 		candidateBillDebandExplicit = true;
 		hasCandidateBillDebandExplicit = true;
 		hasExplicitPathway = true;
@@ -2573,7 +2584,9 @@ void VpvHostAccess::OnApplyApplicationState(
 			else
 			{
 				// No last-accepted copy exists: force VP-V with defaults.
+				// CAMERA-BUILD-SPEC-2 s2.4/s9.3: unreadable settings file explicitly sets camera_model off (never inherits default on).
 				candidateVpv.pipelineOriginalPathway = false;
+				candidateVpv.sceneCameraModel = false;
 			}
 			candidateBillDebandExplicit = true;
 		}

@@ -1378,6 +1378,14 @@ namespace Vpv
 							}
 							if (norm != "on" && norm != "off")
 							{
+								if (kv.first == "camera_model")
+								{
+									// CAMERA-BUILD-SPEC-2 s2.1: invalid camera_model behaves as missing (on) and is shown;
+									// keep warning-only and preserve the raw key so live reload applies on and surfaces it.
+									addIssue(sec, kv.first, "invalid value '" + kv.second + "' (using on)", true);
+									keepKey(sec, kv.first, kv.second);
+									continue;
+								}
 								addIssue(sec, kv.first, "invalid value '" + kv.second + "'", false);
 								continue;
 							}

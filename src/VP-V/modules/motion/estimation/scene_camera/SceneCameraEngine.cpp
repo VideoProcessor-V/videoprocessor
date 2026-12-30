@@ -369,6 +369,17 @@ namespace VpSceneCamera
 		return true;
 	}
 
+	void ResetSceneCameraShaderCacheForTest()
+	{
+		EngineBlobCache& cache = SharedEngineBlobCache();
+		std::lock_guard<std::mutex> lock(cache.mutex);
+		cache.ready.store(false, std::memory_order_release);
+		cache.failed.store(false, std::memory_order_release);
+		cache.error.clear();
+		for (int i = 0; i < kEngineShaderCount; ++i)
+			cache.blobs[i].Reset();
+	}
+
 	struct SceneCameraEngine::Impl
 	{
 		pl_gpu gpu = nullptr;

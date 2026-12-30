@@ -25,7 +25,7 @@ namespace VpSceneCamera
 {
 	// Geometry and table dimensions derived directly from card.hlsl / card.cpp (1080p reference coordinates).
 	static constexpr int kRefWidth = 1920;
-	static constexpr int kRefHeight = 1080;
+	static constexpr int kRefHeight = 1080; // GENERAL-REF: CAMERA-BUILD-SPEC-2 s3 1080p reference coordinate space
 	static constexpr int kHalfWidth = 960;
 	static constexpr int kHalfHeight = 540;
 	static constexpr int kBlockSizePx = 16;
