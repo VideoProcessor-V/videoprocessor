@@ -1527,11 +1527,22 @@ def evaluate_parity(
                 nonrim_matched = fr_idx_match
                 rim_matched = np.zeros((h4, w4), dtype=bool)
             if np.any(nonrim_matched):
-                rep.out_o_matched_max_abs = float(diff_o_abs[nonrim_matched].max())
+                nonrim_o_abs = diff_o_abs[nonrim_matched]
+                rep.out_o_matched_max_abs = float(nonrim_o_abs.max())
+                rep.out_o_nonrim_matched_pass_pct = 100.0 * float((nonrim_o_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
                 nonrim_match_c = nonrim_matched[0::2, 0::2]
-                rep.out_c_matched_max_abs = (
-                    float(diff_c_abs[:, nonrim_match_c].max()) if np.any(nonrim_match_c) else 0.0
-                )
+                if np.any(nonrim_match_c):
+                    nonrim_c_abs = diff_c_abs[:, nonrim_match_c]
+                    rep.out_c_matched_max_abs = float(nonrim_c_abs.max())
+                    rep.out_c_nonrim_matched_pass_pct = 100.0 * float((nonrim_c_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
+                    if rep.out_c_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
+                        rep.passed = False
+                        rep.reasons.append(
+                            f"{mode} fr/idx-matched non-rim chroma max abs {rep.out_c_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes"
+                        )
+                else:
+                    rep.out_c_matched_max_abs = 0.0
+                    rep.out_c_nonrim_matched_pass_pct = 100.0
                 if rep.out_o_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
                     rep.passed = False
                     rep.reasons.append(
@@ -1687,6 +1698,25 @@ def evaluate_parity(
             )
             if eff_bar_mask is not None:
                 nc_bool = nc_bool & (~eff_bar_mask)
+            if np.any(nc_bool):
+                if max_jac_norm4 is None and fp_res4 is None:
+                    rep.passed = False
+                    rep.reasons.append(
+                        "L12_partpx noncontractive_mask4 has True pixels without max_jac_norm4 or fp_res4 evidence; fail-closed"
+                    )
+                else:
+                    evidence = np.zeros((h4, w4), dtype=bool)
+                    if max_jac_norm4 is not None:
+                        evidence |= np.asarray(max_jac_norm4, dtype=np.float64).reshape(h4, w4) >= 1.0
+                    if fp_res4 is not None:
+                        evidence |= np.asarray(fp_res4, dtype=np.float64).reshape(h4, w4) > 0.5
+                    unjustified = nc_bool & (~evidence)
+                    if np.any(unjustified):
+                        rep.passed = False
+                        rep.reasons.append(
+                            f"L12_partpx noncontractive_mask4 has {int(unjustified.sum())} unjustified pixel(s) "
+                            "(must satisfy max_jac_norm4 >= 1.0 or fp_res4 > 0.5); fail-closed"
+                        )
 
             def _check_cliff_at_gpu_p4(
                 cliff_y_mask: np.ndarray,
@@ -2316,6 +2346,24 @@ def run_self_check() -> int:
             f"NegControl single +1-LSB non-rim error in {m_chk} MUST FAIL"
         )
 
+    # H5: Single +2-code non-rim chroma spike MUST FAIL in BOTH L12_whole and ALL_OFF!
+    bad_nonrim_c_hw = np.transpose(gpu_c.reshape(h, w, 2), (2, 0, 1)).copy()
+    bad_nonrim_c_hw[0, 27, 27] = np.uint16(min(65535, int(bad_nonrim_c_hw[0, 27, 27]) + 2 * 64))
+    bad_nonrim_c_flat = np.transpose(bad_nonrim_c_hw, (1, 2, 0)).reshape(-1)
+    for m_chk in ("L12_whole", "ALL_OFF"):
+        r_nonrim_c = evaluate_parity(
+            case_id=f"self_neg_nonrim_chroma_2_{m_chk}", mode=m_chk,
+            gpu_o_u16=gpu_o, gpu_c_u16=bad_nonrim_c_flat, ref_o_f32=ref_o, ref_c_f32=ref_c,
+            gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+            gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=rim_mask,
+            gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+        )
+        assert (
+            not r_nonrim_c.passed
+            and r_nonrim_c.out_c_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE
+            and r_nonrim_c.out_c_nonrim_matched_pass_pct < 100.0
+        ), f"NegControl +2-code non-rim chroma spike MUST FAIL in {m_chk}"
+
     # 7c. Non-contractive ops.back() cliff pixel proofs on real GPU p4_out.f32 (512x512 so 100 px = 0.038% < 0.05%).
     ch4, cw4 = 512, 512
     chh, cwh = ch4 // 2, cw4 // 2
@@ -2417,6 +2465,98 @@ def run_self_check() -> int:
     assert not r_cliff_bug_c.passed and r_cliff_bug_c.noncontractive_max_gpu_p4_err > TOL_PARTPX_CLIFF_GPU_P4_MAX_CODE, (
         "NegControl single 0.50-code cliff chroma bug at actual_gpu_p4 MUST FAIL (> 0.32)"
     )
+
+    # Tight 0.33-code cliff spike (just above 0.32 bound; rounds to 21/64 = 0.328125 > 0.32) MUST FAIL on BOTH luma & chroma!
+    cliff_tight_o_f64 = cliff_raw_y.copy()
+    cliff_tight_o_f64[cliff_mask] += 3.5
+    cliff_tight_o_f64[122, 122] += 0.33
+    r_cliff_tight_o = evaluate_parity(
+        case_id="self_neg_cliff_bug_033_o", mode="L12_partpx",
+        gpu_o_u16=code10_f32_to_msb16(cliff_tight_o_f64).reshape(-1), gpu_c_u16=cliff_gpu_c_u16,
+        ref_o_f32=cliff_raw_y.astype(np.float32), ref_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_bg_o_u16=cliff_bg_o_u16, gpu_bg_c_u16=cliff_bg_c_u16,
+        ref_bg_o_f32=cliff_raw_y.astype(np.float32), ref_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_bg_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+        gpu_fr_idx_u32=cliff_fr_idx, ref_fr_i64=cliff_fr, ref_idx_i64=cliff_idx,
+        gpu_p4_f32=cliff_p4.reshape(-1), noncontractive_mask4=cliff_mask,
+        fp_res4=cliff_fp_res, partpx_eval_bundle=cliff_bundle,
+    )
+    assert not r_cliff_tight_o.passed and r_cliff_tight_o.noncontractive_max_gpu_p4_err > TOL_PARTPX_CLIFF_GPU_P4_MAX_CODE, (
+        "NegControl tight 0.33-code cliff luma bug at actual_gpu_p4 MUST FAIL (> 0.32)"
+    )
+
+    cliff_tight_c_f64 = cliff_raw_uv.copy()
+    cliff_tight_c_f64[0, 60:65, 60:65] += 1.75
+    cliff_tight_c_f64[0, 62, 62] += 0.33
+    r_cliff_tight_c = evaluate_parity(
+        case_id="self_neg_cliff_bug_033_c", mode="L12_partpx",
+        gpu_o_u16=cliff_gpu_o_u16, gpu_c_u16=code10_f32_to_msb16(np.transpose(cliff_tight_c_f64, (1, 2, 0))).reshape(-1),
+        ref_o_f32=cliff_raw_y.astype(np.float32), ref_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_bg_o_u16=cliff_bg_o_u16, gpu_bg_c_u16=cliff_bg_c_u16,
+        ref_bg_o_f32=cliff_raw_y.astype(np.float32), ref_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_bg_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+        gpu_fr_idx_u32=cliff_fr_idx, ref_fr_i64=cliff_fr, ref_idx_i64=cliff_idx,
+        gpu_p4_f32=cliff_p4.reshape(-1), noncontractive_mask4=cliff_mask,
+        fp_res4=cliff_fp_res, partpx_eval_bundle=cliff_bundle,
+    )
+    assert not r_cliff_tight_c.passed and r_cliff_tight_c.noncontractive_max_gpu_p4_err > TOL_PARTPX_CLIFF_GPU_P4_MAX_CODE, (
+        "NegControl tight 0.33-code cliff chroma bug at actual_gpu_p4 MUST FAIL (> 0.32)"
+    )
+
+    # M10: noncontractive_mask4 MUST fail closed if evidence is missing OR insufficient (cannot bypass 0.61 gate)!
+    r_nc_no_ev = evaluate_parity(
+        case_id="self_neg_nc_missing_evidence", mode="L12_partpx",
+        gpu_o_u16=cliff_gpu_o_u16, gpu_c_u16=cliff_gpu_c_u16,
+        ref_o_f32=cliff_raw_y.astype(np.float32), ref_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_bg_o_u16=cliff_bg_o_u16, gpu_bg_c_u16=cliff_bg_c_u16,
+        ref_bg_o_f32=cliff_raw_y.astype(np.float32), ref_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_bg_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+        gpu_fr_idx_u32=cliff_fr_idx, ref_fr_i64=cliff_fr, ref_idx_i64=cliff_idx,
+        gpu_p4_f32=cliff_p4.reshape(-1), noncontractive_mask4=cliff_mask,
+        max_jac_norm4=None, fp_res4=None, partpx_eval_bundle=cliff_bundle,
+    )
+    assert not r_nc_no_ev.passed, "NegControl M10 noncontractive_mask4 without max_jac_norm4/fp_res4 MUST fail closed"
+
+    bogus_jac = np.where(cliff_mask, 0.5, 0.0)
+    bogus_res = np.where(cliff_mask, 0.1, 0.0)
+    r_nc_bogus = evaluate_parity(
+        case_id="self_neg_nc_bogus_evidence", mode="L12_partpx",
+        gpu_o_u16=cliff_gpu_o_u16, gpu_c_u16=cliff_gpu_c_u16,
+        ref_o_f32=cliff_raw_y.astype(np.float32), ref_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_bg_o_u16=cliff_bg_o_u16, gpu_bg_c_u16=cliff_bg_c_u16,
+        ref_bg_o_f32=cliff_raw_y.astype(np.float32), ref_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_bg_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+        gpu_fr_idx_u32=cliff_fr_idx, ref_fr_i64=cliff_fr, ref_idx_i64=cliff_idx,
+        gpu_p4_f32=cliff_p4.reshape(-1), noncontractive_mask4=cliff_mask,
+        max_jac_norm4=bogus_jac, fp_res4=bogus_res, partpx_eval_bundle=cliff_bundle,
+    )
+    assert not r_nc_bogus.passed, (
+        "NegControl M10 bogus noncontractive_mask4 (max_jac=0.5, fp_res=0.1) MUST fail closed"
+    )
+
+    valid_jac_only = np.where(cliff_mask, 1.2, 0.0)
+    r_nc_jac_ok = evaluate_parity(
+        case_id="self_nc_jac_only_ok", mode="L12_partpx",
+        gpu_o_u16=cliff_gpu_o_u16, gpu_c_u16=cliff_gpu_c_u16,
+        ref_o_f32=cliff_raw_y.astype(np.float32), ref_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_bg_o_u16=cliff_bg_o_u16, gpu_bg_c_u16=cliff_bg_c_u16,
+        ref_bg_o_f32=cliff_raw_y.astype(np.float32), ref_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_c_f32=cliff_raw_uv.astype(np.float32),
+        ref_partpx_bg_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_bg_c_f32=cliff_raw_uv.astype(np.float32),
+        gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+        gpu_fr_idx_u32=cliff_fr_idx, ref_fr_i64=cliff_fr, ref_idx_i64=cliff_idx,
+        gpu_p4_f32=cliff_p4.reshape(-1), noncontractive_mask4=cliff_mask,
+        max_jac_norm4=valid_jac_only, fp_res4=None, partpx_eval_bundle=cliff_bundle,
+    )
+    assert r_nc_jac_ok.passed, f"Expected M10 max_jac_norm4>=1.0-only cliff PASS, got {r_nc_jac_ok.reasons}"
 
     # Unwritten sentinel (-1.0, -1.0) in p4_out.f32 on a cliff pixel MUST fail closed!
     cliff_p4_sent = cliff_p4.copy()

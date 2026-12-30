@@ -706,10 +706,34 @@ std::string QueryDeviceAdapterName(ID3D11Device* dev) {
     return "Unknown";
 }
 
-ComPtr<IDXGIAdapter1> SelectHighPerfHardwareAdapter() {
+std::vector<ComPtr<IDXGIAdapter1>> EnumerateHighPerfHardwareAdapters() {
+    std::vector<ComPtr<IDXGIAdapter1>> out;
+    std::vector<LUID> seenLuids;
+    auto hasLuid = [&](const LUID& luid) -> bool {
+        for (const LUID& s : seenLuids) {
+            if (s.LowPart == luid.LowPart && s.HighPart == luid.HighPart) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto isDisallowedAdapter = [](const DXGI_ADAPTER_DESC1& desc) -> bool {
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            return true;
+        }
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_REMOTE) != 0u) {
+            return true;
+        }
+        // Microsoft Basic Render Driver (0x1414:0x008c) software fallback.
+        if (desc.VendorId == 0x1414u && desc.DeviceId == 0x008cu) {
+            return true;
+        }
+        return false;
+    };
+
     ComPtr<IDXGIFactory1> factory1;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory1.GetAddressOf()))) || !factory1) {
-        return nullptr;
+        return out;
     }
 
     // Prefer DXGI 1.6 high-performance GPU enumeration (selects discrete dGPU over iGPU).
@@ -725,55 +749,73 @@ ComPtr<IDXGIAdapter1> SelectHighPerfHardwareAdapter() {
                 break;
             }
             DXGI_ADAPTER_DESC1 desc{};
-            if (FAILED(cand->GetDesc1(&desc))) {
+            if (FAILED(cand->GetDesc1(&desc)) || isDisallowedAdapter(desc) || hasLuid(desc.AdapterLuid)) {
                 continue;
             }
-            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
-                continue;
-            }
-            return cand;
+            seenLuids.push_back(desc.AdapterLuid);
+            out.push_back(std::move(cand));
         }
     }
 
-    // Fallback: pick non-software adapter with largest DedicatedVideoMemory.
-    ComPtr<IDXGIAdapter1> best;
-    SIZE_T bestVram = 0;
-    bool haveBest = false;
-    for (UINT idx = 0; ; ++idx) {
-        ComPtr<IDXGIAdapter1> cand;
-        const HRESULT hr = factory1->EnumAdapters1(idx, cand.GetAddressOf());
-        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
-            break;
+    // Fallback: enumerate all non-software hardware adapters sorted descending by DedicatedVideoMemory.
+    if (out.empty()) {
+        struct AdapterEntry {
+            ComPtr<IDXGIAdapter1> adapter;
+            SIZE_T dedicatedVram = 0;
+        };
+        std::vector<AdapterEntry> fallback;
+        for (UINT idx = 0; ; ++idx) {
+            ComPtr<IDXGIAdapter1> cand;
+            const HRESULT hr = factory1->EnumAdapters1(idx, cand.GetAddressOf());
+            if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(cand->GetDesc1(&desc)) || isDisallowedAdapter(desc) || hasLuid(desc.AdapterLuid)) {
+                continue;
+            }
+            seenLuids.push_back(desc.AdapterLuid);
+            fallback.push_back({ std::move(cand), desc.DedicatedVideoMemory });
         }
-        DXGI_ADAPTER_DESC1 desc{};
-        if (FAILED(cand->GetDesc1(&desc))) {
-            continue;
-        }
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
-            continue;
-        }
-        if (!haveBest || desc.DedicatedVideoMemory > bestVram) {
-            best = cand;
-            bestVram = desc.DedicatedVideoMemory;
-            haveBest = true;
+        std::stable_sort(fallback.begin(), fallback.end(), [](const AdapterEntry& a, const AdapterEntry& b) {
+            return a.dedicatedVram > b.dedicatedVram;
+        });
+        out.reserve(fallback.size());
+        for (auto& e : fallback) {
+            out.push_back(std::move(e.adapter));
         }
     }
-    return best;
+    return out;
 }
 
 bool InitTestGpuCtx(bool prefer_warp, TestGpuCtx* out, std::string* err) {
-    ComPtr<IDXGIAdapter1> hwAdapter;
-    if (!prefer_warp) {
-        hwAdapter = SelectHighPerfHardwareAdapter();
-    }
-    const D3D_DRIVER_TYPE drv = prefer_warp
-        ? D3D_DRIVER_TYPE_WARP
-        : (hwAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE);
     const D3D_FEATURE_LEVEL req[1] = { D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(
-        hwAdapter.Get(), drv, nullptr, 0, req, 1, D3D11_SDK_VERSION,
-        out->device.GetAddressOf(), &got, out->ctx.GetAddressOf());
+    HRESULT hr = E_FAIL;
+    if (prefer_warp) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, req, 1, D3D11_SDK_VERSION,
+            out->device.GetAddressOf(), &got, out->ctx.GetAddressOf());
+    } else {
+        const auto adapters = EnumerateHighPerfHardwareAdapters();
+        for (const auto& cand : adapters) {
+            out->device.Reset();
+            out->ctx.Reset();
+            hr = D3D11CreateDevice(
+                cand.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, req, 1, D3D11_SDK_VERSION,
+                out->device.GetAddressOf(), &got, out->ctx.GetAddressOf());
+            if (SUCCEEDED(hr) && out->device && out->ctx) {
+                break;
+            }
+        }
+        if (FAILED(hr) || !out->device || !out->ctx) {
+            out->device.Reset();
+            out->ctx.Reset();
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, req, 1, D3D11_SDK_VERSION,
+                out->device.GetAddressOf(), &got, out->ctx.GetAddressOf());
+        }
+    }
     if (FAILED(hr)) {
         if (err) {
             std::ostringstream ss;
@@ -954,9 +996,9 @@ void UploadCb(const TestGpuCtx& g, const T& val) {
 }
 
 void ClearCs(ID3D11DeviceContext* ctx) {
-    static ID3D11ShaderResourceView* const kNullS[16] = {};
+    static ID3D11ShaderResourceView* const kNullS[32] = {};
     static ID3D11UnorderedAccessView* const kNullU[4] = {};
-    ctx->CSSetShaderResources(0, 16, kNullS);
+    ctx->CSSetShaderResources(0, 32, kNullS);
     ctx->CSSetUnorderedAccessViews(0, 4, kNullU, nullptr);
 }
 
@@ -4660,28 +4702,36 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                     && pipe.UploadDjPackFrame(1, 1, loaded_clean, &err)
                     && pipe.RunStageA(sA, &err)
                     && pipe.RunStageB(sB, &err);
+                const uint32_t doubt_mask1 = pipe.GetDoubtFlagsValidMask();
                 const FallbackTelemetry tel1 = pipe.GetFallbackTelemetry();
                 tc->Check(
-                    ok1 && tel1.matcher_trust_low_px > 0u && tel1.hook_unsure_px > 0u,
-                    "D5 PosControl doubt_flags populated in ring_slot=0 reports matcher_trust_low_px > 0 & hook_unsure_px > 0",
-                    "trust_low=" + std::to_string(tel1.matcher_trust_low_px) + " hook=" + std::to_string(tel1.hook_unsure_px));
+                    ok1 && ((doubt_mask1 & 1u) != 0u) && tel1.matcher_trust_low_px > 0u && tel1.hook_unsure_px > 0u,
+                    "D5 PosControl doubt_flags populated in ring_slot=0 reports matcher_trust_low_px > 0, hook_unsure_px > 0 & valid bit 0",
+                    "mask=" + std::to_string(doubt_mask1) + " trust_low=" + std::to_string(tel1.matcher_trust_low_px)
+                    + " hook=" + std::to_string(tel1.hook_unsure_px));
 
                 // Step 2: Reuse ring_slot=0 via UploadSourceFrame + pack WITHOUT doubt_flags.
-                const bool ok2 = pipe.UploadSourceFrame(0, fA.View(), &err)
+                const bool ok2_src = pipe.UploadSourceFrame(0, fA.View(), &err);
+                const uint32_t doubt_mask2_after_src = pipe.GetDoubtFlagsValidMask();
+                const bool ok2 = ok2_src
                     && pipe.UploadDjPackFrame(0, 0, loaded_clean, &err)
                     && pipe.RunStageA(sA, &err)
                     && pipe.RunStageB(sB, &err);
+                const uint32_t doubt_mask2_after_clean = pipe.GetDoubtFlagsValidMask();
                 const FallbackTelemetry tel2 = pipe.GetFallbackTelemetry();
                 tc->Check(
-                    ok2 && tel2.matcher_trust_low_px == 0u && tel2.hook_unsure_px == 0u
+                    ok2 && ((doubt_mask2_after_src & 1u) == 0u) && ((doubt_mask2_after_clean & 1u) == 0u)
+                        && tel2.matcher_trust_low_px == 0u && tel2.hook_unsure_px == 0u
                         && tel2.undecided_order_px == 0u && tel2.repaired_unknown_px == 0u,
-                    "D5 Reuse ring_slot=0 via UploadSourceFrame + pack without doubt_flags clears stale doubt flags to 0",
-                    "trust_low=" + std::to_string(tel2.matcher_trust_low_px) + " hook=" + std::to_string(tel2.hook_unsure_px));
+                    "D5 Reuse ring_slot=0 via UploadSourceFrame + pack without doubt_flags clears stale doubt flags & valid bit 0",
+                    "mask_src=" + std::to_string(doubt_mask2_after_src) + " mask_clean=" + std::to_string(doubt_mask2_after_clean)
+                    + " trust_low=" + std::to_string(tel2.matcher_trust_low_px) + " hook=" + std::to_string(tel2.hook_unsure_px));
 
                 // Step 3: Upload doubt_flags again (re-arm), then fail UploadDjPackFrame (missing fg_zone_un).
                 const bool ok3_arm = pipe.UploadDjPackFrame(0, 0, loaded_doubt, &err)
                     && pipe.RunStageA(sA, &err)
                     && pipe.RunStageB(sB, &err);
+                const uint32_t doubt_mask3_arm = pipe.GetDoubtFlagsValidMask();
                 const FallbackTelemetry tel3_arm = pipe.GetFallbackTelemetry();
                 LoadedDjPack bad_missing_fg = loaded_clean;
                 auto it_fg = bad_missing_fg.index_by_name.find("fg_zone_un");
@@ -4695,14 +4745,17 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                 }
                 std::string fail_err;
                 const bool fail_ret = pipe.UploadDjPackFrame(0, 0, bad_missing_fg, &fail_err);
+                const uint32_t doubt_mask3_post = pipe.GetDoubtFlagsValidMask();
                 const bool ok3_post = pipe.RunStageB(sB, &err);
                 const FallbackTelemetry tel3_post = pipe.GetFallbackTelemetry();
                 tc->Check(
-                    ok3_arm && tel3_arm.matcher_trust_low_px > 0u
+                    ok3_arm && ((doubt_mask3_arm & 1u) != 0u) && tel3_arm.matcher_trust_low_px > 0u
                         && !fail_ret && !fail_err.empty()
+                        && ((doubt_mask3_post & 1u) == 0u)
                         && ok3_post && tel3_post.matcher_trust_low_px == 0u && tel3_post.hook_unsure_px == 0u,
-                    "D5 Failed UploadDjPackFrame (missing fg_zone_un) returns false and clears stale doubtFlags",
-                    "arm=" + std::to_string(tel3_arm.matcher_trust_low_px)
+                    "D5 Failed UploadDjPackFrame (missing fg_zone_un) returns false and clears stale doubtFlags & valid bit 0",
+                    "mask_post=" + std::to_string(doubt_mask3_post)
+                    + " arm=" + std::to_string(tel3_arm.matcher_trust_low_px)
                     + " post=" + std::to_string(tel3_post.matcher_trust_low_px)
                     + " err=" + fail_err);
 
@@ -4716,13 +4769,16 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                 }
                 std::string fail_df_err;
                 const bool fail_df_ret = pipe.UploadDjPackFrame(0, 0, bad_doubt_fmt, &fail_df_err);
+                const uint32_t doubt_mask4_post = pipe.GetDoubtFlagsValidMask();
                 const bool ok4_post = pipe.RunStageB(sB, &err);
                 const FallbackTelemetry tel4_post = pipe.GetFallbackTelemetry();
                 tc->Check(
                     ok4_arm && !fail_df_ret && !fail_df_err.empty()
+                        && ((doubt_mask4_post & 1u) == 0u)
                         && ok4_post && tel4_post.matcher_trust_low_px == 0u && tel4_post.hook_unsure_px == 0u,
-                    "D5 Failed UploadDjPackFrame (bad doubt_flags format) returns false and clears stale doubtFlags",
-                    "post=" + std::to_string(tel4_post.matcher_trust_low_px) + " err=" + fail_df_err);
+                    "D5 Failed UploadDjPackFrame (bad doubt_flags format) returns false and clears stale doubtFlags & valid bit 0",
+                    "mask_post=" + std::to_string(doubt_mask4_post)
+                    + " post=" + std::to_string(tel4_post.matcher_trust_low_px) + " err=" + fail_df_err);
             }
         }
     }
@@ -4783,10 +4839,136 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
             checkBadMutation("fg_zone_un row_pitch too small", "fg_zone_un", [](DjPackTensorView* tv) {
                 tv->row_pitch -= 1u;
             });
-            checkBadMutation("ma_mb null raw_bytes / zero byte_size", "ma_mb", [](DjPackTensorView* tv) {
+            checkBadMutation("fg_zone_un truncated byte_size", "fg_zone_un", [](DjPackTensorView* tv) {
+                const uint64_t bpp = BytesPerTexelForDjFormat(tv->dxgi_format);
+                const uint64_t min_pitch = static_cast<uint64_t>(tv->width) * bpp;
+                tv->byte_size = static_cast<size_t>(
+                    static_cast<uint64_t>(tv->row_pitch) * static_cast<uint64_t>(tv->height - 1u) + min_pitch - 1u);
+            });
+            checkBadMutation("ma_mb null raw_bytes with nonzero byte_size", "ma_mb", [](DjPackTensorView* tv) {
                 tv->raw_bytes = nullptr;
+            });
+            checkBadMutation("ma_mb valid raw_bytes with zero byte_size", "ma_mb", [](DjPackTensorView* tv) {
                 tv->byte_size = 0u;
             });
+            checkBadMutation("ma_mb truncated byte_size (1 byte short)", "ma_mb", [](DjPackTensorView* tv) {
+                const uint64_t bpp = BytesPerTexelForDjFormat(tv->dxgi_format);
+                const uint64_t min_pitch = static_cast<uint64_t>(tv->width) * bpp;
+                tv->byte_size = static_cast<size_t>(
+                    static_cast<uint64_t>(tv->row_pitch) * static_cast<uint64_t>(tv->height - 1u) + min_pitch - 1u);
+            });
+
+            // D6b (M4: UploadDjPairSidecar validation & atomic rejection preserving prior valid sidecar):
+            DjBaseSwitches sw_w = MakeL12Switches(false);
+            sw_w.opt2_black_bar = false;
+            sw_w.outline_pull = false;
+            sw_w.bg_frame_agreement = false;
+            sw_w.soft_share = false;
+            sw_w.opt3_water_alone = true;
+            const uint64_t sw_w_hash = ComputeSwitchHashS1ToS4(sw_w);
+            DjBaseGpuPipeline pipe_w;
+            std::string w_err;
+            const bool pw_ok = pipe_w.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &w_err)
+                && pipe_w.Configure(kDW4, kDH4, sw_w, &w_err);
+            tc->Check(pw_ok, "D6b Water pipeline init/configure", w_err);
+            if (pw_ok) {
+                const size_t n_full = static_cast<size_t>(kDW4) * kDH4;
+                const size_t n_half = static_cast<size_t>(kDW) * kDH;
+                auto buildPair = [&](uint16_t of_code, uint32_t idx_val, LoadedDjPair* out_pair) -> bool {
+                    DjPairHeader ph{};
+                    std::memcpy(ph.magic, kDjPairMagic, sizeof(kDjPairMagic));
+                    ph.version = kDjPairVersion;
+                    ph.pair_k = 0;
+                    ph.water_mode = static_cast<uint32_t>(DjPairWaterMode::BaseF);
+                    ph.W4 = kDW4; ph.H4 = kDH4; ph.W = kDW; ph.H = kDH;
+                    ph.flags = DjPairFlags::kHasIdxF;
+                    ph.switch_hash_s1_s4 = sw_w_hash;
+                    std::vector<uint16_t> o_f(n_full, Code10ToMsb16(of_code));
+                    std::vector<uint16_t> c_f(n_half * 2u, Code10ToMsb16(512u));
+                    std::vector<uint8_t> fr_f(n_full, 0u);
+                    std::vector<uint32_t> idx_f(n_full, idx_val);
+                    std::vector<SyntheticTensorSpec> pt;
+                    pt.push_back(MakeTensorSpec("O_F", DjDxgiFormat::kR16_UNORM, kDW4, kDH4, 0u, o_f));
+                    pt.push_back(MakeTensorSpec("C_F", DjDxgiFormat::kR16G16_UNORM, kDW, kDH, 0u, c_f));
+                    pt.push_back(MakeTensorSpec("fr_F", DjDxgiFormat::kR8_UINT, kDW4, kDH4, 0u, fr_f));
+                    pt.push_back(MakeTensorSpec("idx_F", DjDxgiFormat::kR32_UINT, kDW4, kDH4, 0u, idx_f));
+                    TempFileGuard fp("d6b.djpair");
+                    if (!WriteBytesFile(fp.Path(), SerializeDjPair(ph, pt, true))) return false;
+                    return LoadDjPairFile(fp.Path(), sw_w_hash, true, out_pair, &w_err);
+                };
+
+                LoadedDjPair valid_pair{}, overwrite_pair{};
+                const bool pairs_ok = buildPair(700u, 42u, &valid_pair)
+                    && buildPair(111u, 99u, &overwrite_pair)
+                    && pipe_w.UploadDjPairSidecar(valid_pair, &w_err);
+                tc->Check(pairs_ok, "D6b PosControl valid .djpair uploads cleanly", w_err);
+
+                if (pairs_ok) {
+                    auto checkBadPairMutation = [&](const char* label, const char* tensor_name, auto mutateFn) {
+                        LoadedDjPair bad = overwrite_pair;
+                        auto it = bad.index_by_name.find(tensor_name);
+                        if (it == bad.index_by_name.end()) {
+                            tc->Check(false, std::string("D6b Mutation missing tensor ") + tensor_name);
+                            return;
+                        }
+                        mutateFn(&bad.tensors[it->second]);
+                        std::string m_err;
+                        const bool ok = pipe_w.UploadDjPairSidecar(bad, &m_err);
+                        tc->Check(!ok && !m_err.empty(), std::string("D6b Reject sidecar ") + label, m_err);
+                    };
+                    auto truncate1 = [](DjPackTensorView* tv) {
+                        const uint64_t bpp = BytesPerTexelForDjFormat(tv->dxgi_format);
+                        const uint64_t min_pitch = static_cast<uint64_t>(tv->width) * bpp;
+                        tv->byte_size = static_cast<size_t>(
+                            static_cast<uint64_t>(tv->row_pitch) * static_cast<uint64_t>(tv->height - 1u) + min_pitch - 1u);
+                    };
+
+                    checkBadPairMutation("O_F bad format", "O_F", [](DjPackTensorView* tv) { tv->dxgi_format = DjDxgiFormat::kR8_UINT; });
+                    checkBadPairMutation("O_F wrong width", "O_F", [](DjPackTensorView* tv) { tv->width -= 1u; });
+                    checkBadPairMutation("O_F truncated byte_size", "O_F", truncate1);
+                    checkBadPairMutation("C_F bad format", "C_F", [](DjPackTensorView* tv) { tv->dxgi_format = DjDxgiFormat::kR16_UNORM; });
+                    checkBadPairMutation("C_F wrong height", "C_F", [](DjPackTensorView* tv) { tv->height /= 2u; });
+                    checkBadPairMutation("C_F truncated byte_size", "C_F", truncate1);
+                    checkBadPairMutation("fr_F bad format", "fr_F", [](DjPackTensorView* tv) { tv->dxgi_format = DjDxgiFormat::kR16_UNORM; });
+                    checkBadPairMutation("fr_F truncated byte_size", "fr_F", truncate1);
+                    checkBadPairMutation("idx_F bad format", "idx_F", [](DjPackTensorView* tv) { tv->dxgi_format = DjDxgiFormat::kR8_UINT; });
+                    checkBadPairMutation("idx_F wrong width", "idx_F", [](DjPackTensorView* tv) { tv->width -= 1u; });
+                    // Keep this last so it immediately precedes the atomic non-clobber readback proof!
+                    checkBadPairMutation("idx_F truncated byte_size", "idx_F", truncate1);
+
+                    // Atomic non-clobber proof (M4): after failed UploadDjPairSidecar(overwrite_pair with bad idx_F),
+                    // running Stage B on water pixels MUST still read O_F=700 & idx_F=42 (NOT overwritten 111!).
+                    HostFrameBuf wfA = MakeSolidFrame(kDW4, kDH4, 400u, 512u, 512u);
+                    HostFrameBuf wfB = MakeSolidFrame(kDW4, kDH4, 400u, 512u, 512u);
+                    SyntheticFramePackData wpk = MakeUniformPackData(kDW4, kDH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                    wpk.fg_zone_un.assign(n_half, FgZoneUnBits::kWaterMask);
+                    StageAInputs wsA{};
+                    wsA.slot_A = 0; wsA.slot_B = 1; wsA.has_water = true; wsA.water_hold_film = false;
+                    StageBInputs wsB{};
+                    wsB.moment.s_eff = 0.5; wsB.moment.avail_mask = 0x3u; wsB.moment.active_frame_count = 2;
+                    wsB.slot_A = 0; wsB.slot_B = 1; wsB.has_water = true; wsB.water_hold_film = false;
+                    std::vector<uint16_t> out_y, out_uv;
+                    std::vector<uint32_t> out_fr;
+                    const bool run_w_ok = pipe_w.UploadSourceFrame(0, wfA.View(), &w_err)
+                        && pipe_w.UploadSourceFrame(1, wfB.View(), &w_err)
+                        && LoadSyntheticPackIntoPipeline(&pipe_w, 0, 0, kDW4, kDH4, sw_w_hash, DjPackStage::Final, wpk, &w_err)
+                        && LoadSyntheticPackIntoPipeline(&pipe_w, 1, 1, kDW4, kDH4, sw_w_hash, DjPackStage::Final, wpk, &w_err)
+                        && pipe_w.RunStageA(wsA, &w_err)
+                        && pipe_w.RunStageB(wsB, &w_err)
+                        && pipe_w.ReadbackFrame(&out_y, &out_uv, &w_err)
+                        && pipe_w.ReadbackFrIdx(&out_fr, &w_err);
+                    const uint16_t exp_y = Code10ToMsb16(700u);
+                    const uint32_t mid_idx = (kDH4 / 2u) * kDW4 + (kDW4 / 2u);
+                    const bool preserved = run_w_ok && out_y.size() == n_full && out_fr.size() == n_full
+                        && out_y[mid_idx] == exp_y && (out_fr[mid_idx] & 0x007FFFFFu) == 42u;
+                    tc->Check(
+                        preserved,
+                        "D6b M4 Atomic UploadDjPairSidecar failure on idx_F does NOT clobber prior valid O_F=700 / idx_F=42",
+                        "run_ok=" + std::to_string(run_w_ok ? 1 : 0)
+                        + " got_y=" + std::to_string(run_w_ok && !out_y.empty() ? out_y[mid_idx] : 0u)
+                        + " got_idx=" + std::to_string(run_w_ok && !out_fr.empty() ? (out_fr[mid_idx] & 0x007FFFFFu) : 0u));
+                }
+            }
         }
     }
 
@@ -4824,17 +5006,21 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
 
         if (compiled) {
             constexpr float kInvS = 1.0f / 32767.0f;
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pinf = std::numeric_limits<float>::infinity();
             const std::vector<std::array<float, 4>> inputs = {
                 { 0.0f, 1.0f, -1.0f, 12345.0f * kInvS },
                 { 1.5f, -2.5f, 100.0f, -100.0f },
                 { 0.5f * kInvS, 1.5f * kInvS, 2.5f * kInvS, 3.5f * kInvS },
                 { -0.5f * kInvS, -1.5f * kInvS, -2.5f * kInvS, -32767.0f * kInvS },
+                { qnan, pinf, -pinf, -qnan },
             };
             const std::vector<std::array<int16_t, 4>> expected_i16 = {
                 { 0, 32767, -32767, 12345 },
                 { 32767, -32767, 32767, -32767 },
                 { 0, 2, 2, 4 },
                 { 0, -2, -2, -32767 },
+                { 0, 0, 0, 0 },
             };
             const uint32_t n_vec = static_cast<uint32_t>(inputs.size());
             D3D11_BUFFER_DESC sbd{};
@@ -4875,13 +5061,13 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
                             const int16_t exp_q = expected_i16[i][c];
                             const float exp_f = static_cast<float>(exp_q) * kInvS;
                             if (got_i16[i * 4u + c] != exp_q) ++bad_i16;
-                            if (std::fabs(got_f4[i * 4u + c] - exp_f) > 1e-7f) ++bad_f4;
-                            if (c < 2u && std::fabs(got_f2[i * 2u + c] - exp_f) > 1e-7f) ++bad_f2;
+                            if (!(std::isfinite(got_f4[i * 4u + c]) && std::fabs(got_f4[i * 4u + c] - exp_f) <= 1e-7f)) ++bad_f4;
+                            if (c < 2u && !(std::isfinite(got_f2[i * 2u + c]) && std::fabs(got_f2[i * 2u + c] - exp_f) <= 1e-7f)) ++bad_f2;
                         }
                     }
                     tc->Check(
                         bad_f4 == 0u && bad_i16 == 0u && bad_f2 == 0u,
-                        "D7a EncodeSnorm16Exact(float2|float4) exact round-trip, clamp [-1,1] & even-tie rounding",
+                        "D7a EncodeSnorm16Exact(float2|float4) exact round-trip, clamp [-1,1], NaN/Inf->0 & even-tie rounding",
                         "bad_f4=" + std::to_string(bad_f4) + " bad_i16=" + std::to_string(bad_i16)
                         + " bad_f2=" + std::to_string(bad_f2));
                 } else {
@@ -5051,6 +5237,879 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    // D7c (Red-Team CSPasteALuma, CSPasteAChroma & CSApplyOpt4MaskAndHold NaN/Inf Safety — Station6_Draw.hlsl):
+    {
+        struct alignas(16) CbDrawTest {
+            uint32_t gW4, gH4, gW, gH;
+            float gSEff;
+            uint32_t gUseSoftShare, gUseOpt5, gUseKeep;
+            uint32_t gPartPixelLuma, gHasPrefilterA, gHasPrefilterB, gHasWo;
+            uint32_t gOpt4Hold, gWaterMode, gWriteP4, gPad1;
+        };
+        static_assert(sizeof(CbDrawTest) == 64, "CbDrawTest must match Station6_Draw.hlsl DrawParams");
+
+        const std::string draw_path = cli.shader_dir + "\\Station6_Draw.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_pa_luma, cs_pa_chroma, cs_opt4;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), draw_path, "CSPasteALuma", &cs_pa_luma, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), draw_path, "CSPasteAChroma", &cs_pa_chroma, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), draw_path, "CSApplyOpt4MaskAndHold", &cs_opt4, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7c Compile Station6_Draw.hlsl CSPasteA/CSApplyOpt4MaskAndHold (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kNW4 = 16u, kNH4 = 16u, kNW = 8u, kNH = 8u;
+            constexpr uint32_t kSentinelY = 333u, kSentinelU = 444u, kSentinelV = 555u;
+            constexpr uint32_t kSentinelFrIdx = 0x05A5A5A5u;
+            constexpr uint32_t kSrcValY = 850u, kSrcValU = 750u, kSrcValV = 250u;
+            constexpr uint32_t kFrFlagOpt4UnconfC = 1u << 30;
+            constexpr uint32_t kFrSlotShiftC = 23u;
+
+            SimpleTex t_src_ya{}, t_src_uva{}, t_fg4p{}, t_fg4q{}, t_mambp{}, t_mambq{}, t_alpha{}, t_bgy{}, t_bguv{};
+            SimpleTex u_out_y{}, u_out_uv{}, u_fr_idx{}, u_shown_a{};
+            const bool tex_ok = CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R16_UNORM, false, &t_src_ya)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R16G16_UNORM, false, &t_src_uva)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R8_UINT, false, &t_fg4p)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R8_UINT, false, &t_fg4q)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mambp)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mambq)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R32_FLOAT, false, &t_alpha)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R16_UNORM, false, &t_bgy)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R16G16_UNORM, false, &t_bguv)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R16_UNORM, true, &u_out_y)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R16G16_UNORM, true, &u_out_uv)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R32_UINT, true, &u_fr_idx)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R32_FLOAT, true, &u_shown_a);
+            tc->Check(tex_ok, "D7c Allocate CSPasteA/Opt4 NaN-safety textures");
+
+            if (tex_ok) {
+                std::vector<uint16_t> src_y(kNW4 * kNH4, Code10ToMsb16(kSrcValY));
+                std::vector<uint16_t> src_uv(kNW * kNH * 2u, 0u);
+                std::vector<uint16_t> init_y(kNW4 * kNH4, Code10ToMsb16(kSentinelY));
+                std::vector<uint16_t> init_uv(kNW * kNH * 2u, 0u);
+                for (size_t i = 0u; i < kNW * kNH; ++i) {
+                    src_uv[i * 2u + 0u] = Code10ToMsb16(kSrcValU);
+                    src_uv[i * 2u + 1u] = Code10ToMsb16(kSrcValV);
+                    init_uv[i * 2u + 0u] = Code10ToMsb16(kSentinelU);
+                    init_uv[i * 2u + 1u] = Code10ToMsb16(kSentinelV);
+                }
+                std::vector<uint8_t> fg_opt4(kNW4 * kNH4, Fg4PrePullBits::kFg4PrePull | Fg4PrePullBits::kOpt4UnconfFg4);
+                std::vector<float> alpha_one(kNW4 * kNH4, 1.0f);
+                std::vector<float> init_shown(kNW4 * kNH4, 0.77f);
+                std::vector<uint32_t> init_fr(kNW4 * kNH4, kSentinelFrIdx);
+                std::vector<float> mamb_bad(kNW * kNH * 4u, 0.0f);
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                const float pinf = std::numeric_limits<float>::infinity();
+                for (uint32_t yh = 0u; yh < kNH; ++yh) {
+                    for (uint32_t xh = 0u; xh < kNW; ++xh) {
+                        const size_t base = (static_cast<size_t>(yh) * kNW + xh) * 4u;
+                        if (yh < 2u) {
+                            mamb_bad[base + 0u] = qnan; mamb_bad[base + 1u] = qnan;
+                            mamb_bad[base + 2u] = qnan; mamb_bad[base + 3u] = qnan;
+                        } else if (yh < 4u) {
+                            mamb_bad[base + 0u] = pinf; mamb_bad[base + 1u] = -pinf;
+                            mamb_bad[base + 2u] = pinf; mamb_bad[base + 3u] = -pinf;
+                        }
+                    }
+                }
+                gpu.ctx->UpdateSubresource(t_src_ya.tex.Get(), 0, nullptr, src_y.data(), kNW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_src_uva.tex.Get(), 0, nullptr, src_uv.data(), kNW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4p.tex.Get(), 0, nullptr, fg_opt4.data(), kNW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4q.tex.Get(), 0, nullptr, fg_opt4.data(), kNW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_mambp.tex.Get(), 0, nullptr, mamb_bad.data(), kNW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_mambq.tex.Get(), 0, nullptr, mamb_bad.data(), kNW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_alpha.tex.Get(), 0, nullptr, alpha_one.data(), kNW4 * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_bgy.tex.Get(), 0, nullptr, init_y.data(), kNW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_bguv.tex.Get(), 0, nullptr, init_uv.data(), kNW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_out_y.tex.Get(), 0, nullptr, init_y.data(), kNW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_out_uv.tex.Get(), 0, nullptr, init_uv.data(), kNW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_fr_idx.tex.Get(), 0, nullptr, init_fr.data(), kNW4 * sizeof(uint32_t), 0);
+                gpu.ctx->UpdateSubresource(u_shown_a.tex.Get(), 0, nullptr, init_shown.data(), kNW4 * sizeof(float), 0);
+
+                CbDrawTest cbd{};
+                cbd.gW4 = kNW4; cbd.gH4 = kNH4; cbd.gW = kNW; cbd.gH = kNH;
+                cbd.gSEff = 0.5f;
+                UploadCb(gpu, cbd);
+                ID3D11SamplerState* smps[1] = { gpu.linear_clamp.Get() };
+                gpu.ctx->CSSetSamplers(0, 1, smps);
+                ID3D11ShaderResourceView* srvs[21] = {};
+                srvs[0] = t_src_ya.srv.Get();
+                srvs[1] = t_src_uva.srv.Get();
+                srvs[8] = t_fg4p.srv.Get();
+                srvs[9] = t_fg4q.srv.Get();
+                srvs[10] = t_mambp.srv.Get();
+                srvs[11] = t_mambq.srv.Get();
+                srvs[15] = t_alpha.srv.Get();
+                srvs[19] = t_bgy.srv.Get();
+                srvs[20] = t_bguv.srv.Get();
+                ID3D11UnorderedAccessView* uavs[4] = { u_out_y.uav.Get(), u_out_uv.uav.Get(), u_fr_idx.uav.Get(), u_shown_a.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 21, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_pa_luma.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kNW4 + 7u) / 8u, (kNH4 + 7u) / 8u, 1u);
+                gpu.ctx->CSSetShader(cs_pa_chroma.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kNW + 7u) / 8u, (kNH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<uint16_t> got_y, got_uv;
+                std::vector<uint32_t> got_fr;
+                std::vector<float> got_shown;
+                const bool rb_pa = ReadbackSimpleTex(gpu, u_out_y, 1u, &got_y)
+                    && ReadbackSimpleTex(gpu, u_out_uv, 2u, &got_uv)
+                    && ReadbackSimpleTex(gpu, u_fr_idx, 1u, &got_fr)
+                    && ReadbackSimpleTex(gpu, u_shown_a, 1u, &got_shown);
+                if (rb_pa) {
+                    uint32_t corrupt_y = 0u, corrupt_fr = 0u, corrupt_shown = 0u, corrupt_uv = 0u;
+                    uint32_t pos_y = 0u, pos_uv = 0u;
+                    for (uint32_t y4 = 0u; y4 < kNH4; ++y4) {
+                        for (uint32_t x4 = 0u; x4 < kNW4; ++x4) {
+                            const size_t i = static_cast<size_t>(y4) * kNW4 + x4;
+                            if (y4 < 8u) {
+                                if (got_y[i] != Code10ToMsb16(kSentinelY)) ++corrupt_y;
+                                if (got_fr[i] != kSentinelFrIdx) ++corrupt_fr;
+                                if (!(std::isfinite(got_shown[i]) && got_shown[i] == 0.0f)) ++corrupt_shown;
+                            } else if (y4 >= 10u) {
+                                if (got_y[i] == Code10ToMsb16(kSrcValY) && got_shown[i] == 1.0f) ++pos_y;
+                            }
+                        }
+                    }
+                    for (uint32_t yh = 0u; yh < kNH; ++yh) {
+                        for (uint32_t xh = 0u; xh < kNW; ++xh) {
+                            const size_t i = (static_cast<size_t>(yh) * kNW + xh) * 2u;
+                            if (yh < 4u) {
+                                if (got_uv[i + 0u] != Code10ToMsb16(kSentinelU)
+                                    || got_uv[i + 1u] != Code10ToMsb16(kSentinelV)) {
+                                    ++corrupt_uv;
+                                }
+                            } else if (yh >= 5u) {
+                                if (got_uv[i + 0u] == Code10ToMsb16(kSrcValU)
+                                    && got_uv[i + 1u] == Code10ToMsb16(kSrcValV)) {
+                                    ++pos_uv;
+                                }
+                            }
+                        }
+                    }
+                    tc->Check(
+                        corrupt_y == 0u && corrupt_fr == 0u && corrupt_shown == 0u && corrupt_uv == 0u
+                            && pos_y > 0u && pos_uv > 0u,
+                        "D7c CSPasteALuma/CSPasteAChroma preserve sentinels & write shownAlphaA=0 on NaN/Inf tMaMbP",
+                        "cy=" + std::to_string(corrupt_y) + " cfr=" + std::to_string(corrupt_fr)
+                        + " cs=" + std::to_string(corrupt_shown) + " cuv=" + std::to_string(corrupt_uv)
+                        + " py=" + std::to_string(pos_y) + " puv=" + std::to_string(pos_uv));
+                } else {
+                    tc->Check(false, "D7c CSPasteA ReadbackSimpleTex failed");
+                }
+
+                // Now test CSApplyOpt4MaskAndHold with slot==1 initial fr_idx (no opt4 flag).
+                const uint32_t init_slot1 = (1u << kFrSlotShiftC);
+                std::vector<uint32_t> opt4_init(kNW4 * kNH4, init_slot1);
+                gpu.ctx->UpdateSubresource(u_fr_idx.tex.Get(), 0, nullptr, opt4_init.data(), kNW4 * sizeof(uint32_t), 0);
+                ID3D11ShaderResourceView* opt4_srvs[12] = {};
+                opt4_srvs[8] = t_fg4p.srv.Get();
+                opt4_srvs[9] = t_fg4q.srv.Get();
+                opt4_srvs[10] = t_mambp.srv.Get();
+                opt4_srvs[11] = t_mambq.srv.Get();
+                ID3D11UnorderedAccessView* opt4_uavs[3] = { nullptr, nullptr, u_fr_idx.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 12, opt4_srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 3, opt4_uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_opt4.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kNW4 + 7u) / 8u, (kNH4 + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<uint32_t> got_opt4;
+                if (ReadbackSimpleTex(gpu, u_fr_idx, 1u, &got_opt4)) {
+                    uint32_t false_set = 0u, pos_set = 0u;
+                    for (uint32_t y4 = 0u; y4 < kNH4; ++y4) {
+                        for (uint32_t x4 = 0u; x4 < kNW4; ++x4) {
+                            const uint32_t v = got_opt4[static_cast<size_t>(y4) * kNW4 + x4];
+                            if (y4 < 8u) {
+                                if (v != init_slot1) ++false_set;
+                            } else if (y4 >= 10u) {
+                                if ((v & kFrFlagOpt4UnconfC) != 0u) ++pos_set;
+                            }
+                        }
+                    }
+                    tc->Check(
+                        false_set == 0u && pos_set > 0u,
+                        "D7c CSApplyOpt4MaskAndHold does NOT set kFrFlagOpt4Unconf on NaN/Inf tMaMbP/Q",
+                        "false_set=" + std::to_string(false_set) + " pos_set=" + std::to_string(pos_set));
+                } else {
+                    tc->Check(false, "D7c CSApplyOpt4MaskAndHold ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D7d (Red-Team H3: Station5_BgFetch.hlsl CSBgAgreeSamples & CSBgAgreeVote NaN/Invalid Guard):
+    {
+        struct alignas(16) CbBgFetchTest {
+            uint32_t gW4, gH4, gW, gH;
+            float gSEff, gScMax;
+            uint32_t gAvailMask, gSkipA;
+            uint32_t gUseAgree, gUseCoveredBg, gPartPixelLuma, gPrefilterMask;
+            uint32_t gTilesX, gTilesY, gWriteP4, gPad1;
+        };
+        static_assert(sizeof(CbBgFetchTest) == 64, "CbBgFetchTest must match Station5_BgFetch.hlsl BgFetchParams");
+
+        const std::string bgf_path = cli.shader_dir + "\\Station5_BgFetch.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_samples, cs_vote;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), bgf_path, "CSBgAgreeSamples", &cs_samples, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), bgf_path, "CSBgAgreeVote", &cs_vote, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7d Compile Station5_BgFetch.hlsl CSBgAgreeSamples/CSBgAgreeVote (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kSW = 16u, kSH = 16u;
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            SimpleTex t_babb{}, t_m0{}, t_m1{}, t_s0{}, t_s1{}, t_s2{}, t_s3{};
+            SimpleTex u_c0{}, u_c1{}, u_c2{}, u_c3{}, u_bad{};
+            const bool tex_ok = CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_babb)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R8_UINT, false, &t_m0)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R8_UINT, false, &t_m1)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_s0)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_s1)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_s2)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_s3)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_c0)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_c1)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_c2)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_c3)
+                && CreateSimpleTex(gpu.device.Get(), kSW, kSH, DXGI_FORMAT_R8_UINT, true, &u_bad);
+            tc->Check(tex_ok, "D7d Allocate CSBgAgreeSamples/Vote test textures");
+
+            if (tex_ok) {
+                // Part 1: CSBgAgreeSamples skips sampling when !ok (outside frame) even if border texels hold NaN.
+                std::vector<float> babb(kSW * kSH * 4u, 0.0f);
+                std::vector<uint8_t> m_bg(kSW * kSH, 0u);
+                std::vector<float> soft_clean(kSW * kSH * 4u, 0.5f);
+                for (uint32_t y = 0u; y < kSH; ++y) {
+                    for (uint32_t x = 0u; x < kSW; ++x) {
+                        const size_t base = (static_cast<size_t>(y) * kSW + x) * 4u;
+                        if (y < 4u) {
+                            // Huge shift forces p0 < 0 and p1 >= dim (outside -> !ok).
+                            babb[base + 0u] = 100.0f; babb[base + 1u] = 100.0f;
+                        }
+                        if (x == 0u || y == 0u || x == kSW - 1u || y == kSH - 1u) {
+                            soft_clean[base + 0u] = qnan;
+                            soft_clean[base + 1u] = qnan;
+                            soft_clean[base + 2u] = qnan;
+                        }
+                    }
+                }
+                gpu.ctx->UpdateSubresource(t_babb.tex.Get(), 0, nullptr, babb.data(), kSW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_m0.tex.Get(), 0, nullptr, m_bg.data(), kSW * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_m1.tex.Get(), 0, nullptr, m_bg.data(), kSW * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_s0.tex.Get(), 0, nullptr, soft_clean.data(), kSW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_s1.tex.Get(), 0, nullptr, soft_clean.data(), kSW * 4u * sizeof(float), 0);
+
+                CbBgFetchTest cbf{};
+                cbf.gW4 = kSW * 2u; cbf.gH4 = kSH * 2u; cbf.gW = kSW; cbf.gH = kSH;
+                cbf.gSEff = 0.5f; cbf.gScMax = 4.0f; cbf.gAvailMask = 0x3u; cbf.gUseAgree = 1u;
+                UploadCb(gpu, cbf);
+
+                ID3D11ShaderResourceView* s_srvs[8] = {};
+                s_srvs[0] = t_babb.srv.Get();
+                s_srvs[2] = t_m0.srv.Get();
+                s_srvs[3] = t_m1.srv.Get();
+                s_srvs[6] = t_s0.srv.Get();
+                s_srvs[7] = t_s1.srv.Get();
+                ID3D11UnorderedAccessView* s_uavs[4] = { u_c0.uav.Get(), u_c1.uav.Get(), u_c2.uav.Get(), u_c3.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 8, s_srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 4, s_uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_samples.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kSW + 7u) / 8u, (kSH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<float> got_c0, got_c1;
+                if (ReadbackSimpleTex(gpu, u_c0, 4u, &got_c0) && ReadbackSimpleTex(gpu, u_c1, 4u, &got_c1)) {
+                    uint32_t bad_outside = 0u, pos_ok = 0u;
+                    for (uint32_t y = 0u; y < 2u; ++y) {
+                        for (uint32_t x = 0u; x < kSW; ++x) {
+                            const size_t b = (static_cast<size_t>(y) * kSW + x) * 4u;
+                            for (uint32_t ch = 0u; ch < 4u; ++ch) {
+                                if (!(std::isfinite(got_c0[b + ch]) && got_c0[b + ch] == 0.0f)) ++bad_outside;
+                                if (!(std::isfinite(got_c1[b + ch]) && got_c1[b + ch] == 0.0f)) ++bad_outside;
+                            }
+                        }
+                    }
+                    for (uint32_t y = 8u; y < 12u; ++y) {
+                        for (uint32_t x = 4u; x < 12u; ++x) {
+                            const size_t b = (static_cast<size_t>(y) * kSW + x) * 4u;
+                            if (got_c0[b + 3u] == 1.0f && got_c1[b + 3u] == 1.0f
+                                && std::isfinite(got_c0[b + 0u]) && std::isfinite(got_c1[b + 0u])) {
+                                ++pos_ok;
+                            }
+                        }
+                    }
+                    tc->Check(
+                        bad_outside == 0u && pos_ok > 0u,
+                        "D7d H3 CSBgAgreeSamples skips sampling & writes 0.0 on !ok outside pixels (no NaN leak)",
+                        "bad_outside=" + std::to_string(bad_outside) + " pos_ok=" + std::to_string(pos_ok));
+                } else {
+                    tc->Check(false, "D7d CSBgAgreeSamples ReadbackSimpleTex failed");
+                }
+
+                // Part 2: CSBgAgreeVote PairNear5x5 skips neighbor with .w == 0 and poisoned NaN .xyz.
+                std::vector<float> v0(kSW * kSH * 4u), v1(kSW * kSH * 4u), v2(kSW * kSH * 4u), v3(kSW * kSH * 4u, 0.0f);
+                for (uint32_t y = 0u; y < kSH; ++y) {
+                    for (uint32_t x = 0u; x < kSW; ++x) {
+                        const size_t b = (static_cast<size_t>(y) * kSW + x) * 4u;
+                        const bool agree_region = (x >= 10u);
+                        const float c0_val = agree_region ? 500.0f : 900.0f;
+                        v0[b + 0u] = c0_val; v0[b + 1u] = c0_val; v0[b + 2u] = c0_val; v0[b + 3u] = 1.0f;
+                        v1[b + 0u] = 500.0f; v1[b + 1u] = 500.0f; v1[b + 2u] = 500.0f; v1[b + 3u] = 1.0f;
+                        v2[b + 0u] = 500.0f; v2[b + 1u] = 500.0f; v2[b + 2u] = 500.0f; v2[b + 3u] = 1.0f;
+                    }
+                }
+                // Poison neighbor (3, 4) of center (4, 4) in cand 1 with NaN .xyz and .w == 0.0f!
+                const size_t poison_b = (static_cast<size_t>(4u) * kSW + 3u) * 4u;
+                v1[poison_b + 0u] = qnan; v1[poison_b + 1u] = qnan; v1[poison_b + 2u] = qnan; v1[poison_b + 3u] = 0.0f;
+
+                gpu.ctx->UpdateSubresource(t_s0.tex.Get(), 0, nullptr, v0.data(), kSW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_s1.tex.Get(), 0, nullptr, v1.data(), kSW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_s2.tex.Get(), 0, nullptr, v2.data(), kSW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_s3.tex.Get(), 0, nullptr, v3.data(), kSW * 4u * sizeof(float), 0);
+                ID3D11ShaderResourceView* v_srvs[10] = {};
+                v_srvs[6] = t_s0.srv.Get(); v_srvs[7] = t_s1.srv.Get(); v_srvs[8] = t_s2.srv.Get(); v_srvs[9] = t_s3.srv.Get();
+                ID3D11UnorderedAccessView* v_uavs[1] = { u_bad.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 10, v_srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 1, v_uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_vote.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kSW + 7u) / 8u, (kSH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<uint8_t> got_bad;
+                if (ReadbackSimpleTex(gpu, u_bad, 1u, &got_bad)) {
+                    const uint8_t b_poisoned_nb = got_bad[4u * kSW + 4u];
+                    const uint8_t b_clean_outvote = got_bad[11u * kSW + 4u];
+                    const uint8_t b_all_agree = got_bad[11u * kSW + 13u];
+                    tc->Check(
+                        b_poisoned_nb == 1u && b_clean_outvote == 1u && b_all_agree == 0u,
+                        "D7d H3 CSBgAgreeVote PairNear5x5 ignores .w==0 NaN-poisoned neighbor & still outvotes cand 0",
+                        "poisoned_nb=" + std::to_string(b_poisoned_nb)
+                        + " clean_outvote=" + std::to_string(b_clean_outvote)
+                        + " all_agree=" + std::to_string(b_all_agree));
+                } else {
+                    tc->Check(false, "D7d CSBgAgreeVote ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D7e (Red-Team H4: Station5_BgMotion.hlsl CSBgInitResidual & CSWeightedBlurH NaN/Inf Guard):
+    {
+        struct alignas(16) CbBgMotionTest {
+            uint32_t gW, gH, gDstW, gDstH;
+            uint32_t gSide, gBlurRadius;
+            float gSigma, gApart, gLeast, gWeightEps;
+            uint32_t gBlurWeightOnly, gHasRepaired;
+        };
+        static_assert(sizeof(CbBgMotionTest) == 48, "CbBgMotionTest must match Station5_BgMotion.hlsl BgMotionParams");
+
+        const std::string bgm_path = cli.shader_dir + "\\Station5_BgMotion.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_init, cs_blurh;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), bgm_path, "CSBgInitResidual", &cs_init, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), bgm_path, "CSWeightedBlurH", &cs_blurh, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7e Compile Station5_BgMotion.hlsl CSBgInitResidual/CSWeightedBlurH (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kMW = 16u, kMH = 8u;
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pinf = std::numeric_limits<float>::infinity();
+            SimpleTex t_wawb{}, t_vavb{}, t_mask{}, t_tmat{}, t_worka{}, u_out{};
+            const bool tex_ok = CreateSimpleTex(gpu.device.Get(), kMW, kMH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_wawb)
+                && CreateSimpleTex(gpu.device.Get(), kMW, kMH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_vavb)
+                && CreateSimpleTex(gpu.device.Get(), kMW, kMH, DXGI_FORMAT_R8_UINT, false, &t_mask)
+                && CreateSimpleTex(gpu.device.Get(), kMW, kMH, DXGI_FORMAT_R32_FLOAT, false, &t_tmat)
+                && CreateSimpleTex(gpu.device.Get(), kMW, kMH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_worka)
+                && CreateSimpleTex(gpu.device.Get(), kMW, kMH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_out);
+            tc->Check(tex_ok, "D7e Allocate BgMotion NaN-safety test textures");
+
+            if (tex_ok) {
+                std::vector<float> wawb(kMW * kMH * 4u, 0.0f);
+                std::vector<float> vavb(kMW * kMH * 4u, 0.0f);
+                std::vector<uint8_t> m_bg(kMW * kMH, 0u);
+                std::vector<float> tmat(kMW * kMH, 10.0f);
+                for (uint32_t y = 0u; y < kMH; ++y) {
+                    for (uint32_t x = 0u; x < kMW; ++x) {
+                        const size_t b = (static_cast<size_t>(y) * kMW + x) * 4u;
+                        if (y == 0u) {
+                            wawb[b + 0u] = qnan; vavb[b + 0u] = 1.0f;
+                        } else if (y == 1u) {
+                            wawb[b + 0u] = 1.0f; vavb[b + 1u] = pinf;
+                        } else if (y == 2u) {
+                            wawb[b + 0u] = -pinf; vavb[b + 0u] = 1.0f;
+                        } else {
+                            wawb[b + 0u] = 2.0f; wawb[b + 1u] = 1.0f;
+                            vavb[b + 0u] = 5.0f; vavb[b + 1u] = 1.0f;
+                        }
+                    }
+                }
+                gpu.ctx->UpdateSubresource(t_wawb.tex.Get(), 0, nullptr, wawb.data(), kMW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_vavb.tex.Get(), 0, nullptr, vavb.data(), kMW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_mask.tex.Get(), 0, nullptr, m_bg.data(), kMW * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_tmat.tex.Get(), 0, nullptr, tmat.data(), kMW * sizeof(float), 0);
+
+                CbBgMotionTest cbm{};
+                cbm.gW = kMW; cbm.gH = kMH; cbm.gDstW = kMW; cbm.gDstH = kMH;
+                cbm.gBlurRadius = 2u; cbm.gSigma = 2.0f; cbm.gApart = 2.0f; cbm.gLeast = 0.02f; cbm.gWeightEps = 1e-6f;
+                UploadCb(gpu, cbm);
+                ID3D11ShaderResourceView* i_srvs[4] = { t_wawb.srv.Get(), t_vavb.srv.Get(), t_mask.srv.Get(), t_tmat.srv.Get() };
+                ID3D11UnorderedAccessView* o_uavs[1] = { u_out.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 4, i_srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 1, o_uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_init.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kMW + 7u) / 8u, (kMH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<float> got_init;
+                if (ReadbackSimpleTex(gpu, u_out, 4u, &got_init)) {
+                    uint32_t bad_nan = 0u, pos_ok = 0u;
+                    for (uint32_t y = 0u; y < kMH; ++y) {
+                        for (uint32_t x = 0u; x < kMW; ++x) {
+                            const size_t b = (static_cast<size_t>(y) * kMW + x) * 4u;
+                            if (y < 3u) {
+                                if (!(std::isfinite(got_init[b + 0u]) && std::isfinite(got_init[b + 1u])
+                                    && std::isfinite(got_init[b + 2u]) && got_init[b + 2u] == 0.0f)) {
+                                    ++bad_nan;
+                                }
+                            } else if (y >= 4u) {
+                                if (std::fabs(got_init[b + 0u] - 3.0f) < 1e-5f
+                                    && std::fabs(got_init[b + 1u]) < 1e-5f
+                                    && got_init[b + 2u] == 1.0f) {
+                                    ++pos_ok;
+                                }
+                            }
+                        }
+                    }
+                    tc->Check(
+                        bad_nan == 0u && pos_ok > 0u,
+                        "D7e H4 CSBgInitResidual outputs finite w=0 on NaN/Inf tWaWb/tVaVb",
+                        "bad_nan=" + std::to_string(bad_nan) + " pos_ok=" + std::to_string(pos_ok));
+                } else {
+                    tc->Check(false, "D7e CSBgInitResidual ReadbackSimpleTex failed");
+                }
+
+                // Part 2: CSWeightedBlurH must not let a poisoned NaN/Inf texel poison neighboring blur outputs.
+                std::vector<float> worka(kMW * kMH * 4u, 0.0f);
+                for (uint32_t y = 0u; y < kMH; ++y) {
+                    for (uint32_t x = 0u; x < kMW; ++x) {
+                        const size_t b = (static_cast<size_t>(y) * kMW + x) * 4u;
+                        worka[b + 0u] = 4.0f; worka[b + 1u] = 2.0f; worka[b + 2u] = 1.0f; worka[b + 3u] = 0.0f;
+                    }
+                }
+                worka[(0u * kMW + 8u) * 4u + 0u] = qnan;
+                worka[(0u * kMW + 8u) * 4u + 1u] = qnan;
+                worka[(1u * kMW + 8u) * 4u + 2u] = qnan;
+                worka[(2u * kMW + 8u) * 4u + 0u] = pinf;
+                worka[(2u * kMW + 8u) * 4u + 1u] = -pinf;
+                gpu.ctx->UpdateSubresource(t_worka.tex.Get(), 0, nullptr, worka.data(), kMW * 4u * sizeof(float), 0);
+
+                ID3D11ShaderResourceView* b_srvs[5] = {};
+                b_srvs[4] = t_worka.srv.Get();
+                gpu.ctx->CSSetShaderResources(0, 5, b_srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 1, o_uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_blurh.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kMW + 7u) / 8u, (kMH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<float> got_blur;
+                if (ReadbackSimpleTex(gpu, u_out, 4u, &got_blur)) {
+                    uint32_t nonfinite = 0u, bad_nb = 0u;
+                    for (uint32_t y = 0u; y < kMH; ++y) {
+                        for (uint32_t x = 0u; x < kMW; ++x) {
+                            const size_t b = (static_cast<size_t>(y) * kMW + x) * 4u;
+                            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                                if (!std::isfinite(got_blur[b + ch])) ++nonfinite;
+                            }
+                            if (x >= 6u && x <= 10u && got_blur[b + 2u] > 1e-4f) {
+                                const float vx = got_blur[b + 0u] / got_blur[b + 2u];
+                                const float vy = got_blur[b + 1u] / got_blur[b + 2u];
+                                if (std::fabs(vx - 4.0f) > 1e-3f || std::fabs(vy - 2.0f) > 1e-3f) ++bad_nb;
+                            }
+                        }
+                    }
+                    tc->Check(
+                        nonfinite == 0u && bad_nb == 0u,
+                        "D7e H4 CSWeightedBlurH isolates NaN/Inf texels without poisoning neighbors",
+                        "nonfinite=" + std::to_string(nonfinite) + " bad_nb=" + std::to_string(bad_nb));
+                } else {
+                    tc->Check(false, "D7e CSWeightedBlurH ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D7f (Red-Team M8: Station6_CutPrep.hlsl CSRimInitFgAndSpeed NaN/Inf -> h == 1.5f, NOT 16.0f):
+    {
+        struct alignas(16) CbCutPrepTest {
+            uint32_t gW4, gH4, gW, gH;
+            int32_t gRadius;
+            float gSc, gOpt5Scale, gAlongWd;
+            uint32_t gUseOpt5, gUseSoftShare, gReplicatePad, gSelectStage;
+            float gRangeLo, gRangeHi, gPad0, gPad1;
+        };
+        static_assert(sizeof(CbCutPrepTest) == 64, "CbCutPrepTest must match Station6_CutPrep.hlsl CutPrepParams");
+
+        const std::string cp_path = cli.shader_dir + "\\Station6_CutPrep.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_init_fg_h;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), cp_path, "CSRimInitFgAndSpeed", &cs_init_fg_h, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7f Compile Station6_CutPrep.hlsl CSRimInitFgAndSpeed (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kCW4 = 16u, kCH4 = 16u, kCW = 8u, kCH = 8u;
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pinf = std::numeric_limits<float>::infinity();
+            SimpleTex t_fg4{}, t_mamb{}, u_h{};
+            const bool tex_ok = CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R8_UINT, false, &t_fg4)
+                && CreateSimpleTex(gpu.device.Get(), kCW, kCH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mamb)
+                && CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R32_FLOAT, true, &u_h);
+            tc->Check(tex_ok, "D7f Allocate CSRimInitFgAndSpeed NaN-safety textures");
+
+            if (tex_ok) {
+                std::vector<uint8_t> fg4(kCW4 * kCH4, 0u);
+                std::vector<float> mamb(kCW * kCH * 4u, 0.0f);
+                for (uint32_t yh = 0u; yh < kCH; ++yh) {
+                    for (uint32_t xh = 0u; xh < kCW; ++xh) {
+                        const size_t b = (static_cast<size_t>(yh) * kCW + xh) * 4u;
+                        if (yh == 0u) { mamb[b + 0u] = qnan; mamb[b + 1u] = qnan; }
+                        else if (yh == 1u) { mamb[b + 0u] = pinf; mamb[b + 1u] = 0.0f; }
+                        else if (yh == 2u) { mamb[b + 0u] = -pinf; mamb[b + 1u] = 1.0f; }
+                        else { mamb[b + 0u] = 6.0f; mamb[b + 1u] = 8.0f; } // length = 10 -> h = 6.5
+                    }
+                }
+                gpu.ctx->UpdateSubresource(t_fg4.tex.Get(), 0, nullptr, fg4.data(), kCW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_mamb.tex.Get(), 0, nullptr, mamb.data(), kCW * 4u * sizeof(float), 0);
+
+                CbCutPrepTest cbc{};
+                cbc.gW4 = kCW4; cbc.gH4 = kCH4; cbc.gW = kCW; cbc.gH = kCH;
+                cbc.gSelectStage = 1u; // write h
+                UploadCb(gpu, cbc);
+                ID3D11ShaderResourceView* srvs[7] = {};
+                srvs[0] = t_fg4.srv.Get();
+                srvs[6] = t_mamb.srv.Get();
+                ID3D11UnorderedAccessView* uavs[1] = { u_h.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 7, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_init_fg_h.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kCW4 + 7u) / 8u, (kCH4 + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<float> got_h;
+                if (ReadbackSimpleTex(gpu, u_h, 1u, &got_h)) {
+                    uint32_t bad_nan = 0u, pos_ok = 0u;
+                    for (uint32_t y4 = 0u; y4 < kCH4; ++y4) {
+                        for (uint32_t x4 = 0u; x4 < kCW4; ++x4) {
+                            const float hv = got_h[static_cast<size_t>(y4) * kCW4 + x4];
+                            if (y4 < 6u) {
+                                if (!(std::isfinite(hv) && std::fabs(hv - 1.5f) < 1e-5f)) ++bad_nan;
+                            } else {
+                                if (std::isfinite(hv) && std::fabs(hv - 6.5f) < 1e-5f) ++pos_ok;
+                            }
+                        }
+                    }
+                    tc->Check(
+                        bad_nan == 0u && pos_ok > 0u,
+                        "D7f M8 CSRimInitFgAndSpeed yields finite h=1.5 (NOT 16.0/NaN) on non-finite tMaMb",
+                        "bad_nan=" + std::to_string(bad_nan) + " pos_ok=" + std::to_string(pos_ok));
+                } else {
+                    tc->Check(false, "D7f CSRimInitFgAndSpeed ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D7g (Red-Team H1: opt5 FG-only [fLo, fHi] clamp in CSPasteALuma & CSPasteAChroma):
+    //   FG envelope [200, 220], new bg = 900, old Wo = 100, src = 500, aa = 0.5.
+    //   fDec = (500 - 0.5 * 100) / 0.5 = 900.
+    //   H1 FG-only clamp -> fDec = 220 -> yMix = 0.5 * 220 + 0.5 * 900 = 560.
+    //   Naive combined [200, 900] negative control -> fDec = 900 -> yMix = 900 (340-code leak!).
+    {
+        struct alignas(16) CbDrawTest {
+            uint32_t gW4, gH4, gW, gH;
+            float gSEff;
+            uint32_t gUseSoftShare, gUseOpt5, gUseKeep;
+            uint32_t gPartPixelLuma, gHasPrefilterA, gHasPrefilterB, gHasWo;
+            uint32_t gOpt4Hold, gWaterMode, gWriteP4, gPad1;
+        };
+        const std::string draw_path = cli.shader_dir + "\\Station6_Draw.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_pa_luma, cs_pa_chroma;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), draw_path, "CSPasteALuma", &cs_pa_luma, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), draw_path, "CSPasteAChroma", &cs_pa_chroma, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7g H1 Compile Station6_Draw.hlsl CSPasteALuma/CSPasteAChroma (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kOW4 = 16u, kOH4 = 16u, kOW = 8u, kOH = 8u;
+            constexpr uint32_t kFrFlagSeenC = 1u << 26;
+            const float f_lo = 200.0f, f_hi = 220.0f, bg_val = 900.0f, wo_val = 100.0f, src_val = 500.0f, aa = 0.5f;
+            const float fdec_raw = (src_val - (1.0f - aa) * wo_val) / aa;
+            const float naive_combined = aa * std::clamp(fdec_raw, std::min(f_lo, bg_val), std::max(f_hi, bg_val)) + (1.0f - aa) * bg_val;
+            const float want_fg_only = aa * std::clamp(fdec_raw, f_lo, f_hi) + (1.0f - aa) * bg_val;
+
+            SimpleTex t_src_y{}, t_src_uv{}, t_fg4{}, t_mamb{}, t_wo_y{}, t_wo_c{}, t_wo_fr{}, t_alpha{};
+            SimpleTex t_fgb_y{}, t_fgb_c{}, t_gmap{}, t_hmasks{}, t_bgy{}, t_bguv{};
+            SimpleTex u_out_y{}, u_out_uv{}, u_fr{}, u_shown{};
+            const bool tex_ok = CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, false, &t_src_y)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, false, &t_src_uv)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R8_UINT, false, &t_fg4)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mamb)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, false, &t_wo_y)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, false, &t_wo_c)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_UINT, false, &t_wo_fr)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_FLOAT, false, &t_alpha)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_fgb_y)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_fgb_c)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_FLOAT, false, &t_gmap)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_hmasks)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, false, &t_bgy)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, false, &t_bguv)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, true, &u_out_y)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, true, &u_out_uv)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_UINT, true, &u_fr)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_FLOAT, true, &u_shown);
+            tc->Check(tex_ok, "D7g H1 Allocate opt5 FG-clamp test textures");
+
+            if (tex_ok) {
+                std::vector<uint16_t> src_y(kOW4 * kOH4, Code10ToMsb16(500u));
+                std::vector<uint16_t> src_uv(kOW * kOH * 2u, Code10ToMsb16(500u));
+                std::vector<uint16_t> wo_y(kOW4 * kOH4, Code10ToMsb16(100u));
+                std::vector<uint16_t> wo_uv(kOW * kOH * 2u, Code10ToMsb16(100u));
+                std::vector<uint16_t> bg_y(kOW4 * kOH4, Code10ToMsb16(900u));
+                std::vector<uint16_t> bg_uv(kOW * kOH * 2u, Code10ToMsb16(900u));
+                std::vector<uint8_t> fg_all(kOW4 * kOH4, Fg4PrePullBits::kFg4PrePull);
+                std::vector<float> mamb_zero(kOW * kOH * 4u, 0.0f);
+                std::vector<uint32_t> wo_seen(kOW4 * kOH4, kFrFlagSeenC);
+                std::vector<float> alpha_half(kOW4 * kOH4, aa);
+                std::vector<float> gmap_half(kOW4 * kOH4, 0.5f);
+                std::vector<float> fgb_y(kOW4 * kOH4 * 4u, 0.0f);
+                std::vector<float> fgb_c(kOW * kOH * 4u, 0.0f);
+                std::vector<float> hmasks(kOW * kOH * 4u, 0.0f);
+                for (size_t i = 0u; i < kOW4 * kOH4; ++i) {
+                    fgb_y[i * 4u + 0u] = -f_lo; fgb_y[i * 4u + 1u] = f_hi;
+                }
+                for (size_t i = 0u; i < kOW * kOH; ++i) {
+                    fgb_c[i * 4u + 0u] = -f_lo; fgb_c[i * 4u + 1u] = f_hi;
+                    fgb_c[i * 4u + 2u] = -f_lo; fgb_c[i * 4u + 3u] = f_hi;
+                    hmasks[i * 4u + 0u] = 1.0f; hmasks[i * 4u + 1u] = 1.0f; hmasks[i * 4u + 3u] = 1.0f;
+                }
+                gpu.ctx->UpdateSubresource(t_src_y.tex.Get(), 0, nullptr, src_y.data(), kOW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_src_uv.tex.Get(), 0, nullptr, src_uv.data(), kOW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4.tex.Get(), 0, nullptr, fg_all.data(), kOW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_mamb.tex.Get(), 0, nullptr, mamb_zero.data(), kOW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_wo_y.tex.Get(), 0, nullptr, wo_y.data(), kOW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_wo_c.tex.Get(), 0, nullptr, wo_uv.data(), kOW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_wo_fr.tex.Get(), 0, nullptr, wo_seen.data(), kOW4 * sizeof(uint32_t), 0);
+                gpu.ctx->UpdateSubresource(t_alpha.tex.Get(), 0, nullptr, alpha_half.data(), kOW4 * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_fgb_y.tex.Get(), 0, nullptr, fgb_y.data(), kOW4 * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_fgb_c.tex.Get(), 0, nullptr, fgb_c.data(), kOW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_gmap.tex.Get(), 0, nullptr, gmap_half.data(), kOW4 * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_hmasks.tex.Get(), 0, nullptr, hmasks.data(), kOW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_bgy.tex.Get(), 0, nullptr, bg_y.data(), kOW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_bguv.tex.Get(), 0, nullptr, bg_uv.data(), kOW * 2u * sizeof(uint16_t), 0);
+
+                CbDrawTest cbd{};
+                cbd.gW4 = kOW4; cbd.gH4 = kOH4; cbd.gW = kOW; cbd.gH = kOH;
+                cbd.gSEff = 0.0f; cbd.gUseOpt5 = 1u; cbd.gHasWo = 1u;
+                UploadCb(gpu, cbd);
+                ID3D11SamplerState* smps[1] = { gpu.linear_clamp.Get() };
+                gpu.ctx->CSSetSamplers(0, 1, smps);
+
+                // Pass 1: CSPasteALuma (writes uOutY, uFrIdx, uShownAlphaA).
+                ID3D11ShaderResourceView* srvs_y[20] = {};
+                srvs_y[0] = t_src_y.srv.Get(); srvs_y[8] = t_fg4.srv.Get(); srvs_y[10] = t_mamb.srv.Get();
+                srvs_y[12] = t_wo_y.srv.Get(); srvs_y[14] = t_wo_fr.srv.Get(); srvs_y[15] = t_alpha.srv.Get();
+                srvs_y[16] = t_fgb_y.srv.Get(); srvs_y[17] = t_gmap.srv.Get(); srvs_y[19] = t_bgy.srv.Get();
+                ID3D11UnorderedAccessView* uavs_y[4] = { u_out_y.uav.Get(), nullptr, u_fr.uav.Get(), u_shown.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 20, srvs_y);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 4, uavs_y, nullptr);
+                gpu.ctx->CSSetShader(cs_pa_luma.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kOW4 + 7u) / 8u, (kOH4 + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                // Pass 2: CSPasteAChroma (reads tShownAlphaA SRV at t27, writes uOutUV at u1).
+                ID3D11ShaderResourceView* srvs_c[28] = {};
+                srvs_c[1] = t_src_uv.srv.Get(); srvs_c[8] = t_fg4.srv.Get(); srvs_c[10] = t_mamb.srv.Get();
+                srvs_c[13] = t_wo_c.srv.Get(); srvs_c[14] = t_wo_fr.srv.Get(); srvs_c[15] = t_alpha.srv.Get();
+                srvs_c[16] = t_fgb_c.srv.Get(); srvs_c[18] = t_hmasks.srv.Get(); srvs_c[20] = t_bguv.srv.Get();
+                srvs_c[27] = u_shown.srv.Get();
+                ID3D11UnorderedAccessView* uavs_c[2] = { nullptr, u_out_uv.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 28, srvs_c);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 2, uavs_c, nullptr);
+                gpu.ctx->CSSetShader(cs_pa_chroma.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kOW + 7u) / 8u, (kOH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<uint16_t> got_y, got_uv;
+                if (ReadbackSimpleTex(gpu, u_out_y, 1u, &got_y) && ReadbackSimpleTex(gpu, u_out_uv, 2u, &got_uv)) {
+                    const size_t mid4 = 8u * kOW4 + 8u;
+                    const size_t midh = (4u * kOW + 4u) * 2u;
+                    const double y_code = Msb16ToCode10(got_y[mid4]);
+                    const double u_code = Msb16ToCode10(got_uv[midh + 0u]);
+                    const double v_code = Msb16ToCode10(got_uv[midh + 1u]);
+                    const bool neg_ctrl_leaks = (naive_combined - want_fg_only) > 300.0;
+                    tc->Check(
+                        neg_ctrl_leaks
+                            && std::fabs(y_code - want_fg_only) <= 1.0
+                            && std::fabs(u_code - want_fg_only) <= 1.0
+                            && std::fabs(v_code - want_fg_only) <= 1.0,
+                        "D7g H1 CSPasteALuma/CSPasteAChroma clamp fDec strictly to FG-only [200,220] -> 560 (not naive 900)",
+                        "y=" + std::to_string(y_code) + " u=" + std::to_string(u_code) + " v=" + std::to_string(v_code)
+                        + " want=" + std::to_string(want_fg_only) + " naive=" + std::to_string(naive_combined));
+                } else {
+                    tc->Check(false, "D7g H1 ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D7h (Red-Team H2: Station6_CutPrep.hlsl opt5 not_old_bg_h / not_old_bg_4 rejection):
+    //   gSc = 4.0, gOpt5Scale = 1.0 -> thrLo = 12.0 codes. Old bg W = (300, 512, 512).
+    //   Sliver A half (1,1) / full (2..3,2..3): P=(305,512,512), kn=true  -> |P-W|=5 <= 12 -> REJECTED.
+    //   Sliver B half (5,1) / full (10..11,2..3): P=(600,512,512), kn=true -> |P-W|=300 > 12 -> KEPT.
+    //   Sliver C half (3,5) / full (6..7,10..11): P=(305,512,512), kn=false -> unknown old bg -> KEPT.
+    {
+        struct alignas(16) CbCutPrepTest {
+            uint32_t gW4, gH4, gW, gH;
+            int32_t gRadius;
+            float gSc, gOpt5Scale, gAlongWd;
+            uint32_t gUseOpt5, gUseSoftShare, gReplicatePad, gSelectStage;
+            float gRangeLo, gRangeHi, gPad0, gPad1;
+        };
+        const std::string cp_path = cli.shader_dir + "\\Station6_CutPrep.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_half_tc, cs_bounds_4k;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), cp_path, "CSRimHalfMasksAndTcInit", &cs_half_tc, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), cp_path, "CSInitFgBounds4K", &cs_bounds_4k, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7h H2 Compile Station6_CutPrep.hlsl CSRimHalfMasksAndTcInit/CSInitFgBounds4K (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kCW4 = 16u, kCH4 = 16u, kCW = 8u, kCH = 8u;
+            constexpr uint32_t kFrFlagSeenC = 1u << 26;
+            SimpleTex t_fg4{}, t_src_y{}, t_src_uv{}, t_wo_y{}, t_wo_c{}, t_fzu{}, t_wo_fr{};
+            SimpleTex u_f4a{}, u_f4b{}, u_bounds{};
+            D3D11_BUFFER_DESC any_bd{};
+            any_bd.ByteWidth = sizeof(uint32_t);
+            any_bd.Usage = D3D11_USAGE_DEFAULT;
+            any_bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            any_bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            any_bd.StructureByteStride = sizeof(uint32_t);
+            ComPtr<ID3D11Buffer> b_wtc_any;
+            ComPtr<ID3D11UnorderedAccessView> u_wtc_any;
+            bool any_ok = SUCCEEDED(gpu.device->CreateBuffer(&any_bd, nullptr, b_wtc_any.GetAddressOf()));
+            if (any_ok) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC udesc{};
+                udesc.Format = DXGI_FORMAT_UNKNOWN;
+                udesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+                udesc.Buffer.NumElements = 1u;
+                any_ok = SUCCEEDED(gpu.device->CreateUnorderedAccessView(b_wtc_any.Get(), &udesc, u_wtc_any.GetAddressOf()));
+            }
+            const bool tex_ok = any_ok
+                && CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R8_UINT, false, &t_fg4)
+                && CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R16_UNORM, false, &t_src_y)
+                && CreateSimpleTex(gpu.device.Get(), kCW, kCH, DXGI_FORMAT_R16G16_UNORM, false, &t_src_uv)
+                && CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R16_UNORM, false, &t_wo_y)
+                && CreateSimpleTex(gpu.device.Get(), kCW, kCH, DXGI_FORMAT_R16G16_UNORM, false, &t_wo_c)
+                && CreateSimpleTex(gpu.device.Get(), kCW, kCH, DXGI_FORMAT_R8_UINT, false, &t_fzu)
+                && CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R32_UINT, false, &t_wo_fr)
+                && CreateSimpleTex(gpu.device.Get(), kCW, kCH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_f4a)
+                && CreateSimpleTex(gpu.device.Get(), kCW, kCH, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_f4b)
+                && CreateSimpleTex(gpu.device.Get(), kCW4, kCH4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &u_bounds);
+            tc->Check(tex_ok, "D7h H2 Allocate not_old_bg test textures");
+
+            if (tex_ok) {
+                std::vector<uint8_t> fg4(kCW4 * kCH4, 0u);
+                std::vector<uint8_t> fzu(kCW * kCH, 0u);
+                std::vector<uint16_t> src_y(kCW4 * kCH4, Code10ToMsb16(300u));
+                std::vector<uint16_t> src_uv(kCW * kCH * 2u, Code10ToMsb16(512u));
+                std::vector<uint16_t> wo_y(kCW4 * kCH4, Code10ToMsb16(300u));
+                std::vector<uint16_t> wo_uv(kCW * kCH * 2u, Code10ToMsb16(512u));
+                std::vector<uint32_t> wo_fr(kCW4 * kCH4, kFrFlagSeenC);
+
+                auto markSliver = [&](uint32_t hx, uint32_t hy, uint32_t y_code, bool kn) {
+                    fzu[hy * kCW + hx] = FgZoneUnBits::kFg;
+                    for (uint32_t dy = 0u; dy < 2u; ++dy) {
+                        for (uint32_t dx = 0u; dx < 2u; ++dx) {
+                            const size_t i4 = static_cast<size_t>(hy * 2u + dy) * kCW4 + (hx * 2u + dx);
+                            fg4[i4] = Fg4PrePullBits::kFg4PrePull;
+                            src_y[i4] = Code10ToMsb16(y_code);
+                            wo_fr[i4] = kn ? kFrFlagSeenC : 0u;
+                        }
+                    }
+                };
+                markSliver(1u, 1u, 305u, true);  // Sliver A: mis-cut old bg (reject)
+                markSliver(5u, 1u, 600u, true);  // Sliver B: bright thin strand (keep)
+                markSliver(3u, 5u, 305u, false); // Sliver C: unknown old bg (keep)
+
+                gpu.ctx->UpdateSubresource(t_fg4.tex.Get(), 0, nullptr, fg4.data(), kCW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_fzu.tex.Get(), 0, nullptr, fzu.data(), kCW * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_src_y.tex.Get(), 0, nullptr, src_y.data(), kCW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_src_uv.tex.Get(), 0, nullptr, src_uv.data(), kCW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_wo_y.tex.Get(), 0, nullptr, wo_y.data(), kCW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_wo_c.tex.Get(), 0, nullptr, wo_uv.data(), kCW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_wo_fr.tex.Get(), 0, nullptr, wo_fr.data(), kCW4 * sizeof(uint32_t), 0);
+
+                CbCutPrepTest cbc{};
+                cbc.gW4 = kCW4; cbc.gH4 = kCH4; cbc.gW = kCW; cbc.gH = kCH;
+                cbc.gSc = 4.0f; cbc.gOpt5Scale = 1.0f; cbc.gUseOpt5 = 1u; cbc.gUseSoftShare = 1u;
+                UploadCb(gpu, cbc);
+
+                ID3D11ShaderResourceView* srvs[12] = {};
+                srvs[0] = t_fg4.srv.Get();
+                srvs[1] = t_src_y.srv.Get();
+                srvs[2] = t_src_uv.srv.Get();
+                srvs[3] = t_wo_y.srv.Get();
+                srvs[4] = t_wo_c.srv.Get();
+                srvs[5] = t_fzu.srv.Get();
+                srvs[11] = t_wo_fr.srv.Get();
+                const UINT zero4[4] = { 0u, 0u, 0u, 0u };
+                gpu.ctx->ClearUnorderedAccessViewUint(u_wtc_any.Get(), zero4);
+                ID3D11UnorderedAccessView* uavs_h[3] = { u_f4a.uav.Get(), u_f4b.uav.Get(), u_wtc_any.Get() };
+                gpu.ctx->CSSetShaderResources(0, 12, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 3, uavs_h, nullptr);
+                gpu.ctx->CSSetShader(cs_half_tc.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kCW + 7u) / 8u, (kCH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                ID3D11UnorderedAccessView* uavs_b[1] = { u_bounds.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 12, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 1, uavs_b, nullptr);
+                gpu.ctx->CSSetShader(cs_bounds_4k.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kCW4 + 7u) / 8u, (kCH4 + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<float> got_wtc, got_maskb, got_bounds;
+                if (ReadbackSimpleTex(gpu, u_f4a, 4u, &got_wtc)
+                    && ReadbackSimpleTex(gpu, u_f4b, 4u, &got_maskb)
+                    && ReadbackSimpleTex(gpu, u_bounds, 4u, &got_bounds)) {
+                    const size_t ha = (1u * kCW + 1u) * 4u;
+                    const size_t hb = (1u * kCW + 5u) * 4u;
+                    const size_t hc = (5u * kCW + 3u) * 4u;
+                    const size_t fa = (2u * kCW4 + 2u) * 4u;
+                    const size_t fb = (2u * kCW4 + 10u) * 4u;
+                    const size_t fc = (10u * kCW4 + 6u) * 4u;
+                    const bool half_ok = (got_wtc[ha + 3u] == 0.0f && got_maskb[ha + 1u] == 0.0f)
+                        && (got_wtc[hb + 3u] > 0.5f && got_maskb[hb + 1u] > 0.5f)
+                        && (got_wtc[hc + 3u] > 0.5f && got_maskb[hc + 1u] > 0.5f);
+                    const bool bounds_ok = (got_bounds[fa + 1u] < -5e4f)
+                        && (std::fabs(got_bounds[fb + 0u] + 600.0f) < 0.5f && std::fabs(got_bounds[fb + 1u] - 600.0f) < 0.5f)
+                        && (std::fabs(got_bounds[fc + 0u] + 305.0f) < 0.5f && std::fabs(got_bounds[fc + 1u] - 305.0f) < 0.5f);
+                    tc->Check(
+                        half_ok && bounds_ok,
+                        "D7h H2 opt5 not_old_bg_h/4 rejects matching known old-bg sliver while keeping bright & unknown-bg slivers",
+                        "wtcA=" + std::to_string(got_wtc[ha + 3u]) + " wtcB=" + std::to_string(got_wtc[hb + 3u])
+                        + " wtcC=" + std::to_string(got_wtc[hc + 3u])
+                        + " bndA_hi=" + std::to_string(got_bounds[fa + 1u])
+                        + " bndB_hi=" + std::to_string(got_bounds[fb + 1u])
+                        + " bndC_hi=" + std::to_string(got_bounds[fc + 1u]));
+                } else {
+                    tc->Check(false, "D7h H2 ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
     // D8 (Red-Team SetEnableParityP4Dump / ReadbackP4Out Contract & Zero Default Overhead):
     {
         constexpr uint32_t kPW4 = 64u;
@@ -5061,7 +6120,7 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
         const uint64_t sw_hash = ComputeSwitchHashS1ToS4(sw);
         HostFrameBuf pA = MakeSolidFrame(kPW4, kPH4, 400u, 512u, 512u);
         HostFrameBuf pB = MakeSolidFrame(kPW4, kPH4, 400u, 512u, 512u);
-        SyntheticFramePackData pk = MakeUniformPackData(kPW4, kPH4, 0.5f, 0.0f, -0.5f, 0.0f, 0.5f, 0.0f, -0.5f, 0.0f);
+        SyntheticFramePackData pk = MakeUniformPackData(kPW4, kPH4, 1.5f, -2.0f, -1.5f, 2.0f, 1.5f, -2.0f, -1.5f, 2.0f);
         StageAInputs sA{};
         sA.slot_A = 0; sA.slot_B = 1;
         StageBInputs sB{};
@@ -5072,13 +6131,13 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
 
         DjBaseGpuPipeline pipe_off, pipe_on;
         std::string err_off, err_on;
-        pipe_off.SetEnableParityP4Dump(false);
+        // Verify default disabled behavior on a FRESH pipeline WITHOUT calling SetEnableParityP4Dump(false).
         pipe_on.SetEnableParityP4Dump(true);
         const bool cfg_ok = pipe_off.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err_off)
             && pipe_off.Configure(kPW4, kPH4, sw, &err_off)
             && pipe_on.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err_on)
             && pipe_on.Configure(kPW4, kPH4, sw, &err_on);
-        tc->Check(cfg_ok, "D8 Configure pipelines with p4 dump disabled vs enabled", err_off + " " + err_on);
+        tc->Check(cfg_ok, "D8 Configure fresh default pipeline vs p4 dump enabled", err_off + " " + err_on);
 
         if (cfg_ok) {
             const VramBudgetBreakdown v_off = pipe_off.GetVramBudgetBreakdown();
@@ -5086,7 +6145,7 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
             const uint64_t expected_p4_bytes = static_cast<uint64_t>(kPW4) * kPH4 * 8ULL;
             tc->Check(
                 v_on.total_standalone_bytes >= v_off.total_standalone_bytes + expected_p4_bytes,
-                "D8 Default SetEnableParityP4Dump(false) has zero p4Out VRAM overhead vs enabled",
+                "D8 Fresh default pipeline (p4 dump never toggled) has zero p4Out VRAM overhead vs enabled",
                 "v_off=" + std::to_string(v_off.total_standalone_bytes)
                 + " v_on=" + std::to_string(v_on.total_standalone_bytes));
 
@@ -5101,7 +6160,7 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
             const bool rb_off_ok = pipe_off.ReadbackP4Out(&p4_off, &rb_off_err);
             tc->Check(
                 run_off && !rb_off_ok && !rb_off_err.empty(),
-                "D8 ReadbackP4Out fails closed when SetEnableParityP4Dump(false)",
+                "D8 ReadbackP4Out fails closed on fresh default pipeline (no explicit SetEnableParityP4Dump(false))",
                 rb_off_err);
 
             const bool run_on = pipe_on.UploadSourceFrame(0, pA.View(), &err_on)
@@ -5111,16 +6170,34 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
                 && pipe_on.RunStageA(sA, &err_on)
                 && pipe_on.RunStageB(sB, &err_on);
             const bool rb_on_ok = pipe_on.ReadbackP4Out(&p4_on, &rb_on_err);
-            bool interior_valid = false;
+            uint32_t bad_coords = 0u;
+            float max_coord_err = 0.0f;
             if (rb_on_ok && p4_on.size() == static_cast<size_t>(kPW4) * kPH4 * 2u) {
-                const size_t idx = (static_cast<size_t>(kPH4 / 2u) * kPW4 + (kPW4 / 2u)) * 2u;
-                interior_valid = std::isfinite(p4_on[idx + 0u]) && std::isfinite(p4_on[idx + 1u])
-                    && !(p4_on[idx + 0u] == -1.0f && p4_on[idx + 1u] == -1.0f);
+                // Uniform half-res bg shift (1.5, -2.0) at s_eff=0.5 -> full-res p4 = (x4 + 0.5 - 1.5, y4 + 0.5 + 2.0).
+                for (uint32_t y4 = 8u; y4 < kPH4 - 8u; ++y4) {
+                    for (uint32_t x4 = 8u; x4 < kPW4 - 8u; ++x4) {
+                        const size_t idx = (static_cast<size_t>(y4) * kPW4 + x4) * 2u;
+                        const float exp_x = static_cast<float>(x4) - 1.0f;
+                        const float exp_y = static_cast<float>(y4) + 2.5f;
+                        const float gx = p4_on[idx + 0u];
+                        const float gy = p4_on[idx + 1u];
+                        if (!std::isfinite(gx) || !std::isfinite(gy)) {
+                            ++bad_coords;
+                        } else {
+                            const float ex = std::fabs(gx - exp_x);
+                            const float ey = std::fabs(gy - exp_y);
+                            max_coord_err = std::max(max_coord_err, std::max(ex, ey));
+                            if (ex > 1e-3f || ey > 1e-3f) ++bad_coords;
+                        }
+                    }
+                }
+            } else {
+                bad_coords = 1u;
             }
             tc->Check(
-                run_on && rb_on_ok && p4_on.size() == static_cast<size_t>(kPW4) * kPH4 * 2u && interior_valid,
-                "D8 ReadbackP4Out succeeds with 2*W4*H4 finite floats when SetEnableParityP4Dump(true)",
-                rb_on_err);
+                run_on && rb_on_ok && p4_on.size() == static_cast<size_t>(kPW4) * kPH4 * 2u && bad_coords == 0u,
+                "D8 ReadbackP4Out matches exact (x4-1.0, y4+2.5) p4 coordinates for uniform (1.5,-2.0) shift at s_eff=0.5",
+                "bad=" + std::to_string(bad_coords) + " max_err=" + std::to_string(max_coord_err) + " " + rb_on_err);
         }
     }
 }
