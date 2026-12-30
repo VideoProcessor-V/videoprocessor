@@ -689,7 +689,9 @@ int main(int argc, char** argv) {
         std::vector<uint32_t>* outFrIdx,
         std::vector<float>* outP4,
         StationTimingsMs* outTimings,
-        FallbackTelemetry* outTel) -> bool {
+        FallbackTelemetry* outTel,
+        std::vector<uint32_t>* outWoFrIdx = nullptr,
+        std::vector<uint32_t>* outPostBFrIdx = nullptr) -> bool {
         const Station1TimeDecision td = ResolveStation1Time(
             opt.source_lo, opt.source_hi, pairK, sReq, sw.time_tolerance_ms, opt.film_rate, opt.queue_step, clockState, gridNum, opt.display_rate);
 
@@ -845,6 +847,16 @@ int main(int argc, char** argv) {
                 return false;
             }
         }
+        if (outWoFrIdx && !td.passthrough) {
+            if (!pipe.ReadbackParityWoFrIdx(outWoFrIdx, &err)) {
+                return false;
+            }
+        }
+        if (outPostBFrIdx && !td.passthrough) {
+            if (!pipe.ReadbackParityPostBFrIdx(outPostBFrIdx, &err)) {
+                return false;
+            }
+        }
         return true;
     };
 
@@ -860,7 +872,7 @@ int main(int argc, char** argv) {
         Station1Clock parityClock(opt.film_rate, opt.display_rate, 0.01, 0.5, 12, 2.5e-3, sw.time_tolerance_ms);
         const int32_t parityGridNum = parityClock.HasGrid() ? parityClock.GridNum() : 0;
         std::vector<uint16_t> outY, outUV, bgY, bgUV;
-        std::vector<uint32_t> frIdx;
+        std::vector<uint32_t> frIdx, woFrIdx, postBFrIdx;
         std::vector<float> p4Out;
         std::vector<StationTimingsMs> samples;
         FallbackTelemetry tel{};
@@ -870,7 +882,9 @@ int main(int argc, char** argv) {
             if (!loadAndExecuteOnePicture(
                     opt.pair_k, opt.shift_s, "direct", parityGridNum, "", false,
                     &outY, &outUV, &bgY, &bgUV, &frIdx,
-                    opt.out_dir.empty() ? nullptr : &p4Out, &tm, &tel)) {
+                    opt.out_dir.empty() ? nullptr : &p4Out, &tm, &tel,
+                    opt.out_dir.empty() ? nullptr : &woFrIdx,
+                    opt.out_dir.empty() ? nullptr : &postBFrIdx)) {
                 std::cerr << "Parity run failed: " << err << "\n";
                 return 4;
             }
@@ -887,6 +901,8 @@ int main(int argc, char** argv) {
             if (wroteOk && !bgUV.empty()) wroteOk = WriteBinaryFile(pfx + "bg_UV.u16", bgUV.data(), bgUV.size() * sizeof(uint16_t));
             if (wroteOk && !frIdx.empty()) wroteOk = WriteBinaryFile(pfx + "fr_idx.u32", frIdx.data(), frIdx.size() * sizeof(uint32_t));
             if (wroteOk && !p4Out.empty()) wroteOk = WriteBinaryFile(pfx + "p4_out.f32", p4Out.data(), p4Out.size() * sizeof(float));
+            if (wroteOk && !woFrIdx.empty()) wroteOk = WriteBinaryFile(pfx + "wo_fr_idx.u32", woFrIdx.data(), woFrIdx.size() * sizeof(uint32_t));
+            if (wroteOk && !postBFrIdx.empty()) wroteOk = WriteBinaryFile(pfx + "postb_fr_idx.u32", postBFrIdx.data(), postBFrIdx.size() * sizeof(uint32_t));
             if (!wroteOk) {
                 std::cerr << "Parity error: failed to write one or more readback binaries to " << opt.out_dir << "\n";
                 return 4;

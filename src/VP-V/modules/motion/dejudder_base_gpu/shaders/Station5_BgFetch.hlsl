@@ -129,15 +129,16 @@ float4 EvalAgreeCand(
     int2 fullDim) {
     bool active = ((gAvailMask & (1u << slot)) != 0u) && !(gSkipA != 0u && slot == 0u);
     float4 res = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (active) {
+    if (active && !AnyNonFiniteF32(ptHalf)) {
         FramePlaceLocation loc = LocateFramePlaceAt(
             frameDelta, 0, true, ptHalf, maskTex, kFrameFetchThingBg, fullDim);
         bool ok = (loc.visibility == kFrameFetchVisible) && (loc.trust >= 1.0f);
-        if (ok) {
-            float3 col = SampleBilinearFP32_Float4(softTex, ptHalf, halfDim).xyz * kUnormToCode10;
-            if (!AnyNonFiniteF32(col.xy) && !IsNonFiniteF32(col.z)) {
-                res = float4(col, 1.0f);
-            }
+        // Match station5_background.py:140: always bilinear-sample soft3(I_c) on finite ptHalf
+        // (border-clamped), even when !ok, so finite occluded/border neighbors enter the 5x5
+        // agreement mean. Non-finite sampled colors still zero out to preserve NaN safety (H3/D7d).
+        float3 col = SampleBilinearFP32_Float4(softTex, ptHalf, halfDim).xyz * kUnormToCode10;
+        if (!AnyNonFiniteF32(col.xy) && !IsNonFiniteF32(col.z)) {
+            res = float4(col, ok ? 1.0f : 0.0f);
         }
     }
     return res;
@@ -191,7 +192,6 @@ float4 LoadAgreeSample(uint n, int2 p) {
 
 bool PairNear5x5(uint c1, uint c2, int2 center, int2 halfDim, float thr) {
     float sumD = 0.0f;
-    float validCount = 0.0f;
     [unroll]
     for (int j = -2; j <= 2; ++j) {
         int y = center.y + j;
@@ -206,19 +206,16 @@ bool PairNear5x5(uint c1, uint c2, int2 center, int2 halfDim, float thr) {
             }
             float4 sa = LoadAgreeSample(c1, int2(x, y));
             float4 sb = LoadAgreeSample(c2, int2(x, y));
-            if (sa.w > 0.5f && sb.w > 0.5f
-                && !AnyNonFiniteF32(sa.xy) && !IsNonFiniteF32(sa.z)
+            // Match station5_background.py:148: zero-padded 5x5 avg_pool2d divided by fixed 25.0.
+            // Finite neighbors with .w == 0 (occluded/border-clamped) still contribute their color
+            // difference; only non-finite texels are skipped so poisoned NaNs never contaminate (H3/D7d).
+            if (!AnyNonFiniteF32(sa.xy) && !IsNonFiniteF32(sa.z)
                 && !AnyNonFiniteF32(sb.xy) && !IsNonFiniteF32(sb.z)) {
                 sumD += dot(abs(sa.xyz - sb.xyz), kPhotoWT);
-                validCount += 1.0f;
             }
         }
     }
-    if (validCount == 0.0f) {
-        return false;
-    }
-    float meanD = (validCount >= 25.0f) ? (sumD * (1.0f / 25.0f)) : (sumD / validCount);
-    return meanD < thr;
+    return (sumD * (1.0f / 25.0f)) < thr;
 }
 
 [numthreads(8, 8, 1)]

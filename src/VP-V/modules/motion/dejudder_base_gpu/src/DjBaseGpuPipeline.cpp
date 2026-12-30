@@ -605,10 +605,11 @@ struct DjBaseGpuPipeline::Impl {
     ComPtr<ID3D11Texture2D> readbackYStaging;
     ComPtr<ID3D11Texture2D> readbackUVStaging;
     ComPtr<ID3D11Texture2D> readbackFrIdxStaging;
-    // Parity-only p4 dump resources (allocated strictly when enableParityP4Dump == true).
+    // Parity-only p4 / rim-aux dump resources (allocated strictly when enableParityP4Dump == true).
     bool enableParityP4Dump = false;
     bool p4OutAllocated = false;
     Tex2DRes p4Out;
+    Tex2DRes postBFrIdxParity;
     ComPtr<ID3D11Texture2D> readbackP4Staging;
 
     // GPU timestamp queries (enabled from pass 1).
@@ -2028,6 +2029,7 @@ struct DjBaseGpuPipeline::Impl {
         readbackUVStaging.Reset();
         readbackFrIdxStaging.Reset();
         p4Out.Reset();
+        postBFrIdxParity.Reset();
         readbackP4Staging.Reset();
         p4OutAllocated = false;
         vram = VramBudgetBreakdown{};
@@ -2540,6 +2542,7 @@ bool DjBaseGpuPipeline::Configure(
     }
     if (impl_->enableParityP4Dump) {
         if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, true, &impl_->p4Out, &v.transient_scratch_bytes)
+            || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_UINT, false, &impl_->postBFrIdxParity, &v.transient_scratch_bytes)
             || !mkStaging(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, &impl_->readbackP4Staging, "readbackP4Staging")) {
             return false;
         }
@@ -3107,6 +3110,9 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     // Snapshot O/C after Paste B so Paste A reads race-free local background envelope!
     impl_->ctx->CopyResource(impl_->snapY.tex.Get(), impl_->ActiveOutYTex());
     impl_->ctx->CopyResource(impl_->snapUV.tex.Get(), impl_->ActiveOutUVTex());
+    if (impl_->p4OutAllocated && impl_->postBFrIdxParity.tex) {
+        impl_->ctx->CopyResource(impl_->postBFrIdxParity.tex.Get(), impl_->frIdxB.tex.Get());
+    }
 
     // B3: Paste A things on top with Wo rim exchange + keep OR opt5_rim_limits.
     impl_->MarkPassStart(GpuPassId::B3_PasteA);
@@ -3532,20 +3538,22 @@ void DjBaseGpuPipeline::SetEnableParityP4Dump(bool enable) {
     impl_->enableParityP4Dump = enable;
     if (!enable) {
         if (impl_->p4OutAllocated) {
+            const uint64_t auxBytes = impl_->p4Out.bytes + impl_->postBFrIdxParity.bytes;
             impl_->vram.transient_scratch_bytes =
-                (impl_->vram.transient_scratch_bytes >= impl_->p4Out.bytes)
-                ? (impl_->vram.transient_scratch_bytes - impl_->p4Out.bytes)
+                (impl_->vram.transient_scratch_bytes >= auxBytes)
+                ? (impl_->vram.transient_scratch_bytes - auxBytes)
                 : 0u;
             impl_->vram.total_standalone_bytes =
-                (impl_->vram.total_standalone_bytes >= impl_->p4Out.bytes)
-                ? (impl_->vram.total_standalone_bytes - impl_->p4Out.bytes)
+                (impl_->vram.total_standalone_bytes >= auxBytes)
+                ? (impl_->vram.total_standalone_bytes - auxBytes)
                 : 0u;
             impl_->vram.player_added_estimate_bytes =
-                (impl_->vram.player_added_estimate_bytes >= impl_->p4Out.bytes)
-                ? (impl_->vram.player_added_estimate_bytes - impl_->p4Out.bytes)
+                (impl_->vram.player_added_estimate_bytes >= auxBytes)
+                ? (impl_->vram.player_added_estimate_bytes - auxBytes)
                 : 0u;
         }
         impl_->p4Out.Reset();
+        impl_->postBFrIdxParity.Reset();
         impl_->readbackP4Staging.Reset();
         impl_->p4OutAllocated = false;
     }
@@ -3574,6 +3582,58 @@ bool DjBaseGpuPipeline::ReadbackP4Out(std::vector<float>* out_p4_xy, std::string
             rowBytes);
     }
     impl_->ctx->Unmap(impl_->readbackP4Staging.Get(), 0);
+    return true;
+}
+
+bool DjBaseGpuPipeline::ReadbackParityWoFrIdx(std::vector<uint32_t>* out_fr_idx, std::string* out_error) {
+    if (!impl_->configured || !impl_->p4OutAllocated || !out_fr_idx || !impl_->woFrIdx.tex) {
+        if (out_error) {
+            *out_error = "Invalid state, parity dump disabled, or null output in ReadbackParityWoFrIdx";
+        }
+        return false;
+    }
+    impl_->ctx->CopyResource(impl_->readbackFrIdxStaging.Get(), impl_->woFrIdx.tex.Get());
+    D3D11_MAPPED_SUBRESOURCE mapF{};
+    if (FAILED(impl_->ctx->Map(impl_->readbackFrIdxStaging.Get(), 0, D3D11_MAP_READ, 0, &mapF))) {
+        if (out_error) *out_error = "Map failed on readbackFrIdxStaging (woFrIdx)";
+        return false;
+    }
+    out_fr_idx->resize(static_cast<size_t>(impl_->W4) * static_cast<size_t>(impl_->H4));
+    const auto* rawBytes = static_cast<const uint8_t*>(mapF.pData);
+    const size_t rowBytes = static_cast<size_t>(impl_->W4) * sizeof(uint32_t);
+    for (uint32_t y = 0; y < impl_->H4; ++y) {
+        std::memcpy(
+            out_fr_idx->data() + static_cast<size_t>(y) * impl_->W4,
+            rawBytes + static_cast<size_t>(y) * mapF.RowPitch,
+            rowBytes);
+    }
+    impl_->ctx->Unmap(impl_->readbackFrIdxStaging.Get(), 0);
+    return true;
+}
+
+bool DjBaseGpuPipeline::ReadbackParityPostBFrIdx(std::vector<uint32_t>* out_fr_idx, std::string* out_error) {
+    if (!impl_->configured || !impl_->p4OutAllocated || !out_fr_idx || !impl_->postBFrIdxParity.tex) {
+        if (out_error) {
+            *out_error = "Invalid state, parity dump disabled, or null output in ReadbackParityPostBFrIdx";
+        }
+        return false;
+    }
+    impl_->ctx->CopyResource(impl_->readbackFrIdxStaging.Get(), impl_->postBFrIdxParity.tex.Get());
+    D3D11_MAPPED_SUBRESOURCE mapF{};
+    if (FAILED(impl_->ctx->Map(impl_->readbackFrIdxStaging.Get(), 0, D3D11_MAP_READ, 0, &mapF))) {
+        if (out_error) *out_error = "Map failed on readbackFrIdxStaging (postBFrIdxParity)";
+        return false;
+    }
+    out_fr_idx->resize(static_cast<size_t>(impl_->W4) * static_cast<size_t>(impl_->H4));
+    const auto* rawBytes = static_cast<const uint8_t*>(mapF.pData);
+    const size_t rowBytes = static_cast<size_t>(impl_->W4) * sizeof(uint32_t);
+    for (uint32_t y = 0; y < impl_->H4; ++y) {
+        std::memcpy(
+            out_fr_idx->data() + static_cast<size_t>(y) * impl_->W4,
+            rawBytes + static_cast<size_t>(y) * mapF.RowPitch,
+            rowBytes);
+    }
+    impl_->ctx->Unmap(impl_->readbackFrIdxStaging.Get(), 0);
     return true;
 }
 
