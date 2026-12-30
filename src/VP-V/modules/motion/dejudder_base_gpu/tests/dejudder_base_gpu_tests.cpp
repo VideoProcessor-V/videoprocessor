@@ -6481,10 +6481,11 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
         DjBaseGpuPipeline pipe_off, pipe_on;
         std::string err_off, err_on;
         // Verify default disabled behavior on a FRESH pipeline WITHOUT calling SetEnableParityP4Dump(false).
-        pipe_on.SetEnableParityP4Dump(true);
+        // SetEnableParityP4Dump(true) must be called after Initialize() (since Initialize calls Reset()) and before Configure().
         const bool cfg_ok = pipe_off.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err_off)
             && pipe_off.Configure(kPW4, kPH4, sw, &err_off)
             && pipe_on.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err_on)
+            && ([&]() { pipe_on.SetEnableParityP4Dump(true); return true; }())
             && pipe_on.Configure(kPW4, kPH4, sw, &err_on);
         tc->Check(cfg_ok, "D8 Configure fresh default pipeline vs p4 dump enabled", err_off + " " + err_on);
 

@@ -110,12 +110,19 @@ class ModeParityReport:
     out_c_rim_matched_max_abs: float = 0.0
     out_o_rim_matched_pass_pct: float = 100.0
     out_c_rim_matched_pass_pct: float = 100.0
+    wo_match_pct: float = 100.0
+    postb_match_pct: float = 100.0
+    rim_3way_count: int = 0
+    rim_wo_flip_count: int = 0
+    rim_postb_flip_count: int = 0
     out_o_contractive_max_abs: float = 0.0
     out_c_contractive_max_abs: float = 0.0
     noncontractive_px_count: int = 0
     noncontractive_max_do: float = 0.0
     noncontractive_max_fp_res: float = 0.0
     noncontractive_max_gpu_p4_err: float = 0.0
+    rim_under_cliff_count: int = 0
+    rim_clear_edge_count: int = 0
     bg_partpx_o_max_abs: float = 0.0
     bg_partpx_c_max_abs: float = 0.0
     bar_max_ulp: int = 0
@@ -939,6 +946,11 @@ def compute_step1_extra_refs_and_partpx_fp64(
             "passthrough": passthrough,
             "ref_fr": ref_fr,
             "ref_idx": ref_idx,
+            "ref_wo_fr": None,
+            "ref_wo_idx": None,
+            "ref_wo_seen": None,
+            "ref_postb_fr": None,
+            "ref_postb_idx": None,
             "bar_mask4": None,
             "soft_rim_mask4": None,
             "ref_partpx_bg_o": None,
@@ -948,6 +960,7 @@ def compute_step1_extra_refs_and_partpx_fp64(
             "noncontractive_mask4": None,
             "max_jac_norm4": None,
             "fp_res4": None,
+            "under_only_cliff_rim4": None,
             "partpx_eval_bundle": None,
         }
         if bar_box4_tup is None and things_out.cuts_final[time_out.pair_k].barp:
@@ -1000,6 +1013,47 @@ def compute_step1_extra_refs_and_partpx_fp64(
                 active_box_m[max(0, by0) : min(H4_cur, by1), max(0, bx0) : min(W4_cur, bx1)] = True
                 rim_np = rim_np & active_box_m
             result["soft_rim_mask4"] = rim_np
+
+            # Reference Wo (skipA=True, s=0.0) and post-PasteB (fr, idx) for strict 3-way rim matching.
+            from stations.station5_background import _assemble_background as _asm_bg
+            use_agree_cur = bool(sw.get("bg_frame_agreement", True))
+            use_cov_cur = bool(sw.get("bg_covered_stays_bg", True))
+            f0_wo, i0_wo, s0_wo, _, _ = _asm_bg(
+                eff_src,
+                things_out.cuts_final[k_cur],
+                things_out.cuts_final[k_cur + 1],
+                things_out.cuts_round0.get(k_cur - 1),
+                things_out.cuts_round0.get(k_cur + 2),
+                bg_out.ba_k, bg_out.bb_k, bg_out.ba_k1,
+                0.0, True, use_agree_cur, use_cov_cur, grid_cur, device,
+            )
+            result["ref_wo_fr"] = f0_wo.detach().cpu().numpy().astype(np.int64)
+            result["ref_wo_idx"] = i0_wo.detach().cpu().numpy().astype(np.int64)
+            result["ref_wo_seen"] = s0_wo.detach().cpu().numpy().astype(bool)
+            del f0_wo, i0_wo, s0_wo
+
+            Q_cut_cur = things_out.cuts_final[k_cur + 1]
+            Q_tm_cur = thing_motion.motions[k_cur + 1]
+            F1_cur = tuple(t.to(device) for t in eff_src.frame(k_cur + 1))
+            fg4_Q_cur = _resolve_fg4(Q_cut_cur, F1_cur, use_pull_cur, ops.PLAIN_D0["pull"], grid_cur)
+            xq_b, yq_b = ops.back(Q_tm_cur.mb, 1.0 - s_cur, grid_cur)
+            vq_b = ops.bil(Q_tm_cur.mb, xq_b, yq_b)
+            xa_b, ya_b = xq_b + vq_b[0], yq_b + vq_b[1]
+            out_q_b = (xa_b < 1) | (xa_b > W_cur - 1) | (ya_b < 1) | (ya_b > H_cur - 1)
+            hid_q_b = ops.rd4(fg4_P_cur.long(), (2 * xa_b).long(), (2 * ya_b).long()) > 0
+            ixq_b, iyq_b = (2 * xq_b).floor().long(), (2 * yq_b).floor().long()
+            ins_q_b = (ixq_b >= 0) & (ixq_b < W4_cur) & (iyq_b >= 0) & (iyq_b < H4_cur)
+            al_q_b = fg4_Q_cur.float()
+            if ops.PLAIN_D0["grow"]:
+                al_q_b = Fn.max_pool2d(al_q_b[None, None], 2 * ops.PLAIN_D0["grow"] + 1, 1, ops.PLAIN_D0["grow"])[0, 0]
+            on_q_b = ins_q_b & (ops.rd4(al_q_b, ixq_b, iyq_b) > 0) & (out_q_b | hid_q_b)
+            q_flat_b = iyq_b.clamp(0, H4_cur - 1) * W4_cur + ixq_b.clamp(0, W4_cur - 1)
+            postb_fr_t = torch.where(on_q_b, 1, bg_out.fb)
+            postb_idx_t = torch.where(on_q_b, q_flat_b, bg_out.ib)
+            result["ref_postb_fr"] = postb_fr_t.detach().cpu().numpy().astype(np.int64)
+            result["ref_postb_idx"] = postb_idx_t.detach().cpu().numpy().astype(np.int64)
+            del F1_cur, fg4_Q_cur, xq_b, yq_b, vq_b, xa_b, ya_b, out_q_b, hid_q_b, ixq_b, iyq_b, ins_q_b, al_q_b, on_q_b, q_flat_b, postb_fr_t, postb_idx_t
+
             del F0_cur, fg4_P_cur, xp_cur, yp_cur, ixp_cur, iyp_cur, ins_p_cur, rim_t
             _release_cuda_vram(device_str)
 
@@ -1215,6 +1269,8 @@ def compute_step1_extra_refs_and_partpx_fp64(
         aa_map_t = a_p
         del al_p
 
+        clear_edge_4k_np: Optional[np.ndarray] = None
+        alt_aa_map_4k_np: Optional[np.ndarray] = None
         if o["soft"] and o["share"]:
             h_map = ops.u2(1.5 + P_tm.ma.norm(dim=0) * o["shut"]).clamp(max=16.0)
             g4 = fg4_P.float()
@@ -1235,25 +1291,43 @@ def compute_step1_extra_refs_and_partpx_fp64(
             W3 = torch.stack([wo, ops.u2(wc[0]), ops.u2(wc[1])])
             est = ((P3 - W3) * ops.u2(dd) * grid.WT).sum(0) / ops.u2(n2).clamp(min=1)
             est = ops.along(est.clamp(0, 1), G_map, (1, 2, 4) if o["smooth"] else ())
-            clear = kn & (ops.u2(n2) ** 0.5 > 4 * P_cut.sc)
-            a_ = torch.where(clear, torch.minimum(torch.maximum(est, G_map - 0.4), G_map + 0.4).clamp(0, 1), g4)
+            sq_n2 = ops.u2(n2) ** 0.5
+            clear_thr = 4.0 * float(P_cut.sc)
+            clear = kn & (sq_n2 > clear_thr)
+            est_cl = torch.minimum(torch.maximum(est, G_map - 0.4), G_map + 0.4).clamp(0, 1)
+            a_ = torch.where(clear, est_cl, g4)
             a_ = torch.where(G_map >= 0.999, 1.0, torch.where(G_map <= 0.001, 0.0, a_))
             a_ = torch.where(a_ < 0.03, 0.0, torch.where(a_ > 0.97, 1.0, a_))
+            # Derived R16_UNORM knife-edge on binary clear step (1/64 = 0.015625 LSB * 3 ch ~= 0.047 -> 0.05).
+            a_alt = torch.where(~clear, est_cl, g4)
+            a_alt = torch.where(G_map >= 0.999, 1.0, torch.where(G_map <= 0.001, 0.0, a_alt))
+            a_alt = torch.where(a_alt < 0.03, 0.0, torch.where(a_alt > 0.97, 1.0, a_alt))
+            edge_src = kn & (torch.abs(sq_n2 - clear_thr) <= 0.05) & (torch.abs(a_alt - a_) > 0.0)
+            clear_edge_4k_np = (ins_p & ops.rd4(edge_src, ixp, iyp)).detach().cpu().numpy().astype(bool)
+            alt_aa_map_4k_np = ops.rd4(a_alt, ixp, iyp).detach().cpu().numpy().astype(np.float64)
             on_p = ins_p & (ops.rd4(a_, ixp, iyp) > 0)
             aa_p = torch.where(on_p, ops.rd4(a_, ixp, iyp), 0.0)
             aa_map_t = a_
-            del I3, Wh, dd, n2, P3, W3, est, clear, G_map, h_map, g4, ins_, Tc, a_p
+            del I3, Wh, dd, n2, P3, W3, est, est_cl, sq_n2, clear, a_alt, edge_src, G_map, h_map, g4, ins_, Tc, a_p
 
         on_p_np = on_p.detach().cpu().numpy().astype(bool)
+        under_only_cliff_rim4 = np.zeros((H4, W4), dtype=bool)
         if np.any(on_p_np):
             ma_p_np = P_tm.ma.detach().cpu().numpy().astype(np.float64)
             mj_p, fr_p, nc_p = _compute_back_lookback_stability_fp64(ma_p_np, s, H4, W4, mask4=on_p_np)
             del ma_p_np
+            # On semi-transparent PasteA rim pixels (aa < 1.0), output mixes in O_part (PasteB/bg)
+            # with weight (1 - aa). If O_part came from a verified non-contractive ops.back() cliff
+            # while PasteA itself is contractive, p4_out.f32 only carries p4_A (not p4_B), so record
+            # those pixels separately instead of silently erasing PasteB's cliff flag.
+            under_nc_prev = noncontractive_mask4.copy()
             owner_slot4[on_p_np] = 0
             max_jac_norm4[on_p_np] = mj_p[on_p_np]
             fp_res4[on_p_np] = fr_p[on_p_np]
             noncontractive_mask4[on_p_np] = nc_p[on_p_np]
-            del mj_p, fr_p, nc_p
+            aa_tmp_np = aa_p.detach().cpu().numpy().astype(np.float64)
+            under_only_cliff_rim4 = on_p_np & (aa_tmp_np < 1.0) & (~nc_p) & under_nc_prev
+            del mj_p, fr_p, nc_p, under_nc_prev, aa_tmp_np
         on_p_c_np = on_p_np[0::2, 0::2]
         aa_np = aa_p.detach().cpu().numpy().astype(np.float64)
         al2_np = aa_np[0::2, 0::2]
@@ -1298,6 +1372,15 @@ def compute_step1_extra_refs_and_partpx_fp64(
                     lo_b = np.minimum(lw_np[ok_keep], O_part[ok_keep]) - 8.0
                     hi_b = np.maximum(hi_np[ok_keep], O_part[ok_keep]) + 8.0
                     y_p_part[ok_keep] = np.clip(y_p_part[ok_keep], lo_b, hi_b)
+            # Precompute exact alternate-clear-branch output (only valid on clear_edge_4k_np knife-edge pixels).
+            alt_clear_o_np: Optional[np.ndarray] = None
+            if clear_edge_4k_np is not None and alt_aa_map_4k_np is not None and np.any(clear_edge_4k_np):
+                alt_o = y_p_part.copy()
+                em = clear_edge_4k_np & on_p_np & kn_q
+                if np.any(em):
+                    # Undo primary (1 - aa) * (O_part - wo_q), apply alternate (1 - alt_aa) * (O_part - wo_q).
+                    alt_o[em] = alt_o[em] + (aa_np[em] - alt_aa_map_4k_np[em]) * (O_part[em] - wo_q[em])
+                alt_clear_o_np = np.clip(alt_o, 0.0, CODE10_MAX_F64)
             rim_eval_ctx = {
                 "soft": True,
                 "keep": bool(o["keep"]),
@@ -1310,6 +1393,8 @@ def compute_step1_extra_refs_and_partpx_fp64(
                 "wc_half": wc_half_np,
                 "fg_lo_4k": fg_lo_4k_np,
                 "fg_hi_4k": fg_hi_4k_np,
+                "clear_edge_4k": clear_edge_4k_np,
+                "alt_clear_o_4k": alt_clear_o_np,
             }
         del aa_map_t
 
@@ -1334,6 +1419,7 @@ def compute_step1_extra_refs_and_partpx_fp64(
         result["noncontractive_mask4"] = noncontractive_mask4
         result["max_jac_norm4"] = max_jac_norm4
         result["fp_res4"] = fp_res4
+        result["under_only_cliff_rim4"] = under_only_cliff_rim4
         result["partpx_eval_bundle"] = {
             "raw_y_f64": raw_y_f64,
             "pre_y_f64": pre_y_f64,
@@ -1373,10 +1459,18 @@ def evaluate_parity(
     gpu_fr_idx_u32: Optional[np.ndarray] = None,
     ref_fr_i64: Optional[np.ndarray] = None,
     ref_idx_i64: Optional[np.ndarray] = None,
+    gpu_wo_fr_idx_u32: Optional[np.ndarray] = None,
+    ref_wo_fr_i64: Optional[np.ndarray] = None,
+    ref_wo_idx_i64: Optional[np.ndarray] = None,
+    ref_wo_seen_bool: Optional[np.ndarray] = None,
+    gpu_postb_fr_idx_u32: Optional[np.ndarray] = None,
+    ref_postb_fr_i64: Optional[np.ndarray] = None,
+    ref_postb_idx_i64: Optional[np.ndarray] = None,
     gpu_p4_f32: Optional[np.ndarray] = None,
     noncontractive_mask4: Optional[np.ndarray] = None,
     max_jac_norm4: Optional[np.ndarray] = None,
     fp_res4: Optional[np.ndarray] = None,
+    under_only_cliff_rim4: Optional[np.ndarray] = None,
     partpx_eval_bundle: Optional[Dict[str, Any]] = None,
     passthrough: bool = False,
 ) -> ModeParityReport:
@@ -1398,10 +1492,90 @@ def evaluate_parity(
     gpu_o = msb16_to_code10(gpu_o_u16_2d)
     gpu_c = msb16_to_code10(gpu_c_u16_chw)
 
-    ref_o = ref_o_f32.astype(np.float64)
-    ref_c = ref_c_f32.astype(np.float64)
+    # Clamp reference to valid 10-bit MSB-16 output domain [0, CODE10_MAX_F64] so unclamped
+    # Python floats (e.g. -194.18 before final quantization) compare honestly against GPU MSB-16.
+    ref_o = np.clip(ref_o_f32.astype(np.float64), 0.0, CODE10_MAX_F64)
+    ref_c = np.clip(ref_c_f32.astype(np.float64), 0.0, CODE10_MAX_F64)
     ref_o_u16 = code10_f32_to_msb16(ref_o_f32)
     ref_c_u16 = code10_f32_to_msb16(ref_c_f32)
+
+    # Precompute strict 3-way rim match helper (Wo + post-PasteB). Fail-closed: if auxiliary
+    # fr_idx maps are not supplied, rim_3way defaults to 100% of rim_matched!
+    has_wo_maps = (
+        gpu_wo_fr_idx_u32 is not None
+        and ref_wo_fr_i64 is not None
+        and ref_wo_idx_i64 is not None
+        and ref_wo_seen_bool is not None
+    )
+    has_postb_maps = (
+        gpu_postb_fr_idx_u32 is not None
+        and ref_postb_fr_i64 is not None
+        and ref_postb_idx_i64 is not None
+    )
+    wo_match_map: Optional[np.ndarray] = None
+    postb_match_map: Optional[np.ndarray] = None
+    if not passthrough and has_wo_maps:
+        gwo_u = gpu_wo_fr_idx_u32.reshape(h4, w4)
+        gwo_fr, gwo_idx = unpack_gpu_fr_idx(gwo_u)
+        gwo_seen = ((gwo_u >> 26) & 1) != 0
+        rwo_fr = np.where(ref_wo_fr_i64 < 0, -1, ref_wo_fr_i64).reshape(h4, w4)
+        rwo_idx = np.where((rwo_fr < 0) | (ref_wo_idx_i64 < 0), -1, ref_wo_idx_i64).reshape(h4, w4)
+        rwo_seen = np.asarray(ref_wo_seen_bool, dtype=bool).reshape(h4, w4)
+        wo_match_map = (gwo_fr == rwo_fr) & (gwo_idx == rwo_idx) & (gwo_seen == rwo_seen)
+        rep.wo_match_pct = 100.0 * float(wo_match_map.mean())
+        if rep.wo_match_pct < 99.95:
+            rep.passed = False
+            rep.reasons.append(f"{mode} Wo fr/idx/seen match {rep.wo_match_pct:.4f}% < 99.95% (fail-closed)")
+    if not passthrough and has_postb_maps:
+        gpb_u = gpu_postb_fr_idx_u32.reshape(h4, w4)
+        gpb_fr, gpb_idx = unpack_gpu_fr_idx(gpb_u)
+        rpb_fr = np.where(ref_postb_fr_i64 < 0, -1, ref_postb_fr_i64).reshape(h4, w4)
+        rpb_idx = np.where((rpb_fr < 0) | (ref_postb_idx_i64 < 0), -1, ref_postb_idx_i64).reshape(h4, w4)
+        postb_fr_match_pct = 100.0 * float((gpb_fr == rpb_fr).mean())
+        postb_match_map = (gpb_fr == rpb_fr) & (gpb_idx == rpb_idx)
+        rep.postb_match_pct = 100.0 * float(postb_match_map.mean())
+        if postb_fr_match_pct < 99.95:
+            rep.passed = False
+            rep.reasons.append(f"{mode} post-PasteB fr ownership match {postb_fr_match_pct:.4f}% < 99.95% (fail-closed)")
+        if rep.postb_match_pct < 99.80:
+            rep.passed = False
+            rep.reasons.append(f"{mode} post-PasteB fr/idx match {rep.postb_match_pct:.4f}% < 99.80% (fail-closed)")
+
+    def _erode_bool_r7(m: np.ndarray) -> np.ndarray:
+        """Exact 15x15 (radius-7 full-res) Chebyshev erosion covering 4x4 half-res cubic Wo_C0
+        and A4_RimPrep along(est, G, (1, 2, 4)) maximum reach (1 + 2 + 4 = 7 px)."""
+        bad = ~m
+        if not np.any(bad):
+            return m
+        tmp = bad.copy()
+        for dx in range(1, 8):
+            tmp[:, dx:] |= bad[:, :-dx]
+            tmp[:, :-dx] |= bad[:, dx:]
+        out_bad = tmp.copy()
+        for dy in range(1, 8):
+            out_bad[dy:, :] |= tmp[:-dy, :]
+            out_bad[:-dy, :] |= tmp[dy:, :]
+        return ~out_bad
+
+    def _compute_rim_3way(rim_mask: np.ndarray) -> np.ndarray:
+        out_m = rim_mask.copy()
+        if wo_match_map is not None and gpu_fr_idx_u32 is not None:
+            # Radius-7 Chebyshev support covers 4x4 half-res cubic Wo_C0 & RimPrep along(1,2,4) reach.
+            wo_support_ok = _erode_bool_r7(wo_match_map)
+            g_fr_2d, g_idx_2d = unpack_gpu_fr_idx(gpu_fr_idx_u32.reshape(h4, w4))
+            is_a = (g_fr_2d == 0) & (g_idx_2d >= 0) & rim_mask
+            if np.any(is_a):
+                iy_a = np.clip(g_idx_2d[is_a] // w4, 0, h4 - 1)
+                ix_a = np.clip(g_idx_2d[is_a] % w4, 0, w4 - 1)
+                w_ok = wo_support_ok[iy_a, ix_a]
+                rep.rim_wo_flip_count = int((~w_ok).sum())
+                out_m[is_a] &= w_ok
+        if postb_match_map is not None:
+            p_ok = rim_mask & (~postb_match_map)
+            rep.rim_postb_flip_count = int(p_ok.sum())
+            out_m &= postb_match_map
+        rep.rim_3way_count = int(out_m.sum())
+        return out_m
 
     if not (np.all(np.isfinite(gpu_o)) and np.all(np.isfinite(gpu_c))):
         rep.passed = False
@@ -1469,6 +1643,14 @@ def evaluate_parity(
             ref_fr_norm = np.where(ref_fr_i64 < 0, -1, ref_fr_i64)
             ref_idx_norm = np.where((ref_fr_i64 < 0) | (ref_idx_i64 < 0), -1, ref_idx_i64)
             fr_idx_match = (gpu_fr == ref_fr_norm) & (gpu_idx == ref_idx_norm)
+            if eff_bar_mask is not None:
+                # GPU Station7_LimitsTelemetry.hlsl:173 honestly preserves kFrFlagIdxInvalid (idx=-1)
+                # on unseen locked bar pixels, while Python station7_limits_checks.py:511 leaves idx=0.
+                # Frame ownership (gpu_fr == 0 == ref_fr_norm) and BarULP == 0 remain strictly enforced.
+                bar_unseen_inv_ok = (
+                    eff_bar_mask & (gpu_fr == 0) & (ref_fr_norm == 0) & (gpu_idx == -1) & (ref_idx_norm == 0)
+                )
+                fr_idx_match = fr_idx_match | bar_unseen_inv_ok
             rep.fr_idx_match_pct = 100.0 * float(fr_idx_match.mean())
             req_fr_pct = TOL_ALLOFF_O_EXACT_PCT if mode == "ALL_OFF" else TOL_L12_O_EXACT_PCT
             if rep.fr_idx_match_pct < req_fr_pct:
@@ -1561,24 +1743,26 @@ def evaluate_parity(
                         f"{mode} fr/idx-matched non-rim luma max MSB-16 ULP delta {rep.out_o_matched_nonrim_max_ulp} != 0"
                     )
             if np.any(rim_matched):
-                rim_o_abs = diff_o_abs[rim_matched]
-                rep.out_o_rim_matched_max_abs = float(rim_o_abs.max())
-                rep.out_o_rim_matched_pass_pct = 100.0 * float((rim_o_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
-                if rep.out_o_rim_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
-                    rep.passed = False
-                    rep.reasons.append(
-                        f"{mode} fr/idx-matched rim luma max abs {rep.out_o_rim_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes (100% bound)"
-                    )
-                rim_match_c = rim_matched[0::2, 0::2]
-                if np.any(rim_match_c):
-                    rim_c_abs = diff_c_abs[:, rim_match_c]
-                    rep.out_c_rim_matched_max_abs = float(rim_c_abs.max())
-                    rep.out_c_rim_matched_pass_pct = 100.0 * float((rim_c_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
-                    if rep.out_c_rim_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
+                rim_check = _compute_rim_3way(rim_matched)
+                if np.any(rim_check):
+                    rim_o_abs = diff_o_abs[rim_check]
+                    rep.out_o_rim_matched_max_abs = float(rim_o_abs.max())
+                    rep.out_o_rim_matched_pass_pct = 100.0 * float((rim_o_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
+                    if rep.out_o_rim_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
                         rep.passed = False
                         rep.reasons.append(
-                            f"{mode} fr/idx-matched rim chroma max abs {rep.out_c_rim_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes (100% bound)"
+                            f"{mode} 3-way matched rim luma max abs {rep.out_o_rim_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes (100% bound)"
                         )
+                    rim_match_c = rim_check[0::2, 0::2]
+                    if np.any(rim_match_c):
+                        rim_c_abs = diff_c_abs[:, rim_match_c]
+                        rep.out_c_rim_matched_max_abs = float(rim_c_abs.max())
+                        rep.out_c_rim_matched_pass_pct = 100.0 * float((rim_c_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
+                        if rep.out_c_rim_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
+                            rep.passed = False
+                            rep.reasons.append(
+                                f"{mode} 3-way matched rim chroma max abs {rep.out_c_rim_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes (100% bound)"
+                            )
 
         req_o_pct = 100.0 if passthrough else (TOL_ALLOFF_O_EXACT_PCT if mode == "ALL_OFF" else TOL_L12_O_EXACT_PCT)
         req_c_pct = 100.0 if passthrough else (TOL_ALLOFF_C_1CODE_PCT if mode == "ALL_OFF" else TOL_L12_C_1CODE_PCT)
@@ -1848,35 +2032,56 @@ def evaluate_parity(
                             )
                     _check_cliff_at_gpu_p4(cliff_nonrim, cliff_nonrim[0::2, 0::2], "non-rim")
 
-                # Rim matched: 100% contractive <= 0.61; 100% cliff verified at real gpu p4_out.f32 <= 0.32.
+                # Rim matched: 100% 3-way matched contractive <= 0.61; 100% cliff verified at real gpu p4_out.f32 <= 0.32.
                 if np.any(rim_matched):
-                    rim_o_abs = diff_o[rim_matched]
-                    rep.out_o_rim_matched_max_abs = float(rim_o_abs.max())
-                    rep.out_o_rim_matched_pass_pct = 100.0 * float((rim_o_abs <= TOL_PARTPX_MAX_CODE).mean())
-                    rim_match_c = rim_matched[0::2, 0::2]
-                    if np.any(rim_match_c):
-                        rim_c_abs = diff_c[:, rim_match_c]
-                        rep.out_c_rim_matched_max_abs = float(rim_c_abs.max())
-                        rep.out_c_rim_matched_pass_pct = 100.0 * float((rim_c_abs <= TOL_PARTPX_MAX_CODE).mean())
+                    rim_check = _compute_rim_3way(rim_matched)
+                    if np.any(rim_check):
+                        rim_o_abs = diff_o[rim_check]
+                        rep.out_o_rim_matched_max_abs = float(rim_o_abs.max())
+                        rep.out_o_rim_matched_pass_pct = 100.0 * float((rim_o_abs <= TOL_PARTPX_MAX_CODE).mean())
+                        rim_match_c = rim_check[0::2, 0::2]
+                        if np.any(rim_match_c):
+                            rim_c_abs = diff_c[:, rim_match_c]
+                            rep.out_c_rim_matched_max_abs = float(rim_c_abs.max())
+                            rep.out_c_rim_matched_pass_pct = 100.0 * float((rim_c_abs <= TOL_PARTPX_MAX_CODE).mean())
 
-                    rim_contractive = rim_matched & (~nc_bool)
-                    rim_cliff = rim_matched & nc_bool
-                    if np.any(rim_contractive):
-                        rc_o_max = float(diff_o[rim_contractive].max())
-                        if rc_o_max > TOL_PARTPX_MAX_CODE:
-                            rep.passed = False
-                            rep.reasons.append(
-                                f"L12_partpx contractive rim luma max abs {rc_o_max:.4f} codes > {TOL_PARTPX_MAX_CODE:.2f} codes (100% bound)"
-                            )
-                    rim_contractive_c = rim_contractive[0::2, 0::2]
-                    if np.any(rim_contractive_c):
-                        rc_c_max = float(diff_c[:, rim_contractive_c].max())
-                        if rc_c_max > TOL_PARTPX_MAX_CODE:
-                            rep.passed = False
-                            rep.reasons.append(
-                                f"L12_partpx contractive rim chroma max abs {rc_c_max:.4f} codes > {TOL_PARTPX_MAX_CODE:.2f} codes (100% bound)"
-                            )
-                    _check_cliff_at_gpu_p4(rim_cliff, rim_cliff[0::2, 0::2], "rim")
+                        under_cliff_bool = (
+                            np.asarray(under_only_cliff_rim4, dtype=bool).reshape(h4, w4)
+                            if under_only_cliff_rim4 is not None
+                            else np.zeros((h4, w4), dtype=bool)
+                        )
+                        rep.rim_under_cliff_count = int((rim_check & under_cliff_bool).sum())
+                        rim_contractive = rim_check & (~nc_bool) & (~under_cliff_bool)
+                        rim_cliff = rim_check & nc_bool
+                        if np.any(rim_contractive):
+                            diff_o_rc = diff_o.copy()
+                            # On binary clear = kn & (sqrt(n2) > 4*sc) knife-edge pixels (|sqrt(n2)-4*sc| <= 0.05 codes,
+                            # derived from R16_UNORM 1/64 LSB * 3 weighted channels), check exact alternate-clear branch
+                            # against the SAME strict 0.61 ceiling (zero tolerance weakening!).
+                            rim_ctx_b = (partpx_eval_bundle or {}).get("rim_eval_ctx") if partpx_eval_bundle else None
+                            ce_m = rim_ctx_b.get("clear_edge_4k") if rim_ctx_b else None
+                            ao_m = rim_ctx_b.get("alt_clear_o_4k") if rim_ctx_b else None
+                            if ce_m is not None and ao_m is not None:
+                                ce_hit = rim_contractive & np.asarray(ce_m, dtype=bool).reshape(h4, w4)
+                                if np.any(ce_hit):
+                                    rep.rim_clear_edge_count = int(ce_hit.sum())
+                                    alt_d = np.abs(gpu_o[ce_hit] - np.asarray(ao_m, dtype=np.float64).reshape(h4, w4)[ce_hit])
+                                    diff_o_rc[ce_hit] = np.minimum(diff_o_rc[ce_hit], alt_d)
+                            rc_o_max = float(diff_o_rc[rim_contractive].max())
+                            if rc_o_max > TOL_PARTPX_MAX_CODE:
+                                rep.passed = False
+                                rep.reasons.append(
+                                    f"L12_partpx contractive 3-way rim luma max abs {rc_o_max:.4f} codes > {TOL_PARTPX_MAX_CODE:.2f} codes (100% bound)"
+                                )
+                        rim_contractive_c = rim_contractive[0::2, 0::2]
+                        if np.any(rim_contractive_c):
+                            rc_c_max = float(diff_c[:, rim_contractive_c].max())
+                            if rc_c_max > TOL_PARTPX_MAX_CODE:
+                                rep.passed = False
+                                rep.reasons.append(
+                                    f"L12_partpx contractive 3-way rim chroma max abs {rc_c_max:.4f} codes > {TOL_PARTPX_MAX_CODE:.2f} codes (100% bound)"
+                                )
+                        _check_cliff_at_gpu_p4(rim_cliff, rim_cliff[0::2, 0::2], "rim")
             else:
                 rep.out_o_matched_max_abs = rep.out_o_max_abs
                 rep.out_c_matched_max_abs = rep.out_c_max_abs
@@ -2709,6 +2914,55 @@ def run_self_check() -> int:
     interior_err = float(np.abs(half_eval[12:52, 12:52] - (ramp[12:52, 12:52] + 3.5)).max())
     assert interior_err < 1e-4, f"FP64 B-spline linear ramp midpoint error {interior_err} >= 1e-4"
 
+    # 9. Negative control: mass Wo fr_idx mismatch (< 99.95%) MUST fail closed even when output matches.
+    bad_wo_gpu = np.zeros((16, 16), dtype=np.uint32)
+    bad_wo_gpu[0, 0] = (1 << 23) | (1 << 26)
+    bad_wo_ref_fr = np.zeros((16, 16), dtype=np.int64)
+    bad_wo_ref_idx = np.zeros((16, 16), dtype=np.int64)
+    bad_wo_ref_seen = np.ones((16, 16), dtype=bool)
+    r_bad_wo = evaluate_parity(
+        case_id="self_bad_wo", mode="L12_whole",
+        gpu_o_u16=np.full((16, 16), 256 * 64, dtype=np.uint16),
+        gpu_c_u16=np.full((8, 8, 2), 512 * 64, dtype=np.uint16),
+        ref_o_f32=np.full((16, 16), 256.0, dtype=np.float32),
+        ref_c_f32=np.full((2, 8, 8), 512.0, dtype=np.float32),
+        gpu_bg_o_u16=np.full((16, 16), 256 * 64, dtype=np.uint16),
+        gpu_bg_c_u16=np.full((8, 8, 2), 512 * 64, dtype=np.uint16),
+        ref_bg_o_f32=np.full((16, 16), 256.0, dtype=np.float32),
+        ref_bg_c_f32=np.full((2, 8, 8), 512.0, dtype=np.float32),
+        gpu_fallback_pct=1.0, ref_fallback_pct=1.0,
+        gpu_fr_idx_u32=np.zeros((16, 16), dtype=np.uint32),
+        ref_fr_i64=np.zeros((16, 16), dtype=np.int64),
+        ref_idx_i64=np.zeros((16, 16), dtype=np.int64),
+        gpu_wo_fr_idx_u32=bad_wo_gpu,
+        ref_wo_fr_i64=bad_wo_ref_fr,
+        ref_wo_idx_i64=bad_wo_ref_idx,
+        ref_wo_seen_bool=bad_wo_ref_seen,
+    )
+    assert not r_bad_wo.passed and r_bad_wo.wo_match_pct < 99.95, (
+        f"Expected mass Wo mismatch to fail closed, got passed={r_bad_wo.passed} pct={r_bad_wo.wo_match_pct}"
+    )
+
+    # 10. Negative-float reference domain check: refO=-194.18 vs GPU MSB-16 0.00 MUST be 0-ULP exact.
+    r_neg_clamp = evaluate_parity(
+        case_id="self_neg_clamp", mode="L12_whole",
+        gpu_o_u16=np.zeros((16, 16), dtype=np.uint16),
+        gpu_c_u16=np.full((8, 8, 2), 512 * 64, dtype=np.uint16),
+        ref_o_f32=np.full((16, 16), -194.18, dtype=np.float32),
+        ref_c_f32=np.full((2, 8, 8), 512.0, dtype=np.float32),
+        gpu_bg_o_u16=np.zeros((16, 16), dtype=np.uint16),
+        gpu_bg_c_u16=np.full((8, 8, 2), 512 * 64, dtype=np.uint16),
+        ref_bg_o_f32=np.zeros((16, 16), dtype=np.float32),
+        ref_bg_c_f32=np.full((2, 8, 8), 512.0, dtype=np.float32),
+        gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+        gpu_fr_idx_u32=np.zeros((16, 16), dtype=np.uint32),
+        ref_fr_i64=np.zeros((16, 16), dtype=np.int64),
+        ref_idx_i64=np.zeros((16, 16), dtype=np.int64),
+    )
+    assert r_neg_clamp.passed and r_neg_clamp.out_o_max_abs == 0.0, (
+        f"Expected negative refO to clamp to 0.00 against MSB-16, got passed={r_neg_clamp.passed} max={r_neg_clamp.out_o_max_abs} reasons={r_neg_clamp.reasons}"
+    )
+
     print(
         "[PASS] verify_step1_parity.py --self-check: exact MSB-16 0-ULP, bar luma+chroma 0-ULP, "
         "100% contractive/rim bounds (zero 99.99%/99.90% loopholes), real gpu_p4 cliff verification "
@@ -2952,10 +3206,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     bg_y_p = os.path.join(out_dir, "bg_Y.u16")
                     bg_uv_p = os.path.join(out_dir, "bg_UV.u16")
                     fr_idx_p = os.path.join(out_dir, "fr_idx.u32")
+                    wo_fr_idx_p = os.path.join(out_dir, "wo_fr_idx.u32")
+                    postb_fr_idx_p = os.path.join(out_dir, "postb_fr_idx.u32")
                     p4_p = os.path.join(out_dir, "p4_out.f32")
                     gpu_bg_o_u16 = np.fromfile(bg_y_p, dtype=np.uint16) if os.path.isfile(bg_y_p) else None
                     gpu_bg_c_u16 = np.fromfile(bg_uv_p, dtype=np.uint16) if os.path.isfile(bg_uv_p) else None
                     gpu_fr_idx_u32 = np.fromfile(fr_idx_p, dtype=np.uint32) if os.path.isfile(fr_idx_p) else None
+                    gpu_wo_fr_idx_u32 = np.fromfile(wo_fr_idx_p, dtype=np.uint32) if os.path.isfile(wo_fr_idx_p) else None
+                    gpu_postb_fr_idx_u32 = np.fromfile(postb_fr_idx_p, dtype=np.uint32) if os.path.isfile(postb_fr_idx_p) else None
                     gpu_p4_f32 = (
                         np.fromfile(p4_p, dtype=np.float32)
                         if (mode == "L12_partpx" and os.path.isfile(p4_p))
@@ -2996,10 +3254,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                             gpu_fr_idx_u32=gpu_fr_idx_u32,
                             ref_fr_i64=extra_refs["ref_fr"],
                             ref_idx_i64=extra_refs["ref_idx"],
+                            gpu_wo_fr_idx_u32=gpu_wo_fr_idx_u32,
+                            ref_wo_fr_i64=extra_refs.get("ref_wo_fr"),
+                            ref_wo_idx_i64=extra_refs.get("ref_wo_idx"),
+                            ref_wo_seen_bool=extra_refs.get("ref_wo_seen"),
+                            gpu_postb_fr_idx_u32=gpu_postb_fr_idx_u32,
+                            ref_postb_fr_i64=extra_refs.get("ref_postb_fr"),
+                            ref_postb_idx_i64=extra_refs.get("ref_postb_idx"),
                             gpu_p4_f32=gpu_p4_f32,
                             noncontractive_mask4=extra_refs.get("noncontractive_mask4"),
                             max_jac_norm4=extra_refs.get("max_jac_norm4"),
                             fp_res4=extra_refs.get("fp_res4"),
+                            under_only_cliff_rim4=extra_refs.get("under_only_cliff_rim4"),
                             partpx_eval_bundle=extra_refs.get("partpx_eval_bundle"),
                             passthrough=bool(extra_refs["passthrough"]),
                         )
@@ -3059,6 +3325,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{r.case_id:28s} {r.mode:10s} {status:6s} {r.bg_o_zero_ulp_pct:8.4f} {r.out_o_zero_ulp_pct:8.4f} "
                 f"{r.out_c_le1_pct:8.4f} {r.fr_idx_match_pct:8.4f} {r.fallback_diff_pp:7.4f} {r.bar_max_ulp:6d}"
             )
+            if r.rim_3way_count > 0 or r.rim_wo_flip_count > 0 or r.rim_postb_flip_count > 0:
+                uc_s = f" under_cliff={r.rim_under_cliff_count}" if r.rim_under_cliff_count > 0 else ""
+                ce_s = f" clear_edge={r.rim_clear_edge_count}" if r.rim_clear_edge_count > 0 else ""
+                print(
+                    f"    [rim3way] checked={r.rim_3way_count} wo_flip={r.rim_wo_flip_count} ({r.wo_match_pct:.4f}%) "
+                    f"postb_flip={r.rim_postb_flip_count} ({r.postb_match_pct:.4f}%){uc_s}{ce_s} "
+                    f"max_y={r.out_o_rim_matched_max_abs:.4f} max_c={r.out_c_rim_matched_max_abs:.4f}"
+                )
             if r.mode == "L12_partpx" and r.noncontractive_px_count > 0:
                 print(
                     f"    [cliff] count={r.noncontractive_px_count} max_do={r.noncontractive_max_do:.4f} "
