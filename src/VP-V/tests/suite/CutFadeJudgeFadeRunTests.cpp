@@ -3863,18 +3863,18 @@ namespace CutFadeJudgeFadeRunTestsNs
 		TEST_METHOD(H2_LetterboxedFadeMatchesActiveContentOnlyWhileUnmaskedBarsDiverge)
 		{
 			using namespace VpUnit::CutFadeJudge;
-			constexpr uint32_t kBarRows = 18u; // 20% top + 20% bottom letterbox -> 60% active picture (>= 50% required)
+			constexpr uint32_t kBarRows = 22u; // 24.4% top + 24.4% bottom letterbox -> 51.1% active picture (>= 50% IsValidBarRect floor; 4 full bar rows inside 28x14 interior)
 			constexpr uint32_t kActiveY0 = kBarRows;
 			constexpr uint32_t kActiveY1 = kH - kBarRows;
 			constexpr uint32_t kActiveH = kActiveY1 - kActiveY0;
 
 			// Realistic slightly elevated static letterbox bar matte (3 8-bit codes above active shadow black:
 			// passes IsValidBarRect's <= p01 + 4-code uniform-bar bound while exceeding kFadeMinSpread = 1 code).
-			// With 35% of active width in dark shadow (excluded from litCells) and 65% lit fading scene,
-			// masked active cells have 100% fade coverage whereas unmasked 40% static elevated bars drop
-			// coverage to 39 / (39 + 40) < 50% (kFadeSpatialCoverage), genuinely degrading Play().
+			// With 65% of active width in dark shadow (excluded from litCells) and 35% lit fading scene,
+			// masked active cells have 100% fade coverage whereas inside the 28x14 interior unmasked
+			// 4-row static elevated bars drop coverage below 50% (kFadeSpatialCoverage), genuinely degrading Play().
 			constexpr uint16_t kStaticBarMatte = static_cast<uint16_t>(kBlack + 768);
-			const uint32_t kShadowCols = (kW * 35u) / 100u;
+			const uint32_t kShadowCols = (kW * 65u) / 100u;
 			auto makeLetterboxRecord = [&](double gain, uint32_t k, bool setBarRect) -> Record {
 				std::vector<uint16_t> half(size_t(kW) * kH, kStaticBarMatte);
 				for (uint32_t y = kActiveY0; y < kActiveY1; ++y)

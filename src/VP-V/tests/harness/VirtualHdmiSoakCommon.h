@@ -2605,7 +2605,8 @@ namespace SoakCommon
 				loopStart += stallWallDelta;
 			}
 
-			std::this_thread::sleep_until(loopStart + period * (f - loopFrameOrigin + 1));
+			if (f + 1 < opt.totalFrames)
+				std::this_thread::sleep_until(loopStart + period * (f - loopFrameOrigin + 1));
 		}
 
 		const size_t wantedCaptures = opt.captureAtFrames.size() + opt.subVsyncCapturePairAtFrames.size() * 2u;
