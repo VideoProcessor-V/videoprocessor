@@ -13,6 +13,7 @@
 // their one kernel step (the frame's tap and extend are made inline first when P11 needs them and P10 did not make
 // them). Live form (DispatchLive): the same steps in the same order, at once. Off / Original: never constructed.
 
+#include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/AnalysisLane.h>
 #include <VP-V/modules/control/skeleton/gpu/GpuProductCost.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
@@ -38,8 +39,12 @@ namespace Vpv
 		{
 		public:
 			static constexpr size_t kTapRing = 3;         // minimum: live + up to two lane frames in flight
-			static constexpr size_t kMaxTapRing = 7;      // W23-SK-H2: live + up to 6 lane-lead frames in flight
-			static constexpr size_t kLiveTapMargin = 1;   // 1 live slot alongside maxGpuRing (ProductGraph.cpp:389)
+			static constexpr size_t kLiveTapMargin = 1;   // 1 live slot alongside maxGpuRing (ProductGraph.cpp:397)
+			// Derived from ProductGraph.cpp:397 (ring = history + 1 + R + L + q) + kLiveTapMargin:
+			//   kLiveTapMargin (1) + P12 history (1) + current (1) + render-ahead (2) + kAheadCeiling (6) + lane q (1) = 12.
+			// Covers normal 5-frame cinema playback (L=4 -> 8..9 slots) through VpSkeleton::kAheadCeiling (6) without clamping.
+			static constexpr size_t kMaxTapRing =
+				kLiveTapMargin + 1u + 1u + 2u + static_cast<size_t>(VpSkeleton::kAheadCeiling) + 1u;
 
 			struct TapSlotRequirement
 			{

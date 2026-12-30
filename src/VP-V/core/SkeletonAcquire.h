@@ -1014,13 +1014,19 @@ private:
     {
         lastCause_.erase(id);
         lastCauseSeq_.erase(id);
+        lastCauseRetryableAhead_.erase(id);
         if (lastCause_.empty())
             lastCauseEmpty_.store(true, std::memory_order_release);
     }
     void ServedIfAtOrAfter(ProductId id, uint64_t seq)
     {
         const auto it = lastCauseSeq_.find(id);
-        if (it == lastCauseSeq_.end() || seq >= it->second)
+        if (it == lastCauseSeq_.end() || seq >= it->second) {
+            Served(id);
+            return;
+        }
+        const auto ra = lastCauseRetryableAhead_.find(id);
+        if (ra != lastCauseRetryableAhead_.end() && ra->second)
             Served(id);
     }
 
@@ -1120,6 +1126,7 @@ private:
     std::map<ProductId, std::string> names_;
     std::map<ProductId, std::string> lastCause_;
     std::map<ProductId, uint64_t> lastCauseSeq_;
+    std::map<ProductId, bool> lastCauseRetryableAhead_;
     std::atomic<bool> lastCauseEmpty_{ true };
     LaneSlotSource lane_;
     std::function<uint64_t()> fenceCompleted_;

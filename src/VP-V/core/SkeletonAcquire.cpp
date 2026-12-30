@@ -394,6 +394,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
     presentNoted_ = false;
     lastCause_.clear();
     lastCauseSeq_.clear();
+    lastCauseRetryableAhead_.clear();
     lastCauseEmpty_.store(true, std::memory_order_release);
 }
 
@@ -973,11 +974,13 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         const bool isMemoryCause = (cause == AcquireCause::OverBudget
             || cause == AcquireCause::NoLedgerGrant
             || cause == AcquireCause::NotPlannedAhead);
-        if (cause == AcquireCause::ReadbackPending
+        const bool nonLatchedRetryable =
+            cause == AcquireCause::ReadbackPending
             || cause == AcquireCause::LanePending
             || cause == AcquireCause::PresentsStalled
             || (cause == AcquireCause::OwnerDeclined && out.retryableDecline)
-            || (isMemoryCause && (e->ahead || out.retryableDecline))) {
+            || (isMemoryCause && (e->ahead || out.retryableDecline));
+        if (nonLatchedRetryable) {
             // Non-latched async readback pending (S#1 / R1), retryable OwnerDeclined (P1-08), or retryable/ahead
             // memory refusal (Must-Fix #1): erase from memo_ BEFORE notifying waiters so concurrent waiters see
             // the cause while subsequent Acquire calls retry cleanly.
@@ -1010,6 +1013,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         AcquireResult failed = Fail(counters_[id], id, seq, cause);
         if (!reason.empty())
             lastCause_[id] += " (" + reason + ")";
+        if (nonLatchedRetryable && e->ahead)
+            lastCauseRetryableAhead_[id] = true;
         return failed;
     }
     {
@@ -1243,8 +1248,10 @@ AcquireResult SkeletonMemo::TryReadPublishedGpu(ProductId id, uint64_t seq, Vari
     const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
     const Key key{ id, seq, uint8_t(AcquireForm::Gpu), v };
     const auto it = memo_.find(key);
-    if (it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_)
+    if (it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_) {
+        const_cast<SkeletonMemo*>(this)->ServedIfAtOrAfter(id, seq);   // parity with TryReadPublishedCpu: clear stale lastCause_ on GPU hit
         return ResultOf(it->second, AcquireStatus::Reused);
+    }
     if (OnRenderThreadLocked() && (v.IsDefault() || (lane_.matchesVariant && lane_.matchesVariant(id, v))) && lane_.read) {
         LaneSlotSource::Read rd;
         if (lane_.read(id, seq, AcquireForm::Gpu, &rd) == LaneSlotSource::State::Present && rd.gpu.Valid()) {
@@ -1253,6 +1260,7 @@ AcquireResult SkeletonMemo::TryReadPublishedGpu(ProductId id, uint64_t seq, Vari
             r.source = AcquireSource::LaneSlot;
             r.gpu = rd.gpu;
             r.pin = rd.pin;
+            const_cast<SkeletonMemo*>(this)->ServedIfAtOrAfter(id, seq);   // parity with TryReadPublishedCpu: clear stale lastCause_ on lane GPU hit
             return r;
         }
     }
@@ -1366,6 +1374,21 @@ void SkeletonMemo::OnSeal(uint64_t seq)
                     ++sf;
             }
         }
+        // Expire transient ahead-only retryable lastCause_ once the probed frame has reached render and sealed,
+        // so an ahead probe that later ran via another path (e.g. CPU tap fallback) never lingers as a zombie fallback.
+        for (auto ra = lastCauseRetryableAhead_.begin(); ra != lastCauseRetryableAhead_.end();) {
+            const auto sit = lastCauseSeq_.find(ra->first);
+            if (ra->second && (sit == lastCauseSeq_.end() || sit->second <= seq)) {
+                const ProductId pid = ra->first;
+                ra = lastCauseRetryableAhead_.erase(ra);
+                lastCause_.erase(pid);
+                lastCauseSeq_.erase(pid);
+            } else {
+                ++ra;
+            }
+        }
+        if (lastCause_.empty())
+            lastCauseEmpty_.store(true, std::memory_order_release);
         RetireCompletedLocked(drop);
     }
     drop.clear();
@@ -1774,6 +1797,7 @@ AcquireResult SkeletonMemo::Fail(AcquireCounters& c, ProductId id, uint64_t seq,
     ++c.unavailable[size_t(cause)];
     lastCause_[id] = std::string(Token(cause)) + ", frame " + std::to_string(seq);
     lastCauseSeq_[id] = seq;
+    lastCauseRetryableAhead_.erase(id);
     lastCauseEmpty_.store(false, std::memory_order_release);
     AcquireResult r;
     r.status = AcquireStatus::Unavailable;
