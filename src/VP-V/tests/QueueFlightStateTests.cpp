@@ -1226,12 +1226,15 @@ namespace QueueFlightStateTestsNs
 					}
 				};
 				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
-				Assert::IsTrue(callInsideOriginalGate(dispatchSrc, "BuildPendingDropChunks"),
-					L"OnFrameDequeued must emit BuildPendingDropChunks strictly inside a brace-balanced if (!originalOnDequeue) block");
+				const std::string flightSrc = ReadRepoFile("src\\VP-V\\core\\vprenderer\\QueueFlightState.h");
+				Assert::IsTrue(callInsideOriginalGate(dispatchSrc, "BuildDequeueDropActions"),
+					L"OnFrameDequeued must emit BuildDequeueDropActions strictly inside a brace-balanced if (!originalOnDequeue) block");
+				Assert::IsTrue(flightSrc.find("BuildPendingDropChunks") != std::string::npos,
+					L"BuildDequeueDropActions in QueueFlightState.h must delegate drop chunking to BuildPendingDropChunks");
 				// Negative control: call placed after the closing brace of if (!originalOnDequeue) MUST be rejected.
 				const std::string badDispatch =
-					"if (!originalOnDequeue) {\n  int a = 1;\n}\nBuildPendingDropChunks(x, 1, 0);\n";
-				Assert::IsFalse(callInsideOriginalGate(badDispatch, "BuildPendingDropChunks"),
+					"if (!originalOnDequeue) {\n  int a = 1;\n}\nBuildDequeueDropActions(x, 1, 0);\n";
+				Assert::IsFalse(callInsideOriginalGate(badDispatch, "BuildDequeueDropActions"),
 					L"negative control: call outside if (!originalOnDequeue) closing brace must be rejected");
 			}
 		}
@@ -1304,8 +1307,11 @@ namespace QueueFlightStateTestsNs
 
 				const size_t ovfIf = gateBody.find("if (pendingDropOverflowCount > 0u)");
 				const size_t flagDecl = gateBody.find("bool emittedOverflowGap = false;");
-				if (ovfIf == std::string::npos || flagDecl == std::string::npos || flagDecl > ovfIf)
+				if (ovfIf == std::string::npos || flagDecl == std::string::npos)
 					return false;
+				// Production dispatches OverflowGap through BuildDequeueDropActions inside if (!originalOnDequeue):
+				// verify either direct Gap inside if (pendingDropOverflowCount > 0u) OR OverflowGap branch in dropActions.
+				size_t ovfEmitEnd = std::string::npos;
 				const size_t ovfOpen = gateBody.find('{', ovfIf);
 				if (ovfOpen == std::string::npos)
 					return false;
@@ -1313,18 +1319,43 @@ namespace QueueFlightStateTestsNs
 				if (ovfClose == std::string::npos)
 					return false;
 				const std::string ovfBody = gateBody.substr(ovfOpen + 1u, ovfClose - (ovfOpen + 1u));
-				if (ovfBody.find("RendererExtension::NotifyQueue") == std::string::npos ||
-					ovfBody.find("RendererExtension::QueueEvent::Gap") == std::string::npos ||
-					ovfBody.find("emittedOverflowGap = true;") == std::string::npos)
+				const bool directGapInOvf =
+					flagDecl < ovfIf &&
+					ovfBody.find("RendererExtension::NotifyQueue") != std::string::npos &&
+					ovfBody.find("RendererExtension::QueueEvent::Gap") != std::string::npos &&
+					ovfBody.find("emittedOverflowGap = true;") != std::string::npos;
+				if (directGapInOvf)
 				{
-					return false;
+					ovfEmitEnd = ovfClose;
+				}
+				else
+				{
+					const size_t actionsCall = gateBody.find("BuildDequeueDropActions");
+					const size_t ovfKindIf = gateBody.find("Kind::OverflowGap");
+					if (actionsCall == std::string::npos || ovfKindIf == std::string::npos || flagDecl > ovfKindIf)
+						return false;
+					const size_t kindOpen = gateBody.find('{', ovfKindIf);
+					if (kindOpen == std::string::npos)
+						return false;
+					const size_t kindClose = FindEnclosingBlockEnd(gateBody, kindOpen + 1u);
+					if (kindClose == std::string::npos)
+						return false;
+					const std::string kindBody = gateBody.substr(kindOpen + 1u, kindClose - (kindOpen + 1u));
+					if (kindBody.find("RendererExtension::NotifyQueue") == std::string::npos ||
+						kindBody.find("RendererExtension::QueueEvent::Gap") == std::string::npos ||
+						kindBody.find("act.dropListOverflow") == std::string::npos ||
+						kindBody.find("emittedOverflowGap = true;") == std::string::npos)
+					{
+						return false;
+					}
+					ovfEmitEnd = kindClose;
 				}
 
 				// dequeuedMeta.gapBefore must be guarded by && !emittedOverflowGap (no unguarded duplicate Gap).
 				if (gateBody.find("if (dequeuedMeta.gapBefore)") != std::string::npos)
 					return false;
 				const size_t gapGuardIf = gateBody.find("if (dequeuedMeta.gapBefore && !emittedOverflowGap)");
-				if (gapGuardIf == std::string::npos || gapGuardIf < ovfClose)
+				if (gapGuardIf == std::string::npos || gapGuardIf < ovfEmitEnd)
 					return false;
 				const size_t gapOpen = gateBody.find('{', gapGuardIf);
 				if (gapOpen == std::string::npos)
@@ -1341,7 +1372,7 @@ namespace QueueFlightStateTestsNs
 
 				// Both Gap emissions must execute strictly before FramePhase::Begin.
 				const size_t beginPos = gateBody.find("RendererExtension::FramePhase::Begin");
-				return beginPos != std::string::npos && ovfClose < beginPos && gapClose < beginPos;
+				return beginPos != std::string::npos && ovfEmitEnd < beginPos && gapClose < beginPos;
 			};
 
 			// 1. Verify production LvrHostQueueDispatch.cpp satisfies the full contract.

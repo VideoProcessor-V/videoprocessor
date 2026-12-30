@@ -458,7 +458,7 @@ namespace QueueWindowTestsNs
 			p10Fill.aheadReserveBytes = kAheadSplitCompact;
 			p10Fill.stepDownFrameByFrame = false;
 			p10Fill.jobClass = JobClass::Core;
-			p10Fill.aheadDepth = 4;
+			p10Fill.aheadDepth = 1;
 			p10Fill.historyFrames = 0;
 			p10Fill.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
 			Assert::IsTrue(memo.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill) == SkeletonMemo::Registration::Registered);
@@ -468,13 +468,18 @@ namespace QueueWindowTestsNs
 			p10dFill.aheadReserveBytes = 0u;
 			p10dFill.stepDownFrameByFrame = true;
 			p10dFill.jobClass = JobClass::Derived;
-			p10dFill.aheadDepth = 4;
+			p10dFill.aheadDepth = 1;
 			p10dFill.historyFrames = 8;
 			p10dFill.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
 			Assert::IsTrue(memo.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split", p10dFill) == SkeletonMemo::Registration::Registered);
 
-			// Compute exact budget for 2 ahead frames at Compact + D (above 0-ahead base).
-			const uint64_t baseBackBytes = uint64_t(w.back) * (kRenderSplitFull2x + kDPlaneR32f);
+			// Exact AheadBytes base (QueueWindow.cpp:282): (1 + backFrames) render+history frames per product,
+			// plus exactly 2 ahead frames billed at Compact + D.
+			const uint64_t p10BackFrames = uint64_t(w.back);
+			const uint64_t p10dBackFrames = uint64_t(w.back > 8u ? w.back : 8u);
+			const uint64_t baseBackBytes =
+				(1u + p10BackFrames) * kRenderSplitFull2x +
+				(1u + p10dBackFrames) * kDPlaneR32f;
 			const uint64_t grantFor2Ahead = baseBackBytes + 2u * (kAheadSplitCompact + kDPlaneR32f);
 			memo.SetGpuBudget(true, grantFor2Ahead);
 
@@ -498,7 +503,7 @@ namespace QueueWindowTestsNs
 			Assert::IsFalse(p10Cost->stepDownFrameByFrame);
 			Assert::IsTrue(p10Cost->hasOwnBack);
 			Assert::IsTrue(p10Cost->cls == JobClass::Core);
-			Assert::AreEqual<uint16_t>(4u, p10Cost->declaredDepth);
+			Assert::AreEqual<uint16_t>(1u, p10Cost->declaredDepth);
 
 			Assert::AreEqual(kDPlaneR32f, p10dCost->bytesPerFrame);
 			Assert::AreEqual(uint64_t(0), p10dCost->aheadBytesPerFrame);
@@ -506,7 +511,7 @@ namespace QueueWindowTestsNs
 			Assert::IsTrue(p10dCost->hasOwnBack);
 			Assert::AreEqual<uint16_t>(8u, p10dCost->backFrames);
 			Assert::IsTrue(p10dCost->cls == JobClass::Derived);
-			Assert::AreEqual<uint16_t>(4u, p10dCost->declaredDepth);
+			Assert::AreEqual<uint16_t>(1u, p10dCost->declaredDepth);
 
 			const AheadPlan wiredPlan = PlanAheadLadder(need);
 			uint16_t p10Depth = 99u, dDepth = 99u;

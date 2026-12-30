@@ -115,6 +115,11 @@ namespace SkeletonLaneTestsNs
 				failBegin = false;
 				return false;
 			}
+			if (enforceF182HeaderSeq && job.header != nullptr && job.seq != 0 &&
+				job.header->seq != 0 && job.header->seq != job.seq) {
+				++f182StaleHeaderSeqCount;
+				return false;
+			}
 			job_ = job;
 			progress_ = 0;
 			chunks_ = 0;
@@ -149,6 +154,8 @@ namespace SkeletonLaneTestsNs
 		void Cancel(const LaneJobContext&) override { ++cancels; }
 
 		bool failBegin = false;
+		bool enforceF182HeaderSeq = false;
+		uint64_t f182StaleHeaderSeqCount = 0;
 		bool finished = false;
 		uint64_t completed = 0;
 		int begins = 0;
@@ -717,6 +724,48 @@ namespace SkeletonLaneTestsNs
 			Assert::IsTrue(CheckLead(li) == LeadState::BackwardOnArrival, L"lead 0");
 			Assert::IsTrue(std::strlen(LeadText(LeadState::Ok)) > 0 && std::strcmp(LeadText(LeadState::Ok), LeadText(LeadState::Shallow)) != 0, L"texts");
 			Assert::IsTrue(RenderStartSeq(7, 0) == 7 && RenderStartSeq(7, 3) == 10, L"render start");
+		}
+
+		// F182 regression: when a ring slot is recycled on lap 2+, LaneRunner::PrepareJob must refresh
+		// laneHdr.seq to st.seq so SkeletonGpuDispatcher's F182 stale-takeover guard never falsely rejects
+		// valid recycled slots, while a genuinely mismatched header->seq still trips the guard.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F182_RecycledRingSlotRefreshesLaneHeaderSeqAcrossRingLaps)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F182_RecycledRingSlotRefreshesLaneHeaderSeqAcrossRingLaps)
+		{
+			constexpr uint64_t kFrames = 28u; // >= 3 full ring wraps
+			Rig rig(0, 1, false, false, size_t(kFrames) + 4u);
+			rig.fa.enforceF182HeaderSeq = true;
+			uint64_t accepted = 0;
+			for (uint64_t s = 0; s < kFrames; ++s) {
+				rig.Arrive(s + 1);
+				rig.Pump(1000, true, false, false);
+				const std::vector<ProductFrameResult>& r = rig.Seal(s);
+				if (rig.Res(r, kA).seal.reason == SealReason::Accepted)
+					++accepted;
+				Assert::IsTrue(rig.Bytes(kA, s) == Ref(kA, s), L"F182: every recycled-slot frame matches reference");
+				rig.Release(s);
+			}
+			Assert::AreEqual(uint64_t(0), rig.fa.f182StaleHeaderSeqCount,
+				L"F182: recycled ring slots must have refreshed hdr.seq == job.seq across all ring laps");
+			Assert::AreEqual(kFrames, accepted,
+				L"F182: every frame across multiple ring laps must seal Accepted from the lane");
+
+			// Negative control: a genuinely stale header->seq != job.seq still trips the exact F182 check.
+			Header staleHdr{};
+			staleHdr.seq = 1u;
+			LaneJobContext staleJob{};
+			staleJob.seq = 9u;
+			staleJob.header = &staleHdr;
+			uint8_t dummyOut[8] = {};
+			staleJob.out = dummyOut;
+			staleJob.outBytes = sizeof(dummyOut);
+			Fake staleProbe(kA);
+			staleProbe.enforceF182HeaderSeq = true;
+			Assert::IsFalse(staleProbe.Begin(staleJob),
+				L"F182 negative control: mismatched header->seq != job.seq must still be rejected");
+			Assert::AreEqual(uint64_t(1), staleProbe.f182StaleHeaderSeqCount);
 		}
 	};
 }
