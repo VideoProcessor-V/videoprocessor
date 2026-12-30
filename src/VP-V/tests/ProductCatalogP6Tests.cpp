@@ -235,7 +235,7 @@ namespace ProductCatalogP6TestsNs
 			Assert::IsTrue(StartsWith(cfl.module, folder), L"row 11 is the chroma_upscale module");
 			Assert::IsTrue(StartsWith(basic.module, folder), L"row 21 is the chroma_upscale module");
 
-			// Structural: no production source outside the module folder names CflModule / BasicChroma::Gpu or includes their headers.
+                        // Structural: no production source outside the module folder names CflModule or includes ChromaCflGpu.h.
 			size_t scanned = 0;
 			const std::vector<std::string> chromaCallers = ProductionReferences(folder, ChromaEntry(), &scanned);
 			Assert::IsTrue(scanned > 500, L"the scan covered the production sources");

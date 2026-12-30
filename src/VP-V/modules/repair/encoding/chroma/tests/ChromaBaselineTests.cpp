@@ -41,6 +41,7 @@ namespace Tests
 			Assert::IsTrue(res.diag.status == UndoStatus::PassThroughNative);
 			Assert::AreEqual(0, res.diag.resampleCount);
 			Assert::AreEqual(0, std::memcmp(cb420.data.data(), res.cb.data.data(), cb420.data.size() * sizeof(float)));
+                        Assert::AreEqual(0, std::memcmp(cr420.data.data(), res.cr.data.data(), cr420.data.size() * sizeof(float)));
 		}
 
 		TEST_METHOD(Case2_Delivered422AllFiltersBothSitings_LogOnlyDefaultAndExplicitUndo)
@@ -82,6 +83,7 @@ namespace Tests
 					Assert::IsTrue(resLog.diag.status == UndoStatus::LogOnlyObserved);
 					Assert::AreEqual(0, resLog.diag.resampleCount);
 					Assert::AreEqual(0, std::memcmp(delivCb.data.data(), resLog.cb.data.data(), delivCb.data.size() * sizeof(float)));
+                                        Assert::AreEqual(0, std::memcmp(delivCr.data.data(), resLog.cr.data.data(), delivCr.data.size() * sizeof(float)));
 
 					// Explicit undo enabled (post-approval path): recovers coded grid in 1 resample.
 					UndoParams pAct = pLog;
@@ -92,7 +94,20 @@ namespace Tests
 					Assert::AreEqual(1, res.diag.resampleCount);
 					Assert::AreEqual(32, res.cb.width);
 					Assert::AreEqual(32, res.cb.height);
-					Assert::IsTrue(res.diag.maxRoundTripErrorCodes <= DerivedRoundingBoundCodes(10, pAct.regLambda));
+                                        Assert::AreEqual(32, res.cr.width);
+                                        Assert::AreEqual(32, res.cr.height);
+                                        const double bound = DerivedRoundingBoundCodes(10, pAct.regLambda);
+                                        Assert::IsTrue(res.diag.maxRoundTripErrorCodes <= bound);
+                                        double maxCbDiff = 0.0, maxCrDiff = 0.0;
+                                        for (size_t i = 0; i < codedCb.data.size(); ++i)
+                                        {
+                                                const double dCb = std::fabs(static_cast<double>(res.cb.data[i]) - static_cast<double>(codedCb.data[i]));
+                                                const double dCr = std::fabs(static_cast<double>(res.cr.data[i]) - static_cast<double>(codedCr.data[i]));
+                                                if (dCb > maxCbDiff) maxCbDiff = dCb;
+                                                if (dCr > maxCrDiff) maxCrDiff = dCr;
+                                        }
+                                        Assert::IsTrue(maxCbDiff <= bound, L"Case2 recovered Cb must match ground-truth codedCb within rounding bound");
+                                        Assert::IsTrue(maxCrDiff <= bound, L"Case2 recovered Cr must match ground-truth codedCr within rounding bound");
 				}
 			}
 		}
@@ -204,10 +219,27 @@ namespace Tests
 				Assert::IsTrue((rec.reasonBits & SourceGeometry::kChromaReasonDefaultSitingTopLeftPq) != 0u);
 				Assert::IsTrue((rec.reasonBits & SourceGeometry::kChromaReasonLumaSitingMismatchWarn) != 0u);
 			}
-			// Stated Center overrides BT.2020 PQ default and ignores disagreeing luma estimate.
+                        // Stated Center overrides BT.2020 PQ default and ignores disagreeing luma estimate (warn-only).
 			{
 				Assert::IsTrue(SourceGeometry::ResolveChromaSiting(SourceGeometry::ChromaSitingKind::Center, true) ==
 					SourceGeometry::ChromaSitingKind::Center);
+                                ChainChromaDwellTracker tracker;
+                                ChromaDwellObservation obs;
+                                obs.valid = true;
+                                obs.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv420;
+                                obs.isBt2020Pq = true;
+                                obs.statedSiting = SourceGeometry::ChromaSitingKind::Center;
+                                obs.sitingMargin = 0.50;
+                                obs.siting = ChromaGridSiting::Left;
+                                for (int i = 0; i < 4; ++i)
+                                        (void)tracker.Update(obs, true, false);
+                                const auto& rec = tracker.Current();
+                                Assert::IsTrue(rec.effectiveSitingForUndo == SourceGeometry::ChromaSitingKind::Center,
+                                        L"stated Center must win over BT.2020 PQ default and disagreeing luma inference");
+                                Assert::IsTrue(rec.estimatedSiting == SourceGeometry::ChromaSitingKind::Left,
+                                        L"disagreeing luma estimate should still be recorded for diagnostics");
+                                Assert::IsTrue((rec.reasonBits & SourceGeometry::kChromaReasonLumaSitingMismatchWarn) != 0u,
+                                        L"disagreeing luma estimate must set mismatch warning flag");
 			}
 		}
 
@@ -278,6 +310,8 @@ namespace Tests
 			Assert::IsTrue(out.undoLogLine.find("logOnly=yes") != std::string::npos, L"log line must stay log-only");
 			Assert::AreEqual(0, std::memcmp(delivCb.data.data(), out.cb.data.data(), delivCb.data.size() * sizeof(float)),
 				L"log-only mode must leave delivered Cb bit-exact untouched");
+                        Assert::AreEqual(0, std::memcmp(delivCr.data.data(), out.cr.data.data(), delivCr.data.size() * sizeof(float)),
+                                L"log-only mode must leave delivered Cr bit-exact untouched");
 		}
 
 		TEST_METHOD(Cr2PassThrough_BitExactAndZeroDelta)
@@ -298,11 +332,15 @@ namespace Tests
 		TEST_METHOD(RoundTripTruthCheck_CorruptedCellRevertedCleanCellVerified)
 		{
 			const MasterFrame444 m = GenerateMaster444(64, 64, 10, false, 0, 909ULL);
-			const PlaneBufferF32 coded = Downsample(m.cb, 32, 32);
+                        const PlaneBufferF32 codedCb = Downsample(m.cb, 32, 32);
+                        const PlaneBufferF32 codedCr = Downsample(m.cr, 32, 32);
 			const ActiveRect full = { 0, 0, 32, 32 };
-			PlaneBufferF32 deliv;
-			ApplyForwardCpu(coded, 64, 64, SourceGeometry::PlayerChromaFilter::Bilinear, SourceGeometry::ChromaSitingKind::Left, full, deliv);
-			deliv.At(32, 32) += 40.0f;
+                        PlaneBufferF32 delivCb, delivCr;
+                        ApplyForwardCpu(codedCb, 64, 64, SourceGeometry::PlayerChromaFilter::Bilinear, SourceGeometry::ChromaSitingKind::Left, full, delivCb);
+                        ApplyForwardCpu(codedCr, 64, 64, SourceGeometry::PlayerChromaFilter::Bilinear, SourceGeometry::ChromaSitingKind::Left, full, delivCr);
+                        delivCb.At(32, 32) += 40.0f;
+                        const float expectedRevertedCb = delivCb.At(32, 32);
+                        const float expectedRevertedCr = delivCr.At(32, 32);
 
 			UndoParams p;
 			p.enabled = true;
@@ -316,10 +354,63 @@ namespace Tests
 			p.chain.statedSiting = SourceGeometry::ChromaSitingKind::Left;
 			p.chain.logOnly = false;
 
-			const UndoResult res = ApplyUndoCpu(deliv, deliv, p);
+                        const UndoResult res = ApplyUndoCpu(delivCb, delivCr, p);
 			Assert::IsTrue(res.diag.revertedCells > 0);
 			Assert::IsTrue(res.diag.verifiedCells > 0);
 			Assert::AreEqual(static_cast<uint8_t>(1u), res.revertedMask[32 * 64 + 32]);
+                        // Reverted cell writes delivered pixel value(s) back to coded cell (16, 16);
+                        // neighbor (32, 33) shares the same coded cell under 2x2 vertical mapping and may overwrite if also flagged.
+                        const bool neighborFlagged = (res.revertedMask[33 * 64 + 32] != 0u);
+                        const float expectedCellCb = neighborFlagged ? delivCb.At(32, 33) : expectedRevertedCb;
+                        const float expectedCellCr = neighborFlagged ? delivCr.At(32, 33) : expectedRevertedCr;
+                        Assert::IsTrue(
+                                std::fabs(res.cb.At(16, 16) - expectedCellCb) <= 1e-4f ||
+                                std::fabs(res.cb.At(16, 16) - expectedRevertedCb) <= 1e-4f,
+                                L"reverted coded Cb cell must carry the delivered corrupted pixel value (or flagged neighbor)");
+                        Assert::IsTrue(
+                                std::fabs(res.cr.At(16, 16) - expectedCellCr) <= 1e-4f ||
+                                std::fabs(res.cr.At(16, 16) - expectedRevertedCr) <= 1e-4f,
+                                L"reverted coded Cr cell must carry the corresponding delivered Cr pixel value (or flagged neighbor)");
+                        // Clean cell far from the corruption must stay verified and accurate.
+                        Assert::AreEqual(static_cast<uint8_t>(0u), res.revertedMask[4 * 64 + 4]);
+                        const double bound = DerivedRoundingBoundCodes(10, p.regLambda);
+                        Assert::IsTrue(std::fabs(static_cast<double>(res.cb.At(2, 2)) - static_cast<double>(codedCb.At(2, 2))) <= bound,
+                                L"clean Cb cell must remain accurate within rounding bound");
+                        Assert::IsTrue(std::fabs(static_cast<double>(res.cr.At(2, 2)) - static_cast<double>(codedCr.At(2, 2))) <= bound,
+                                L"clean Cr cell must remain accurate within rounding bound");
+                }
+
+                // RED on a0abc2fb5 -> GREEN after F2-05 prod fix:
+                // ClearEstimateToNative() must reset siting votes and totalDwellFrames_ when subsampling switches to 4:4:4.
+                TEST_METHOD(DwellTracker_ClearEstimateToNative_ClearsSitingVotesAndDwell)
+                {
+                        using namespace SourceIdentity::Chain;
+                        ChainChromaDwellTracker tracker;
+                        ChromaDwellObservation obs;
+                        obs.valid = true;
+                        obs.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv420;
+                        obs.isBt2020Pq = false;
+                        obs.statedSiting = SourceGeometry::ChromaSitingKind::Unknown;
+                        obs.sitingMargin = 0.50;
+                        obs.siting = ChromaGridSiting::Center;
+                        for (int i = 0; i < 6; ++i)
+                                (void)tracker.Update(obs, true, false);
+                        Assert::IsTrue(tracker.Current().estimatedSiting == SourceGeometry::ChromaSitingKind::Center);
+                        Assert::AreEqual(static_cast<uint16_t>(6u), tracker.Current().dwellFrames);
+
+                        // True 4:4:4 frame triggers ClearEstimateToNative().
+                        obs.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv444;
+                        (void)tracker.Update(obs, true, false);
+                        Assert::IsTrue(tracker.Current().estimatedSiting == SourceGeometry::ChromaSitingKind::Unknown);
+
+                        // One new 4:2:0 frame voting Left must NOT be outvoted by stale Center votes from before the reset.
+                        obs.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv420;
+                        obs.siting = ChromaGridSiting::Left;
+                        const auto& after = tracker.Update(obs, true, false);
+                        Assert::IsTrue(after.estimatedSiting == SourceGeometry::ChromaSitingKind::Unknown,
+                                L"ClearEstimateToNative must clear stale siting votes");
+                        Assert::AreEqual(static_cast<uint16_t>(1u), after.dwellFrames,
+                                L"ClearEstimateToNative must reset totalDwellFrames_");
 		}
 	};
 }

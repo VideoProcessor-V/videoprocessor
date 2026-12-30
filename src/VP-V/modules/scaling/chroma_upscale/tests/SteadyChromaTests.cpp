@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
@@ -45,9 +46,21 @@ namespace SteadyChromaTestsNs
 	using SteadyChroma::ActiveRect;
 	using SteadyChroma::Plane;
 
-	constexpr const char* kVectorPath = "C:\\dev\\gemini-handoff\\chroma-enlarge-02\\enlarge2_vectors.npz";
+        // F3-03: avoid hardcoded developer filesystem paths; check VPV_ENLARGE2_VECTORS_PATH first,
+        // then fall back to repo-relative test_data/enlarge2_vectors.npz (still hard-asserts if absent).
+        constexpr const char* kVectorEnvVar = "VPV_ENLARGE2_VECTORS_PATH";
+        constexpr const char* kDefaultRelVectorPath = "test_data/enlarge2_vectors.npz";
 	constexpr double kParityToleranceCodes = 0.1;
 	constexpr double kPi = 3.14159265358979323846;
+
+        std::string ResolveVectorPath()
+        {
+                char buf[1024] = {};
+                const DWORD n = GetEnvironmentVariableA(kVectorEnvVar, buf, static_cast<DWORD>(sizeof(buf)));
+                if (n > 0 && n < sizeof(buf))
+                        return std::string(buf, n);
+                return std::string(kDefaultRelVectorPath);
+        }
 
 	static const char* const kCases[6] = {
 		"c422_left",
@@ -419,8 +432,11 @@ namespace SteadyChromaTestsNs
 
 	std::vector<VectorCase> LoadAllCases()
 	{
+                const std::string vectorPath = ResolveVectorPath();
 		std::map<std::string, Npz::Array> map;
-		Assert::IsTrue(Npz::Load(kVectorPath, map), L"Failed to load enlarge2_vectors.npz");
+                const std::wstring errMsg = Wide("Failed to load enlarge2_vectors.npz from '" + vectorPath +
+                        "' (set " + std::string(kVectorEnvVar) + " or place at " + std::string(kDefaultRelVectorPath) + ")");
+                Assert::IsTrue(Npz::Load(vectorPath.c_str(), map), errMsg.c_str());
 		std::vector<VectorCase> cases;
 		for (const char* name : kCases)
 		{
@@ -992,18 +1008,68 @@ namespace SteadyChromaTestsNs
 				const auto rP0 = SteadyChroma::Upsample(vc.Y, vc.Cb, vc.Cr, vc.shiftX(), vc.shiftY(), ActiveRect{}, 10, p0);
 				worstPull0 = (std::max)(worstPull0, (std::max)(MaxAbsDiff(rP0.cb, vc.refCb), MaxAbsDiff(rP0.cr, vc.refCr)));
 
+                                // F3-06: Control #5 (SELF) is a fixture-separation sanity check using test-only SelfRef::Run
+                                // (not a production regression control). Kept once in CPU tests only.
 				const auto rSelf = SelfRef::Run(vc);
 				worstSelf = (std::max)(worstSelf, (std::max)(MaxAbsDiff(rSelf.cb, vc.refCb), MaxAbsDiff(rSelf.cr, vc.refCr)));
 			}
 			char msg[256];
-			std::snprintf(msg, sizeof msg, "CPU negative controls worst max_err: M=0:%.3f M=1:%.3f left->centred:%.3f PULL=0:%.3f SELF:%.3f",
+                        std::snprintf(msg, sizeof msg, "CPU negative controls worst max_err: M=0:%.3f M=1:%.3f left->centred:%.3f PULL=0:%.3f SELF(fixture-sanity):%.3f",
 				worstM0, worstM1, worstShift, worstPull0, worstSelf);
 			LogLine(msg);
 			Assert::IsTrue(worstM0 > kParityToleranceCodes, L"Negative control M=0 must FAIL");
 			Assert::IsTrue(worstM1 > kParityToleranceCodes, L"Negative control M=1 must FAIL");
 			Assert::IsTrue(worstShift > kParityToleranceCodes, L"Negative control left->centred must FAIL");
 			Assert::IsTrue(worstPull0 > kParityToleranceCodes, L"Negative control PULL=0 must FAIL");
-			Assert::IsTrue(worstSelf > kParityToleranceCodes, L"Negative control SELF must FAIL");
+                        Assert::IsTrue(worstSelf > kParityToleranceCodes, L"Fixture-separation sanity check SELF must FAIL");
+                }
+
+                // RED on a0abc2fb5 -> GREEN after F4-01 prod fix:
+                // SteadyChroma::Upsample must reject unsupported subsampling (4:1:1, 4:4:0) with non-"ok" status.
+                BEGIN_TEST_METHOD_ATTRIBUTE(SteadyCpuRejectsUnsupportedSubsampling)
+                        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+                END_TEST_METHOD_ATTRIBUTE()
+                TEST_METHOD(SteadyCpuRejectsUnsupportedSubsampling)
+                {
+                        // 4:1:1 (fx=4, fy=1)
+                        {
+                                Plane Y(64, 32, 500.0), Cb(16, 32, 512.0), Cr(16, 32, 512.0);
+                                const auto res = SteadyChroma::Upsample(Y, Cb, Cr, -0.5, 0.0, ActiveRect{}, 10);
+                                Assert::AreNotEqual(std::string("ok"), res.status,
+                                        L"4:1:1 subsampling must be rejected by STEADY (only 4:2:0 / 4:2:2 supported)");
+                        }
+                        // 4:4:0 (fx=1, fy=2)
+                        {
+                                Plane Y(32, 64, 500.0), Cb(32, 32, 512.0), Cr(32, 32, 512.0);
+                                const auto res = SteadyChroma::Upsample(Y, Cb, Cr, -0.5, 0.0, ActiveRect{}, 10);
+                                Assert::AreNotEqual(std::string("ok"), res.status,
+                                        L"4:4:0 subsampling must be rejected by STEADY (only 4:2:0 / 4:2:2 supported)");
+                        }
+                }
+
+                // RED on a0abc2fb5 -> GREEN after F4-02 prod fix:
+                // Non-finite chroma (NaN/Inf) must map to neutral 512.0 (10-bit midpoint), NOT 0.0 (bright green).
+                BEGIN_TEST_METHOD_ATTRIBUTE(SteadyCpuNonFiniteChromaStaysNeutral)
+                        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+                END_TEST_METHOD_ATTRIBUTE()
+                TEST_METHOD(SteadyCpuNonFiniteChromaStaysNeutral)
+                {
+                        Plane Y(32, 32, 500.0), Cb(16, 16, 512.0), Cr(16, 16, 512.0);
+                        const double qnan = std::numeric_limits<double>::quiet_NaN();
+                        const double pinf = std::numeric_limits<double>::infinity();
+                        Cb.at(8, 8) = qnan;
+                        Cr.at(8, 8) = pinf;
+                        const auto res = SteadyChroma::Upsample(Y, Cb, Cr, -0.5, 0.0, ActiveRect{}, 10);
+                        Assert::AreEqual(std::string("ok"), res.status);
+                        for (size_t i = 0; i < res.cb.v.size(); ++i)
+                        {
+                                Assert::IsTrue(std::isfinite(res.cb.v[i]), L"output Cb must stay finite");
+                                Assert::IsTrue(std::isfinite(res.cr.v[i]), L"output Cr must stay finite");
+                        }
+                        Assert::IsTrue(std::fabs(res.cb.at(16, 16) - SteadyChroma::Spec::kMidCode10) < 1e-3,
+                                L"NaN Cb must map to neutral 512.0, not 0.0");
+                        Assert::IsTrue(std::fabs(res.cr.at(16, 16) - SteadyChroma::Spec::kMidCode10) < 1e-3,
+                                L"Inf Cr must map to neutral 512.0, not 0.0");
 		}
 	};
 
@@ -1226,7 +1292,7 @@ namespace SteadyChromaTestsNs
 			SteadyChroma::Gpu::Module mod;
 			ScopedModule g(dev.Gpu(), mod);
 
-			double worstM0 = 0.0, worstM1 = 0.0, worstShift = 0.0, worstPull0 = 0.0, worstSelf = 0.0;
+                        double worstM0 = 0.0, worstM1 = 0.0, worstShift = 0.0, worstPull0 = 0.0;
 			for (const auto& vc : cases)
 			{
 				ScopedTex tY(dev.Gpu(), UploadR16(dev.Gpu(), vc.Y));
@@ -1258,19 +1324,15 @@ namespace SteadyChromaTestsNs
 				Assert::IsTrue(mod.Apply(dev.Gpu(), dev.dispatch, src, p, out));
 				Assert::IsTrue(DownloadRg16ToPlanes(dev.Gpu(), out.planes[1].texture, b, r));
 				worstPull0 = (std::max)(worstPull0, (std::max)(MaxAbsDiff(b, vc.refCb), MaxAbsDiff(r, vc.refCr)));
-
-				const auto rSelf = SelfRef::Run(vc);
-				worstSelf = (std::max)(worstSelf, (std::max)(MaxAbsDiff(rSelf.cb, vc.refCb), MaxAbsDiff(rSelf.cr, vc.refCr)));
 			}
 			char msg[256];
-			std::snprintf(msg, sizeof msg, "GPU negative controls worst max_err: M=0:%.3f M=1:%.3f left->centred:%.3f PULL=0:%.3f SELF:%.3f",
-				worstM0, worstM1, worstShift, worstPull0, worstSelf);
+                        std::snprintf(msg, sizeof msg, "GPU negative controls worst max_err: M=0:%.3f M=1:%.3f left->centred:%.3f PULL=0:%.3f",
+                                worstM0, worstM1, worstShift, worstPull0);
 			LogLine(msg);
 			Assert::IsTrue(worstM0 > kParityToleranceCodes);
 			Assert::IsTrue(worstM1 > kParityToleranceCodes);
 			Assert::IsTrue(worstShift > kParityToleranceCodes);
 			Assert::IsTrue(worstPull0 > kParityToleranceCodes);
-			Assert::IsTrue(worstSelf > kParityToleranceCodes);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(SteadyGpu444PassthroughAndRejectsInvalid)
