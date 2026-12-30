@@ -302,7 +302,14 @@ SOAK_PRESENT_SUMMARY_RX = re.compile(
     r"(?:\s+scene_repeats=(\d+))?)?"
 )
 SOAK_OUTPUT_CAPTURE_CLOSED_RX = re.compile(
-    r"SoakV3OutputCapture:\s+closed\s+path=.*?\bframes_captured=(\d+)\s+errors=(\d+)"
+    r"SoakV3OutputCapture:\s+closed\s+path=(.+?)\s+frames_captured=(\d+)\s+errors=(\d+)(?:\s+session=(\d+))?"
+)
+INGRESS_REJECTED_RX = re.compile(
+    r"Capture frame ingress rejected:\s+ordinal=(\d+)\s+streak=(\d+)\s+counter=(\d+)"
+)
+INGRESS_RECOVERED_RX = re.compile(
+    r"Capture frame ingress recovered:\s+rejected=(\d+)\s+first_counter=(\d+)\s+"
+    r"last_counter=(\d+)\s+total_rejected=(\d+)"
 )
 ALPHA_TELEMETRY_RX = re.compile(
     r"Alpha presentation telemetry: generation=(\d+).*?\bsource=(\d+)\s+presented=(\d+)(?:.*?\bsession_frames=(\d+))?"
@@ -321,7 +328,10 @@ LOG_TIMESTAMP_RX = re.compile(
     r"^\s*\[?(?:(\d{4}-\d{2}-\d{2})[T\s])?(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\]?"
 )
 SHADER_COMPILE_RX = re.compile(
-    r"shader.*compil|pl_cache.*\+\d+\s+objects|\+(\d+)\s+objects\s+at\s+source\s+seq",
+    r"Shader compile while playing:\s+\+([1-9]\d*)\s+objects\s+at\s+source\s+seq\s+\d+|"
+    r"Shader compile between frames:\s+\+([1-9]\d*)\s+objects\s+before\s+source\s+seq\s+\d+|"
+    r"Shader compile while playing:\s+further events are counted, not logged\s+\(([1-9]\d*)\s+so far\)|"
+    r"\btranslating\s+(?:GLSL\s+to\s+SPIR-V|HLSL\s+to\s+DXBC)\b",
     re.IGNORECASE,
 )
 FATAL_ERROR_LOG_RX = re.compile(
@@ -1124,6 +1134,8 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
     output_capture_closed_count = 0
     output_capture_frames = 0
     output_capture_errors = 0
+    ingress_rejected_total = 0
+    ingress_rejected_open_streak = 0
     idcancel_routed = False
 
     for line_idx, line in enumerate(log_text.splitlines()):
@@ -1165,18 +1177,29 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
                     summary_drops_by_gen[s_gen] = s_drop
                 if s_sc_rep >= summary_scene_repeats_by_gen.get(s_gen, 0):
                     summary_scene_repeats_by_gen[s_gen] = s_sc_rep
-                # Track queue_depth & repeated_frames per generation (deltas summed per gen).
+                # Track queue_depth & repeated_frames per generation (sum final queue_depth across gens).
                 summary_queue_depth_by_gen[s_gen] = s_qd
                 summary_repeats_by_gen[s_gen] = summary_repeats_by_gen.get(s_gen, 0) + s_rep
                 summary_repeated_frames = sum(summary_repeats_by_gen.values())
-                summary_queue_depth = summary_queue_depth_by_gen[max(summary_queue_depth_by_gen)]
+                summary_queue_depth = sum(summary_queue_depth_by_gen.values())
             present_summaries.append(entry)
 
         m_cap = SOAK_OUTPUT_CAPTURE_CLOSED_RX.search(line)
         if m_cap:
             output_capture_closed_count += 1
-            output_capture_frames += int(m_cap.group(1))
-            output_capture_errors += int(m_cap.group(2))
+            output_capture_frames += int(m_cap.group(2))
+            output_capture_errors += int(m_cap.group(3))
+
+        m_ing_rej = INGRESS_REJECTED_RX.search(line)
+        if m_ing_rej:
+            ingress_rejected_open_streak = max(ingress_rejected_open_streak, int(m_ing_rej.group(2)))
+
+        m_ing_rec = INGRESS_RECOVERED_RX.search(line)
+        if m_ing_rec:
+            tot_rej = int(m_ing_rec.group(4))
+            if tot_rej > ingress_rejected_total:
+                ingress_rejected_total = tot_rej
+            ingress_rejected_open_streak = 0
 
         m_tel = ALPHA_TELEMETRY_RX.search(line)
         if m_tel:
@@ -1306,6 +1329,8 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         "output_capture_closed_count": output_capture_closed_count,
         "output_capture_frames": output_capture_frames,
         "output_capture_errors": output_capture_errors,
+        "ingress_rejected_total": ingress_rejected_total,
+        "ingress_rejected_open_streak": ingress_rejected_open_streak,
         "idcancel_routed": idcancel_routed,
         "osd_panels": osd_panels,
         "pool_exhausted_hits": pool_exhausted_hits,
@@ -1624,11 +1649,14 @@ class RunResult:
     summary_has_accounting: bool = False
     summary_dropped_total: int = 0
     summary_queue_depth: int = 0
+    summary_queue_depth_by_gen: Dict[int, int] = dataclasses.field(default_factory=dict)
     summary_repeated_frames: int = 0
     summary_scene_repeats: int = 0
     backlog_recovery_drops: int = 0
     held_backlog_shed_events: int = 0
     held_backlog_shed_frames: int = 0
+    ingress_rejected_total: int = 0
+    ingress_rejected_open_streak: int = 0
     fatal_error_dialogs: List[str] = dataclasses.field(default_factory=list)
     fatal_error_log_hits: List[str] = dataclasses.field(default_factory=list)
     startup_steady: Dict[str, object] = dataclasses.field(default_factory=dict)
@@ -1970,11 +1998,14 @@ def collect_run_result(
         summary_has_accounting=bool(pol.get("summary_has_accounting", False)),
         summary_dropped_total=int(pol.get("summary_dropped_total", 0)),
         summary_queue_depth=int(pol.get("summary_queue_depth", 0)),
+        summary_queue_depth_by_gen=dict(pol.get("summary_queue_depth_by_gen", {})),  # type: ignore[arg-type]
         summary_repeated_frames=int(pol.get("summary_repeated_frames", 0)),
         summary_scene_repeats=int(pol.get("summary_scene_repeats", 0)),
         backlog_recovery_drops=int(pol.get("backlog_recovery_drops", 0)),
         held_backlog_shed_events=int(pol.get("held_backlog_shed_events", 0)),
         held_backlog_shed_frames=int(pol.get("held_backlog_shed_frames", 0)),
+        ingress_rejected_total=int(pol.get("ingress_rejected_total", 0)),
+        ingress_rejected_open_streak=int(pol.get("ingress_rejected_open_streak", 0)),
         fatal_error_dialogs=list(fatal_error_dialogs or []),
         fatal_error_log_hits=list(pol.get("fatal_error_log_hits", [])),  # type: ignore[arg-type]
         startup_steady=dict(pol.get("startup_steady", {})),  # type: ignore[arg-type]
@@ -2056,15 +2087,36 @@ def check_delivery_accounting(res: RunResult) -> List[str]:
         )
         return errs
     if res.vc_delivered > 0:
+        if res.summary_queue_depth_by_gen:
+            effective_queue_depth = sum(int(v) for v in res.summary_queue_depth_by_gen.values())
+        elif res.present_summaries:
+            qd_by_gen: Dict[int, int] = {}
+            for s in res.present_summaries:
+                if "queue_depth" in s and "generation" in s:
+                    qd_by_gen[int(s["generation"])] = int(s["queue_depth"])
+            effective_queue_depth = sum(qd_by_gen.values()) if len(qd_by_gen) > 1 else res.summary_queue_depth
+        else:
+            effective_queue_depth = res.summary_queue_depth
         shown_unique = res.frames_shown - res.summary_repeated_frames
-        accounted = shown_unique + res.summary_dropped_total + res.summary_queue_depth
+        accounted = (
+            shown_unique
+            + res.summary_dropped_total
+            + effective_queue_depth
+            + res.ingress_rejected_total
+        )
         diff = accounted - res.vc_delivered
         if diff != 0:
+            open_note = (
+                f", unrecovered_ingress_streak={res.ingress_rejected_open_streak}"
+                if res.ingress_rejected_open_streak > 0
+                else ""
+            )
             errs.append(
                 f"R7 FAILED: frame accounting mismatch: "
                 f"shown_unique({res.frames_shown}-{res.summary_repeated_frames}={shown_unique}) + "
-                f"dropped({res.summary_dropped_total}) + queued({res.summary_queue_depth}) = {accounted} "
-                f"!= delivered({res.vc_delivered}) (diff={diff:+d})"
+                f"dropped({res.summary_dropped_total}) + queued({effective_queue_depth}) + "
+                f"ingress_rejected({res.ingress_rejected_total}) = {accounted} "
+                f"!= delivered({res.vc_delivered}) (diff={diff:+d}{open_note})"
             )
     return errs
 
@@ -3517,18 +3569,13 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
         )
     )
     # Strict hard gate (allow_too_slow_classification=False): 640x360@30 must hold < 1% drops even on iGPU.
+    # Warm-cache leg (no empty VP_TEST_SHADER_CACHE_DIR); cold cache is verified strictly by 1d and 1g.
     drop_hard, _, _ = check_drop_and_rate_health(
         res,
         max_drop_ratio=args.max_drop_ratio,
         allow_too_slow_classification=False,
     )
     failures.extend(drop_hard)
-    # MEDIUM #5: Verify empty VP_TEST_SHADER_CACHE_DIR truly forced a cold shader compile.
-    cold_compiles = int((res.startup_steady or {}).get("startup", {}).get("shader_compile_events", 0))
-    if cold_compiles <= 0:
-        failures.append(
-            "COLD CACHE FAILED (1d): expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
-        )
 
     return {
         "name": "1e_laptop_holdable_zero_drop",
@@ -3582,9 +3629,9 @@ def verify_fault_leg_exact_frames(
     check_summary: Dict[str, object],
     injected_frame_ids: Sequence[int],
 ) -> Tuple[bool, List[str], Dict[str, object]]:
-    """R5 (Must-Fix #4): Verify that a negative-control fault leg caught its OWN injected
-    fault at the EXACT injected frame numbers within the captured window (never passing on
-    generic background faults that also appear in the clean leg)."""
+    """R5 (Must-Fix #4): Verify that a negative-control fault leg caught ALL of its OWN injected
+    faults at the EXACT injected frame numbers within the captured window, with ZERO unexpected
+    same-kind OR cross-kind faults anywhere in the leg."""
     errs: List[str] = []
     decoded_ids = list(check_summary.get("decoded_ids") or [])
     if not decoded_ids:
@@ -3595,32 +3642,25 @@ def verify_fault_leg_exact_frames(
     expected_in_window = sorted(i for i in injected_set if lo_id <= i <= hi_id)
     faults_all = list(check_summary.get("faults_all") or check_summary.get("faults") or [])
 
+    expected_kind_map = {
+        "neg_frozen_frame": "Frozen",
+        "neg_dropped_frame": "DroppedFrame",
+        "neg_mixed_frame": "MixedFrame",
+        "neg_late_frame": "LateFrame",
+    }
+    if leg_name not in expected_kind_map:
+        return False, [f"R5 FAILED: unknown fault leg {leg_name!r}"], {}
+    expected_kind = expected_kind_map[leg_name]
+
     matched_ids: Set[int] = set()
     unexpected_ids: Set[int] = set()
+    unexpected_cross_faults: List[Dict[str, object]] = []
+    ambiguous_ranges: List[List[int]] = []
 
-    if leg_name == "neg_frozen_frame":
-        for fl in faults_all:
-            if fl.get("kind") == "Frozen" and isinstance(fl.get("frame_id"), int):
-                fid = int(fl["frame_id"])
-                if fid in injected_set:
-                    matched_ids.add(fid)
-                else:
-                    unexpected_ids.add(fid)
-        if not expected_in_window:
-            errs.append(f"R5 FAILED ({leg_name}): no injected frozen source ID fell in decoded range [{lo_id}..{hi_id}]")
-        elif not matched_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): expected Frozen at one of {expected_in_window}, "
-                f"got matched=[] unexpected={sorted(unexpected_ids)}"
-            )
-        if unexpected_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): unexpected non-injected Frozen frame(s) at {sorted(unexpected_ids)}"
-            )
-    elif leg_name == "neg_dropped_frame":
-        ambiguous_ranges: List[List[int]] = []
-        for fl in faults_all:
-            if fl.get("kind") == "DroppedFrame":
+    for fl in faults_all:
+        kind = str(fl.get("kind", ""))
+        if kind == expected_kind:
+            if leg_name == "neg_dropped_frame":
                 m_ids = fl.get("missing_frame_ids")
                 if isinstance(m_ids, list):
                     for fid in m_ids:
@@ -3629,69 +3669,144 @@ def verify_fault_leg_exact_frames(
                         else:
                             unexpected_ids.add(int(fid))
                 elif isinstance(fl.get("missing_range"), list) and len(fl["missing_range"]) == 2:
-                    # HIGH #3: Never treat an ambiguous range spanning unreadable slots as exact proof.
                     r0, r1 = int(fl["missing_range"][0]), int(fl["missing_range"][1])
                     ambiguous_ranges.append([r0, r1])
-        if not expected_in_window:
-            errs.append(f"R5 FAILED ({leg_name}): no injected drop ID fell in decoded range [{lo_id}..{hi_id}]")
-        elif not matched_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): expected unambiguous DroppedFrame matching {expected_in_window}, "
-                f"got matched=[] ambiguous_ranges={ambiguous_ranges} unexpected={sorted(unexpected_ids)}"
-            )
-        if unexpected_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): unexpected non-injected DroppedFrame(s) at {sorted(unexpected_ids)}"
-            )
-    elif leg_name == "neg_mixed_frame":
-        for fl in faults_all:
-            if fl.get("kind") == "MixedFrame":
+                else:
+                    unexpected_cross_faults.append(fl)
+            elif leg_name == "neg_mixed_frame":
                 inf = fl.get("inferred_frame_id")
                 if isinstance(inf, int):
                     if inf in injected_set:
                         matched_ids.add(inf)
                     else:
                         unexpected_ids.add(inf)
-        if not expected_in_window:
-            errs.append(f"R5 FAILED ({leg_name}): no injected mixed frame ID fell in decoded range [{lo_id}..{hi_id}]")
-        elif not matched_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): expected MixedFrame at one of {expected_in_window}, "
-                f"got matched=[] unexpected={sorted(unexpected_ids)}"
-            )
-        if unexpected_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): unexpected non-injected MixedFrame(s) at {sorted(unexpected_ids)}"
-            )
-    elif leg_name == "neg_late_frame":
-        for fl in faults_all:
-            if fl.get("kind") == "LateFrame" and isinstance(fl.get("frame_id"), int):
-                fid = int(fl["frame_id"])
-                if fid in injected_set:
-                    matched_ids.add(fid)
                 else:
-                    unexpected_ids.add(fid)
-        if not expected_in_window:
-            errs.append(f"R5 FAILED ({leg_name}): no injected late frame ID fell in decoded range [{lo_id}..{hi_id}]")
-        elif not matched_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): expected LateFrame at one of {expected_in_window}, "
-                f"got matched=[] unexpected={sorted(unexpected_ids)}"
-            )
-        if unexpected_ids:
-            errs.append(
-                f"R5 FAILED ({leg_name}): unexpected non-injected LateFrame(s) at {sorted(unexpected_ids)}"
-            )
-    else:
-        errs.append(f"R5 FAILED: unknown fault leg {leg_name!r}")
+                    unexpected_cross_faults.append(fl)
+            else:
+                fid = fl.get("frame_id")
+                if isinstance(fid, int):
+                    if fid in injected_set:
+                        matched_ids.add(fid)
+                    else:
+                        unexpected_ids.add(fid)
+                else:
+                    unexpected_cross_faults.append(fl)
+        elif (
+            leg_name == "neg_frozen_frame"
+            and kind == "UnexpectedRepeat"
+            and isinstance(fl.get("frame_id"), int)
+            and int(fl["frame_id"]) in injected_set
+        ):
+            # A real frozen frame repeats the same injected source ID >= 2 times before emitting Frozen.
+            continue
+        else:
+            unexpected_cross_faults.append(fl)
+
+    missing_expected = sorted(set(expected_in_window) - matched_ids)
+    if not expected_in_window:
+        errs.append(
+            f"R5 FAILED ({leg_name}): no injected {expected_kind} source ID fell in decoded range [{lo_id}..{hi_id}]"
+        )
+    elif missing_expected:
+        errs.append(
+            f"R5 FAILED ({leg_name}): missing expected {expected_kind} frame(s) {missing_expected} "
+            f"from window {expected_in_window} (matched={sorted(matched_ids)}, "
+            f"ambiguous_ranges={ambiguous_ranges}, unexpected={sorted(unexpected_ids)})"
+        )
+    if ambiguous_ranges:
+        errs.append(
+            f"R5 FAILED ({leg_name}): ambiguous missing_range(s) {ambiguous_ranges} prevent exact drop proof"
+        )
+    if unexpected_ids:
+        errs.append(
+            f"R5 FAILED ({leg_name}): unexpected non-injected {expected_kind} frame(s) at {sorted(unexpected_ids)}"
+        )
+    if unexpected_cross_faults:
+        summary_cross = [
+            f"{f.get('kind')}(frame_id={f.get('frame_id', f.get('inferred_frame_id', f.get('missing_frame_ids')))}, slot={f.get('slot')})"
+            for f in unexpected_cross_faults[:6]
+        ]
+        errs.append(
+            f"R5 FAILED ({leg_name}): unexpected cross-kind fault(s) ({len(unexpected_cross_faults)}): {summary_cross}"
+        )
 
     detail = {
         "decoded_range": [lo_id, hi_id],
         "expected_in_window": expected_in_window,
         "matched_injected_ids": sorted(matched_ids),
+        "missing_expected_ids": missing_expected,
         "unexpected_fault_ids": sorted(unexpected_ids),
+        "unexpected_cross_fault_count": len(unexpected_cross_faults),
     }
     return len(errs) == 0, errs, detail
+
+
+def discover_output_capture_sessions(base_cap_path: str, log_text: str = "") -> List[str]:
+    """Discover all VPVOCAP1 session files emitted by SoakOutputCapture for `base_cap_path`:
+    session 0 uses `base_cap_path`, session k>=1 uses `<base_cap_path>.gen<k>` (ordered numerically)."""
+    abs_base = os.path.abspath(base_cap_path)
+    base_dir = os.path.dirname(abs_base) or "."
+    base_name = os.path.basename(abs_base)
+    gen_rx = re.compile(rf"^{re.escape(base_name)}\.gen(\d+)$")
+
+    found: Dict[int, str] = {}
+    if os.path.isdir(base_dir):
+        try:
+            for entry in os.listdir(base_dir):
+                full = os.path.join(base_dir, entry)
+                if not os.path.isfile(full):
+                    continue
+                if entry == base_name:
+                    found[0] = full
+                else:
+                    m = gen_rx.match(entry)
+                    if m:
+                        found[int(m.group(1))] = full
+        except OSError:
+            pass
+
+    if log_text:
+        for line in log_text.splitlines():
+            m_cap = SOAK_OUTPUT_CAPTURE_CLOSED_RX.search(line)
+            if not m_cap:
+                continue
+            logged_path = m_cap.group(1).strip()
+            logged_name = os.path.basename(logged_path)
+            sess_idx: Optional[int] = int(m_cap.group(4)) if m_cap.group(4) is not None else None
+            if logged_name == base_name:
+                sess_idx = 0 if sess_idx is None else sess_idx
+            else:
+                m_g = gen_rx.match(logged_name)
+                if not m_g:
+                    continue
+                sess_idx = int(m_g.group(1)) if sess_idx is None else sess_idx
+            cand = logged_path if os.path.isfile(logged_path) else os.path.join(base_dir, logged_name)
+            if os.path.isfile(cand):
+                found[sess_idx] = os.path.abspath(cand)
+
+    return [found[k] for k in sorted(found.keys())]
+
+
+def read_vpvocap1_sessions(
+    base_cap_path: str,
+    log_text: str = "",
+) -> Tuple[int, List[_stamp_live.CapturedOutputFrame], List[str]]:
+    """Read and concatenate all VPVOCAP1 session files (base + `.gen<N>`) in session order."""
+    session_paths = discover_output_capture_sessions(base_cap_path, log_text=log_text)
+    if not session_paths:
+        raise FileNotFoundError(f"no VPVOCAP1 output capture files found for {base_cap_path}")
+    qpc_freq: Optional[int] = None
+    all_frames: List[_stamp_live.CapturedOutputFrame] = []
+    for sp in session_paths:
+        sf, frs = _stamp_live.read_vpvocap1(sp)
+        if qpc_freq is None:
+            qpc_freq = sf
+        elif sf != qpc_freq:
+            raise RuntimeError(
+                f"VPVOCAP1 qpc_freq mismatch across sessions: {sp} has {sf} != {qpc_freq}"
+            )
+        all_frames.extend(frs)
+    return int(qpc_freq or 1), all_frames, session_paths
 
 
 def _keep_failed_1f_artifacts(
@@ -3700,16 +3815,18 @@ def _keep_failed_1f_artifacts(
     seq_path: str,
     cap_path: str,
 ) -> List[str]:
-    """R4 (Must-Fix #3): Keep `.vpvseq` and `.vpvocap1` beside the report whenever a 1f leg fails."""
+    """R4 (Must-Fix #3): Keep `.vpvseq` and all `.vpvocap1` / `.gen<N>` sessions beside the report whenever a 1f leg fails."""
+    cap_sessions = discover_output_capture_sessions(cap_path)
+    sources = [seq_path] + (cap_sessions if cap_sessions else [cap_path])
     if not report_path:
-        return [p for p in (seq_path, cap_path) if os.path.exists(p)]
+        return [p for p in sources if os.path.exists(p)]
     abs_rep = os.path.abspath(report_path)
     rep_dir = os.path.dirname(abs_rep) or "."
     rep_stem = os.path.splitext(os.path.basename(abs_rep))[0]
     dst_dir = os.path.join(rep_dir, f"{rep_stem}_artifacts", f"1f_{leg_name}")
     os.makedirs(dst_dir, exist_ok=True)
     saved: List[str] = []
-    for src in (seq_path, cap_path):
+    for src in sources:
         if os.path.isfile(src):
             dst = os.path.join(dst_dir, os.path.basename(src))
             shutil.copy2(src, dst)
@@ -3928,8 +4045,8 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                     )
 
                 try:
-                    qpc_freq, cap_frames = _stamp_live.read_vpvocap1(cap_path)
                     pol = parse_proof_of_life(log_text)
+                    qpc_freq, cap_frames, _cap_sessions = read_vpvocap1_sessions(cap_path, log_text=log_text)
                     manifest_boxes = _osd_panels_to_src_rects(
                         pol.get("osd_panels", []),  # type: ignore[arg-type]
                         cap_frames,
@@ -3979,7 +4096,7 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                 else:
                     if expect_pass:
                         clean_leg_passed = True
-                    for tmp_f in (seq_path, cap_path):
+                    for tmp_f in [seq_path] + (discover_output_capture_sessions(cap_path) or [cap_path]):
                         try:
                             if os.path.exists(tmp_f):
                                 os.unlink(tmp_f)
@@ -5058,23 +5175,29 @@ def _self_test() -> int:
     assert mut_cfg["format_switch_after_frames"] == 240, mut_cfg
     assert (iw, ih, sw, sh) == (1920, 1080, 1280, 720)
 
-    # 7. R5: Exact injected frame-number verification + unexpected ID rejection across ALL 4 fault legs.
+    # 7. R5: Exact injected frame-number verification (ALL in-window IDs required, zero unexpected/cross-kind faults).
     ok_f, errs_f, _ = verify_fault_leg_exact_frames(
+        "neg_frozen_frame",
+        {"decoded_ids": list(range(10, 40)), "faults_all": [{"kind": "Frozen", "frame_id": 18}, {"kind": "Frozen", "frame_id": 36}]},
+        [18, 36],
+    )
+    assert ok_f, errs_f
+    part_f, _, _ = verify_fault_leg_exact_frames(
         "neg_frozen_frame",
         {"decoded_ids": list(range(10, 40)), "faults_all": [{"kind": "Frozen", "frame_id": 18}]},
         [18, 36],
     )
-    assert ok_f, errs_f
+    assert not part_f, "R5 failed to reject partial Frozen hit"
     bad_f, _, _ = verify_fault_leg_exact_frames(
         "neg_frozen_frame",
-        {"decoded_ids": list(range(10, 40)), "faults_all": [{"kind": "Frozen", "frame_id": 18}, {"kind": "Frozen", "frame_id": 22}]},
+        {"decoded_ids": list(range(10, 40)), "faults_all": [{"kind": "Frozen", "frame_id": 18}, {"kind": "Frozen", "frame_id": 36}, {"kind": "Frozen", "frame_id": 22}]},
         [18, 36],
     )
     assert not bad_f, "R5 failed to reject unexpected Frozen frame"
 
     ok_d, errs_d, _ = verify_fault_leg_exact_frames(
         "neg_dropped_frame",
-        {"decoded_ids": [10, 12, 13], "faults_all": [{"kind": "DroppedFrame", "missing_frame_ids": [11]}]},
+        {"decoded_ids": [10, 12, 22, 24], "faults_all": [{"kind": "DroppedFrame", "missing_frame_ids": [11]}, {"kind": "DroppedFrame", "missing_frame_ids": [23]}]},
         [11, 23],
     )
     assert ok_d, errs_d
@@ -5087,7 +5210,7 @@ def _self_test() -> int:
     assert not amb_d, "R5 failed to reject ambiguous missing_range"
     bad_d, _, _ = verify_fault_leg_exact_frames(
         "neg_dropped_frame",
-        {"decoded_ids": [10, 12, 14], "faults_all": [{"kind": "DroppedFrame", "missing_frame_ids": [11]}, {"kind": "DroppedFrame", "missing_frame_ids": [13]}]},
+        {"decoded_ids": [10, 12, 14, 24], "faults_all": [{"kind": "DroppedFrame", "missing_frame_ids": [11]}, {"kind": "DroppedFrame", "missing_frame_ids": [13]}, {"kind": "DroppedFrame", "missing_frame_ids": [23]}]},
         [11, 23],
     )
     assert not bad_d, "R5 failed to reject unexpected non-injected drop"
@@ -5107,13 +5230,13 @@ def _self_test() -> int:
 
     ok_l, errs_l, _ = verify_fault_leg_exact_frames(
         "neg_late_frame",
-        {"decoded_ids": list(range(10, 30)), "faults_all": [{"kind": "LateFrame", "frame_id": 11}]},
+        {"decoded_ids": list(range(10, 30)), "faults_all": [{"kind": "LateFrame", "frame_id": 11}, {"kind": "LateFrame", "frame_id": 23}]},
         [11, 23],
     )
     assert ok_l, errs_l
     bad_l, _, _ = verify_fault_leg_exact_frames(
         "neg_late_frame",
-        {"decoded_ids": list(range(10, 30)), "faults_all": [{"kind": "LateFrame", "frame_id": 11}, {"kind": "LateFrame", "frame_id": 15}]},
+        {"decoded_ids": list(range(10, 30)), "faults_all": [{"kind": "LateFrame", "frame_id": 11}, {"kind": "LateFrame", "frame_id": 23}, {"kind": "LateFrame", "frame_id": 15}]},
         [11, 23],
     )
     assert not bad_l, "R5 failed to reject unexpected non-injected LateFrame"

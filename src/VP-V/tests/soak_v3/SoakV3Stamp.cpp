@@ -376,7 +376,8 @@ bool ValidAnamorphicLens(double lens) noexcept {
 }
 
 double AnamorphicPhysicalTarget(bool configured, double screen, double outputAspect, double lens) noexcept {
-    return configured ? screen : (outputAspect * lens);
+    const double aspect = configured ? screen : (outputAspect * lens);
+    return (ValidAnamorphicLens(lens) && std::isfinite(aspect) && aspect > 0.0) ? aspect : 0.0;
 }
 
 void CoordTransform::MapSourceToFrame(double sx, double sy, uint32_t frameW, uint32_t frameH,

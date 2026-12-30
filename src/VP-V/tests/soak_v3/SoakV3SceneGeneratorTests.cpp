@@ -843,7 +843,7 @@ public:
     // MF-5: Honor HardwarePrerequisites::RequireOrSkip(Kind::Footage) and verify LoadFrameStub
     // never mislabels synthetic placeholder pixels as fromRealClip = true.
     BEGIN_TEST_METHOD_ATTRIBUTE(LoadRealFilmClipFootage)
-        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"Footage")
+        TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
     END_TEST_METHOD_ATTRIBUTE()
     TEST_METHOD(LoadRealFilmClipFootage) {
         LocalClipLoader loader("D:\\testclips\\");
@@ -952,6 +952,75 @@ public:
             0xD6u, 0x1Du, 0x5Fu, 0x25u, 0x64u, 0x86u, 0x1Du, 0x61u,
             0x73u, 0x64u, 0x86u, 0x48u, 0xE6u, 0x73u, 0x67u, 0x36u,
             0x69u, 0xE6u, 0x9Eu, 0x69u
+        };
+        for (size_t i = 0; i < 36u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedRamp36[i]),
+                             static_cast<uint32_t>(rampGroup[i]));
+        }
+    }
+
+    // S6: Verify R12L byte order directly against independent hand-derived little-endian
+    // DeckLink R12L wire bytes (8 RGB12 pixels packed LSB-first across 36 bytes / 9 x 32-bit LE words)
+    // — never calling UnpackR12Group or UnpackPrimaryCodes!
+    TEST_METHOD(R12LMatchesDeckLinkFixedBytes) {
+        SceneConfig cfg{};
+        cfg.width = 192; // divisible by 8 (24 groups/row) and exact 16:9 with height=108 (no pillarbox)
+        cfg.height = 108;
+        cfg.format = PixelFormat::R12L;
+        cfg.range = SignalRange::Full;
+        cfg.primitive = ScenePrimitive::TestPatchesBtbWtwColor;
+        cfg.embedStamp = false;
+
+        const GeneratedFrame f = SoakV3SceneGenerator(cfg).GenerateFrame(0);
+        Assert::IsFalse(f.hasInvalidFloat);
+
+        const uint8_t* band3Row = f.data.data() + static_cast<size_t>(90u) * f.strideBytes;
+
+        // Pure Red 8-px group (R=0xFFF, G=0x000, B=0x000), group 0 bytes 0..7:
+        const uint8_t expectedRed8[8] = { 0xFFu, 0x0Fu, 0x00u, 0x00u, 0xF0u, 0xFFu, 0x00u, 0x00u };
+        for (size_t i = 0; i < 8u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedRed8[i]),
+                             static_cast<uint32_t>(band3Row[i]));
+        }
+
+        // Pure Green 8-px group (R=0x000, G=0xFFF, B=0x000), group 4 byte offset 144:
+        const uint8_t* greenGroup = band3Row + 4u * 36u;
+        const uint8_t expectedGreen8[8] = { 0x00u, 0xF0u, 0xFFu, 0x00u, 0x00u, 0x00u, 0xFFu, 0x0Fu };
+        for (size_t i = 0; i < 8u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedGreen8[i]),
+                             static_cast<uint32_t>(greenGroup[i]));
+        }
+
+        // Pure Blue 8-px group (R=0x000, G=0x000, B=0xFFF), group 8 byte offset 288:
+        const uint8_t* blueGroup = band3Row + 8u * 36u;
+        const uint8_t expectedBlue12[12] = {
+            0x00u, 0x00u, 0x00u, 0xFFu,
+            0x0Fu, 0x00u, 0x00u, 0xF0u,
+            0xFFu, 0x00u, 0x00u, 0x00u
+        };
+        for (size_t i = 0; i < 12u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedBlue12[i]),
+                             static_cast<uint32_t>(blueGroup[i]));
+        }
+
+        // Asymmetric Yellow check — Band 2 (y = 60), Bar 1 (R=0xBFF, G=0xBFF, B=0x000):
+        const uint8_t* yellowGroup = f.data.data() + static_cast<size_t>(60u) * f.strideBytes + 4u * 36u;
+        const uint8_t expectedYellow4[4] = { 0xFFu, 0xFBu, 0xBFu, 0x00u };
+        for (size_t i = 0; i < 4u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedYellow4[i]),
+                             static_cast<uint32_t>(yellowGroup[i]));
+        }
+
+        // Full 36-byte (9 LE words) vector across 8 DISTINCT pixels:
+        // Band 1 (y = 36), right-half linear ramp x = 128..135 (group 16, byte offset 576):
+        //   {0x572, 0x59C, 0x5C7, 0x5F2, 0x61D, 0x648, 0x673, 0x69E}.
+        const uint8_t* rampGroup = f.data.data() + static_cast<size_t>(36u) * f.strideBytes + 16u * 36u;
+        const uint8_t expectedRamp36[36] = {
+            0x72u, 0x25u, 0x57u, 0x72u, 0xC5u, 0x59u, 0x9Cu, 0xC5u,
+            0x59u, 0xC7u, 0x75u, 0x5Cu, 0xC7u, 0x25u, 0x5Fu, 0xF2u,
+            0x25u, 0x5Fu, 0x1Du, 0xD6u, 0x61u, 0x1Du, 0x86u, 0x64u,
+            0x48u, 0x86u, 0x64u, 0x73u, 0x36u, 0x67u, 0x73u, 0xE6u,
+            0x69u, 0x9Eu, 0xE6u, 0x69u
         };
         for (size_t i = 0; i < 36u; ++i) {
             Assert::AreEqual(static_cast<uint32_t>(expectedRamp36[i]),

@@ -56,9 +56,88 @@ struct TempDirGuard {
 struct CapturedRawFrame {
     uint64_t counter = 0;
     timingclocktime_t timestamp = 0;
+    int64_t arrivalQpc = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<uint8_t> bytes;
+};
+
+struct RecordedVideoState {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t timeScale = 0;
+    uint32_t frameDuration = 0;
+};
+
+struct EnvVarGuard {
+    std::wstring name;
+    bool hadValue = false;
+    std::wstring prevValue;
+
+    explicit EnvVarGuard(const wchar_t* varName) : name(varName) {
+        const DWORD need = GetEnvironmentVariableW(varName, nullptr, 0u);
+        if (need > 0u) {
+            std::wstring buf(static_cast<size_t>(need), L'\0');
+            const DWORD got = GetEnvironmentVariableW(varName, &buf[0], need);
+            if (got > 0u && got < need) {
+                buf.resize(static_cast<size_t>(got));
+                hadValue = true;
+                prevValue = std::move(buf);
+            }
+        }
+    }
+
+    ~EnvVarGuard() {
+        SetEnvironmentVariableW(name.c_str(), hadValue ? prevValue.c_str() : nullptr);
+    }
+};
+
+class RecordingDiscovererCallback final : public ICaptureDeviceDiscovererCallback {
+public:
+    void OnCaptureDeviceFound(ACaptureDeviceComPtr& captureDevice) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_foundCount;
+        if (captureDevice) {
+            m_lastFoundName = std::wstring(captureDevice->GetName().GetString());
+        }
+    }
+
+    void OnCaptureDeviceLost(ACaptureDeviceComPtr& captureDevice) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_lostCount;
+        if (captureDevice) {
+            m_lastLostName = std::wstring(captureDevice->GetName().GetString());
+        }
+    }
+
+    size_t FoundCount() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_foundCount;
+    }
+
+    size_t LostCount() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_lostCount;
+    }
+
+    std::wstring LastFoundName() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_lastFoundName;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    size_t m_foundCount = 0u;
+    size_t m_lostCount = 0u;
+    std::wstring m_lastFoundName;
+    std::wstring m_lastLostName;
+};
+
+struct ScopedVirtualDevice {
+    VirtualCaptureDevice* p = nullptr;
+    explicit ScopedVirtualDevice(VirtualCaptureDevice* ptr) : p(ptr) {}
+    ~ScopedVirtualDevice() { if (p) p->Release(); }
+    VirtualCaptureDevice* operator->() const { return p; }
 };
 
 class RecordingCaptureCallback final : public ICaptureDeviceCallback {
@@ -94,6 +173,12 @@ public:
             m_lastW = state->displayMode->FrameWidth();
             m_lastH = state->displayMode->FrameHeight();
             m_lastBytesPerFrame = static_cast<size_t>(state->BytesPerFrame());
+            RecordedVideoState rec{};
+            rec.width = m_lastW;
+            rec.height = m_lastH;
+            rec.timeScale = state->displayMode->TimeScale();
+            rec.frameDuration = state->displayMode->FrameDuration();
+            m_videoStates.push_back(rec);
         }
         ++m_videoStateCount;
     }
@@ -103,10 +188,13 @@ public:
         CaptureRunToken,
         VideoFrame& frame) override
     {
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
         std::lock_guard<std::mutex> lock(m_mutex);
         CapturedRawFrame rec;
         rec.counter = frame.GetCounter();
         rec.timestamp = frame.GetTimingTimestamp();
+        rec.arrivalQpc = nowQpc.QuadPart;
         rec.width = m_lastW;
         rec.height = m_lastH;
         if (frame.GetData() && m_lastBytesPerFrame > 0u) {
@@ -165,6 +253,11 @@ public:
         return m_videoStateCount;
     }
 
+    std::vector<RecordedVideoState> SnapshotVideoStates() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_videoStates;
+    }
+
 private:
     size_t m_retainCount = 0u;
     mutable std::mutex m_mutex;
@@ -176,6 +269,7 @@ private:
     bool m_sawCapturing = false;
     bool m_done = false;
     std::vector<CaptureDeviceState> m_states;
+    std::vector<RecordedVideoState> m_videoStates;
     std::vector<CapturedRawFrame> m_frames;
     std::vector<VideoFrame> m_retainedFrames;
     std::vector<std::wstring> m_errors;
@@ -394,6 +488,363 @@ public:
         badPool.ringBufferCount = VirtualCaptureLimits::kMaxRingBufferCount + 1u;
         Assert::IsFalse(IsValidVirtualCaptureConfig(badPool),
                         L"ringBufferCount above kMaxRingBufferCount must be rejected");
+    }
+
+    TEST_METHOD(DiscovererRespectsEnvArmingAndLifecycle) {
+        EnvVarGuard envGuard(VirtualCaptureConfig::kEnvVarName);
+        RecordingDiscovererCallback cb;
+
+        // Disarmed: unset, empty, and whitespace-only must return nullptr.
+        SetEnvironmentVariableW(VirtualCaptureConfig::kEnvVarName, nullptr);
+        Assert::IsNull(VirtualCaptureDeviceDiscoverer::CreateIfArmed(cb),
+                       L"Unset env var must keep discoverer disarmed");
+        SetEnvironmentVariableW(VirtualCaptureConfig::kEnvVarName, L"");
+        Assert::IsNull(VirtualCaptureDeviceDiscoverer::CreateIfArmed(cb),
+                       L"Empty env var must keep discoverer disarmed");
+        SetEnvironmentVariableW(VirtualCaptureConfig::kEnvVarName, L"   \t  ");
+        Assert::IsNull(VirtualCaptureDeviceDiscoverer::CreateIfArmed(cb),
+                       L"Whitespace-only env var must keep discoverer disarmed");
+
+        // Armed with valid config file.
+        TempDirGuard guard{ MakeTempDir(L"discoverer_armed") };
+        const std::filesystem::path cfgPath = guard.dir / L"vc_cfg.json";
+        {
+            std::ofstream f(cfgPath, std::ios::binary | std::ios::trunc);
+            f << "{\n"
+              << "  \"width\": 160,\n"
+              << "  \"height\": 120,\n"
+              << "  \"fps_num\": 60,\n"
+              << "  \"fps_den\": 1,\n"
+              << "  \"pixel_format\": \"bgra8\",\n"
+              << "  \"ring_buffer_count\": 8\n"
+              << "}\n";
+        }
+        SetEnvironmentVariableW(VirtualCaptureConfig::kEnvVarName, cfgPath.wstring().c_str());
+
+        VirtualCaptureDeviceDiscoverer* rawDisc =
+            VirtualCaptureDeviceDiscoverer::CreateIfArmed(cb);
+        Assert::IsNotNull(rawDisc, L"Valid armed config must create discoverer");
+
+        struct DiscovererGuard {
+            VirtualCaptureDeviceDiscoverer* p = nullptr;
+            explicit DiscovererGuard(VirtualCaptureDeviceDiscoverer* ptr) : p(ptr) {}
+            ~DiscovererGuard() { if (p) p->Release(); }
+            VirtualCaptureDeviceDiscoverer* operator->() const { return p; }
+        };
+        DiscovererGuard disc(rawDisc);
+
+        disc->Start();
+        Assert::AreEqual(size_t{ 1 }, cb.FoundCount(), L"Start() must announce device exactly once");
+        Assert::IsTrue(
+            cb.LastFoundName().find(VirtualCaptureConfig::kMandatoryTag) != std::wstring::npos,
+            L"Announced device name must carry mandatory [VIRTUAL CAPTURE] tag");
+
+        // Double Start() is idempotent.
+        disc->Start();
+        Assert::AreEqual(size_t{ 1 }, cb.FoundCount(), L"Repeated Start() must be idempotent");
+
+        disc->Stop();
+        Assert::AreEqual(size_t{ 1 }, cb.LostCount(), L"Stop() must emit OnCaptureDeviceLost exactly once");
+
+        // Double Stop() is idempotent.
+        disc->Stop();
+        Assert::AreEqual(size_t{ 1 }, cb.LostCount(), L"Repeated Stop() must be idempotent");
+    }
+
+    TEST_METHOD(FormatSwitchAfterFramesFiresVideoStateChangeWithSwitchedDimensions) {
+        VirtualCaptureConfig cfg{};
+        cfg.width = 160u;
+        cfg.height = 120u;
+        cfg.fps = filesource::RationalRate{ 60u, 1u };
+        cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+        cfg.ringBufferCount = 16u;
+        cfg.maxFrames = 10u;
+        cfg.formatSwitchAfterFrames = 4u;
+        cfg.switchWidth = 320u;
+        cfg.switchHeight = 240u;
+        cfg.switchFps = filesource::RationalRate{ 30u, 1u };
+        cfg.hasSwitchPixelFormat = true;
+        cfg.switchPixelFormat = VirtualPixelFormat::BGRA8;
+
+        ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+        Assert::IsTrue(dev->CanCapture());
+
+        RecordingCaptureCallback cb;
+        dev->SetCallbackHandler(&cb);
+        dev->StartCapture(1u);
+        Assert::IsTrue(cb.WaitUntilDone(5000));
+        dev->StopCapture();
+        dev->SetCallbackHandler(nullptr);
+
+        Assert::AreEqual(size_t{ 0 }, cb.SnapshotErrors().size());
+        const auto states = cb.SnapshotVideoStates();
+        Assert::AreEqual(size_t{ 2 }, states.size(), L"Expected initial + switched video state callbacks");
+        Assert::AreEqual(uint32_t{ 160 }, states[0].width);
+        Assert::AreEqual(uint32_t{ 120 }, states[0].height);
+        Assert::AreEqual(uint32_t{ 60 }, states[0].timeScale);
+        Assert::AreEqual(uint32_t{ 1 }, states[0].frameDuration);
+
+        Assert::AreEqual(uint32_t{ 320 }, states[1].width);
+        Assert::AreEqual(uint32_t{ 240 }, states[1].height);
+        Assert::AreEqual(uint32_t{ 30 }, states[1].timeScale);
+        Assert::AreEqual(uint32_t{ 1 }, states[1].frameDuration);
+
+        const auto frames = cb.SnapshotFrames();
+        Assert::AreEqual(size_t{ 10 }, frames.size());
+        for (size_t i = 0; i < 4u; ++i) {
+            Assert::AreEqual(uint32_t{ 160 }, frames[i].width);
+            Assert::AreEqual(uint32_t{ 120 }, frames[i].height);
+        }
+        for (size_t i = 4u; i < 10u; ++i) {
+            Assert::AreEqual(uint32_t{ 320 }, frames[i].width);
+            Assert::AreEqual(uint32_t{ 240 }, frames[i].height);
+        }
+    }
+
+    TEST_METHOD(FaultInjectionCountersExactAndLateHasZeroCatchUpBurst) {
+        // 1. dropEveryN = 3 over 12 frames -> drops indices 2, 5, 8, 11 (4 drops, 8 delivered).
+        {
+            VirtualCaptureConfig cfg{};
+            cfg.width = 160u;
+            cfg.height = 120u;
+            cfg.fps = filesource::RationalRate{ 60u, 1u };
+            cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+            cfg.ringBufferCount = 16u;
+            cfg.maxFrames = 12u;
+            cfg.dropEveryN = 3u;
+
+            ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+            Assert::IsTrue(dev->CanCapture());
+            RecordingCaptureCallback cb;
+            dev->SetCallbackHandler(&cb);
+            dev->StartCapture(1u);
+            Assert::IsTrue(cb.WaitUntilDone(5000));
+            dev->StopCapture();
+            dev->SetCallbackHandler(nullptr);
+
+            Assert::AreEqual(uint64_t{ 4 }, dev->InjectedDropCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->InjectedMissedCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->LateDeliveryCount());
+            Assert::AreEqual(size_t{ 8 }, cb.SnapshotFrames().size());
+        }
+
+        // 2. missEveryN = 4 over 12 frames -> misses indices 3, 7, 11 (3 misses, 9 delivered).
+        {
+            VirtualCaptureConfig cfg{};
+            cfg.width = 160u;
+            cfg.height = 120u;
+            cfg.fps = filesource::RationalRate{ 60u, 1u };
+            cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+            cfg.ringBufferCount = 16u;
+            cfg.maxFrames = 12u;
+            cfg.missEveryN = 4u;
+
+            ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+            Assert::IsTrue(dev->CanCapture());
+            RecordingCaptureCallback cb;
+            dev->SetCallbackHandler(&cb);
+            dev->StartCapture(2u);
+            Assert::IsTrue(cb.WaitUntilDone(5000));
+            dev->StopCapture();
+            dev->SetCallbackHandler(nullptr);
+
+            Assert::AreEqual(uint64_t{ 3 }, dev->InjectedMissedCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->InjectedDropCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->LateDeliveryCount());
+            Assert::AreEqual(size_t{ 9 }, cb.SnapshotFrames().size());
+        }
+
+        // 3. lateEveryN = 4, lateDelayMs = 60.0 at 30 fps (period = 33.33 ms) over 10 frames:
+        //    Frames 3 and 7 are injected late. Subsequent non-injected frames (4 and 8) MUST NOT
+        //    fire in a near-zero catch-up burst (spacing >= 0.5 * periodMs) and BehindScheduleCount()
+        //    must remain 0.
+        {
+            VirtualCaptureConfig cfg{};
+            cfg.width = 160u;
+            cfg.height = 120u;
+            cfg.fps = filesource::RationalRate{ 30u, 1u };
+            cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+            cfg.ringBufferCount = 16u;
+            cfg.maxFrames = 10u;
+            cfg.lateEveryN = 4u;
+            cfg.lateDelayMs = 60.0;
+
+            ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+            Assert::IsTrue(dev->CanCapture());
+            RecordingCaptureCallback cb;
+            dev->SetCallbackHandler(&cb);
+            dev->StartCapture(3u);
+            Assert::IsTrue(cb.WaitUntilDone(5000));
+            dev->StopCapture();
+            dev->SetCallbackHandler(nullptr);
+
+            Assert::AreEqual(uint64_t{ 2 }, dev->LateDeliveryCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->InjectedDropCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->InjectedMissedCount());
+            Assert::AreEqual(uint64_t{ 0 }, dev->BehindScheduleCount(),
+                             L"Non-injected frames must not fall behind after injectLate");
+
+            const auto frames = cb.SnapshotFrames();
+            Assert::AreEqual(size_t{ 10 }, frames.size());
+            LARGE_INTEGER freq{};
+            QueryPerformanceFrequency(&freq);
+            const double qpcFreq = static_cast<double>((std::max)(int64_t{ 1 }, freq.QuadPart));
+            const double minPostLateGapMs = 0.5 * (1000.0 / 30.0); // 16.67 ms (burst is < 1 ms)
+            const size_t postLateIndices[2] = { size_t{ 4 }, size_t{ 8 } };
+            for (size_t idx = 0u; idx < 2u; ++idx) {
+                const size_t postLateIdx = postLateIndices[idx];
+                const double gapMs =
+                    static_cast<double>(frames[postLateIdx].arrivalQpc - frames[postLateIdx - 1u].arrivalQpc) *
+                    1000.0 / qpcFreq;
+                Assert::IsTrue(
+                    gapMs >= minPostLateGapMs,
+                    L"Frame immediately following injectLate must not burst (< 0.5 * periodMs)");
+            }
+            for (size_t i = 1u; i < frames.size(); ++i) {
+                Assert::IsTrue(frames[i].timestamp > frames[i - 1u].timestamp,
+                               L"Scheduled capture timestamps must remain strictly increasing");
+            }
+        }
+    }
+
+    TEST_METHOD(ClockDriftPpmShiftsDeliveryTimingRelatively) {
+        auto measureSpanMs = [](double driftPpm) -> double {
+            VirtualCaptureConfig cfg{};
+            cfg.width = 160u;
+            cfg.height = 120u;
+            cfg.fps = filesource::RationalRate{ 60u, 1u };
+            cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+            cfg.ringBufferCount = 16u;
+            cfg.maxFrames = 120u; // ~2.0 s nominal; +/-10000 ppm gives ~40.4 ms total spread
+            cfg.clockDriftPpm = driftPpm;
+
+            ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+            Assert::IsTrue(dev->CanCapture());
+            RecordingCaptureCallback cb;
+            dev->SetCallbackHandler(&cb);
+            dev->StartCapture(1u);
+            Assert::IsTrue(cb.WaitUntilDone(10000));
+            dev->StopCapture();
+            dev->SetCallbackHandler(nullptr);
+
+            const auto frames = cb.SnapshotFrames();
+            Assert::AreEqual(size_t{ 120 }, frames.size());
+            LARGE_INTEGER freq{};
+            QueryPerformanceFrequency(&freq);
+            const double qpcFreq = static_cast<double>((std::max)(int64_t{ 1 }, freq.QuadPart));
+            return static_cast<double>(frames.back().arrivalQpc - frames.front().arrivalQpc) *
+                   1000.0 / qpcFreq;
+        };
+
+        const double spanPosMs = measureSpanMs(10000.0);   // faster clock -> shorter span
+        const double spanZeroMs = measureSpanMs(0.0);      // nominal baseline
+        const double spanNegMs = measureSpanMs(-10000.0);  // slower clock -> longer span
+
+        Assert::IsTrue(spanNegMs > spanPosMs + 15.0,
+                       L"-10000 ppm must deliver noticeably slower than +10000 ppm (>15 ms spread on 2 s run)");
+        Assert::IsTrue(spanNegMs > spanZeroMs,
+                       L"-10000 ppm span must exceed 0 ppm baseline");
+        Assert::IsTrue(spanZeroMs > spanPosMs,
+                       L"0 ppm baseline span must exceed +10000 ppm span");
+    }
+
+    TEST_METHOD(RationalTimestampProgressionBoundedAtNtscRates) {
+        // Exercises the real production RationalQpcStepper inside VirtualCaptureDevice.
+        // Note: RationalQpcStepper is currently anonymous-namespace inside VirtualCaptureDevice.cpp;
+        // exposing it in a header will also allow a 100,000+ step pure-CPU test in < 1 ms.
+        const filesource::RationalRate rates[] = {
+            filesource::RationalRate{ 60000u, 1001u },
+            filesource::RationalRate{ 24000u, 1001u },
+        };
+        const size_t counts[] = { 30u, 24u };
+
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        const double qpcFreq = static_cast<double>((std::max)(int64_t{ 1 }, freq.QuadPart));
+
+        for (size_t rIdx = 0u; rIdx < 2u; ++rIdx) {
+            VirtualCaptureConfig cfg{};
+            cfg.width = 160u;
+            cfg.height = 120u;
+            cfg.fps = rates[rIdx];
+            cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+            cfg.ringBufferCount = 16u;
+            cfg.maxFrames = counts[rIdx];
+
+            ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+            Assert::IsTrue(dev->CanCapture());
+            RecordingCaptureCallback cb;
+            dev->SetCallbackHandler(&cb);
+            dev->StartCapture(static_cast<CaptureRunToken>(rIdx + 1u));
+            Assert::IsTrue(cb.WaitUntilDone(10000));
+            dev->StopCapture();
+            dev->SetCallbackHandler(nullptr);
+
+            const auto frames = cb.SnapshotFrames();
+            Assert::AreEqual(counts[rIdx], frames.size());
+            const int64_t t0 = static_cast<int64_t>(frames[0].timestamp);
+            for (size_t i = 0u; i < frames.size(); ++i) {
+                const double exactDelta =
+                    (qpcFreq * static_cast<double>(i) * static_cast<double>(rates[rIdx].denominator)) /
+                    static_cast<double>(rates[rIdx].numerator);
+                const int64_t actualDelta = static_cast<int64_t>(frames[i].timestamp) - t0;
+                const double errTicks = std::fabs(static_cast<double>(actualDelta) - exactDelta);
+                Assert::IsTrue(errTicks <= 1.0,
+                               L"Rational scheduled QPC timestamp error must stay bounded within <= 1 tick");
+            }
+        }
+    }
+
+    TEST_METHOD(RingPoolRamBudgetRejectsOversized8kPool) {
+        // 1. Exact boundary check on IsRingPoolWithinMemoryBudget against kMaxRingPoolBytes.
+        const size_t ref4kR12Bytes = static_cast<size_t>((3840ull * 2160ull * 36ull) / 8ull);
+        Assert::IsTrue(
+            IsRingPoolWithinMemoryBudget(64u, ref4kR12Bytes),
+            L"64 frames of 4K R12B/R12L must sit exactly at kMaxRingPoolBytes and be admitted");
+        Assert::IsFalse(
+            IsRingPoolWithinMemoryBudget(64u, ref4kR12Bytes + 1u),
+            L"kMaxRingPoolBytes + 64 bytes (1 byte/slot over) must be rejected");
+        Assert::IsFalse(
+            IsRingPoolWithinMemoryBudget(0u, ref4kR12Bytes),
+            L"Zero poolCount must be rejected");
+        Assert::IsFalse(
+            IsRingPoolWithinMemoryBudget(8u, 0u),
+            L"Zero maxSlotBytes must be rejected");
+
+        // 2. Config validation only (no allocation for large valid configs in unit test).
+        VirtualCaptureConfig ok4k48{};
+        ok4k48.width = 3840u;
+        ok4k48.height = 2160u;
+        ok4k48.fps = filesource::RationalRate{ 60u, 1u };
+        ok4k48.pixelFormat = VirtualPixelFormat::BGRA8;
+        ok4k48.ringBufferCount = 48u;
+        Assert::IsTrue(
+            IsValidVirtualCaptureConfig(ok4k48),
+            L"4K BGRA8 x 48 must be within kMaxRingPoolBytes");
+
+        VirtualCaptureConfig ok8k8{};
+        ok8k8.width = 7680u;
+        ok8k8.height = 4320u;
+        ok8k8.fps = filesource::RationalRate{ 60u, 1u };
+        ok8k8.pixelFormat = VirtualPixelFormat::BGRA8;
+        ok8k8.ringBufferCount = 8u;
+        Assert::IsTrue(
+            IsValidVirtualCaptureConfig(ok8k8),
+            L"8K BGRA8 x 8 (~1.06 GB) must be within kMaxRingPoolBytes");
+
+        VirtualCaptureConfig bad8k48 = ok8k8;
+        bad8k48.ringBufferCount = 48u; // ~6.37 GB > kMaxRingPoolBytes
+        Assert::IsFalse(
+            IsValidVirtualCaptureConfig(bad8k48),
+            L"8K BGRA8 x 48 (~6.37 GB) must be rejected by kMaxRingPoolBytes");
+
+        // 3. Device fails closed without allocating the oversized 6.37 GB pool.
+        ScopedVirtualDevice dev(new VirtualCaptureDevice(bad8k48));
+        Assert::IsFalse(dev->CanCapture(), L"Oversized 8K BGRA8 x 48 device must fail closed");
+        Assert::IsFalse(dev->LastFailureError().empty(),
+                        L"Failure reason must be preserved (Rule 4)");
+        Assert::AreEqual(size_t{ 0 }, dev->RingPoolSize(),
+                         L"Rejected oversized pool must leave ring pool empty");
     }
 };
 

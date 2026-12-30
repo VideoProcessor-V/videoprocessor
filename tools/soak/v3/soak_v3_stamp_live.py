@@ -509,16 +509,11 @@ def read_vpvocap1(path: str) -> Tuple[int, List[CapturedOutputFrame]]:
 # ---------------------------------------------------------------------------
 
 def _is_substantially_occluded(copy_rect: Rect, u_px: int, manifest: Sequence[Rect]) -> bool:
+    """Exact parity with C++ SoakV3Stamp.cpp::IsSubstantiallyOccluded:
+    true iff unique union overlap >= 25% of full stamp box OR >= 10% of payload cells."""
     stamp_area = copy_rect.area()
     if stamp_area <= 0 or not manifest:
         return False
-    sync_rect = Rect(
-        copy_rect.x + u_px,
-        copy_rect.y,
-        K_DATA_COLS * u_px,
-        u_px,
-    )
-    sync_area = sync_rect.area()
     payload_rect = Rect(
         copy_rect.x + u_px,
         copy_rect.y + u_px,
@@ -537,36 +532,24 @@ def _is_substantially_occluded(copy_rect: Rect, u_px: int, manifest: Sequence[Re
             start = (ry0 + dy) * copy_rect.w + rx0
             covered[start : start + bi.w] = b"\x01" * bi.w
     unique_box = 0
-    unique_sync = 0
     unique_data = 0
     for dy in range(copy_rect.h):
         py = copy_rect.y + dy
-        in_sy = sync_rect.y <= py < (sync_rect.y + sync_rect.h)
         in_py = payload_rect.y <= py < (payload_rect.y + payload_rect.h)
         row_off = dy * copy_rect.w
         for dx in range(copy_rect.w):
             if not covered[row_off + dx]:
                 continue
             unique_box += 1
-            if in_sy:
-                px = copy_rect.x + dx
-                if sync_rect.x <= px < (sync_rect.x + sync_rect.w):
-                    unique_sync += 1
-            elif in_py:
+            if in_py:
                 px = copy_rect.x + dx
                 if payload_rect.x <= px < (payload_rect.x + payload_rect.w):
                     unique_data += 1
     box_sub = (unique_box * K_OCCLUSION_BOX_DEN) >= (stamp_area * K_OCCLUSION_BOX_NUM)
-    # R4: If an OSD/manifest box covers >= 10% (existing K_OCCLUSION_DATA ratio) of the
-    # alternating sync row, the baseline hi/lo contrast measurement is corrupted for the
-    # entire copy — treat the copy as occluded (so the unoccluded backup copy resolves cleanly).
-    sync_sub = (sync_area > 0) and (
-        (unique_sync * K_OCCLUSION_DATA_DEN) >= (sync_area * K_OCCLUSION_DATA_NUM)
-    )
     data_sub = (payload_area > 0) and (
         (unique_data * K_OCCLUSION_DATA_DEN) >= (payload_area * K_OCCLUSION_DATA_NUM)
     )
-    return box_sub or sync_sub or data_sub
+    return box_sub or data_sub
 
 
 def _sample_cell(
@@ -967,16 +950,21 @@ def check_captured_output_sequence(
                 "detail": f"cumulative lateness {lateness_sec * 1000.0:.2f} ms > {late_limit * 1000.0:.2f} ms",
             })
 
-        # 3. Order / freeze / drop checks (R6: subtract unreadable_since_prev_valid slots).
+        # 3. Order / freeze / drop checks (subtract unreadable_since_prev_valid slots ONLY for
+        #    forward drop gaps; NEVER mask UnexpectedRepeat/Frozen across unreadable slots).
         if prev_id is not None:
-            if got_id == prev_id and unreadable_since_prev_valid == 0:
+            if got_id == prev_id:
                 consec_repeats += 1
                 counts["unexpected_repeat"] += 1
                 faults.append({
                     "kind": "UnexpectedRepeat",
                     "slot": idx,
                     "frame_id": got_id,
-                    "detail": f"repeated frame_id={got_id} (run={consec_repeats})",
+                    "detail": (
+                        f"repeated frame_id={got_id} (run={consec_repeats}"
+                        + (f", across {unreadable_since_prev_valid} unreadable slot(s)" if unreadable_since_prev_valid else "")
+                        + ")"
+                    ),
                 })
                 if consec_repeats >= 2 and not frozen_reported:
                     frozen_reported = True
@@ -985,7 +973,7 @@ def check_captured_output_sequence(
                         "kind": "Frozen",
                         "slot": idx,
                         "frame_id": got_id,
-                        "detail": f"frame_id={got_id} frozen across {consec_repeats + 1} consecutive frames",
+                        "detail": f"frame_id={got_id} frozen across {consec_repeats + 1} observed frames",
                     })
             else:
                 consec_repeats = 0
@@ -1181,10 +1169,14 @@ def _self_test() -> int:
         # Negative control: NO manifest box -> MUST fail as FaultUnoccludedDrop.
         dec_unocc = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[])
         assert dec_unocc.status == "FaultUnoccludedDrop", f"R4 neg control failed: {dec_unocc.status}"
-        # Positive case: manifest box covering ONLY Copy A's sync row (3 of 28 rows < 25% of box, 0% of payload).
+        # 8. Exact C++ occlusion parity: sync-row-only sliver (< 25% box, 0% payload) MUST NOT be excused;
+        #    covering >= 25% of stamp box OR >= 10% of payload IS excused.
         sync_panel = Rect(layout.copy_a.x, layout.copy_a.y, layout.copy_a.w, max(1, layout.u_px - 1))
-        dec_occ = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[sync_panel])
-        assert dec_occ.status == "OkCopyB_A_Occluded", f"R4 sync-row occlusion failed: {dec_occ.status}"
+        dec_sync_only = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[sync_panel])
+        assert dec_sync_only.status == "FaultUnoccludedDrop", f"sync-row-only must NOT be excused: {dec_sync_only.status}"
+        payload_panel = Rect(layout.copy_a.x + layout.u_px, layout.copy_a.y + layout.u_px, K_DATA_COLS * layout.u_px, layout.u_px)
+        dec_occ = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[payload_panel])
+        assert dec_occ.status == "OkCopyB_A_Occluded", f"payload >= 10% occlusion failed: {dec_occ.status}"
 
         # 9. R5: Exact frame numbers recorded for frozen, dropped, mixed, late
         assert any(f.get("frame_id") == 8 for f in rep_f["faults_all"] if f["kind"] == "Frozen"), f"R5 frozen frame_id missing: {rep_f}"
