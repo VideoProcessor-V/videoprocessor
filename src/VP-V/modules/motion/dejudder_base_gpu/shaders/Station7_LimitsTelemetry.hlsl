@@ -348,7 +348,7 @@ void CSReduceUnsureCounters(uint3 id : SV_DispatchThreadID, uint gidx : SV_Group
                 if (((gCellTrustMask & (1u << slot)) != 0u) && (gWC > 0u) && (gHC > 0u)) {
                     int2 cellXY = clamp(srcHalf >> 2, int2(0, 0), int2(int(gWC) - 1, int(gHC) - 1));
                     float tr = LoadSlotCellTrust(slot, cellXY);
-                    if (tr < kMatcherTrustMid || isnan(tr)) {
+                    if (tr < kMatcherTrustMid || IsNaNF32(tr)) {
                         matcherTrustLow = true;
                     }
                 }

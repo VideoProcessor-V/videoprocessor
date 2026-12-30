@@ -10,6 +10,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace VpV::DejudderBaseGpu {
@@ -109,7 +110,7 @@ struct JsonVal {
 
 class MiniJsonParser {
 public:
-    explicit MiniJsonParser(const std::string& text) : s_(text) {}
+    explicit MiniJsonParser(std::string text) : s_(std::move(text)) {}
 
     bool Parse(JsonVal* out, std::string* err) {
         SkipWs();
@@ -127,7 +128,7 @@ public:
     }
 
 private:
-    const std::string& s_;
+    std::string s_;
     size_t pos_ = 0;
 
     void SkipWs() {

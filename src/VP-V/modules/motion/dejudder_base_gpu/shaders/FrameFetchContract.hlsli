@@ -87,14 +87,14 @@ FramePlaceLocation LocateFramePlaceAt(
     loc.visibility = kFrameFetchOutside;
     loc.trust = 0.0f;
 
-    if (!frameAvailable || isnan(scale) || isinf(scale) || !(scale > 0.0f)
+    if (!frameAvailable || IsNonFiniteF32(scale) || !(scale > 0.0f)
         || srcFullDim.x <= 0 || srcFullDim.y <= 0 || picFullDim.x <= 0 || picFullDim.y <= 0) {
         return loc;
     }
 
     float2 srcP4 = 2.0f * ptHalf;
     float2 picP4 = (scale == 1.0f) ? srcP4 : (srcP4 * scale);
-    if (any(isnan(srcP4)) || any(isinf(srcP4)) || any(isnan(picP4)) || any(isinf(picP4))) {
+    if (AnyNonFiniteF32(srcP4) || AnyNonFiniteF32(picP4)) {
         return loc;
     }
 
@@ -187,7 +187,7 @@ bool ProjectPlaceToFrameHalf(
     out float2 outPtHalf) {
     outPtHalf = float2(0.0f, 0.0f);
     bool ok = false;
-    if (!isnan(scale) && !isinf(scale) && (scale > 0.0f)) {
+    if (!IsNonFiniteF32(scale) && (scale > 0.0f)) {
         float invScale = (scale == 1.0f) ? 1.0f : (1.0f / scale);
         float2 xyh = (place4K + 0.5f) * (0.5f * invScale);
         int delta = frameIdx - anchorFrameIdx;
@@ -320,7 +320,7 @@ FramePlaceSample FetchFramePlace(
     if (pictureSet > kFrameFetchPictureSetFinished) {
         return sampleOut;
     }
-    if (isnan(scale) || isinf(scale) || !(scale > 0.0f)) {
+    if (IsNonFiniteF32(scale) || !(scale > 0.0f)) {
         return sampleOut;
     }
 

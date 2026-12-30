@@ -84,6 +84,20 @@ static const uint kBitDoubtUndecidedOrder  = 1u << 1;
 static const uint kBitDoubtRepairedUnknown = 1u << 2;
 static const uint kBitDoubtHookUnsure      = 1u << 3;
 
+// IEEE-754 float32 NaN / non-finite bitmask checks.
+// Safe under FXC /WX without /Gis (avoids error X3577 on isnan/isinf).
+bool IsNaNF32(float x) {
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+bool IsNonFiniteF32(float x) {
+    return (asuint(x) & 0x7F800000u) == 0x7F800000u;
+}
+
+bool AnyNonFiniteF32(float2 v) {
+    return IsNonFiniteF32(v.x) || IsNonFiniteF32(v.y);
+}
+
 uint PackFrIdx(uint flatIdx, uint slot, uint flags) {
     return (flatIdx & kFrIdxMask) | ((slot & kFrSlotMask) << kFrSlotShift) | flags;
 }
