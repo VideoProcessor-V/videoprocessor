@@ -301,7 +301,7 @@ public:
     // Non-empty when hardware device creation succeeded only after skipping/failing earlier adapter(s).
     std::string GetAdapterFallbackWarnings() const;
 
-    // Bitmask (bits 0..3 = A, B, K, N) of slots that carried valid doubt_flags on the last Stage B run.
+    // Live bitmask (bits 0..3 = ring slots 0..3) of slots currently holding valid doubt_flags.
     uint32_t GetDoubtFlagsValidMask() const;
 
     // Current configured geometry & switches.

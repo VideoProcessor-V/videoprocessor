@@ -391,20 +391,20 @@ void CSPasteAChroma(uint3 id : SV_DispatchThreadID) {
             float al2 = LoadRimShownAlpha2x2Mean(tShownAlphaA, xy4, fullDim);
 
             // Source 2x2 average of a_src bilinearly sampled at (xi0 + 0.5*fxC, yi0 + 0.5*fyC).
-            float a00 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc0, yc0));
-            float a10 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc1, yc0));
-            float a01 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc0, yc1));
-            float a11 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc1, yc1));
+            float a00 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc0, yc0), fullDim);
+            float a10 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc1, yc0), fullDim);
+            float a01 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc0, yc1), fullDim);
+            float a11 = LoadRimAlpha2x2Mean(tAlphaA, int2(xc1, yc1), fullDim);
 
             float wx1 = fxC ? 0.5f : 0.0f;
             float wy1 = fyC ? 0.5f : 0.0f;
             float alSrc = saturate(lerp(lerp(a00, a10, wx1), lerp(a01, a11, wx1), wy1));
 
             // 2x2 all-known Wo check across subpixel footprint via exchangeable rim accessor.
-            bool knC = LoadRimSeen2x2All(tWoFrIdx, int2(xc0, yc0));
-            if (fxC) knC = knC && LoadRimSeen2x2All(tWoFrIdx, int2(xc1, yc0));
-            if (fyC) knC = knC && LoadRimSeen2x2All(tWoFrIdx, int2(xc0, yc1));
-            if (fxC && fyC) knC = knC && LoadRimSeen2x2All(tWoFrIdx, int2(xc1, yc1));
+            bool knC = LoadRimSeen2x2All(tWoFrIdx, int2(xc0, yc0), fullDim);
+            if (fxC) knC = knC && LoadRimSeen2x2All(tWoFrIdx, int2(xc1, yc0), fullDim);
+            if (fyC) knC = knC && LoadRimSeen2x2All(tWoFrIdx, int2(xc0, yc1), fullDim);
+            if (fxC && fyC) knC = knC && LoadRimSeen2x2All(tWoFrIdx, int2(xc1, yc1), fullDim);
 
             bool deepC = LoadRimDeepInteriorHalf(tHalfMasks, int2(xc0, yc0));
             if (fxC) deepC = deepC && LoadRimDeepInteriorHalf(tHalfMasks, int2(xc1, yc0));

@@ -191,6 +191,7 @@ float4 LoadAgreeSample(uint n, int2 p) {
 
 bool PairNear5x5(uint c1, uint c2, int2 center, int2 halfDim, float thr) {
     float sumD = 0.0f;
+    float validCount = 0.0f;
     [unroll]
     for (int j = -2; j <= 2; ++j) {
         int y = center.y + j;
@@ -209,10 +210,15 @@ bool PairNear5x5(uint c1, uint c2, int2 center, int2 halfDim, float thr) {
                 && !AnyNonFiniteF32(sa.xy) && !IsNonFiniteF32(sa.z)
                 && !AnyNonFiniteF32(sb.xy) && !IsNonFiniteF32(sb.z)) {
                 sumD += dot(abs(sa.xyz - sb.xyz), kPhotoWT);
+                validCount += 1.0f;
             }
         }
     }
-    return (sumD * (1.0f / 25.0f)) < thr;
+    if (validCount == 0.0f) {
+        return false;
+    }
+    float meanD = (validCount >= 25.0f) ? (sumD * (1.0f / 25.0f)) : (sumD / validCount);
+    return meanD < thr;
 }
 
 [numthreads(8, 8, 1)]

@@ -130,6 +130,9 @@ void CSWeightedBlurV(uint3 id : SV_DispatchThreadID) {
     float invK = 1.0f / max(kSum, 1e-6f);
     float denom = max(accW * invK, 1e-3f);
     float2 res = (accV * invK) / denom;
+    if (AnyNonFiniteF32(res)) {
+        res = float2(0.0f, 0.0f);
+    }
     float origW = tWorkA.Load(int3(int2(id.xy), 0)).w;
     if (IsNonFiniteF32(origW)) {
         origW = 0.0f;
@@ -138,6 +141,9 @@ void CSWeightedBlurV(uint3 id : SV_DispatchThreadID) {
         float wSmooth = (res.x > 0.05f) ? 1.0f : 0.0f;
         // Preserve already-blurred residual in tWorkB.xy and attach thresholded weight.
         float2 rCur = tWorkB.Load(int3(int2(id.xy), 0)).xy;
+        if (AnyNonFiniteF32(rCur)) {
+            rCur = float2(0.0f, 0.0f);
+        }
         uOut[id.xy] = float4(rCur.x, rCur.y, wSmooth, 0.0f);
     } else {
         uOut[id.xy] = float4(res.x, res.y, origW, 0.0f);
@@ -219,8 +225,16 @@ void CSPyramidBase(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float4 an = tWorkA.Load(int3(int2(id.xy), 0));
+    if (AnyNonFiniteF32(an.xy) || IsNonFiniteF32(an.z) || IsNonFiniteF32(an.w)) {
+        uOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
     float denom = max(an.w, 1e-3f);
-    uOut[id.xy] = float4(an.xyz / denom, 1.0f);
+    float3 baseVal = an.xyz / denom;
+    if (AnyNonFiniteF32(baseVal.xy) || IsNonFiniteF32(baseVal.z)) {
+        baseVal = float3(0.0f, 0.0f, 0.0f);
+    }
+    uOut[id.xy] = float4(baseVal, 1.0f);
 }
 
 // 4d. Pull-push pyramid upsample + combine:
@@ -233,8 +247,17 @@ void CSPyramidUp(uint3 id : SV_DispatchThreadID) {
     }
     float2 dstCoord = (float2(id.xy) + 0.5f) * (float2(gW, gH) / float2(gDstW, gDstH));
     float4 coarseF = SampleBilinearFP32_Float4(tWorkB, dstCoord, int2(int(gW), int(gH)));
+    if (AnyNonFiniteF32(coarseF.xy) || IsNonFiniteF32(coarseF.z)) {
+        coarseF.xyz = float3(0.0f, 0.0f, 0.0f);
+    }
     float4 an = tWorkA.Load(int3(int2(id.xy), 0));
-    float3 combined = (an.xyz + coarseF.xyz * gLeast) / (an.w + gLeast);
+    if (AnyNonFiniteF32(an.xy) || IsNonFiniteF32(an.z) || IsNonFiniteF32(an.w)) {
+        an = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float3 combined = (an.xyz + coarseF.xyz * gLeast) / max(an.w + gLeast, 1e-6f);
+    if (AnyNonFiniteF32(combined.xy) || IsNonFiniteF32(combined.z)) {
+        combined = float3(0.0f, 0.0f, 0.0f);
+    }
     uOut[id.xy] = float4(combined, 1.0f);
 }
 

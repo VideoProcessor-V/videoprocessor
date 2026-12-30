@@ -197,7 +197,18 @@ bool ReadYuv420p10Frame(
     }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
+    const uint64_t maxU64 = std::numeric_limits<uint64_t>::max();
+    if (nC > (maxU64 - nY) / 2u) {
+        if (err) *err = "Frame size overflow reading " + path;
+        return false;
+    }
     const uint64_t frameWords = nY + 2u * nC;
+    const uint64_t maxStream = static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max());
+    const uint64_t maxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (frameWords == 0u || frameWords > maxSizeT / sizeof(uint16_t) || frameWords > maxStream / sizeof(uint16_t)) {
+        if (err) *err = "Frame byte count overflow reading " + path;
+        return false;
+    }
     const uint64_t frameBytes = frameWords * sizeof(uint16_t);
     const uint64_t uIdx = static_cast<uint64_t>(raw_index);
     const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
@@ -261,7 +272,18 @@ bool ReadYuv420p16MsbFrame(
     }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
+    const uint64_t maxU64 = std::numeric_limits<uint64_t>::max();
+    if (nC > (maxU64 - nY) / 2u) {
+        if (err) *err = "Frame size overflow reading " + path;
+        return false;
+    }
     const uint64_t frameWords = nY + 2u * nC;
+    const uint64_t maxStream = static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max());
+    const uint64_t maxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (frameWords == 0u || frameWords > maxSizeT / sizeof(uint16_t) || frameWords > maxStream / sizeof(uint16_t)) {
+        if (err) *err = "Frame byte count overflow reading " + path;
+        return false;
+    }
     const uint64_t frameBytes = frameWords * sizeof(uint16_t);
     const uint64_t uIdx = static_cast<uint64_t>(raw_index);
     const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
@@ -319,10 +341,21 @@ bool ReadYuv420p8Frame(
     }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
+    const uint64_t maxU64 = std::numeric_limits<uint64_t>::max();
+    if (nC > (maxU64 - nY) / 2u) {
+        if (err) *err = "Frame size overflow reading " + path;
+        return false;
+    }
     const uint64_t frameBytes = nY + 2u * nC;
+    const uint64_t maxStream = static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max());
+    const uint64_t maxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (frameBytes == 0u || frameBytes > maxSizeT || frameBytes > maxStream) {
+        if (err) *err = "Frame byte count overflow reading " + path;
+        return false;
+    }
     const uint64_t uIdx = static_cast<uint64_t>(raw_index);
     const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
-    if (frameBytes == 0u || uIdx > maxOff / frameBytes) {
+    if (uIdx > maxOff / frameBytes) {
         if (err) *err = "Stream offset overflow reading " + path + " at index " + std::to_string(raw_index);
         return false;
     }
@@ -582,6 +615,10 @@ int main(int argc, char** argv) {
     if (!pipe.Initialize(nullptr, nullptr, opt.shader_dir, opt.prefer_warp, &err)) {
         std::cerr << "Pipeline Initialize failed: " << err << "\n";
         return 3;
+    }
+    const std::string adapterWarn = pipe.GetAdapterFallbackWarnings();
+    if (!adapterWarn.empty()) {
+        std::cerr << "[Adapter Warning] " << adapterWarn << "\n";
     }
     std::cout << "[Config] mode=" << opt.mode << " preset=" << opt.preset
               << " part_pixel_luma=" << (sw.part_pixel_luma ? "true" : "false")

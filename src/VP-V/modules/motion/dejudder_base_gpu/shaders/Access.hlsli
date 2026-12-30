@@ -134,10 +134,15 @@ float2 BackLookbackBg5(Texture2D<float4> baBbTex, bool useBwd, float2 xyh, float
         }
     }
     if (!ok) {
-        return p;
+        float qnan = asfloat(0x7FC00000u);
+        return float2(qnan, qnan);
     }
     float2 vFinal = SampleBgMotion(baBbTex, useBwd, p, halfDim);
-    return AnyNonFiniteF32(vFinal) ? p : (xyh - t * vFinal);
+    if (AnyNonFiniteF32(vFinal)) {
+        float qnan = asfloat(0x7FC00000u);
+        return float2(qnan, qnan);
+    }
+    return xyh - t * vFinal;
 }
 
 float2 BackLookbackThing5(Texture2D<float4> maMbTex, bool useBwd, float2 xyh, float t, int2 halfDim) {
@@ -155,10 +160,15 @@ float2 BackLookbackThing5(Texture2D<float4> maMbTex, bool useBwd, float2 xyh, fl
         }
     }
     if (!ok) {
-        return p;
+        float qnan = asfloat(0x7FC00000u);
+        return float2(qnan, qnan);
     }
     float2 vFinal = SampleThingMotion(maMbTex, useBwd, p, halfDim);
-    return AnyNonFiniteF32(vFinal) ? p : (xyh - t * vFinal);
+    if (AnyNonFiniteF32(vFinal)) {
+        float qnan = asfloat(0x7FC00000u);
+        return float2(qnan, qnan);
+    }
+    return xyh - t * vFinal;
 }
 
 // =============================================================================
@@ -274,12 +284,13 @@ float LoadRimAlpha(Texture2D<float> alphaATex, int2 xy4) {
 #endif
 }
 
-float LoadRimAlpha2x2Mean(Texture2D<float> alphaATex, int2 halfXY) {
+float LoadRimAlpha2x2Mean(Texture2D<float> alphaATex, int2 halfXY, int2 fullDim) {
     int2 c4 = halfXY * 2;
-    float s00 = LoadRimAlpha(alphaATex, c4);
-    float s10 = LoadRimAlpha(alphaATex, c4 + int2(1, 0));
-    float s01 = LoadRimAlpha(alphaATex, c4 + int2(0, 1));
-    float s11 = LoadRimAlpha(alphaATex, c4 + int2(1, 1));
+    int2 max4 = fullDim - int2(1, 1);
+    float s00 = LoadRimAlpha(alphaATex, clamp(c4, int2(0, 0), max4));
+    float s10 = LoadRimAlpha(alphaATex, clamp(c4 + int2(1, 0), int2(0, 0), max4));
+    float s01 = LoadRimAlpha(alphaATex, clamp(c4 + int2(0, 1), int2(0, 0), max4));
+    float s11 = LoadRimAlpha(alphaATex, clamp(c4 + int2(1, 1), int2(0, 0), max4));
     return (s00 + s10 + s01 + s11) / 4.0f;
 }
 
@@ -317,12 +328,13 @@ bool LoadRimSeen(Texture2D<uint> woFrIdxTex, int2 xy4) {
 #endif
 }
 
-bool LoadRimSeen2x2All(Texture2D<uint> woFrIdxTex, int2 halfXY) {
+bool LoadRimSeen2x2All(Texture2D<uint> woFrIdxTex, int2 halfXY, int2 fullDim) {
     int2 c4 = halfXY * 2;
-    return LoadRimSeen(woFrIdxTex, c4)
-        && LoadRimSeen(woFrIdxTex, c4 + int2(1, 0))
-        && LoadRimSeen(woFrIdxTex, c4 + int2(0, 1))
-        && LoadRimSeen(woFrIdxTex, c4 + int2(1, 1));
+    int2 max4 = fullDim - int2(1, 1);
+    return LoadRimSeen(woFrIdxTex, clamp(c4, int2(0, 0), max4))
+        && LoadRimSeen(woFrIdxTex, clamp(c4 + int2(1, 0), int2(0, 0), max4))
+        && LoadRimSeen(woFrIdxTex, clamp(c4 + int2(0, 1), int2(0, 0), max4))
+        && LoadRimSeen(woFrIdxTex, clamp(c4 + int2(1, 1), int2(0, 0), max4));
 }
 
 float LoadRimG(Texture2D<float> gMapTex, int2 xy4) {

@@ -17,6 +17,20 @@
 #ifndef DJBASE_GPU_COORD_HLSLI
 #define DJBASE_GPU_COORD_HLSLI
 
+// IEEE-754 float32 NaN / non-finite bitmask checks.
+// Safe under FXC /WX without /Gis (avoids error X3577 on isnan/isinf).
+bool IsNaNF32(float x) {
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+bool IsNonFiniteF32(float x) {
+    return (asuint(x) & 0x7F800000u) == 0x7F800000u;
+}
+
+bool AnyNonFiniteF32(float2 v) {
+    return IsNonFiniteF32(v.x) || IsNonFiniteF32(v.y);
+}
+
 // 10-bit code [0..1023] stored MSB-aligned (code10 * 64) in R16_UNORM / R16G16_UNORM.
 // Exact 0 ULP round-trip for every 10-bit integer code while retaining 6 fractional bits.
 static const float kUnormToCode10 = 65535.0f / 64.0f;
@@ -120,20 +134,6 @@ static const uint kBitDoubtMatcherTrustLow = 1u << 0;
 static const uint kBitDoubtUndecidedOrder  = 1u << 1;
 static const uint kBitDoubtRepairedUnknown = 1u << 2;
 static const uint kBitDoubtHookUnsure      = 1u << 3;
-
-// IEEE-754 float32 NaN / non-finite bitmask checks.
-// Safe under FXC /WX without /Gis (avoids error X3577 on isnan/isinf).
-bool IsNaNF32(float x) {
-    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u;
-}
-
-bool IsNonFiniteF32(float x) {
-    return (asuint(x) & 0x7F800000u) == 0x7F800000u;
-}
-
-bool AnyNonFiniteF32(float2 v) {
-    return IsNonFiniteF32(v.x) || IsNonFiniteF32(v.y);
-}
 
 uint PackFrIdx(uint flatIdx, uint slot, uint flags) {
     return (flatIdx & kFrIdxMask) | ((slot & kFrSlotMask) << kFrSlotShift) | flags;
@@ -244,10 +244,15 @@ float2 BackLookback5(Texture2D<float4> motionTex, bool useZW, float2 xyh, float 
         }
     }
     if (!ok) {
-        return p;
+        float qnan = asfloat(0x7FC00000u);
+        return float2(qnan, qnan);
     }
     float2 vFinal = SampleBilinearFP32_Float2(motionTex, p, halfDim, useZW);
-    return AnyNonFiniteF32(vFinal) ? p : (xyh - t * vFinal);
+    if (AnyNonFiniteF32(vFinal)) {
+        float qnan = asfloat(0x7FC00000u);
+        return float2(qnan, qnan);
+    }
+    return xyh - t * vFinal;
 }
 
 // Exact (-1, 9, 9, -1)/16 cubic chroma sampler matching ops.py:cub() and opt2_bar.py:cub_clamped().

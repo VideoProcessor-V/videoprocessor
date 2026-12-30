@@ -157,6 +157,8 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
                 int lyLo = clamp(gBarBox4.y, 0, int(gH4) - 1);
                 int lyHi = max(clamp(gBarBox4.w - 1, 0, int(gH4) - 1), lyLo);
                 int2 cl = int2(clamp(srcXY.x, lxLo, lxHi), clamp(srcXY.y, lyLo, lyHi));
+                // Re-fetch luma strictly inside bar_box4; leave uFrIdx unchanged to match Python
+                // station7_limits_checks.py:489-495 parity.
                 uOutY[id.xy] = LoadSrcYClamped(slot, cl);
                 if (gWriteP4 != 0u) {
                     uP4Out[id.xy] = float2(cl) + 0.5f;
@@ -365,7 +367,7 @@ void CSReduceUnsureCounters(uint3 id : SV_DispatchThreadID, uint gidx : SV_Group
                 if (((gCellTrustMask & (1u << slot)) != 0u) && (gWC > 0u) && (gHC > 0u)) {
                     int2 cellXY = clamp(srcHalf >> 2, int2(0, 0), int2(int(gWC) - 1, int(gHC) - 1));
                     float tr = LoadSlotCellTrust(slot, cellXY);
-                    if (tr < kMatcherTrustMid || IsNaNF32(tr)) {
+                    if (tr < kMatcherTrustMid || IsNonFiniteF32(tr)) {
                         matcherTrustLow = true;
                     }
                 }
