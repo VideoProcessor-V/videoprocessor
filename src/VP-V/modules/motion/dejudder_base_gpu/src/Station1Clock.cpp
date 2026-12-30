@@ -22,6 +22,17 @@ Station1Clock::Station1Clock(
     , tolerance_ms_(tolerance_ms) {
     if (film_hz_ > 0.0 && display_hz_ > 0.0) {
         ideal_ = film_hz_ / display_hz_;
+        // Added 11:10 rule: rates within 0.25% (`near`, default 2.5e-3) are not this module's job —
+        // abstain cleanly and pass film frames through untouched rather than locking a 1/1 rhythm.
+        const double rate_diff = std::fabs(film_hz_ - display_hz_) / std::max(film_hz_, display_hz_);
+        if (rate_diff <= near) {
+            abstained_ = true;
+            has_grid_ = false;
+            grid_num_ = 0;
+            grid_den_ = 1;
+            state_ = "abstained";
+            return;
+        }
         const double r = 1.0 / ideal_;
         for (int32_t q = 1; q <= most; ++q) {
             const int32_t num = static_cast<int32_t>(std::llround(r * static_cast<double>(q)));
@@ -44,7 +55,11 @@ void Station1Clock::Reset() {
     pos_ = 0.0;
     last_n_ = 0;
     vetoed_ = 0;
-    state_ = has_grid_ ? "locked" : "no rhythm";
+    if (abstained_) {
+        state_ = "abstained";
+    } else {
+        state_ = has_grid_ ? "locked" : "no rhythm";
+    }
 }
 
 double EffectiveClockToleranceFrames(
@@ -72,6 +87,15 @@ double EffectiveClockToleranceFrames(
 
 Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_sec, double motion_px) {
     const double true_pos = static_cast<double>(refresh_n) * ideal_ + offset_sec * film_hz_;
+    if (abstained_) {
+        const int32_t k_pass = static_cast<int32_t>(std::llround(true_pos));
+        has_pos_ = true;
+        pos_ = static_cast<double>(k_pass);
+        last_n_ = refresh_n;
+        state_ = "abstained";
+        return { k_pass, 0.0, state_ };
+    }
+
     double p = true_pos;
     double drift_hard = 0.0;
     double drift_lim = 0.0;
@@ -139,7 +163,15 @@ Station1Clock::TickResult Station1Clock::Show(int64_t refresh_n, double offset_s
             return { k + 1, 0.0, state_ };
         }
     }
-    return { k, (s < 1e-7 ? 0.0 : s), state_ };
+    // Symmetric numerical singularity guard matching ResolveStation1Time so
+    // td.passthrough == (tk.shift_s <= 1e-7) holds unconditionally (single decision point).
+    if (s <= 1e-7) {
+        return { k, 0.0, state_ };
+    }
+    if (s >= 1.0 - 1e-7) {
+        return { k + 1, 0.0, state_ };
+    }
+    return { k, s, state_ };
 }
 
 Station1TimeDecision ResolveStation1Time(
@@ -162,7 +194,11 @@ Station1TimeDecision ResolveStation1Time(
 
     // Single decision point: when clock_state != "direct", Station1Clock::Show already
     // applied the Added 11:10 tolerance; never snap a second time here.
-    if (s_requested <= 1e-7) {
+    if (clock_state == "abstained") {
+        out.abstained = true;
+        out.passthrough = true;
+        out.passthrough_frame_idx = (s_requested > 0.5) ? (pair_k + 1) : pair_k;
+    } else if (s_requested <= 1e-7) {
         out.passthrough = true;
         out.passthrough_frame_idx = pair_k;
     } else if (s_requested >= 1.0 - 1e-7) {

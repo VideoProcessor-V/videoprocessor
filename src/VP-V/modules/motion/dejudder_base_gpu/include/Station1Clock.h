@@ -26,8 +26,9 @@ struct Station1TimeDecision {
     bool mirrored = false;              // true when s_requested > 0.5
     int32_t base_frame_idx = 0;         // closest source frame (pair_k or pair_k + 1)
     bool passthrough = false;           // true when source frame passes untouched bit-for-bit
+    bool abstained = false;             // true when source & display rates are within 0.25% (module abstains)
     int32_t passthrough_frame_idx = -1; // valid when passthrough == true (always == base_frame_idx)
-    std::string clock_state = "direct"; // "direct" | "locked" | "drifting" | "no rhythm" | "unlocked"
+    std::string clock_state = "direct"; // "direct" | "locked" | "drifting" | "no rhythm" | "unlocked" | "abstained"
     double tolerance_ms = 4.0;
     double source_hz = 0.0;
 
@@ -73,6 +74,7 @@ public:
     TickResult Show(int64_t refresh_n, double offset_sec = 0.0, double motion_px = 0.0);
 
     bool HasGrid() const { return has_grid_; }
+    bool IsAbstained() const { return abstained_; }
     int32_t GridNum() const { return grid_num_; }
     int32_t GridDen() const { return grid_den_; }
     int32_t VetoedCount() const { return vetoed_; }
@@ -86,6 +88,7 @@ private:
     double quick_ = 0.01;
     double px_ = 0.5;
     double ideal_ = 0.0;
+    bool abstained_ = false;
     bool has_grid_ = false;
     int32_t grid_num_ = 0;
     int32_t grid_den_ = 1;

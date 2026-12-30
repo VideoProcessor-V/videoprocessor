@@ -102,6 +102,7 @@ constexpr uint8_t kFg4PrePull = 1u << 0;
 constexpr uint8_t kFixKnown = 1u << 1;
 constexpr uint8_t kHookUnsure4 = 1u << 2;
 constexpr uint8_t kOpt4UnconfFg4 = 1u << 3;
+constexpr uint8_t kUndecidedOrder4 = 1u << 4;
 } // namespace Fg4PrePullBits
 
 // Bit masks inside R8_UINT tensor `rep_flags` (W x H).
@@ -110,7 +111,16 @@ constexpr uint8_t kOnA = 1u << 0;
 constexpr uint8_t kOnB = 1u << 1;
 constexpr uint8_t kUnScene = 1u << 2;
 constexpr uint8_t kThingIs0 = 1u << 3;
+constexpr uint8_t kUnMark = 1u << 4;
 } // namespace RepFlagsBits
+
+// Bit masks inside optional half-res R8_UINT tensor `doubt_flags` (W x H) for unified Station 7 doubt telemetry.
+namespace DoubtFlagsBits {
+constexpr uint8_t kMatcherTrustLow = 1u << 0; // Block-matcher trust < 0.5 at this frame's source pixel
+constexpr uint8_t kUndecidedOrder  = 1u << 1; // Undecided front/behind order (|P.q| < 0.3 or |P.D| < 0.3)
+constexpr uint8_t kRepairedUnknown = 1u << 2; // Repaired motion "unknown" mark (rep.un_mark ?? rep.un_scene)
+constexpr uint8_t kHookUnsure      = 1u << 3; // Per-cut half-res cut_obj.hook_unsure
+} // namespace DoubtFlagsBits
 
 // Allowed DXGI_FORMAT numeric constants in .djpack/.djpair (12-bit+ precision compliant).
 // Values match <dxgiformat.h> without requiring Windows headers in pure-format code.

@@ -191,9 +191,12 @@ struct alignas(16) CbDraw {
 
 struct alignas(16) CbStation7 {
     uint32_t W4, H4, W, H;
-    uint32_t useOpt2, hasL12Bar, availMask, pad0;
+    uint32_t useOpt2, hasL12Bar, availMask, hasAgreeBad;
     int32_t barBox4[4];
+    uint32_t useRepaired, repValidMask, cellTrustMask, waterHoldFilm;
+    uint32_t WC, HC, pad0, pad1;
 };
+static_assert(sizeof(CbStation7) == 80, "CbStation7 must be 80 bytes (5x 16-byte vectors)");
 
 struct alignas(16) CbCornerLabel {
     uint32_t W4, H4, boxW, boxH;
@@ -289,9 +292,15 @@ struct DjBaseGpuPipeline::Impl {
     std::array<Tex2DRes, 4> cellG;
     std::array<Tex2DRes, 4> cellCam;
     std::array<bool, 4> cellValid{ false, false, false, false };
+    std::array<bool, 4> cellFValid{ false, false, false, false };
+    std::array<bool, 4> cellGValid{ false, false, false, false };
     std::array<bool, 2> djPackWaWbValid{ false, false };
     std::array<std::array<bool, 2>, 2> packHasRepSide{ { { false, false }, { false, false } } };
     std::array<Tex2DRes, 4> fgZoneUn;
+    std::array<Tex2DRes, 4> doubtFlags;
+    std::array<Tex2DRes, 4> repFlags;
+    std::array<bool, 4> repFlagsValid{ false, false, false, false };
+    bool lastBgAgreeRan = false;
 
     // 2-slot active pair {A=0, B=1} buffers (fg4_pre needs ONLY 2 slots!).
     std::array<Tex2DRes, 2> fg4Pre;
@@ -305,7 +314,6 @@ struct DjBaseGpuPipeline::Impl {
     std::array<Tex2DRes, 2> fixC0;
     std::array<Tex2DRes, 2> repAV;
     std::array<Tex2DRes, 2> repBV;
-    std::array<Tex2DRes, 2> repFlags;
 
     // Closest rim prep (active closest frame P only).
     Tex2DRes woY0;
@@ -929,7 +937,7 @@ struct DjBaseGpuPipeline::Impl {
                     bgWorkA.srv.Get(),
                     nullptr,
                     (side == 0u) ? repAV[pairIdx].srv.Get() : repBV[pairIdx].srv.Get(),
-                    repFlags[pairIdx].srv.Get()
+                    repFlags[ringSlot].srv.Get()
                 };
                 ID3D11UnorderedAccessView* uavs[1] = { pyrAn[0].uav.Get() };
                 ctx->CSSetShader(csPyramidInit.Get(), nullptr, 0);
@@ -959,7 +967,7 @@ struct DjBaseGpuPipeline::Impl {
                 bgFillA.srv.Get(),
                 bgFillB.srv.Get(),
                 repAV[pairIdx].srv.Get(),
-                repFlags[pairIdx].srv.Get(),
+                repFlags[ringSlot].srv.Get(),
                 repBV[pairIdx].srv.Get()
             };
             ID3D11UnorderedAccessView* uavs[2] = { nullptr, baBb[pairIdx].uav.Get() };
@@ -1041,6 +1049,9 @@ struct DjBaseGpuPipeline::Impl {
             if ((effMask & (1u << b)) != 0u) ++activeCnt;
         }
         const bool runAgree = sw.bg_frame_agreement && (activeCnt > 2u);
+        if (!skipA) {
+            lastBgAgreeRan = runAgree;
+        }
 
         auto slotOrZero = [&](int c) -> int32_t {
             return (slots[c] >= 0 && slots[c] < 4) ? slots[c] : slots[0];
@@ -1652,9 +1663,15 @@ struct DjBaseGpuPipeline::Impl {
             cellG[i].Reset();
             cellCam[i].Reset();
             cellValid[i] = false;
+            cellFValid[i] = false;
+            cellGValid[i] = false;
             fgZoneUn[i].Reset();
+            doubtFlags[i].Reset();
+            repFlags[i].Reset();
+            repFlagsValid[i] = false;
             agreeSamples[i].Reset();
         }
+        lastBgAgreeRan = false;
         djPackWaWbValid = { false, false };
         packHasRepSide = { { { false, false }, { false, false } } };
         pendingHalfFrameMs = 0.0;
@@ -1674,7 +1691,6 @@ struct DjBaseGpuPipeline::Impl {
             fixC0[i].Reset();
             repAV[i].Reset();
             repBV[i].Reset();
-            repFlags[i].Reset();
         }
         woY0.Reset();
         woC0.Reset();
@@ -1950,6 +1966,8 @@ bool DjBaseGpuPipeline::Configure(
             || !mk(impl_->WC, impl_->HC, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->cellG[i], &v.motion_cells_bytes)
             || !mk(impl_->WC, impl_->HC, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->cellCam[i], &v.motion_cells_bytes)
             || !mk(impl_->W, impl_->H, DXGI_FORMAT_R8_UINT, false, &impl_->fgZoneUn[i], &v.masks_bytes)
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R8_UINT, true, &impl_->doubtFlags[i], &v.masks_bytes)
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R8_UINT, true, &impl_->repFlags[i], &v.transient_scratch_bytes)
             || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->agreeSamples[i], &v.transient_scratch_bytes)) {
             return false;
         }
@@ -1973,8 +1991,7 @@ bool DjBaseGpuPipeline::Configure(
             || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, false, &impl_->fixY0[i], &v.transient_scratch_bytes)
             || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->fixC0[i], &v.transient_scratch_bytes)
             || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32_FLOAT, false, &impl_->repAV[i], &v.transient_scratch_bytes)
-            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32_FLOAT, false, &impl_->repBV[i], &v.transient_scratch_bytes)
-            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R8_UINT, false, &impl_->repFlags[i], &v.transient_scratch_bytes)) {
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32_FLOAT, false, &impl_->repBV[i], &v.transient_scratch_bytes)) {
             return false;
         }
     }
@@ -2064,19 +2081,29 @@ bool DjBaseGpuPipeline::Configure(
         return false;
     }
 
-    // Telemetry counters + staging readback buffers.
-    if (!impl_->CreateStructBuf(8u, sizeof(uint32_t), &impl_->countersBuf, &v.transient_scratch_bytes, out_error)) {
+    // Telemetry counters + staging readback buffers (12 uint32 = 48 B readback).
+    if (!impl_->CreateStructBuf(12u, sizeof(uint32_t), &impl_->countersBuf, &v.transient_scratch_bytes, out_error)) {
         return false;
     }
     {
         D3D11_BUFFER_DESC bd{};
-        bd.ByteWidth = 8u * sizeof(uint32_t);
+        bd.ByteWidth = 12u * sizeof(uint32_t);
         bd.Usage = D3D11_USAGE_STAGING;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(impl_->device->CreateBuffer(&bd, nullptr, impl_->countersStaging.GetAddressOf()))) {
             if (out_error) *out_error = "CreateBuffer (countersStaging) failed";
             return false;
         }
+    }
+
+    // Zero-initialize fresh VRAM on doubt/rep/agree flags so no uninitialized VRAM ever leaks.
+    {
+        const UINT zero4[4] = { 0u, 0u, 0u, 0u };
+        for (int i = 0; i < 4; ++i) {
+            impl_->ctx->ClearUnorderedAccessViewUint(impl_->doubtFlags[i].uav.Get(), zero4);
+            impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[i].uav.Get(), zero4);
+        }
+        impl_->ctx->ClearUnorderedAccessViewUint(impl_->agreeBad.uav.Get(), zero4);
     }
     auto mkStaging = [&](uint32_t w, uint32_t h, DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D>* dst) -> bool {
         D3D11_TEXTURE2D_DESC td{};
@@ -2148,6 +2175,9 @@ bool DjBaseGpuPipeline::UploadSourceFrame(
     impl_->ctx->UpdateSubresource(impl_->srcY[ring_slot].tex.Get(), 0, nullptr, frame.y_u16, yRowBytes, 0);
     impl_->ctx->UpdateSubresource(impl_->srcUV[ring_slot].tex.Get(), 0, nullptr, frame.uv_interleaved_u16, uvRowBytes, 0);
     impl_->preValid[ring_slot] = false;
+    impl_->cellValid[ring_slot] = false;
+    impl_->cellFValid[ring_slot] = false;
+    impl_->cellGValid[ring_slot] = false;
 
     // Build half-res YUV I_half (standalone stand-in for skeleton product kP1HalfLuma)
     // and accumulate A1_HalfFrame GPU timestamp cleanly into pendingHalfFrameMs.
@@ -2182,9 +2212,11 @@ bool DjBaseGpuPipeline::UploadStation2Cells(
     const uint32_t rowBytes = impl_->WC * 4u * sizeof(float);
     if (cells.f_xye_tf) {
         impl_->ctx->UpdateSubresource(impl_->cellF[ring_slot].tex.Get(), 0, nullptr, cells.f_xye_tf, rowBytes, 0);
+        impl_->cellFValid[ring_slot] = true;
     }
     if (cells.g_xye_tg) {
         impl_->ctx->UpdateSubresource(impl_->cellG[ring_slot].tex.Get(), 0, nullptr, cells.g_xye_tg, rowBytes, 0);
+        impl_->cellGValid[ring_slot] = true;
     }
     if (cells.cam_wa_wb) {
         impl_->ctx->UpdateSubresource(impl_->cellCam[ring_slot].tex.Get(), 0, nullptr, cells.cam_wa_wb, rowBytes, 0);
@@ -2225,6 +2257,29 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
         return false;
     }
 
+    const UINT zero4[4] = { 0u, 0u, 0u, 0u };
+    if (const DjPackTensorView* dTv = pack.FindTensor("doubt_flags")) {
+        if (dTv->dxgi_format != DjDxgiFormat::kR8_UINT || dTv->width != impl_->W || dTv->height != impl_->H) {
+            if (out_error) *out_error = "doubt_flags tensor format/dims mismatch in UploadDjPackFrame";
+            return false;
+        }
+        impl_->ctx->UpdateSubresource(impl_->doubtFlags[ring_slot].tex.Get(), 0, nullptr, dTv->raw_bytes, dTv->row_pitch, 0);
+    } else {
+        impl_->ctx->ClearUnorderedAccessViewUint(impl_->doubtFlags[ring_slot].uav.Get(), zero4);
+    }
+
+    if ((pack.header.flags & DjPackFlags::kHasRepaired) != 0u) {
+        if (!uploadOpt("rep_flags", &impl_->repFlags[ring_slot], true)) {
+            impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
+            impl_->repFlagsValid[ring_slot] = false;
+            return false;
+        }
+        impl_->repFlagsValid[ring_slot] = true;
+    } else {
+        impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
+        impl_->repFlagsValid[ring_slot] = false;
+    }
+
     if (pair_slot >= 0) {
         if (!uploadOpt("fg4_pre_pull", &impl_->fg4Pre[pair_slot], true)
             || !uploadOpt("wa_wb", &impl_->waWb[pair_slot], true)
@@ -2243,8 +2298,7 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
         impl_->packHasRepSide[pair_slot] = { false, false };
         if ((pack.header.flags & DjPackFlags::kHasRepaired) != 0u) {
             if (!uploadOpt("rep_a_v", &impl_->repAV[pair_slot], true)
-                || !uploadOpt("rep_b_v", &impl_->repBV[pair_slot], true)
-                || !uploadOpt("rep_flags", &impl_->repFlags[pair_slot], true)) {
+                || !uploadOpt("rep_b_v", &impl_->repBV[pair_slot], true)) {
                 return false;
             }
             const bool extA = (pack.header.flags_ext & DjPackFlagsExt::kHasRepairedA) != 0u;
@@ -2442,6 +2496,7 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
 
         impl_->DrawCornerLabelOverlay(inputs.corner_label);
 
+        impl_->lastBgAgreeRan = false;
         impl_->lastTelemetry = FallbackTelemetry{};
         impl_->EndAndResolveTimings();
         return true;
@@ -2624,6 +2679,19 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     const int32_t s1 = inputs.slot_B;
     const int32_t s2 = (inputs.slot_K >= 0 && inputs.slot_K < 4) ? inputs.slot_K : s0;
     const int32_t s3 = (inputs.slot_N >= 0 && inputs.slot_N < 4) ? inputs.slot_N : s0;
+    const int32_t boundSlots[4] = { s0, s1, s2, s3 };
+
+    uint32_t repValidMask = 0u;
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        if (((availMask & (1u << c)) != 0u) && impl_->repFlagsValid[boundSlots[c]]) {
+            repValidMask |= (1u << c);
+        }
+    }
+    uint32_t cellTrustMask = 0u;
+    if (((availMask & (1u << 0u)) != 0u) && impl_->cellFValid[s0]) cellTrustMask |= (1u << 0u);
+    if (((availMask & (1u << 1u)) != 0u) && impl_->cellGValid[s1]) cellTrustMask |= (1u << 1u);
+    if (((availMask & (1u << 2u)) != 0u) && impl_->cellFValid[s2]) cellTrustMask |= (1u << 2u);
+    if (((availMask & (1u << 3u)) != 0u) && impl_->cellGValid[s3]) cellTrustMask |= (1u << 3u);
 
     CbStation7 cb7{};
     cb7.W4 = impl_->W4;
@@ -2633,10 +2701,17 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     cb7.useOpt2 = (impl_->sw.opt2_black_bar && inputs.has_bar_box) ? 1u : 0u;
     cb7.hasL12Bar = (!impl_->sw.opt2_black_bar && inputs.barp_A > 0.0f) ? 1u : 0u;
     cb7.availMask = availMask;
+    cb7.hasAgreeBad = impl_->lastBgAgreeRan ? 1u : 0u;
     cb7.barBox4[0] = inputs.has_bar_box ? inputs.bar_box4.x0 : 0;
     cb7.barBox4[1] = inputs.has_bar_box ? inputs.bar_box4.y0 : 0;
     cb7.barBox4[2] = inputs.has_bar_box ? inputs.bar_box4.x1 : static_cast<int32_t>(impl_->W4);
     cb7.barBox4[3] = inputs.has_bar_box ? inputs.bar_box4.y1 : static_cast<int32_t>(impl_->H4);
+    cb7.useRepaired = (impl_->sw.motion_source == MotionSourceKind::Repaired) ? 1u : 0u;
+    cb7.repValidMask = repValidMask;
+    cb7.cellTrustMask = cellTrustMask;
+    cb7.waterHoldFilm = (impl_->sw.opt3_water_alone && inputs.has_water && inputs.water_hold_film) ? 1u : 0u;
+    cb7.WC = impl_->WC;
+    cb7.HC = impl_->HC;
 
     if (cb7.useOpt2 != 0u || cb7.hasL12Bar != 0u) {
         impl_->MarkPassStart(GpuPassId::B4_BarClampLock);
@@ -2676,22 +2751,35 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
         impl_->MarkPassEnd(GpuPassId::B4_BarClampLock);
     }
 
-    // B4b: Station 7 parallel-reduced post-decision unsure telemetry (8 uint32 counters = 32 B readback).
+    // B4b: Station 7 parallel-reduced post-decision unsure telemetry (12 uint32 counters = 48 B readback).
     impl_->MarkPassStart(GpuPassId::B4_TelemetryReduce);
     {
         const UINT zero4[4] = { 0u, 0u, 0u, 0u };
         impl_->ctx->ClearUnorderedAccessViewUint(impl_->countersBuf.uav.Get(), zero4);
         impl_->UpdateCb(cb7);
-        ID3D11ShaderResourceView* srvsT[11] = {};
-        srvsT[5] = impl_->fgZoneUn[s0].srv.Get();
-        srvsT[6] = impl_->fgZoneUn[s1].srv.Get();
-        srvsT[7] = impl_->fgZoneUn[s2].srv.Get();
-        srvsT[8] = impl_->fgZoneUn[s3].srv.Get();
-        srvsT[9] = impl_->fg4Pre[0].srv.Get();
+        ID3D11ShaderResourceView* srvsT[30] = {};
+        srvsT[5]  = impl_->fgZoneUn[s0].srv.Get();
+        srvsT[6]  = impl_->fgZoneUn[s1].srv.Get();
+        srvsT[7]  = impl_->fgZoneUn[s2].srv.Get();
+        srvsT[8]  = impl_->fgZoneUn[s3].srv.Get();
+        srvsT[9]  = impl_->fg4Pre[0].srv.Get();
         srvsT[10] = impl_->frIdxB.srv.Get();
+        srvsT[17] = impl_->agreeBad.srv.Get();
+        srvsT[18] = impl_->doubtFlags[s0].srv.Get();
+        srvsT[19] = impl_->doubtFlags[s1].srv.Get();
+        srvsT[20] = impl_->doubtFlags[s2].srv.Get();
+        srvsT[21] = impl_->doubtFlags[s3].srv.Get();
+        srvsT[22] = impl_->repFlags[s0].srv.Get();
+        srvsT[23] = impl_->repFlags[s1].srv.Get();
+        srvsT[24] = impl_->repFlags[s2].srv.Get();
+        srvsT[25] = impl_->repFlags[s3].srv.Get();
+        srvsT[26] = impl_->cellF[s0].srv.Get();
+        srvsT[27] = impl_->cellG[s1].srv.Get();
+        srvsT[28] = impl_->cellF[s2].srv.Get();
+        srvsT[29] = impl_->cellG[s3].srv.Get();
         ID3D11UnorderedAccessView* uavsT[1] = { impl_->countersBuf.uav.Get() };
         impl_->ctx->CSSetShader(impl_->csReduceUnsureCounters.Get(), nullptr, 0);
-        impl_->ctx->CSSetShaderResources(0, 11, srvsT);
+        impl_->ctx->CSSetShaderResources(0, 30, srvsT);
         impl_->ctx->CSSetUnorderedAccessViews(0, 1, uavsT, nullptr);
         impl_->ctx->Dispatch(impl_->tilesX, impl_->tilesY, 1u);
         impl_->ClearComputeBindings();
@@ -2702,11 +2790,11 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     // Optional clip-only top-left corner label (NEVER runs during parity when corner_label is empty!).
     impl_->DrawCornerLabelOverlay(inputs.corner_label);
 
-    // Readback 32-byte telemetry counters.
+    // Readback 48-byte telemetry counters (10 unified doubt sources + union).
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(impl_->ctx->Map(impl_->countersStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-            uint32_t c[8] = {};
+            uint32_t c[12] = {};
             std::memcpy(c, mapped.pData, sizeof(c));
             impl_->ctx->Unmap(impl_->countersStaging.Get(), 0);
             FallbackTelemetry t{};
@@ -2718,6 +2806,10 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
             t.opt4_unconf_px = c[5];
             t.hook_unsure_px = c[6];
             t.opt3_water_unsure_px = c[7];
+            t.matcher_trust_low_px = c[8];
+            t.odd_frame_disagree_px = c[9];
+            t.undecided_order_px = c[10];
+            t.repaired_unknown_px = c[11];
             const double denom = std::max(1.0, static_cast<double>(t.active_px));
             t.would_need_fallback_pct = 100.0 * static_cast<double>(t.unsure_union_px) / denom;
             t.bg_unseen_pct = 100.0 * static_cast<double>(t.bg_unseen_px) / denom;
@@ -2726,6 +2818,10 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
             t.opt4_unconf_pct = 100.0 * static_cast<double>(t.opt4_unconf_px) / denom;
             t.hook_unsure_pct = 100.0 * static_cast<double>(t.hook_unsure_px) / denom;
             t.opt3_water_unsure_pct = 100.0 * static_cast<double>(t.opt3_water_unsure_px) / denom;
+            t.matcher_trust_low_pct = 100.0 * static_cast<double>(t.matcher_trust_low_px) / denom;
+            t.odd_frame_disagree_pct = 100.0 * static_cast<double>(t.odd_frame_disagree_px) / denom;
+            t.undecided_order_pct = 100.0 * static_cast<double>(t.undecided_order_px) / denom;
+            t.repaired_unknown_pct = 100.0 * static_cast<double>(t.repaired_unknown_px) / denom;
             impl_->lastTelemetry = t;
         }
     }

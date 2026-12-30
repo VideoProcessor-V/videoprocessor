@@ -69,12 +69,20 @@ static const uint kBitFg4Pre = 1u << 0;
 static const uint kBitFixKnown = 1u << 1;
 static const uint kBitHookUnsure4 = 1u << 2;
 static const uint kBitOpt4Unconf4 = 1u << 3;
+static const uint kBitUndecidedOrder4 = 1u << 4;
 
 // rep_flags R8_UINT bit flags.
 static const uint kBitRepOnA = 1u << 0;
 static const uint kBitRepOnB = 1u << 1;
 static const uint kBitRepUnScene = 1u << 2;
 static const uint kBitRepThingIs0 = 1u << 3;
+static const uint kBitRepUnMark = 1u << 4;
+
+// doubt_flags R8_UINT bit flags (optional half-res W x H tensor for unified Station 7 telemetry).
+static const uint kBitDoubtMatcherTrustLow = 1u << 0;
+static const uint kBitDoubtUndecidedOrder  = 1u << 1;
+static const uint kBitDoubtRepairedUnknown = 1u << 2;
+static const uint kBitDoubtHookUnsure      = 1u << 3;
 
 uint PackFrIdx(uint flatIdx, uint slot, uint flags) {
     return (flatIdx & kFrIdxMask) | ((slot & kFrSlotMask) << kFrSlotShift) | flags;

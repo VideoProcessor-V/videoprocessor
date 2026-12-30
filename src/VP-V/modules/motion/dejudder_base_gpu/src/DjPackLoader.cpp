@@ -354,6 +354,13 @@ bool LoadDjPackFile(
         }
     }
 
+    // Optional unified Station 7 doubt_flags tensor (backward compatible with v1 packs without it).
+    if (out_pack->FindTensor("doubt_flags") != nullptr) {
+        if (!RequireTensor(*out_pack, "doubt_flags", DjDxgiFormat::kR8_UINT, hdr.W, hdr.H, out_error)) {
+            return false;
+        }
+    }
+
     return true;
 }
 

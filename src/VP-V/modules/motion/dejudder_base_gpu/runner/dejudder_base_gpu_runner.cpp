@@ -420,6 +420,10 @@ void PrintTelemetry(const FallbackTelemetry& t) {
               << " (bg_unseen=" << t.bg_unseen_pct << "%"
               << ", bg_un=" << t.bg_un_pct << "%"
               << ", fg_unk=" << t.fg_unk_pct << "%"
+              << ", matcher_trust_low=" << t.matcher_trust_low_pct << "%"
+              << ", odd_frame_disagree=" << t.odd_frame_disagree_pct << "%"
+              << ", undecided_order=" << t.undecided_order_pct << "%"
+              << ", repaired_unknown=" << t.repaired_unknown_pct << "%"
               << ", opt4_unconf=" << t.opt4_unconf_pct << "%"
               << ", hook_unsure=" << t.hook_unsure_pct << "%"
               << ", opt3_water_unsure=" << t.opt3_water_unsure_pct << "%)\n";

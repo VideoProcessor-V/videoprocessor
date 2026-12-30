@@ -64,6 +64,10 @@ struct FallbackTelemetry {
     uint32_t opt4_unconf_px = 0u;
     uint32_t hook_unsure_px = 0u;
     uint32_t opt3_water_unsure_px = 0u;
+    uint32_t matcher_trust_low_px = 0u;
+    uint32_t odd_frame_disagree_px = 0u;
+    uint32_t undecided_order_px = 0u;
+    uint32_t repaired_unknown_px = 0u;
 
     double would_need_fallback_pct = 0.0;
     double bg_unseen_pct = 0.0;
@@ -72,6 +76,10 @@ struct FallbackTelemetry {
     double opt4_unconf_pct = 0.0;
     double hook_unsure_pct = 0.0;
     double opt3_water_unsure_pct = 0.0;
+    double matcher_trust_low_pct = 0.0;
+    double odd_frame_disagree_pct = 0.0;
+    double undecided_order_pct = 0.0;
+    double repaired_unknown_pct = 0.0;
 };
 
 // Host-side 10-bit frame upload view (MSB-aligned uint16 = code10 * 64 for R16_UNORM / R16G16_UNORM).

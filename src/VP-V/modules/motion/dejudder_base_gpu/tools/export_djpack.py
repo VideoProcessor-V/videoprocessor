@@ -84,6 +84,7 @@ DEP_S4_ALL = DEP_THING_OUTLIER_RULE | DEP_BG_NO_VOTE_IN_THING | DEP_THING_STIFF_
 
 TENSOR_DEP_MASKS: Dict[str, int] = {
     "fg_zone_un": DEP_S2_ALL | DEP_S3_CUT | DEP_S3_WATER,
+    "doubt_flags": DEP_S2_ALL | DEP_S3_CUT | DEP_S3_WATER,
     "fg4_pre_pull": DEP_S2_ALL | DEP_S3_CUT,
     "wa_wb": DEP_S2_ALL | DEP_S3_CUT,
     "va_vb": DEP_S2_ALL | DEP_S3_CUT,
@@ -405,12 +406,18 @@ def export_pair_from_dj_base(
     if dj_base_dir not in sys.path:
         sys.path.insert(0, dj_base_dir)
 
+    import ops
     from datasets import FilmPlaceSource, MadeFigureSource, RaceCutoutSource, load_manifest
     from settings import load_registry
     from stations.station1_time import build_effective_source, run_station1_time
     from stations.station2_motion_in import run_station2_motion_in
     from stations.station3_things_order import run_station3_things_order
     from stations.station4_thing_motion import run_station4_thing_motion
+    from stations.station7_limits_checks import (
+        MATCHER_TRUST_MID,
+        _collect_hook_masks4,
+        compute_owner_undecided_order_half,
+    )
 
     device = torch.device(device_str)
     torch.set_grad_enabled(False)
@@ -455,12 +462,34 @@ def export_pair_from_dj_base(
     dir_int = 1 if time_out.mirrored else 0
     stats_all: Dict[str, Any] = {"switch_hash_s1_s4": f"0x{sw_hash:016x}", "files": []}
 
-    # Collect optional hook unsure mask if present.
-    hook_unsure4_np: Optional[np.ndarray] = None
-    for hval in things_out.hook_diagnostics.values():
-        if isinstance(hval, dict) and torch.is_tensor(hval.get("unsure_mask4")):
-            hm = hval["unsure_mask4"].detach().cpu().numpy().astype(bool)
-            hook_unsure4_np = hm if hook_unsure4_np is None else (hook_unsure4_np | hm)
+    # Collect optional hook unsure + undecided-order 4K masks matching station7_limits_checks.py:370-384.
+    H_pair, W_pair = things_out.cuts_final[pair_k].fg.shape[-2:]
+    H4_pair, W4_pair = 2 * H_pair, 2 * W_pair
+    grid = ops.get_grid(H_pair, W_pair, device)
+
+    h3_uns, h3_ord = _collect_hook_masks4(things_out.hook_diagnostics, H4_pair, W4_pair, device)
+    h4_uns, h4_ord = _collect_hook_masks4(getattr(thing_motion, "hook_diagnostics", {}), H4_pair, W4_pair, device)
+    hook_unsure4_t = h3_uns | h4_uns
+    hook_undecided_order4_t = h3_ord | h4_ord
+    for cut_pq in (things_out.cuts_final[pair_k], things_out.cuts_final[pair_k + 1]):
+        hu_pq = getattr(cut_pq, "hook_unsure", None)
+        if torch.is_tensor(hu_pq) and tuple(hu_pq.shape) == (H4_pair, W4_pair):
+            hook_unsure4_t |= hu_pq.to(device).bool()
+    hook_unsure4_np = hook_unsure4_t.detach().cpu().numpy().astype(bool)
+    hook_undecided_order4_np = hook_undecided_order4_t.detach().cpu().numpy().astype(bool)
+
+    trust_pairs_map = motion_in.trust_pairs if motion_in is not None else {}
+    pair_trust_cache: Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]] = {}
+
+    def _get_pair_trust(p_idx: int) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if p_idx not in pair_trust_cache:
+            if p_idx in trust_pairs_map:
+                pair_trust_cache[p_idx] = trust_pairs_map[p_idx]
+            elif eff_src is not None and hasattr(eff_src, "matcher_trust"):
+                pair_trust_cache[p_idx] = eff_src.matcher_trust(p_idx)
+            else:
+                pair_trust_cache[p_idx] = None
+        return pair_trust_cache[p_idx]
 
     water_half_np = (
         things_out.water_mask_half.detach().cpu().numpy().astype(bool)
@@ -502,6 +531,54 @@ def export_pair_from_dj_base(
         rep_bg_on = np.zeros((H, W), dtype=bool)
         if rep is not None and rep.a is not None:
             rep_bg_on = rep.a[1].detach().cpu().numpy().astype(bool)
+        rep_un_h = np.zeros((H, W), dtype=bool)
+        if rep is not None:
+            un_mk_t = rep.un_mark if rep.un_mark is not None else rep.un_scene
+            if un_mk_t is not None:
+                rep_un_h = un_mk_t.detach().cpu().numpy().astype(bool)
+
+        # Exact matcher_trust_low half-res mask matching station7_limits_checks.py:59-116:
+        # slot 0 (k, tf), slot 1 (k, tg), slot 2 (k-1, tf), slot 3 (k+1, tg).
+        trust_low_h = np.zeros((H, W), dtype=bool)
+        slot_trust_spec: Optional[Tuple[int, int]] = None
+        if fi == pair_k:
+            slot_trust_spec = (pair_k, 0)
+        elif fi == pair_k + 1:
+            slot_trust_spec = (pair_k, 1)
+        elif fi == pair_k - 1:
+            slot_trust_spec = (pair_k - 1, 0)
+        elif fi == pair_k + 2:
+            slot_trust_spec = (pair_k + 1, 1)
+        if slot_trust_spec is not None:
+            tr_pair = _get_pair_trust(slot_trust_spec[0])
+            if tr_pair is not None and tr_pair[slot_trust_spec[1]] is not None:
+                tr_cell = tr_pair[slot_trust_spec[1]].to(device).float()
+                low_cell = tr_cell < MATCHER_TRUST_MID
+                if bool(low_cell.any()):
+                    low_h = ops.u4(low_cell)[:H, :W]
+                    if low_h.shape != (H, W):
+                        low_h = (
+                            torch.nn.functional.interpolate(
+                                low_cell[None, None].float(), size=(H, W), mode="nearest"
+                            )[0, 0]
+                            > 0.5
+                        )
+                    trust_low_h = low_h.detach().cpu().numpy().astype(bool)
+
+        undec_ord_h = np.zeros((H, W), dtype=bool)
+        cut_hook_unsure_h = np.zeros((H, W), dtype=bool)
+        if stage_int == 1:
+            undec_ord_h = compute_owner_undecided_order_half(cut_obj, grid, device).detach().cpu().numpy().astype(bool)
+            hu_cut = getattr(cut_obj, "hook_unsure", None)
+            if torch.is_tensor(hu_cut) and tuple(hu_cut.shape) == (H, W):
+                cut_hook_unsure_h = hu_cut.detach().cpu().numpy().astype(bool)
+
+        doubt_flags = (
+            (trust_low_h.astype(np.uint8) << 0)
+            | (undec_ord_h.astype(np.uint8) << 1)
+            | (rep_un_h.astype(np.uint8) << 2)
+            | (cut_hook_unsure_h.astype(np.uint8) << 3)
+        )
 
         water_h = water_half_np if (water_half_np is not None and stage_int == 1 and fi == pair_k) else np.zeros((H, W), dtype=bool)
 
@@ -532,13 +609,14 @@ def export_pair_from_dj_base(
             flags |= FLAG_HAS_OPT4
         if water_half_np is not None and bool(water_half_np.any()):
             flags |= FLAG_HAS_WATER
-        if hook_unsure4_np is not None and bool(hook_unsure4_np.any()):
+        if bool(hook_unsure4_np.any()) or bool(cut_hook_unsure_h.any()):
             flags |= FLAG_HAS_HOOK_UNSURE
 
         flags_ext = FLAG_EXT_WATER_HOLD_FILM if things_out.water_mode == "hold_film" else 0
 
         tensors: List[Tuple[str, int, int, int, int, bytes]] = [
             ("fg_zone_un", DXGI_R8_UINT, W, H, W, fg_zone_un.tobytes()),
+            ("doubt_flags", DXGI_R8_UINT, W, H, W, doubt_flags.tobytes()),
             ("wa_wb", DXGI_R32G32B32A32_FLOAT, W, H, W * 16, wa_wb_rgba.tobytes()),
             ("va_vb", DXGI_R32G32B32A32_FLOAT, W, H, W * 16, va_vb_rgba.tobytes()),
             ("T_mat", DXGI_R32_FLOAT, W, H, W * 4, np.ascontiguousarray(T_np, dtype=np.float32).tobytes()),
@@ -551,7 +629,8 @@ def export_pair_from_dj_base(
                 if cut_obj.fix_known is not None
                 else np.zeros((H4, W4), dtype=bool)
             )
-            hk_np = hook_unsure4_np if (hook_unsure4_np is not None and fi == pair_k) else np.zeros((H4, W4), dtype=bool)
+            hk_np = hook_unsure4_np if (fi == pair_k) else np.zeros((H4, W4), dtype=bool)
+            hk_ord_np = hook_undecided_order4_np if (fi == pair_k) else np.zeros((H4, W4), dtype=bool)
 
             # Pre-project opt4 unconfirmed_fg via S4 so GPU never uploads 32 MiB S4!
             unconf4_np = np.repeat(np.repeat(unconf_h, 2, axis=0), 2, axis=1)
@@ -565,6 +644,7 @@ def export_pair_from_dj_base(
                 | (fix_kn_np.astype(np.uint8) << 1)
                 | (hk_np.astype(np.uint8) << 2)
                 | (unconf4_np.astype(np.uint8) << 3)
+                | (hk_ord_np.astype(np.uint8) << 4)
             )
             tensors.append(("fg4_pre_pull", DXGI_R8_UINT, W4, H4, W4, fg4_packed.tobytes()))
 
@@ -602,6 +682,7 @@ def export_pair_from_dj_base(
                 | (on_b.astype(np.uint8) << 1)
                 | (un_sc.astype(np.uint8) << 2)
                 | (th0.astype(np.uint8) << 3)
+                | (rep_un_h.astype(np.uint8) << 4)
             )
             va_hw2 = np.ascontiguousarray(np.transpose(va_r, (1, 2, 0)), dtype=np.float32)
             vb_hw2 = np.ascontiguousarray(np.transpose(vb_r, (1, 2, 0)), dtype=np.float32)
@@ -659,7 +740,6 @@ def export_pair_from_dj_base(
     # Export optional .djpair sidecar when opt3_water_alone is active with F mode.
     if sw.get("opt3_water_alone", False) and things_out.water_mode == "F" and water_half_np is not None and bool(water_half_np.any()):
         import ext_modules
-        import ops
 
         O_F, C_F, info_F = ext_modules.run_frozen_plain(src, pair_k, s_req, device)
         H4, W4 = O_F.shape[-2:]
@@ -721,7 +801,9 @@ def export_pair_from_dj_base(
 
         bg_out = run_station5_background(eff_src, time_out, motion_in, things_out, sw, device)
         draw_out = run_station6_drawing(eff_src, time_out, motion_in, things_out, thing_motion, bg_out, sw, device)
-        final_out = run_station7_limits_checks(eff_src, time_out, things_out, thing_motion, bg_out, draw_out, sw, device)
+        final_out = run_station7_limits_checks(
+            eff_src, time_out, things_out, thing_motion, bg_out, draw_out, sw, device, motion_in=motion_in
+        )
         ref_dir = os.path.join(out_dir, f"{clip_tag}_p{pair_k}_s{int(round(s_req * 1000))}_ref")
         os.makedirs(ref_dir, exist_ok=True)
         final_out.O.detach().cpu().float().numpy().tofile(os.path.join(ref_dir, "ref_O.f32"))
