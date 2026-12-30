@@ -29,7 +29,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -643,6 +643,7 @@ struct TestGpuCtx {
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<ID3D11SamplerState> linear_clamp;
     ComPtr<ID3D11Buffer> cb_generic;
+    std::string adapter_name = "Unknown";
 };
 
 struct alignas(16) CbTestKernel {
@@ -673,17 +674,115 @@ struct alignas(16) CbTestFetchFramePlace {
 };
 static_assert(sizeof(CbTestFetchFramePlace) == 80, "CbTestFetchFramePlace must match HLSL b1 80-byte layout");
 
+std::string WideDescToUtf8(const WCHAR* ws) {
+    if (!ws || ws[0] == L'\0') {
+        return "Unknown";
+    }
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) {
+        return "Unknown";
+    }
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string QueryDeviceAdapterName(ID3D11Device* dev) {
+    if (!dev) {
+        return "Unknown";
+    }
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(dxgiDev.GetAddressOf()))) || !dxgiDev) {
+        return "Unknown";
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgiDev->GetAdapter(adapter.GetAddressOf())) || !adapter) {
+        return "Unknown";
+    }
+    DXGI_ADAPTER_DESC desc{};
+    if (SUCCEEDED(adapter->GetDesc(&desc))) {
+        return WideDescToUtf8(desc.Description);
+    }
+    return "Unknown";
+}
+
+ComPtr<IDXGIAdapter1> SelectHighPerfHardwareAdapter() {
+    ComPtr<IDXGIFactory1> factory1;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory1.GetAddressOf()))) || !factory1) {
+        return nullptr;
+    }
+
+    // Prefer DXGI 1.6 high-performance GPU enumeration (selects discrete dGPU over iGPU).
+    ComPtr<IDXGIFactory6> factory6;
+    if (SUCCEEDED(factory1.As(&factory6)) && factory6) {
+        for (UINT idx = 0; ; ++idx) {
+            ComPtr<IDXGIAdapter1> cand;
+            const HRESULT hr = factory6->EnumAdapterByGpuPreference(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                IID_PPV_ARGS(cand.GetAddressOf()));
+            if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(cand->GetDesc1(&desc))) {
+                continue;
+            }
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+                continue;
+            }
+            return cand;
+        }
+    }
+
+    // Fallback: pick non-software adapter with largest DedicatedVideoMemory.
+    ComPtr<IDXGIAdapter1> best;
+    SIZE_T bestVram = 0;
+    bool haveBest = false;
+    for (UINT idx = 0; ; ++idx) {
+        ComPtr<IDXGIAdapter1> cand;
+        const HRESULT hr = factory1->EnumAdapters1(idx, cand.GetAddressOf());
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !cand) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(cand->GetDesc1(&desc))) {
+            continue;
+        }
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            continue;
+        }
+        if (!haveBest || desc.DedicatedVideoMemory > bestVram) {
+            best = cand;
+            bestVram = desc.DedicatedVideoMemory;
+            haveBest = true;
+        }
+    }
+    return best;
+}
+
 bool InitTestGpuCtx(bool prefer_warp, TestGpuCtx* out, std::string* err) {
-    const D3D_DRIVER_TYPE drv = prefer_warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+    ComPtr<IDXGIAdapter1> hwAdapter;
+    if (!prefer_warp) {
+        hwAdapter = SelectHighPerfHardwareAdapter();
+    }
+    const D3D_DRIVER_TYPE drv = prefer_warp
+        ? D3D_DRIVER_TYPE_WARP
+        : (hwAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE);
     const D3D_FEATURE_LEVEL req[1] = { D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
     HRESULT hr = D3D11CreateDevice(
-        nullptr, drv, nullptr, 0, req, 1, D3D11_SDK_VERSION,
+        hwAdapter.Get(), drv, nullptr, 0, req, 1, D3D11_SDK_VERSION,
         out->device.GetAddressOf(), &got, out->ctx.GetAddressOf());
     if (FAILED(hr)) {
-        if (err) *err = "D3D11CreateDevice failed in test harness";
+        if (err) {
+            std::ostringstream ss;
+            ss << "D3D11CreateDevice failed in test harness (hr=0x" << std::hex << hr << ")";
+            *err = ss.str();
+        }
         return false;
     }
+    out->adapter_name = QueryDeviceAdapterName(out->device.Get());
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -3636,6 +3735,38 @@ void RunSuiteDGovernanceOnly(TestCounters* tc) {
         s3_changed.opt6b_piece_checks = true;
         tc->Check(ComputeSwitchHashS1ToS4(s3_changed) != h_l12, "D4 switch_hash_s1_s4 changes on Station 3 switch");
 
+        DjBaseSwitches s3_opt6b_sc = l12;
+        s3_opt6b_sc.opt6b_scale = 1.3f;
+        tc->Check(ComputeSwitchHashS1ToS4(s3_opt6b_sc) != h_l12, "D4 switch_hash_s1_s4 changes on opt6b_scale");
+
+        DjBaseSwitches s3_opt6f_sc = l12;
+        s3_opt6f_sc.opt6f_scale = 0.7f;
+        tc->Check(ComputeSwitchHashS1ToS4(s3_opt6f_sc) != h_l12, "D4 switch_hash_s1_s4 changes on opt6f_scale");
+
+        DjBaseSwitches s3_opt6n_thr = l12;
+        s3_opt6n_thr.opt6n_thr = 0.65f;
+        tc->Check(ComputeSwitchHashS1ToS4(s3_opt6n_thr) != h_l12, "D4 switch_hash_s1_s4 changes on opt6n_thr");
+
+        DjBaseSwitches s4_bend = l12;
+        s4_bend.bend_smooth = true;
+        tc->Check(ComputeSwitchHashS1ToS4(s4_bend) != h_l12, "D4 switch_hash_s1_s4 changes on bend_smooth");
+
+        DjBaseSwitches s4_bend_sc = l12;
+        s4_bend_sc.bend_smooth_scale = 1.3f;
+        tc->Check(ComputeSwitchHashS1ToS4(s4_bend_sc) != h_l12, "D4 switch_hash_s1_s4 changes on bend_smooth_scale");
+
+        auto check_bad_s34 = [&](const char* label, auto mutate) {
+            DjBaseSwitches b = MakeL12Switches(false);
+            mutate(&b);
+            err.clear();
+            tc->Check(!ValidateSwitches(b, false, "L12", &err) && !err.empty(), label);
+        };
+        check_bad_s34("D4 Rejects opt6b_scale=0",       [](DjBaseSwitches* b) { b->opt6b_scale = 0.0f; });
+        check_bad_s34("D4 Rejects opt6f_scale=-1",      [](DjBaseSwitches* b) { b->opt6f_scale = -1.0f; });
+        check_bad_s34("D4 Rejects opt6n_thr=0",         [](DjBaseSwitches* b) { b->opt6n_thr = 0.0f; });
+        check_bad_s34("D4 Rejects opt6n_thr=1.5",       [](DjBaseSwitches* b) { b->opt6n_thr = 1.5f; });
+        check_bad_s34("D4 Rejects bend_smooth_scale=0", [](DjBaseSwitches* b) { b->bend_smooth_scale = 0.0f; });
+
         DjBaseSwitches fut_changed = l12;
         fut_changed.future_s1_s4_switches["see_through"] = "on";
         tc->Check(ComputeSwitchHashS1ToS4(fut_changed) != h_l12, "D4 switch_hash_s1_s4 hashes future see_through switch");
@@ -3646,6 +3777,11 @@ void RunSuiteDGovernanceOnly(TestCounters* tc) {
         const std::string valid_json = R"JSON({
             "rules": [
                 { "name": "time_tolerance_ms", "default": 4.0 },
+                { "name": "opt6b_scale", "default": 1.0 },
+                { "name": "opt6f_scale", "default": 1.0 },
+                { "name": "opt6n_thr", "default": 0.5 },
+                { "name": "bend_smooth", "default": false },
+                { "name": "bend_smooth_scale", "default": 1.0 },
                 { "name": "soft_share", "default": true },
                 { "name": "opt5_rim_limits", "default": false },
                 { "name": "opt2_black_bar", "default": false }
@@ -3686,6 +3822,50 @@ void RunSuiteDGovernanceOnly(TestCounters* tc) {
         tc->Check(
             res_l12.ok && res_l12.engine == "dj_base" && !res_l12.switches.opt5_rim_limits && !res_l12.switches.part_pixel_luma,
             "D4 LoadPresetFromSettingsJson loads L12 cleanly", res_l12.error);
+        tc->Check(
+            res_l12.ok
+            && std::fabs(res_l12.switches.opt6b_scale - 1.0f) < 1e-6f
+            && std::fabs(res_l12.switches.opt6f_scale - 1.0f) < 1e-6f
+            && std::fabs(res_l12.switches.opt6n_thr - 0.5f) < 1e-6f
+            && !res_l12.switches.bend_smooth
+            && std::fabs(res_l12.switches.bend_smooth_scale - 1.0f) < 1e-6f,
+            "D4 LoadPresetFromSettingsJson loads default S3/S4 opt6/bend switches cleanly", res_l12.error);
+
+        const auto res_s34_ovr = LoadPresetFromSettingsJson(
+            tf_ok.Path(),
+            "L12",
+            {
+                { "opt6b_scale", "1.3" },
+                { "opt6f_scale", "0.7" },
+                { "opt6n_thr", "0.65" },
+                { "bend_smooth", "true" },
+                { "bend_smooth_scale", "1.3" },
+            },
+            false,
+            false);
+        tc->Check(
+            res_s34_ovr.ok
+            && std::fabs(res_s34_ovr.switches.opt6b_scale - 1.3f) < 1e-6f
+            && std::fabs(res_s34_ovr.switches.opt6f_scale - 0.7f) < 1e-6f
+            && std::fabs(res_s34_ovr.switches.opt6n_thr - 0.65f) < 1e-6f
+            && res_s34_ovr.switches.bend_smooth
+            && std::fabs(res_s34_ovr.switches.bend_smooth_scale - 1.3f) < 1e-6f
+            && ComputeSwitchHashS1ToS4(res_s34_ovr.switches) != ComputeSwitchHashS1ToS4(res_l12.switches),
+            "D4 LoadPresetFromSettingsJson parses non-default S3/S4 opt6/bend overrides", res_s34_ovr.error);
+
+        const std::array<std::pair<const char*, const char*>, 5> bad_s34_overrides = {{
+            { "opt6b_scale", "0" },
+            { "opt6f_scale", "-1" },
+            { "opt6n_thr", "0" },
+            { "opt6n_thr", "1.5" },
+            { "bend_smooth_scale", "0" },
+        }};
+        for (const auto& kv : bad_s34_overrides) {
+            const auto bad_r = LoadPresetFromSettingsJson(tf_ok.Path(), "L12", { { kv.first, kv.second } }, false, false);
+            tc->Check(
+                !bad_r.ok && !bad_r.error.empty(),
+                std::string("D4 LoadPresetFromSettingsJson rejects invalid ") + kv.first + "=" + kv.second);
+        }
 
         const auto res_best = LoadPresetFromSettingsJson(tf_ok.Path(), "BEST", { {"opt2_black_bar", "true"} }, false, true);
         tc->Check(
@@ -4410,6 +4590,537 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                 "D3 NegControl non-empty corner_label modifies ONLY top-left <=160x32 luma & <=80x16 chroma box",
                 "y_in=" + std::to_string(diff_in_corner) + " y_out=" + std::to_string(diff_outside_corner)
                 + " uv_in=" + std::to_string(diff_uv_in_corner) + " uv_out=" + std::to_string(diff_uv_outside_corner));
+        }
+    }
+
+    // D5 (Red-Team Stale doubtFlags Isolation):
+    //   1. Positive control: pack WITH doubt_flags (kMatcherTrustLow | kHookUnsure) -> telemetry > 0.
+    //   2. Slot reuse: UploadSourceFrame + pack WITHOUT doubt_flags -> telemetry == 0.
+    //   3. Failed UploadDjPackFrame (missing fg_zone_un) after a doubt_flags pack -> clears UAV & valid mask -> 0.
+    //   4. Failed UploadDjPackFrame (bad doubt_flags format) after a doubt_flags pack -> clears UAV & valid mask -> 0.
+    {
+        DjBaseSwitches sw = MakeL12Switches(false);
+        sw.opt2_black_bar = false;
+        sw.outline_pull = false;
+        sw.bg_frame_agreement = false;
+        sw.soft_share = false;
+        const uint64_t sw_hash = ComputeSwitchHashS1ToS4(sw);
+        const size_t n_half = static_cast<size_t>(kW) * static_cast<size_t>(kH);
+
+        DjBaseGpuPipeline pipe;
+        std::string err;
+        if (!pipe.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err)
+            || !pipe.Configure(kW4, kH4, sw, &err)) {
+            tc->Check(false, "D5 Pipeline init/configure", err);
+        } else {
+            HostFrameBuf fA = MakeSolidFrame(kW4, kH4, 500u, 512u, 512u);
+            HostFrameBuf fB = MakeSolidFrame(kW4, kH4, 500u, 512u, 512u);
+            SyntheticFramePackData pk_doubt = MakeUniformPackData(kW4, kH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            pk_doubt.doubt_flags.assign(n_half, static_cast<uint8_t>(DoubtFlagsBits::kMatcherTrustLow | DoubtFlagsBits::kHookUnsure));
+            SyntheticFramePackData pk_clean = MakeUniformPackData(kW4, kH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+            auto buildLoaded = [&](const SyntheticFramePackData& d, LoadedDjPack* out_loaded) -> bool {
+                DjPackHeader hdr = MakeBasePackHeader(kW4, kH4, sw_hash, DjPackStage::Final, 0u, 0u);
+                std::vector<SyntheticTensorSpec> tensors;
+                tensors.push_back(MakeTensorSpec("fg_zone_un", DjDxgiFormat::kR8_UINT, kW, kH, DjSwitchDepMask::kStation3CutAll, d.fg_zone_un));
+                if (!d.doubt_flags.empty()) {
+                    tensors.push_back(MakeTensorSpec(
+                        "doubt_flags", DjDxgiFormat::kR8_UINT, kW, kH,
+                        DjSwitchDepMask::kStation2All | DjSwitchDepMask::kStation3CutAll | DjSwitchDepMask::kStation3WaterAll,
+                        d.doubt_flags));
+                }
+                tensors.push_back(MakeTensorSpec("wa_wb", DjDxgiFormat::kR32G32B32A32_FLOAT, kW, kH, DjSwitchDepMask::kStation2All, d.wa_wb));
+                tensors.push_back(MakeTensorSpec("va_vb", DjDxgiFormat::kR32G32B32A32_FLOAT, kW, kH, DjSwitchDepMask::kStation2All, d.va_vb));
+                tensors.push_back(MakeTensorSpec("T_mat", DjDxgiFormat::kR32_FLOAT, kW, kH, DjSwitchDepMask::kStation2All, d.t_mat));
+                tensors.push_back(MakeTensorSpec("fg4_pre_pull", DjDxgiFormat::kR8_UINT, kW4, kH4, DjSwitchDepMask::kStation3CutAll, d.fg4_pre_pull));
+                tensors.push_back(MakeTensorSpec("ma_mb", DjDxgiFormat::kR32G32B32A32_FLOAT, kW, kH, DjSwitchDepMask::kStation4All, d.ma_mb));
+                TempFileGuard tmp("d5.djpack");
+                if (!WriteBytesFile(tmp.Path(), SerializeDjPack(hdr, tensors, true))) return false;
+                return LoadDjPackFile(tmp.Path(), sw_hash, true, out_loaded, &err);
+            };
+
+            StageAInputs sA{};
+            sA.slot_A = 0; sA.slot_B = 1;
+            StageBInputs sB{};
+            sB.moment.s_eff = 0.5;
+            sB.moment.avail_mask = 0x3u;
+            sB.moment.active_frame_count = 2;
+            sB.slot_A = 0; sB.slot_B = 1;
+
+            LoadedDjPack loaded_doubt{}, loaded_clean{};
+            const bool setup_ok = pipe.UploadSourceFrame(0, fA.View(), &err)
+                && pipe.UploadSourceFrame(1, fB.View(), &err)
+                && buildLoaded(pk_doubt, &loaded_doubt)
+                && buildLoaded(pk_clean, &loaded_clean);
+            tc->Check(setup_ok, "D5 Setup sources and LoadedDjPack buffers", err);
+
+            if (setup_ok) {
+                // Step 1: Positive control with doubt_flags uploaded to slot 0.
+                const bool ok1 = pipe.UploadDjPackFrame(0, 0, loaded_doubt, &err)
+                    && pipe.UploadDjPackFrame(1, 1, loaded_clean, &err)
+                    && pipe.RunStageA(sA, &err)
+                    && pipe.RunStageB(sB, &err);
+                const FallbackTelemetry tel1 = pipe.GetFallbackTelemetry();
+                tc->Check(
+                    ok1 && tel1.matcher_trust_low_px > 0u && tel1.hook_unsure_px > 0u,
+                    "D5 PosControl doubt_flags populated in ring_slot=0 reports matcher_trust_low_px > 0 & hook_unsure_px > 0",
+                    "trust_low=" + std::to_string(tel1.matcher_trust_low_px) + " hook=" + std::to_string(tel1.hook_unsure_px));
+
+                // Step 2: Reuse ring_slot=0 via UploadSourceFrame + pack WITHOUT doubt_flags.
+                const bool ok2 = pipe.UploadSourceFrame(0, fA.View(), &err)
+                    && pipe.UploadDjPackFrame(0, 0, loaded_clean, &err)
+                    && pipe.RunStageA(sA, &err)
+                    && pipe.RunStageB(sB, &err);
+                const FallbackTelemetry tel2 = pipe.GetFallbackTelemetry();
+                tc->Check(
+                    ok2 && tel2.matcher_trust_low_px == 0u && tel2.hook_unsure_px == 0u
+                        && tel2.undecided_order_px == 0u && tel2.repaired_unknown_px == 0u,
+                    "D5 Reuse ring_slot=0 via UploadSourceFrame + pack without doubt_flags clears stale doubt flags to 0",
+                    "trust_low=" + std::to_string(tel2.matcher_trust_low_px) + " hook=" + std::to_string(tel2.hook_unsure_px));
+
+                // Step 3: Upload doubt_flags again (re-arm), then fail UploadDjPackFrame (missing fg_zone_un).
+                const bool ok3_arm = pipe.UploadDjPackFrame(0, 0, loaded_doubt, &err)
+                    && pipe.RunStageA(sA, &err)
+                    && pipe.RunStageB(sB, &err);
+                const FallbackTelemetry tel3_arm = pipe.GetFallbackTelemetry();
+                LoadedDjPack bad_missing_fg = loaded_clean;
+                auto it_fg = bad_missing_fg.index_by_name.find("fg_zone_un");
+                if (it_fg != bad_missing_fg.index_by_name.end()) {
+                    const size_t rm_idx = it_fg->second;
+                    bad_missing_fg.tensors.erase(bad_missing_fg.tensors.begin() + static_cast<std::ptrdiff_t>(rm_idx));
+                    bad_missing_fg.index_by_name.clear();
+                    for (size_t i = 0; i < bad_missing_fg.tensors.size(); ++i) {
+                        bad_missing_fg.index_by_name[bad_missing_fg.tensors[i].name] = i;
+                    }
+                }
+                std::string fail_err;
+                const bool fail_ret = pipe.UploadDjPackFrame(0, 0, bad_missing_fg, &fail_err);
+                const bool ok3_post = pipe.RunStageB(sB, &err);
+                const FallbackTelemetry tel3_post = pipe.GetFallbackTelemetry();
+                tc->Check(
+                    ok3_arm && tel3_arm.matcher_trust_low_px > 0u
+                        && !fail_ret && !fail_err.empty()
+                        && ok3_post && tel3_post.matcher_trust_low_px == 0u && tel3_post.hook_unsure_px == 0u,
+                    "D5 Failed UploadDjPackFrame (missing fg_zone_un) returns false and clears stale doubtFlags",
+                    "arm=" + std::to_string(tel3_arm.matcher_trust_low_px)
+                    + " post=" + std::to_string(tel3_post.matcher_trust_low_px)
+                    + " err=" + fail_err);
+
+                // Step 4: Re-arm doubt_flags, then fail UploadDjPackFrame on bad doubt_flags format.
+                const bool ok4_arm = pipe.UploadDjPackFrame(0, 0, loaded_doubt, &err)
+                    && pipe.RunStageB(sB, &err);
+                LoadedDjPack bad_doubt_fmt = loaded_doubt;
+                auto it_df = bad_doubt_fmt.index_by_name.find("doubt_flags");
+                if (it_df != bad_doubt_fmt.index_by_name.end()) {
+                    bad_doubt_fmt.tensors[it_df->second].dxgi_format = DjDxgiFormat::kR16_UNORM;
+                }
+                std::string fail_df_err;
+                const bool fail_df_ret = pipe.UploadDjPackFrame(0, 0, bad_doubt_fmt, &fail_df_err);
+                const bool ok4_post = pipe.RunStageB(sB, &err);
+                const FallbackTelemetry tel4_post = pipe.GetFallbackTelemetry();
+                tc->Check(
+                    ok4_arm && !fail_df_ret && !fail_df_err.empty()
+                        && ok4_post && tel4_post.matcher_trust_low_px == 0u && tel4_post.hook_unsure_px == 0u,
+                    "D5 Failed UploadDjPackFrame (bad doubt_flags format) returns false and clears stale doubtFlags",
+                    "post=" + std::to_string(tel4_post.matcher_trust_low_px) + " err=" + fail_df_err);
+            }
+        }
+    }
+
+    // D6 (Red-Team UploadDjPackFrame uploadOpt format / dimension / row_pitch / buffer validation):
+    {
+        constexpr uint32_t kDW4 = 64u;
+        constexpr uint32_t kDH4 = 64u;
+        constexpr uint32_t kDW = kDW4 / 2u;
+        constexpr uint32_t kDH = kDH4 / 2u;
+        DjBaseSwitches sw = MakeL12Switches(false);
+        const uint64_t sw_hash = ComputeSwitchHashS1ToS4(sw);
+
+        DjBaseGpuPipeline pipe;
+        std::string err;
+        if (!pipe.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err)
+            || !pipe.Configure(kDW4, kDH4, sw, &err)) {
+            tc->Check(false, "D6 Pipeline init/configure", err);
+        } else {
+            SyntheticFramePackData d = MakeUniformPackData(kDW4, kDH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            DjPackHeader hdr = MakeBasePackHeader(kDW4, kDH4, sw_hash, DjPackStage::Final, 0u, 0u);
+            std::vector<SyntheticTensorSpec> tensors;
+            tensors.push_back(MakeTensorSpec("fg_zone_un", DjDxgiFormat::kR8_UINT, kDW, kDH, DjSwitchDepMask::kStation3CutAll, d.fg_zone_un));
+            tensors.push_back(MakeTensorSpec("wa_wb", DjDxgiFormat::kR32G32B32A32_FLOAT, kDW, kDH, DjSwitchDepMask::kStation2All, d.wa_wb));
+            tensors.push_back(MakeTensorSpec("va_vb", DjDxgiFormat::kR32G32B32A32_FLOAT, kDW, kDH, DjSwitchDepMask::kStation2All, d.va_vb));
+            tensors.push_back(MakeTensorSpec("T_mat", DjDxgiFormat::kR32_FLOAT, kDW, kDH, DjSwitchDepMask::kStation2All, d.t_mat));
+            tensors.push_back(MakeTensorSpec("fg4_pre_pull", DjDxgiFormat::kR8_UINT, kDW4, kDH4, DjSwitchDepMask::kStation3CutAll, d.fg4_pre_pull));
+            tensors.push_back(MakeTensorSpec("ma_mb", DjDxgiFormat::kR32G32B32A32_FLOAT, kDW, kDH, DjSwitchDepMask::kStation4All, d.ma_mb));
+            TempFileGuard tmp("d6.djpack");
+            LoadedDjPack valid_pack{};
+            const bool loaded_ok = WriteBytesFile(tmp.Path(), SerializeDjPack(hdr, tensors, true))
+                && LoadDjPackFile(tmp.Path(), sw_hash, true, &valid_pack, &err)
+                && pipe.UploadDjPackFrame(0, 0, valid_pack, &err);
+            tc->Check(loaded_ok, "D6 PosControl valid LoadedDjPack uploads cleanly", err);
+
+            auto checkBadMutation = [&](const char* label, const char* tensor_name, auto mutateFn) {
+                LoadedDjPack bad = valid_pack;
+                auto it = bad.index_by_name.find(tensor_name);
+                if (it == bad.index_by_name.end()) {
+                    tc->Check(false, std::string("D6 Mutation missing tensor ") + tensor_name);
+                    return;
+                }
+                mutateFn(&bad.tensors[it->second]);
+                std::string m_err;
+                const bool ok = pipe.UploadDjPackFrame(0, 0, bad, &m_err);
+                tc->Check(!ok && !m_err.empty(), std::string("D6 Reject ") + label, m_err);
+            };
+
+            checkBadMutation("wa_wb bad format kR16_UNORM", "wa_wb", [](DjPackTensorView* tv) {
+                tv->dxgi_format = DjDxgiFormat::kR16_UNORM;
+            });
+            checkBadMutation("fg4_pre_pull wrong width", "fg4_pre_pull", [](DjPackTensorView* tv) {
+                tv->width -= 1u;
+            });
+            checkBadMutation("fg4_pre_pull wrong height", "fg4_pre_pull", [](DjPackTensorView* tv) {
+                tv->height /= 2u;
+            });
+            checkBadMutation("fg_zone_un row_pitch too small", "fg_zone_un", [](DjPackTensorView* tv) {
+                tv->row_pitch -= 1u;
+            });
+            checkBadMutation("ma_mb null raw_bytes / zero byte_size", "ma_mb", [](DjPackTensorView* tv) {
+                tv->raw_bytes = nullptr;
+                tv->byte_size = 0u;
+            });
+        }
+    }
+
+    // D7a (Red-Team EncodeSnorm16Exact Boundary, Half-LSB Tie & Clamp Proof against real Coord.hlsli):
+    {
+        static const char* kEncodeSnormTestHlsl = R"HLSL(
+#include "Coord.hlsli"
+StructuredBuffer<float4> tIn : register(t0);
+RWTexture2D<float4> uOutF4 : register(u0);
+RWTexture2D<snorm float4> uOutSnorm : register(u1);
+RWTexture2D<float2> uOutF2 : register(u2);
+[numthreads(8, 1, 1)]
+void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
+    uint count = 0u, stride = 0u;
+    tIn.GetDimensions(count, stride);
+    if (id.x >= count || id.y >= 1u) return;
+    float4 v = tIn[id.x];
+    uOutF4[int2(id.x, 0)] = EncodeSnorm16Exact(v);
+    uOutSnorm[int2(id.x, 0)] = EncodeSnorm16Exact(v);
+    uOutF2[int2(id.x, 0)] = EncodeSnorm16Exact(v.xy);
+}
+)HLSL";
+        MultiDirD3DInclude inc_handler(std::filesystem::path(cli.shader_dir), { cli.shader_dir });
+        ComPtr<ID3DBlob> code, msgs;
+        const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+        const HRESULT hr_c = D3DCompile(
+            kEncodeSnormTestHlsl, std::strlen(kEncodeSnormTestHlsl),
+            "CSTestEncodeSnorm16Exact.hlsl", nullptr, &inc_handler,
+            "CSTestEncodeSnorm16Exact", "cs_5_0", flags, 0, &code, &msgs);
+        std::string c_err = (msgs && msgs->GetBufferPointer()) ? static_cast<const char*>(msgs->GetBufferPointer()) : "";
+        ComPtr<ID3D11ComputeShader> cs_enc;
+        const bool compiled = SUCCEEDED(hr_c)
+            && SUCCEEDED(gpu.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, cs_enc.GetAddressOf()));
+        tc->Check(compiled, "D7a Compile CSTestEncodeSnorm16Exact with Coord.hlsli (/WX)", c_err);
+
+        if (compiled) {
+            constexpr float kInvS = 1.0f / 32767.0f;
+            const std::vector<std::array<float, 4>> inputs = {
+                { 0.0f, 1.0f, -1.0f, 12345.0f * kInvS },
+                { 1.5f, -2.5f, 100.0f, -100.0f },
+                { 0.5f * kInvS, 1.5f * kInvS, 2.5f * kInvS, 3.5f * kInvS },
+                { -0.5f * kInvS, -1.5f * kInvS, -2.5f * kInvS, -32767.0f * kInvS },
+            };
+            const std::vector<std::array<int16_t, 4>> expected_i16 = {
+                { 0, 32767, -32767, 12345 },
+                { 32767, -32767, 32767, -32767 },
+                { 0, 2, 2, 4 },
+                { 0, -2, -2, -32767 },
+            };
+            const uint32_t n_vec = static_cast<uint32_t>(inputs.size());
+            D3D11_BUFFER_DESC sbd{};
+            sbd.ByteWidth = static_cast<UINT>(n_vec * sizeof(float) * 4u);
+            sbd.Usage = D3D11_USAGE_IMMUTABLE;
+            sbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            sbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            sbd.StructureByteStride = static_cast<UINT>(sizeof(float) * 4u);
+            D3D11_SUBRESOURCE_DATA init_d{};
+            init_d.pSysMem = inputs.data();
+            ComPtr<ID3D11Buffer> in_buf;
+            ComPtr<ID3D11ShaderResourceView> in_srv;
+            SimpleTex out_f4{}, out_snorm{}, out_f2{};
+            const bool res_ok = SUCCEEDED(gpu.device->CreateBuffer(&sbd, &init_d, in_buf.GetAddressOf()))
+                && SUCCEEDED(gpu.device->CreateShaderResourceView(in_buf.Get(), nullptr, in_srv.GetAddressOf()))
+                && CreateSimpleTex(gpu.device.Get(), n_vec, 1u, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &out_f4)
+                && CreateSimpleTex(gpu.device.Get(), n_vec, 1u, DXGI_FORMAT_R16G16B16A16_SNORM, true, &out_snorm)
+                && CreateSimpleTex(gpu.device.Get(), n_vec, 1u, DXGI_FORMAT_R32G32_FLOAT, true, &out_f2);
+            tc->Check(res_ok, "D7a Allocate EncodeSnorm16Exact test resources");
+
+            if (res_ok) {
+                ID3D11ShaderResourceView* srvs[1] = { in_srv.Get() };
+                ID3D11UnorderedAccessView* uavs[3] = { out_f4.uav.Get(), out_snorm.uav.Get(), out_f2.uav.Get() };
+                gpu.ctx->CSSetShader(cs_enc.Get(), nullptr, 0);
+                gpu.ctx->CSSetShaderResources(0, 1, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+                gpu.ctx->Dispatch(1u, 1u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<float> got_f4, got_f2;
+                std::vector<int16_t> got_i16;
+                if (ReadbackSimpleTex(gpu, out_f4, 4u, &got_f4)
+                    && ReadbackSimpleTex(gpu, out_snorm, 4u, &got_i16)
+                    && ReadbackSimpleTex(gpu, out_f2, 2u, &got_f2)) {
+                    uint32_t bad_f4 = 0u, bad_i16 = 0u, bad_f2 = 0u;
+                    for (uint32_t i = 0u; i < n_vec; ++i) {
+                        for (uint32_t c = 0u; c < 4u; ++c) {
+                            const int16_t exp_q = expected_i16[i][c];
+                            const float exp_f = static_cast<float>(exp_q) * kInvS;
+                            if (got_i16[i * 4u + c] != exp_q) ++bad_i16;
+                            if (std::fabs(got_f4[i * 4u + c] - exp_f) > 1e-7f) ++bad_f4;
+                            if (c < 2u && std::fabs(got_f2[i * 2u + c] - exp_f) > 1e-7f) ++bad_f2;
+                        }
+                    }
+                    tc->Check(
+                        bad_f4 == 0u && bad_i16 == 0u && bad_f2 == 0u,
+                        "D7a EncodeSnorm16Exact(float2|float4) exact round-trip, clamp [-1,1] & even-tie rounding",
+                        "bad_f4=" + std::to_string(bad_f4) + " bad_i16=" + std::to_string(bad_i16)
+                        + " bad_f2=" + std::to_string(bad_f2));
+                } else {
+                    tc->Check(false, "D7a ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D7b (Red-Team CSPasteBLuma & CSPasteBChroma NaN/Inf pq/pa Safety against real Station6_Draw.hlsl):
+    {
+        struct alignas(16) CbDrawParamsTest {
+            uint32_t gW4, gH4, gW, gH;
+            float gSEff;
+            uint32_t gUseSoftShare, gUseOpt5, gUseKeep;
+            uint32_t gPartPixelLuma, gHasPrefilterA, gHasPrefilterB, gHasWo;
+            uint32_t gOpt4Hold, gWaterMode, gWriteP4, gPad1;
+        };
+        static_assert(sizeof(CbDrawParamsTest) == 64, "CbDrawParamsTest must match Station6_Draw.hlsl DrawParams");
+
+        const std::string draw_path = cli.shader_dir + "\\Station6_Draw.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_pb_luma, cs_pb_chroma;
+        std::string sh_err;
+        const bool compiled = CompileTestCS(gpu.device.Get(), draw_path, "CSPasteBLuma", &cs_pb_luma, &sh_err, { cli.shader_dir })
+            && CompileTestCS(gpu.device.Get(), draw_path, "CSPasteBChroma", &cs_pb_chroma, &sh_err, { cli.shader_dir });
+        tc->Check(compiled, "D7b Compile real Station6_Draw.hlsl CSPasteBLuma/CSPasteBChroma (/WX)", sh_err);
+
+        if (compiled) {
+            constexpr uint32_t kNW4 = 16u;
+            constexpr uint32_t kNH4 = 16u;
+            constexpr uint32_t kNW = kNW4 / 2u;
+            constexpr uint32_t kNH = kNH4 / 2u;
+            constexpr uint32_t kSentinelY = 333u;
+            constexpr uint32_t kSentinelU = 444u;
+            constexpr uint32_t kSentinelV = 555u;
+            constexpr uint32_t kSentinelFrIdx = 0x05A5A5A5u;
+            constexpr uint32_t kSrcValY = 900u;
+            constexpr uint32_t kSrcValU = 800u;
+            constexpr uint32_t kSrcValV = 200u;
+
+            SimpleTex t_src_yb{}, t_src_uvb{}, t_fg4p{}, t_fg4q{}, t_mambq{};
+            SimpleTex u_out_y{}, u_out_uv{}, u_fr_idx{};
+            const bool tex_ok = CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R16_UNORM, false, &t_src_yb)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R16G16_UNORM, false, &t_src_uvb)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R8_UINT, false, &t_fg4p)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R8_UINT, false, &t_fg4q)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mambq)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R16_UNORM, true, &u_out_y)
+                && CreateSimpleTex(gpu.device.Get(), kNW, kNH, DXGI_FORMAT_R16G16_UNORM, true, &u_out_uv)
+                && CreateSimpleTex(gpu.device.Get(), kNW4, kNH4, DXGI_FORMAT_R32_UINT, true, &u_fr_idx);
+            tc->Check(tex_ok, "D7b Create CSPasteB NaN-safety test textures");
+
+            if (tex_ok) {
+                std::vector<uint16_t> src_y(kNW4 * kNH4, Code10ToMsb16(kSrcValY));
+                std::vector<uint16_t> src_uv(kNW * kNH * 2u, 0u);
+                std::vector<uint16_t> init_y(kNW4 * kNH4, Code10ToMsb16(kSentinelY));
+                std::vector<uint16_t> init_uv(kNW * kNH * 2u, 0u);
+                for (size_t i = 0u; i < kNW * kNH; ++i) {
+                    src_uv[i * 2u + 0u] = Code10ToMsb16(kSrcValU);
+                    src_uv[i * 2u + 1u] = Code10ToMsb16(kSrcValV);
+                    init_uv[i * 2u + 0u] = Code10ToMsb16(kSentinelU);
+                    init_uv[i * 2u + 1u] = Code10ToMsb16(kSentinelV);
+                }
+                std::vector<uint8_t> fg_all(kNW4 * kNH4, Fg4PrePullBits::kFg4PrePull);
+                std::vector<uint32_t> init_fr(kNW4 * kNH4, kSentinelFrIdx);
+                std::vector<float> mamb_q(kNW * kNH * 4u, 0.0f);
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                const float pinf = std::numeric_limits<float>::infinity();
+                for (uint32_t yh = 0u; yh < kNH; ++yh) {
+                    for (uint32_t xh = 0u; xh < kNW; ++xh) {
+                        const size_t base = (static_cast<size_t>(yh) * kNW + xh) * 4u;
+                        if (yh < 2u) {
+                            mamb_q[base + 2u] = qnan;
+                            mamb_q[base + 3u] = qnan;
+                        } else if (yh < 4u) {
+                            mamb_q[base + 2u] = pinf;
+                            mamb_q[base + 3u] = -pinf;
+                        } else {
+                            // Valid (0, 0) rows serve as positive control proving Paste B truly executes.
+                            mamb_q[base + 2u] = 0.0f;
+                            mamb_q[base + 3u] = 0.0f;
+                        }
+                    }
+                }
+                gpu.ctx->UpdateSubresource(t_src_yb.tex.Get(), 0, nullptr, src_y.data(), kNW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_src_uvb.tex.Get(), 0, nullptr, src_uv.data(), kNW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4p.tex.Get(), 0, nullptr, fg_all.data(), kNW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4q.tex.Get(), 0, nullptr, fg_all.data(), kNW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_mambq.tex.Get(), 0, nullptr, mamb_q.data(), kNW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(u_out_y.tex.Get(), 0, nullptr, init_y.data(), kNW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_out_uv.tex.Get(), 0, nullptr, init_uv.data(), kNW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_fr_idx.tex.Get(), 0, nullptr, init_fr.data(), kNW4 * sizeof(uint32_t), 0);
+
+                CbDrawParamsTest cbd{};
+                cbd.gW4 = kNW4;
+                cbd.gH4 = kNH4;
+                cbd.gW = kNW;
+                cbd.gH = kNH;
+                cbd.gSEff = 0.5f;
+                cbd.gPartPixelLuma = 0u;
+                cbd.gWriteP4 = 0u;
+                UploadCb(gpu, cbd);
+                ID3D11SamplerState* smps[1] = { gpu.linear_clamp.Get() };
+                gpu.ctx->CSSetSamplers(0, 1, smps);
+                ID3D11ShaderResourceView* srvs[12] = {};
+                srvs[4] = t_src_yb.srv.Get();
+                srvs[5] = t_src_uvb.srv.Get();
+                srvs[8] = t_fg4p.srv.Get();
+                srvs[9] = t_fg4q.srv.Get();
+                srvs[11] = t_mambq.srv.Get();
+                ID3D11UnorderedAccessView* uavs[3] = { u_out_y.uav.Get(), u_out_uv.uav.Get(), u_fr_idx.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 12, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_pb_luma.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kNW4 + 7u) / 8u, (kNH4 + 7u) / 8u, 1u);
+                gpu.ctx->CSSetShader(cs_pb_chroma.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kNW + 7u) / 8u, (kNH + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<uint16_t> got_y, got_uv;
+                std::vector<uint32_t> got_fr;
+                if (ReadbackSimpleTex(gpu, u_out_y, 1u, &got_y)
+                    && ReadbackSimpleTex(gpu, u_out_uv, 2u, &got_uv)
+                    && ReadbackSimpleTex(gpu, u_fr_idx, 1u, &got_fr)) {
+                    uint32_t nan_corrupt_y = 0u, nan_corrupt_fr = 0u, nan_corrupt_uv = 0u;
+                    uint32_t pos_ok_y = 0u, pos_ok_uv = 0u;
+                    for (uint32_t y4 = 0u; y4 < kNH4; ++y4) {
+                        for (uint32_t x4 = 0u; x4 < kNW4; ++x4) {
+                            const size_t i = static_cast<size_t>(y4) * kNW4 + x4;
+                            if (y4 < 8u) {
+                                if (got_y[i] != Code10ToMsb16(kSentinelY)) ++nan_corrupt_y;
+                                if (got_fr[i] != kSentinelFrIdx) ++nan_corrupt_fr;
+                            } else if (y4 >= 10u) {
+                                if (got_y[i] == Code10ToMsb16(kSrcValY) && got_fr[i] != kSentinelFrIdx) ++pos_ok_y;
+                            }
+                        }
+                    }
+                    for (uint32_t yh = 0u; yh < kNH; ++yh) {
+                        for (uint32_t xh = 0u; xh < kNW; ++xh) {
+                            const size_t i = (static_cast<size_t>(yh) * kNW + xh) * 2u;
+                            if (yh < 4u) {
+                                if (got_uv[i + 0u] != Code10ToMsb16(kSentinelU)
+                                    || got_uv[i + 1u] != Code10ToMsb16(kSentinelV)) {
+                                    ++nan_corrupt_uv;
+                                }
+                            } else if (yh >= 5u) {
+                                if (got_uv[i + 0u] == Code10ToMsb16(kSrcValU)
+                                    && got_uv[i + 1u] == Code10ToMsb16(kSrcValV)) {
+                                    ++pos_ok_uv;
+                                }
+                            }
+                        }
+                    }
+                    tc->Check(
+                        nan_corrupt_y == 0u && nan_corrupt_fr == 0u && nan_corrupt_uv == 0u
+                            && pos_ok_y > 0u && pos_ok_uv > 0u,
+                        "D7b CSPasteBLuma/CSPasteBChroma preserve sentinels on NaN/Inf tMaMbQ while pasting valid rows",
+                        "corrupt_y=" + std::to_string(nan_corrupt_y)
+                        + " corrupt_fr=" + std::to_string(nan_corrupt_fr)
+                        + " corrupt_uv=" + std::to_string(nan_corrupt_uv)
+                        + " pos_y=" + std::to_string(pos_ok_y)
+                        + " pos_uv=" + std::to_string(pos_ok_uv));
+                } else {
+                    tc->Check(false, "D7b ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D8 (Red-Team SetEnableParityP4Dump / ReadbackP4Out Contract & Zero Default Overhead):
+    {
+        constexpr uint32_t kPW4 = 64u;
+        constexpr uint32_t kPH4 = 64u;
+        DjBaseSwitches sw = MakeL12Switches(true);
+        sw.outline_pull = false;
+        sw.bg_frame_agreement = false;
+        const uint64_t sw_hash = ComputeSwitchHashS1ToS4(sw);
+        HostFrameBuf pA = MakeSolidFrame(kPW4, kPH4, 400u, 512u, 512u);
+        HostFrameBuf pB = MakeSolidFrame(kPW4, kPH4, 400u, 512u, 512u);
+        SyntheticFramePackData pk = MakeUniformPackData(kPW4, kPH4, 0.5f, 0.0f, -0.5f, 0.0f, 0.5f, 0.0f, -0.5f, 0.0f);
+        StageAInputs sA{};
+        sA.slot_A = 0; sA.slot_B = 1;
+        StageBInputs sB{};
+        sB.moment.s_eff = 0.5;
+        sB.moment.avail_mask = 0x3u;
+        sB.moment.active_frame_count = 2;
+        sB.slot_A = 0; sB.slot_B = 1;
+
+        DjBaseGpuPipeline pipe_off, pipe_on;
+        std::string err_off, err_on;
+        pipe_off.SetEnableParityP4Dump(false);
+        pipe_on.SetEnableParityP4Dump(true);
+        const bool cfg_ok = pipe_off.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err_off)
+            && pipe_off.Configure(kPW4, kPH4, sw, &err_off)
+            && pipe_on.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err_on)
+            && pipe_on.Configure(kPW4, kPH4, sw, &err_on);
+        tc->Check(cfg_ok, "D8 Configure pipelines with p4 dump disabled vs enabled", err_off + " " + err_on);
+
+        if (cfg_ok) {
+            const VramBudgetBreakdown v_off = pipe_off.GetVramBudgetBreakdown();
+            const VramBudgetBreakdown v_on = pipe_on.GetVramBudgetBreakdown();
+            const uint64_t expected_p4_bytes = static_cast<uint64_t>(kPW4) * kPH4 * 8ULL;
+            tc->Check(
+                v_on.total_standalone_bytes >= v_off.total_standalone_bytes + expected_p4_bytes,
+                "D8 Default SetEnableParityP4Dump(false) has zero p4Out VRAM overhead vs enabled",
+                "v_off=" + std::to_string(v_off.total_standalone_bytes)
+                + " v_on=" + std::to_string(v_on.total_standalone_bytes));
+
+            std::vector<float> p4_off, p4_on;
+            std::string rb_off_err, rb_on_err;
+            const bool run_off = pipe_off.UploadSourceFrame(0, pA.View(), &err_off)
+                && pipe_off.UploadSourceFrame(1, pB.View(), &err_off)
+                && LoadSyntheticPackIntoPipeline(&pipe_off, 0, 0, kPW4, kPH4, sw_hash, DjPackStage::Final, pk, &err_off)
+                && LoadSyntheticPackIntoPipeline(&pipe_off, 1, 1, kPW4, kPH4, sw_hash, DjPackStage::Final, pk, &err_off)
+                && pipe_off.RunStageA(sA, &err_off)
+                && pipe_off.RunStageB(sB, &err_off);
+            const bool rb_off_ok = pipe_off.ReadbackP4Out(&p4_off, &rb_off_err);
+            tc->Check(
+                run_off && !rb_off_ok && !rb_off_err.empty(),
+                "D8 ReadbackP4Out fails closed when SetEnableParityP4Dump(false)",
+                rb_off_err);
+
+            const bool run_on = pipe_on.UploadSourceFrame(0, pA.View(), &err_on)
+                && pipe_on.UploadSourceFrame(1, pB.View(), &err_on)
+                && LoadSyntheticPackIntoPipeline(&pipe_on, 0, 0, kPW4, kPH4, sw_hash, DjPackStage::Final, pk, &err_on)
+                && LoadSyntheticPackIntoPipeline(&pipe_on, 1, 1, kPW4, kPH4, sw_hash, DjPackStage::Final, pk, &err_on)
+                && pipe_on.RunStageA(sA, &err_on)
+                && pipe_on.RunStageB(sB, &err_on);
+            const bool rb_on_ok = pipe_on.ReadbackP4Out(&p4_on, &rb_on_err);
+            bool interior_valid = false;
+            if (rb_on_ok && p4_on.size() == static_cast<size_t>(kPW4) * kPH4 * 2u) {
+                const size_t idx = (static_cast<size_t>(kPH4 / 2u) * kPW4 + (kPW4 / 2u)) * 2u;
+                interior_valid = std::isfinite(p4_on[idx + 0u]) && std::isfinite(p4_on[idx + 1u])
+                    && !(p4_on[idx + 0u] == -1.0f && p4_on[idx + 1u] == -1.0f);
+            }
+            tc->Check(
+                run_on && rb_on_ok && p4_on.size() == static_cast<size_t>(kPW4) * kPH4 * 2u && interior_valid,
+                "D8 ReadbackP4Out succeeds with 2*W4*H4 finite floats when SetEnableParityP4Dump(true)",
+                rb_on_err);
         }
     }
 }
@@ -6382,6 +7093,7 @@ int main(int argc, char** argv) {
             std::cerr << "Aborting GPU suites due to D3D11 initialization failure.\n";
             return 2;
         }
+        std::cout << "  adapter         = " << gpu.adapter_name << "\n";
     }
 
     if (WantSuite(cli, "A")) RunSuiteA(&tc);
