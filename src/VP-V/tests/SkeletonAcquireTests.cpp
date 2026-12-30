@@ -3029,6 +3029,112 @@ namespace SkeletonAcquireTestsNs
 					L"negative control: permanent decline, throwing fill, and empty-bytes fill must latch Entry::Declined");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RetryableAheadDeclineClearsOnLiveServeOrSealWhilePermanentAndLiveDeclinesStayLatched)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RetryableAheadDeclineClearsOnLiveServeOrSealWhilePermanentAndLiveDeclinesStayLatched)
+		{
+			// 1. Ahead retryable decline (seq > lastSeal_, e.g. p13: seq not offered this frame):
+			//    surfaces visibly immediately, then clears on a live render-frame serve OR when OnSeal(aheadSeq) runs.
+			{
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+				m.OnSeal(10);
+
+				OwnerFill f;
+				f.fill = [](const OwnerFillRequest& req, SkeletonMemo&, OwnerFillOutput& out) -> bool {
+					if (req.seq > 10u) {
+						out.retryableDecline = true;
+						out.declineReason = "p13: seq not offered this frame";
+						return false;
+					}
+					out.bytes = { 0x11, 0x22 };
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, f)
+					== SkeletonMemo::Registration::Registered);
+
+				const AcquireResult aheadMiss = m.Acquire(kP10GrainSplit, 14, AcquireForm::Cpu);
+				Assert::IsTrue(aheadMiss.status == AcquireStatus::Unavailable && aheadMiss.cause == AcquireCause::OwnerDeclined);
+				Assert::IsTrue(Has(m.LastCause(kP10GrainSplit), "p13: seq not offered this frame"),
+					L"ahead retryable decline must surface visibly immediately");
+				Assert::IsFalse(m.Decisions().empty(), L"ahead retryable decline must appear in Decisions() while active");
+
+				// Serving live render frame seq 10 (< 14) must clear the transient ahead-probe LastCause.
+				const AcquireResult liveOk = m.Acquire(kP10GrainSplit, 10, AcquireForm::Cpu);
+				Assert::IsTrue(liveOk.Ok(), L"live frame 10 succeeds");
+				Assert::IsTrue(m.LastCause(kP10GrainSplit).empty(),
+					L"live frame serve must clear stale retryable ahead-probe LastCause");
+				Assert::IsTrue(m.Decisions().empty(), L"live frame serve must clear retryable ahead-probe Decisions()");
+
+				// Re-trigger ahead retryable decline on seq 14; sealing earlier frames keeps it visible,
+				// sealing seq 14 retires the expired ahead probe cleanly.
+				const AcquireResult aheadMiss2 = m.Acquire(kP10GrainSplit, 14, AcquireForm::Cpu);
+				Assert::IsTrue(aheadMiss2.status == AcquireStatus::Unavailable);
+				Assert::IsFalse(m.Decisions().empty());
+				m.OnSeal(13);
+				Assert::IsFalse(m.Decisions().empty(), L"sealing seq 13 (< 14) must keep seq 14 ahead probe visible");
+				m.OnSeal(14);
+				Assert::IsTrue(m.LastCause(kP10GrainSplit).empty() && m.Decisions().empty(),
+					L"sealing seq 14 must expire the transient ahead retryable probe");
+			}
+
+			// 2. Sibling parity: TryReadPublishedGpu hit must clear stale LastCause / Decisions() (matching TryReadPublishedCpu).
+			{
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+				int dummyTex = 42;
+				OwnerFill gpuFill;
+				gpuFill.view = true;
+				gpuFill.fill = [&](const OwnerFillRequest& req, SkeletonMemo&, OwnerFillOutput& out) -> bool {
+					if (req.seq == 20u) {
+						out.retryableDecline = true;
+						out.declineReason = "p13: seq not offered this frame";
+						return false;
+					}
+					out.gpu.resource = &dummyTex;
+					out.gpu.bytes = 0;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, kGrainUnit, gpuFill)
+					== SkeletonMemo::Registration::Registered);
+
+				Assert::IsTrue(m.Acquire(kP10GrainSplit, 21, AcquireForm::Gpu).Ok());
+				Assert::IsFalse(m.Acquire(kP10GrainSplit, 20, AcquireForm::Gpu).Ok());
+				Assert::IsFalse(m.Decisions().empty(), L"precondition: seq 20 failure engaged Decisions()");
+
+				const AcquireResult gpuHit = m.TryReadPublishedGpu(kP10GrainSplit, 21);
+				Assert::IsTrue(gpuHit.Ok(), L"TryReadPublishedGpu must hit cached seq 21");
+				Assert::IsTrue(m.LastCause(kP10GrainSplit).empty() && m.Decisions().empty(),
+					L"TryReadPublishedGpu hit at seq >= failedSeq must clear stale LastCause and Decisions()");
+			}
+
+			// 3. Negative controls (Rule 4): permanent ahead decline AND live-frame retryable decline MUST NOT be cleared by OnSeal or older-seq serve.
+			{
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+				m.OnSeal(10);
+				OwnerFill permFill;
+				permFill.fill = [](const OwnerFillRequest& req, SkeletonMemo&, OwnerFillOutput& out) -> bool {
+					if (req.seq == 14u) {
+						out.retryableDecline = false;
+						out.declineReason = "permanent hardware refusal";
+						return false;
+					}
+					out.bytes = { 0x33 };
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, permFill)
+					== SkeletonMemo::Registration::Registered);
+
+				Assert::IsFalse(m.Acquire(kP10GrainSplit, 14, AcquireForm::Cpu).Ok());
+				Assert::IsTrue(m.Acquire(kP10GrainSplit, 10, AcquireForm::Cpu).Ok());
+				m.OnSeal(14);
+				Assert::IsTrue(Has(m.LastCause(kP10GrainSplit), "permanent hardware refusal") && !m.Decisions().empty(),
+					L"negative control: permanent ahead decline must NOT clear on older-seq serve or OnSeal");
+			}
+		}
 	};
 
 }

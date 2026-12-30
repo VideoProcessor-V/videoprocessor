@@ -3155,14 +3155,22 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// Exact boundary rows.
+			// Derived contract: normal 5-frame cinema playback (L=4, R=0..1 -> maxGpuRing 7..8) and full
+			// VpSkeleton::kAheadCeiling (L=6, R=2 -> maxGpuRing 11) MUST NOT clamp the tap ring.
 			{
-				const auto r5 = SD::ComputeRequiredTapSlots(true, 5u);
-				Assert::IsTrue(r5.raw == 6u && r5.slots == 6u && !r5.exceedsMax);
-				const auto r6 = SD::ComputeRequiredTapSlots(true, 6u);
-				Assert::IsTrue(r6.raw == 7u && r6.slots == 7u && !r6.exceedsMax);
-				const auto r7 = SD::ComputeRequiredTapSlots(true, 7u);
-				Assert::IsTrue(r7.raw == 8u && r7.slots == 7u && r7.exceedsMax);
+				const auto cinemaR0 = SD::ComputeRequiredTapSlots(true, 7u);
+				Assert::IsTrue(cinemaR0.raw == 8u && cinemaR0.slots == 8u && !cinemaR0.exceedsMax,
+					L"5-frame cinema playback (L=4, R=0, maxGpuRing=7 -> 8 taps) must not clamp");
+				const auto cinemaR1 = SD::ComputeRequiredTapSlots(true, 8u);
+				Assert::IsTrue(cinemaR1.raw == 9u && cinemaR1.slots == 9u && !cinemaR1.exceedsMax,
+					L"5-frame cinema playback (L=4, R=1, maxGpuRing=8 -> 9 taps) must not clamp");
+				const auto ceilingR2 = SD::ComputeRequiredTapSlots(true, kMax - 1u);
+				Assert::IsTrue(ceilingR2.raw == kMax && ceilingR2.slots == kMax && !ceilingR2.exceedsMax,
+					L"kAheadCeiling boundary (maxGpuRing == kMaxTapRing - 1) must fit without clamping");
+				// Negative control: maxGpuRing >= kMaxTapRing MUST clamp visibly (exceedsMax == true).
+				const auto overMax = SD::ComputeRequiredTapSlots(true, kMax);
+				Assert::IsTrue(overMax.raw == kMax + 1u && overMax.slots == kMax && overMax.exceedsMax,
+					L"negative control: maxGpuRing == kMaxTapRing must flag exceedsMax and clamp to kMaxTapRing");
 			}
 
 			// Overflow guard.
