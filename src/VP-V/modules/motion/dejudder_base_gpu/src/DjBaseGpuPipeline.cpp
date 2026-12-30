@@ -4,6 +4,7 @@
 
 #ifndef NOMINMAX
 #define NOMINMAX
+#include <windows.h>
 #endif
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -435,7 +436,7 @@ struct DjBaseGpuPipeline::Impl {
     ComPtr<ID3D11SamplerState> linearClampSampler;
     ComPtr<ID3D11Buffer> cbGeneric;
 
-    // Compiled compute shaders (all 56 entry points).
+    // Compiled compute shaders (55 compiled entry points; CSPackMotionCells in Station2_MotionIn.hlsl is unused).
     ComPtr<ID3D11ComputeShader> csBuildHalfFrame;
     ComPtr<ID3D11ComputeShader> csPassthroughCopy;
     ComPtr<ID3D11ComputeShader> csUpsampleCameraHalf;
@@ -634,16 +635,16 @@ struct DjBaseGpuPipeline::Impl {
     ID3D11UnorderedAccessView* ActiveOutUVUav() const { return useExternalOutput ? extOut.out_uv_uav : outUV.uav.Get(); }
 
     ID3D11ShaderResourceView* ActiveScratchFullF2Srv() const {
-        return (useExternalScratch && extScratch.full_f2_srv) ? extScratch.full_f2_srv : scratchFullF2.srv.Get();
+        return (useExternalScratch && extScratch.full_f2_srv && extScratch.full_f2_uav) ? extScratch.full_f2_srv : scratchFullF2.srv.Get();
     }
     ID3D11UnorderedAccessView* ActiveScratchFullF2Uav() const {
-        return (useExternalScratch && extScratch.full_f2_uav) ? extScratch.full_f2_uav : scratchFullF2.uav.Get();
+        return (useExternalScratch && extScratch.full_f2_srv && extScratch.full_f2_uav) ? extScratch.full_f2_uav : scratchFullF2.uav.Get();
     }
     ID3D11ShaderResourceView* ActiveScratchHalfF4Srv() const {
-        return (useExternalScratch && extScratch.half_f4_srv) ? extScratch.half_f4_srv : scratchHalfF4.srv.Get();
+        return (useExternalScratch && extScratch.half_f4_srv && extScratch.half_f4_uav) ? extScratch.half_f4_srv : scratchHalfF4.srv.Get();
     }
     ID3D11UnorderedAccessView* ActiveScratchHalfF4Uav() const {
-        return (useExternalScratch && extScratch.half_f4_uav) ? extScratch.half_f4_uav : scratchHalfF4.uav.Get();
+        return (useExternalScratch && extScratch.half_f4_srv && extScratch.half_f4_uav) ? extScratch.half_f4_uav : scratchHalfF4.uav.Get();
     }
 
     bool CompileCS(
@@ -2418,12 +2419,16 @@ bool DjBaseGpuPipeline::Configure(
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBounds4K, &v.transient_scratch_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBounds4KTmp, &v.transient_scratch_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBounds4KSel, &v.rim_data_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalf, &v.transient_scratch_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalfTmp, &v.transient_scratch_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalfSel, &v.rim_data_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_FLOAT, true, &impl_->shownAlphaA, &v.transient_scratch_bytes)
         || !impl_->CreateStructBuf(1u, sizeof(uint32_t), &impl_->wTcAnyBuf, &v.transient_scratch_bytes, out_error)) {
         return false;
+    }
+    if (switches.opt5_rim_limits) {
+        if (!mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalf, &v.transient_scratch_bytes)
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalfTmp, &v.transient_scratch_bytes)
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->fgBoundsHalfSel, &v.rim_data_bytes)) {
+            return false;
+        }
     }
 
     // Packed fr_idx, subpixel frac, tile unseen buffer, agreement bad mask.
@@ -2465,8 +2470,10 @@ bool DjBaseGpuPipeline::Configure(
     }
 
     // 4K transient scratch (prefilter H, outline_pull, along).
-    if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, true, &impl_->scratchFullF2, &v.transient_scratch_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->scratchHalfF4, &v.transient_scratch_bytes)
+    const bool extFullF2Bound = impl_->useExternalScratch && impl_->extScratch.full_f2_srv && impl_->extScratch.full_f2_uav;
+    const bool extHalfF4Bound = impl_->useExternalScratch && impl_->extScratch.half_f4_srv && impl_->extScratch.half_f4_uav;
+    if ((!extFullF2Bound && !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, true, &impl_->scratchFullF2, &v.transient_scratch_bytes))
+        || (!extHalfF4Bound && !mk(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->scratchHalfF4, &v.transient_scratch_bytes))
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->scratchFullF4A, &v.transient_scratch_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->scratchFullF4B, &v.transient_scratch_bytes)
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_FLOAT, true, &impl_->scratchFullF1A, &v.transient_scratch_bytes)
@@ -2475,20 +2482,31 @@ bool DjBaseGpuPipeline::Configure(
         return false;
     }
 
-    // Output targets, background plate, snapshot, bar ref, sidecar.
+    // Output targets, background plate, snapshot, bar ref (opt2), sidecar (opt3).
+    const bool extOutBound = impl_->useExternalOutput
+        && impl_->extOut.out_y_tex && impl_->extOut.out_y_uav
+        && impl_->extOut.out_uv_tex && impl_->extOut.out_uv_uav;
     if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->bgY, &v.output_ring_bytes)
         || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, true, &impl_->bgUV, &v.output_ring_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->outY, &v.output_ring_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, true, &impl_->outUV, &v.output_ring_bytes)
+        || (!extOutBound && !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->outY, &v.output_ring_bytes))
+        || (!extOutBound && !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, true, &impl_->outUV, &v.output_ring_bytes))
         || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, false, &impl_->snapY, &v.transient_scratch_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->snapUV, &v.transient_scratch_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, false, &impl_->barRefY, &v.transient_scratch_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->barRefUV, &v.transient_scratch_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, false, &impl_->sidecarOF, &v.transient_scratch_bytes)
-        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->sidecarCF, &v.transient_scratch_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R8_UINT, false, &impl_->sidecarFrF, &v.transient_scratch_bytes)
-        || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_UINT, true, &impl_->sidecarIdxF, &v.transient_scratch_bytes)) {
+        || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->snapUV, &v.transient_scratch_bytes)) {
         return false;
+    }
+    if (switches.opt2_black_bar) {
+        if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, false, &impl_->barRefY, &v.transient_scratch_bytes)
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->barRefUV, &v.transient_scratch_bytes)) {
+            return false;
+        }
+    }
+    if (switches.opt3_water_alone) {
+        if (!mk(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, false, &impl_->sidecarOF, &v.transient_scratch_bytes)
+            || !mk(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, false, &impl_->sidecarCF, &v.transient_scratch_bytes)
+            || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R8_UINT, false, &impl_->sidecarFrF, &v.transient_scratch_bytes)
+            || !mk(impl_->W4, impl_->H4, DXGI_FORMAT_R32_UINT, true, &impl_->sidecarIdxF, &v.transient_scratch_bytes)) {
+            return false;
+        }
     }
 
     // Telemetry counters + staging readback buffers (12 uint32 = 48 B readback).
@@ -2568,6 +2586,26 @@ void DjBaseGpuPipeline::BindExternalOutputTargets(const ExternalOutputViews* ext
     } else {
         impl_->extOut = ExternalOutputViews{};
         impl_->useExternalOutput = false;
+        if (impl_->configured && (!impl_->outY.tex || !impl_->outY.uav || !impl_->outUV.tex || !impl_->outUV.uav)) {
+            std::string err;
+            auto& v = impl_->vram;
+            if (!impl_->outY.tex || !impl_->outY.uav) {
+                impl_->outY.Reset();
+                if (!impl_->CreateTex2D(impl_->W4, impl_->H4, DXGI_FORMAT_R16_UNORM, true, &impl_->outY, &v.output_ring_bytes, &err)) {
+                    OutputDebugStringA(("DjBaseGpuPipeline::BindExternalOutputTargets outY fallback failed: " + err + "\n").c_str());
+                }
+            }
+            if (!impl_->outUV.tex || !impl_->outUV.uav) {
+                impl_->outUV.Reset();
+                if (!impl_->CreateTex2D(impl_->W, impl_->H, DXGI_FORMAT_R16G16_UNORM, true, &impl_->outUV, &v.output_ring_bytes, &err)) {
+                    OutputDebugStringA(("DjBaseGpuPipeline::BindExternalOutputTargets outUV fallback failed: " + err + "\n").c_str());
+                }
+            }
+            v.total_standalone_bytes = v.source_ring_bytes + v.half_yuv_bytes + v.prefilter_bytes
+                + v.motion_cells_bytes + v.masks_bytes + v.motion_fields_bytes + v.rim_data_bytes
+                + v.fr_idx_bytes + v.output_ring_bytes + v.transient_scratch_bytes;
+            v.player_added_estimate_bytes = v.total_standalone_bytes - v.source_ring_bytes - v.motion_cells_bytes;
+        }
     }
 }
 
@@ -2579,6 +2617,32 @@ void DjBaseGpuPipeline::BindExternalScratchPool(const ExternalScratchViews* exte
     } else {
         impl_->extScratch = ExternalScratchViews{};
         impl_->useExternalScratch = false;
+    }
+    if (impl_->configured) {
+        const bool needFullF2 = (!impl_->scratchFullF2.tex || !impl_->scratchFullF2.srv || !impl_->scratchFullF2.uav)
+            && !(impl_->useExternalScratch && impl_->extScratch.full_f2_srv && impl_->extScratch.full_f2_uav);
+        const bool needHalfF4 = (!impl_->scratchHalfF4.tex || !impl_->scratchHalfF4.srv || !impl_->scratchHalfF4.uav)
+            && !(impl_->useExternalScratch && impl_->extScratch.half_f4_srv && impl_->extScratch.half_f4_uav);
+        if (needFullF2 || needHalfF4) {
+            std::string err;
+            auto& v = impl_->vram;
+            if (needFullF2) {
+                impl_->scratchFullF2.Reset();
+                if (!impl_->CreateTex2D(impl_->W4, impl_->H4, DXGI_FORMAT_R32G32_FLOAT, true, &impl_->scratchFullF2, &v.transient_scratch_bytes, &err)) {
+                    OutputDebugStringA(("DjBaseGpuPipeline::BindExternalScratchPool fullF2 fallback failed: " + err + "\n").c_str());
+                }
+            }
+            if (needHalfF4) {
+                impl_->scratchHalfF4.Reset();
+                if (!impl_->CreateTex2D(impl_->W, impl_->H, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &impl_->scratchHalfF4, &v.transient_scratch_bytes, &err)) {
+                    OutputDebugStringA(("DjBaseGpuPipeline::BindExternalScratchPool halfF4 fallback failed: " + err + "\n").c_str());
+                }
+            }
+            v.total_standalone_bytes = v.source_ring_bytes + v.half_yuv_bytes + v.prefilter_bytes
+                + v.motion_cells_bytes + v.masks_bytes + v.motion_fields_bytes + v.rim_data_bytes
+                + v.fr_idx_bytes + v.output_ring_bytes + v.transient_scratch_bytes;
+            v.player_added_estimate_bytes = v.total_standalone_bytes - v.source_ring_bytes - v.motion_cells_bytes;
+        }
     }
 }
 
@@ -2679,6 +2743,10 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
         impl_->doubtFlagsValid[ring_slot] = false;
         impl_->repFlagsValid[ring_slot] = false;
         impl_->repHasUnMark[ring_slot] = false;
+        if (pair_slot >= 0) {
+            impl_->djPackWaWbValid[pair_slot] = false;
+            impl_->packHasRepSide[pair_slot] = { false, false };
+        }
         return false;
     };
 
@@ -2821,6 +2889,10 @@ bool DjBaseGpuPipeline::UploadDjPairSidecar(const LoadedDjPair& pair_sidecar, st
         if (out_error) *out_error = ".djpair dimensions do not match configured pipeline";
         return false;
     }
+    if (!impl_->sw.opt3_water_alone || !impl_->sidecarOF.tex || !impl_->sidecarCF.tex
+        || !impl_->sidecarFrF.tex || !impl_->sidecarIdxF.tex) {
+        return true;
+    }
     if (pair_sidecar.header.water_mode == static_cast<uint32_t>(DjPairWaterMode::BaseF)) {
         const DjPackTensorView* oF = pair_sidecar.FindTensor("O_F");
         const DjPackTensorView* cF = pair_sidecar.FindTensor("C_F");
@@ -2852,6 +2924,10 @@ bool DjBaseGpuPipeline::UploadDjPairSidecar(const LoadedDjPair& pair_sidecar, st
 bool DjBaseGpuPipeline::UploadCanonicalBarRef(const HostSourceFrame16& bar_ref, std::string* out_error) {
     if (!impl_->configured || !bar_ref.y_u16 || !bar_ref.uv_interleaved_u16) {
         if (out_error) *out_error = "Invalid bar_ref or unconfigured pipeline in UploadCanonicalBarRef";
+        return false;
+    }
+    if (!impl_->sw.opt2_black_bar || !impl_->barRefY.tex || !impl_->barRefUV.tex) {
+        if (out_error) *out_error = "opt2_black_bar is disabled; bar_ref textures are not allocated";
         return false;
     }
     if ((bar_ref.y_row_stride_u16 != 0u && bar_ref.y_row_stride_u16 < impl_->W4)
@@ -3153,7 +3229,7 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
         srvsC[13] = impl_->woC0.srv.Get();
         srvsC[14] = impl_->woFrIdx.srv.Get();
         srvsC[15] = impl_->rimAlphaA.srv.Get();
-        srvsC[16] = impl_->fgBoundsHalfSel.srv.Get();
+        srvsC[16] = impl_->fgBoundsHalfSel.srv ? impl_->fgBoundsHalfSel.srv.Get() : nullptr;
         srvsC[18] = impl_->rimHalfMasksB.srv.Get();
         srvsC[20] = impl_->snapUV.srv.Get();
         srvsC[27] = impl_->shownAlphaA.srv.Get();
@@ -3283,6 +3359,7 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
 
     if (cb7.useOpt2 != 0u || cb7.hasL12Bar != 0u) {
         if (cb7.useOpt2 != 0u && !impl_->hasBarRef) {
+            impl_->EndAndResolveTimings();
             if (out_error) {
                 *out_error = "opt2_black_bar is active with bar_box4, but UploadCanonicalBarRef() was never called "
                              "(refusing silent live-frame-A bar substitution)";
@@ -3535,6 +3612,13 @@ bool DjBaseGpuPipeline::ReadbackBackgroundPlate(
 
 void DjBaseGpuPipeline::SetEnableParityP4Dump(bool enable) {
     if (!impl_) return;
+    if (enable && impl_->configured && !impl_->p4OutAllocated) {
+        impl_->enableParityP4Dump = false;
+        OutputDebugStringA(
+            "DjBaseGpuPipeline::SetEnableParityP4Dump(true) ignored after Configure(): "
+            "p4Out is not allocated; call before Configure().\n");
+        return;
+    }
     impl_->enableParityP4Dump = enable;
     if (!enable) {
         if (impl_->p4OutAllocated) {

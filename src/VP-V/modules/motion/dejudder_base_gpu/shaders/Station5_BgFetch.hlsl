@@ -160,15 +160,24 @@ void CSBgAgreeSamples(uint3 id : SV_DispatchThreadID) {
     float2 xyh = PixelCenterHalfFrom4K(xy4);
 
     float2 p0 = BackLookbackBg5(tBaBbA, false, xyh, gSEff, halfDim);
-    float2 vb = SampleBgMotion(tBaBbA, false, p0, halfDim);
-    float2 p1 = p0 + vb;
-    float2 p2 = p0;
-    float2 p3 = p1;
-    if ((gAvailMask & (1u << 2)) != 0u) {
-        p2 = p0 + SampleBgMotion(tBaBbA, true, p0, halfDim);
-    }
-    if ((gAvailMask & (1u << 3)) != 0u) {
-        p3 = p1 + SampleBgMotion(tBaBbB, false, p1, halfDim);
+    float qNaN = asfloat(0x7FC00000u);
+    float2 p1 = float2(qNaN, qNaN);
+    float2 p2 = float2(qNaN, qNaN);
+    float2 p3 = float2(qNaN, qNaN);
+    if (!AnyNonFiniteF32(p0)) {
+        p1 = p0 + SampleBgMotion(tBaBbA, false, p0, halfDim);
+        if ((gAvailMask & (1u << 2)) != 0u) {
+            p2 = p0 + SampleBgMotion(tBaBbA, true, p0, halfDim);
+        } else {
+            p2 = p0;
+        }
+        if ((gAvailMask & (1u << 3)) != 0u) {
+            if (!AnyNonFiniteF32(p1)) {
+                p3 = p1 + SampleBgMotion(tBaBbB, false, p1, halfDim);
+            }
+        } else {
+            p3 = p1;
+        }
     }
 
     uCandSample0[id.xy] = EvalAgreeCand(0u,  0, tMask0, tSoft0, p0, halfDim, fullDim);
@@ -315,15 +324,24 @@ void CSBgAssemble(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint g
         float2 xyh = PixelCenterHalfFrom4K(int2(id.xy));
 
         float2 p0 = BackLookbackBg5(tBaBbA, false, xyh, gSEff, halfDim);
-        float2 vb = SampleBgMotion(tBaBbA, false, p0, halfDim);
-        float2 p1 = p0 + vb;
-        float2 p2 = p0;
-        float2 p3 = p1;
-        if ((gAvailMask & (1u << 2)) != 0u) {
-            p2 = p0 + SampleBgMotion(tBaBbA, true, p0, halfDim);
-        }
-        if ((gAvailMask & (1u << 3)) != 0u) {
-            p3 = p1 + SampleBgMotion(tBaBbB, false, p1, halfDim);
+        float qNaN = asfloat(0x7FC00000u);
+        float2 p1 = float2(qNaN, qNaN);
+        float2 p2 = float2(qNaN, qNaN);
+        float2 p3 = float2(qNaN, qNaN);
+        if (!AnyNonFiniteF32(p0)) {
+            p1 = p0 + SampleBgMotion(tBaBbA, false, p0, halfDim);
+            if ((gAvailMask & (1u << 2)) != 0u) {
+                p2 = p0 + SampleBgMotion(tBaBbA, true, p0, halfDim);
+            } else {
+                p2 = p0;
+            }
+            if ((gAvailMask & (1u << 3)) != 0u) {
+                if (!AnyNonFiniteF32(p1)) {
+                    p3 = p1 + SampleBgMotion(tBaBbB, false, p1, halfDim);
+                }
+            } else {
+                p3 = p1;
+            }
         }
 
         uint agreeBad = (gUseAgree != 0u) ? tAgreeBad.Load(int3(int2(id.xy / 2u), 0)) : 0u;

@@ -143,9 +143,8 @@ FramePlaceLocation LocateFramePlaceAt(
                 loc.visibility = kFrameFetchHidden;
                 loc.trust = 0.0f;
             } else if ((m & kBitUnk) != 0u) {
-                // Fail closed to Unknown(3), trust=0.0 per AUDIT-COMMON-BASE.md:31 and Suite G2d.
-                // Note: read-only dj-base\stations\frame_fetch.py:483-489 currently returns VISIBLE/0.5
-                // and should be reconciled in the post-Entry-#41 core dj-base pass.
+                // Fail closed to Unknown(3), trust=0.0 per AUDIT-COMMON-BASE.md:31 and Suite G2d
+                // (matches dj-base frame_fetch.py @ de9b6ea2b).
                 loc.visibility = kFrameFetchUnknown;
                 loc.trust = 0.0f;
             } else if ((m & kBitUnconfFg) != 0u) {
@@ -198,20 +197,24 @@ bool ProjectPlaceToFrameHalf(
         if (thingId == kFrameFetchThingBg) {
             if (delta >= -1 && delta <= 2) {
                 float2 p0 = BackLookbackBg5(anchorMotionTex, false, xyh, moment, halfDim);
-                if (delta == 0) {
-                    outPtHalf = p0;
-                    ok = true;
-                } else if (delta == -1) {
-                    outPtHalf = p0 + SampleBgMotion(anchorMotionTex, true, p0, halfDim);
-                    ok = true;
-                } else {
-                    float2 p1 = p0 + SampleBgMotion(anchorMotionTex, false, p0, halfDim);
-                    if (delta == 1) {
-                        outPtHalf = p1;
+                if (!AnyNonFiniteF32(p0)) {
+                    if (delta == 0) {
+                        outPtHalf = p0;
                         ok = true;
+                    } else if (delta == -1) {
+                        outPtHalf = p0 + SampleBgMotion(anchorMotionTex, true, p0, halfDim);
+                        ok = !AnyNonFiniteF32(outPtHalf);
                     } else {
-                        outPtHalf = p1 + SampleBgMotion(nextMotionTex, false, p1, halfDim);
-                        ok = true;
+                        float2 p1 = p0 + SampleBgMotion(anchorMotionTex, false, p0, halfDim);
+                        if (!AnyNonFiniteF32(p1)) {
+                            if (delta == 1) {
+                                outPtHalf = p1;
+                                ok = true;
+                            } else {
+                                outPtHalf = p1 + SampleBgMotion(nextMotionTex, false, p1, halfDim);
+                                ok = !AnyNonFiniteF32(outPtHalf);
+                            }
+                        }
                     }
                 }
             }
@@ -219,11 +222,14 @@ bool ProjectPlaceToFrameHalf(
             // Thing motion (forward from anchor k, backward from k+1).
             if (delta == 0) {
                 outPtHalf = BackLookbackThing5(anchorMotionTex, false, xyh, moment, halfDim);
-                ok = true;
+                ok = !AnyNonFiniteF32(outPtHalf);
             } else if (delta == 1) {
                 outPtHalf = BackLookbackThing5(nextMotionTex, true, xyh, 1.0f - moment, halfDim);
-                ok = true;
+                ok = !AnyNonFiniteF32(outPtHalf);
             }
+        }
+        if (!ok) {
+            outPtHalf = float2(0.0f, 0.0f);
         }
     }
     return ok;

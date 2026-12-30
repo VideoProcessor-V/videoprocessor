@@ -106,9 +106,12 @@ void CSPasteBLuma(uint3 id : SV_DispatchThreadID) {
 
     float tB = 1.0f - gSEff;
     float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, tB, halfDim);
+    if (AnyNonFiniteF32(pq)) {
+        return;
+    }
     float2 vq = SampleThingMotion(tMaMbQ, true, pq, halfDim);
     float2 pa = pq + vq;
-    if (AnyNonFiniteF32(pq) || AnyNonFiniteF32(pa)) {
+    if (AnyNonFiniteF32(pa)) {
         return;
     }
 
@@ -158,9 +161,12 @@ void CSPasteBChroma(uint3 id : SV_DispatchThreadID) {
 
     float tB = 1.0f - gSEff;
     float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, tB, halfDim);
+    if (AnyNonFiniteF32(pq)) {
+        return;
+    }
     float2 vq = SampleThingMotion(tMaMbQ, true, pq, halfDim);
     float2 pa = pq + vq;
-    if (AnyNonFiniteF32(pq) || AnyNonFiniteF32(pa)) {
+    if (AnyNonFiniteF32(pa)) {
         return;
     }
 
@@ -524,10 +530,12 @@ void CSApplyOpt4MaskAndHold(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_Grou
             | sOpt4Restore4[gtid.y + 1u][gtid.x]
             | sOpt4Restore4[gtid.y + 1u][gtid.x + 1u];
         uint2 hxy = id.xy / 2u;
-        if (holdC != 0u) {
-            uOutUV[hxy] = tSrcUVA.Load(int3(int2(hxy), 0)).xy;
-        } else if (restoreC != 0u) {
-            uOutUV[hxy] = tBgUVIn.Load(int3(int2(hxy), 0)).xy;
+        if (hxy.x < gW && hxy.y < gH) {
+            if (holdC != 0u) {
+                uOutUV[hxy] = tSrcUVA.Load(int3(int2(hxy), 0)).xy;
+            } else if (restoreC != 0u) {
+                uOutUV[hxy] = tBgUVIn.Load(int3(int2(hxy), 0)).xy;
+            }
         }
     }
 }

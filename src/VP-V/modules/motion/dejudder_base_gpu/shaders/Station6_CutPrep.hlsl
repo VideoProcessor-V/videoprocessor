@@ -159,11 +159,22 @@ void CSPullBoxVAndProject(uint3 id : SV_DispatchThreadID) {
     float e = dot((P3 - B) * dd, kPhotoWT) / max(n2, 1.0f);
     e = saturate(e);
 
-    // Pack (e, n2, n_ins_ok, kn_or_n_out_ok) into uOutF4B? Instead write e -> uOutF1 and band -> uOutU8!
+    // Pack (e, gVal, band, 0.0f) into uOutF4[id.xy].
     float gVal = tScalar1.Load(int3(int2(id.xy), 0));
-    bool band = (gVal > 0.0f) && (gVal < 1.0f)
+    bool nonFin = AnyNonFiniteF32(T.xy) || IsNonFiniteF32(T.z)
+        || AnyNonFiniteF32(B.xy) || IsNonFiniteF32(B.z)
+        || AnyNonFiniteF32(P3.xy) || IsNonFiniteF32(P3.z)
+        || IsNonFiniteF32(n2) || IsNonFiniteF32(gVal)
+        || IsNonFiniteF32(e);
+    bool band = !nonFin && (gVal > 0.0f) && (gVal < 1.0f)
         && (avgInW > 0.02f) && (kn || (avgOutW > 0.02f))
         && (sqrt(max(n2, 0.0f)) > 4.0f * gSc);
+    if (nonFin) {
+        e = 0.0f;
+        if (IsNonFiniteF32(gVal)) {
+            gVal = 0.0f;
+        }
+    }
 
     uOutF4[id.xy] = float4(e, gVal, band ? 1.0f : 0.0f, 0.0f);
 }
@@ -179,6 +190,10 @@ void CSAlongStep(uint3 id : SV_DispatchThreadID) {
     int r = gRadius;
     float a0 = tScalar0.Load(int3(int2(id.xy), 0));
     float g0 = tScalar1.Load(int3(int2(id.xy), 0));
+    if (IsNonFiniteF32(a0) || IsNonFiniteF32(g0)) {
+        uOutF1[id.xy] = 0.0f;
+        return;
+    }
 
     static const int2 kN8[8] = {
         int2(-1, -1), int2(0, -1), int2(1, -1),
@@ -192,12 +207,17 @@ void CSAlongStep(uint3 id : SV_DispatchThreadID) {
     for (int k = 0; k < 8; ++k) {
         int2 p = clamp(int2(id.xy) + kN8[k] * r, int2(0, 0), max4);
         float gn = tScalar1.Load(int3(p, 0));
+        float an = tScalar0.Load(int3(p, 0));
+        if (IsNonFiniteF32(gn) || IsNonFiniteF32(an)) {
+            continue;
+        }
         float d = (gn - g0) / max(gAlongWd, 1e-6f);
         float w = exp(-(d * d));
-        z += w * tScalar0.Load(int3(p, 0));
+        z += w * an;
         n += w;
     }
-    uOutF1[id.xy] = z / n;
+    float outVal = z / n;
+    uOutF1[id.xy] = IsNonFiniteF32(outVal) ? 0.0f : outVal;
 }
 
 // Finalize post-pull fg4_P / fg4_Q (R8_UINT: preserves upper bits, updates bit0 fg4).
@@ -251,9 +271,15 @@ void CSBoxAvgH(uint3 id : SV_DispatchThreadID) {
         int sx = int(id.x) + dx;
         if (gReplicatePad != 0u) {
             sx = clamp(sx, 0, maxX);
-            sum += tScalar0.Load(int3(sx, y, 0));
+            float v = tScalar0.Load(int3(sx, y, 0));
+            if (!IsNonFiniteF32(v)) {
+                sum += v;
+            }
         } else if (sx >= 0 && sx <= maxX) {
-            sum += tScalar0.Load(int3(sx, y, 0));
+            float v = tScalar0.Load(int3(sx, y, 0));
+            if (!IsNonFiniteF32(v)) {
+                sum += v;
+            }
         }
     }
     uOutF1[id.xy] = sum / float(2 * r + 1);
@@ -272,9 +298,15 @@ void CSBoxAvgV(uint3 id : SV_DispatchThreadID) {
         int sy = int(id.y) + dy;
         if (gReplicatePad != 0u) {
             sy = clamp(sy, 0, maxY);
-            sum += tScalar0.Load(int3(x, sy, 0));
+            float v = tScalar0.Load(int3(x, sy, 0));
+            if (!IsNonFiniteF32(v)) {
+                sum += v;
+            }
         } else if (sy >= 0 && sy <= maxY) {
-            sum += tScalar0.Load(int3(x, sy, 0));
+            float v = tScalar0.Load(int3(x, sy, 0));
+            if (!IsNonFiniteF32(v)) {
+                sum += v;
+            }
         }
     }
     uOutF1[id.xy] = sum / float(2 * r + 1);
@@ -424,10 +456,10 @@ void CSRimHalfMasksAndTcInit(uint3 id : SV_DispatchThreadID, uint gidx : SV_Grou
             float bgDiffH = sqrt(max(dot(dH * dH, kPhotoWT), 0.0f));
             bool notOldBgH = (!knHSrc) || (bgDiffH > thrLo);
 
-            // Exact opt5_rim.py:141-151 parity:
-            //   cov2_h = dilate(ins2, r=3) [7x7] (line 143), cov1_h = dilate(ins1, r=2) [5x5],
-            //   w_tc = cov2_h ? ins2_h : (cov1_h ? ins1_h : (fg_h & not_old_bg_h)) (line 148),
-            //   empty fallback w_tc = fg_hf handled in CSRimTcFallback (lines 149-150).
+            // Legacy cov2_h = dilate(ins2, r=3) [7x7] / cov1_h = dilate(ins1, r=2) [5x5].
+            // PLANNED FOLLOW-UP (F4-01): Entry #41 (opt5_rim.py connected-body via 8-connected
+            // components + r=8 [17x17] near_body_h + 3-tier w_tc fallback using ins1_h * not_old_bg_h)
+            // is tracked as a dedicated multi-pass parity follow-up; not ported in this patch.
             bool cov2 = false;
             bool cov1 = false;
             for (int dy = -3; dy <= 3; ++dy) {
@@ -547,8 +579,17 @@ void CSRimEstInit(uint3 id : SV_DispatchThreadID) {
         LoadRimWoYCode10(tFixY0, int2(id.xy)),
         woC.x, woC.y);
 
+    if (AnyNonFiniteF32(Tc.xy) || IsNonFiniteF32(Tc.z)
+        || AnyNonFiniteF32(Wh.xy) || IsNonFiniteF32(Wh.z)
+        || AnyNonFiniteF32(P3.xy) || IsNonFiniteF32(P3.z)
+        || AnyNonFiniteF32(W3.xy) || IsNonFiniteF32(W3.z)
+        || IsNonFiniteF32(n2)) {
+        uOutF1[id.xy] = 0.0f;
+        return;
+    }
+
     float est = dot((P3 - W3) * dd, kPhotoWT) / max(n2, 1.0f);
-    uOutF1[id.xy] = saturate(est);
+    uOutF1[id.xy] = IsNonFiniteF32(est) ? 0.0f : saturate(est);
 }
 
 // Finalize 4K rim soft share a_ (R32_FLOAT) for standard L12 soft_share OR opt5_rim_limits.
@@ -563,7 +604,8 @@ void CSRimAlphaFinalize(uint3 id : SV_DispatchThreadID) {
     float g4 = ((tFg4Pre.Load(int3(int2(id.xy), 0)) & kBitFg4Pre) != 0u) ? 1.0f : 0.0f;
 
     if (gUseSoftShare == 0u) {
-        float aBox = saturate(tScalar0.Load(int3(int2(id.xy), 0)));
+        float rawBox = tScalar0.Load(int3(int2(id.xy), 0));
+        float aBox = IsNonFiniteF32(rawBox) ? 0.0f : saturate(rawBox);
         uOutF1[id.xy] = (aBox > 0.999f) ? 1.0f : aBox;
         return;
     }
@@ -577,6 +619,12 @@ void CSRimAlphaFinalize(uint3 id : SV_DispatchThreadID) {
 
     float est = tScalar0.Load(int3(int2(id.xy), 0));
     float G = LoadRimG(tScalar1, int2(id.xy));
+    if (AnyNonFiniteF32(Tc.xy) || IsNonFiniteF32(Tc.z)
+        || IsNonFiniteF32(woHalfY) || AnyNonFiniteF32(woC)
+        || IsNonFiniteF32(sqrtN2) || IsNonFiniteF32(est) || IsNonFiniteF32(G)) {
+        uOutF1[id.xy] = g4;
+        return;
+    }
     bool kn = LoadRimSeen(tWoFrIdx, int2(id.xy));
 
     float aOut = g4;
@@ -598,7 +646,7 @@ void CSRimAlphaFinalize(uint3 id : SV_DispatchThreadID) {
         aSrc = (aSrc < 0.03f) ? 0.0f : ((aSrc > 0.97f) ? 1.0f : aSrc);
         aOut = aSrc;
     }
-    uOutF1[id.xy] = aOut;
+    uOutF1[id.xy] = IsNonFiniteF32(aOut) ? g4 : aOut;
 }
 
 // -----------------------------------------------------------------------------

@@ -40,19 +40,27 @@ static const float kCode10ToUnorm = 64.0f / 65535.0f;
 // Neutralizes hardware SUST UNORM16 packer bias (e.g. NVIDIA Ampere rounding .52 down)
 // while preserving bit-exact 0 ULP round-trip on integer R16_UNORM texel copies.
 float EncodeCode10ToUnorm16Exact(float code10) {
-    return saturate(round(code10 * 64.0f) * (1.0f / 65535.0f));
+    float safe = IsNonFiniteF32(code10) ? 0.0f : code10;
+    return saturate(round(safe * 64.0f) * (1.0f / 65535.0f));
 }
 
 float2 EncodeCode10ToUnorm16Exact(float2 code10) {
-    return saturate(round(code10 * 64.0f) * (1.0f / 65535.0f));
+    float2 safe = float2(
+        IsNonFiniteF32(code10.x) ? 0.0f : code10.x,
+        IsNonFiniteF32(code10.y) ? 0.0f : code10.y);
+    return saturate(round(safe * 64.0f) * (1.0f / 65535.0f));
 }
 
 float EncodeUnormToUnorm16Exact(float u) {
-    return saturate(round(saturate(u) * 65535.0f) * (1.0f / 65535.0f));
+    float safe = IsNonFiniteF32(u) ? 0.0f : u;
+    return saturate(round(saturate(safe) * 65535.0f) * (1.0f / 65535.0f));
 }
 
 float2 EncodeUnormToUnorm16Exact(float2 u) {
-    return saturate(round(saturate(u) * 65535.0f) * (1.0f / 65535.0f));
+    float2 safe = float2(
+        IsNonFiniteF32(u.x) ? 0.0f : u.x,
+        IsNonFiniteF32(u.y) ? 0.0f : u.y);
+    return saturate(round(saturate(safe) * 65535.0f) * (1.0f / 65535.0f));
 }
 
 // Exact IEEE-754 round-to-nearest-even SNORM16 pre-rounding encoders.

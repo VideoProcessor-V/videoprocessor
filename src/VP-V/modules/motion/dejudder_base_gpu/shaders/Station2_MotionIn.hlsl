@@ -70,5 +70,11 @@ void CSUpsampleCameraHalf(uint3 id : SV_DispatchThreadID) {
         wa = float2(0.0f, 0.0f);
         wb = float2(0.0f, 0.0f);
     }
+    wa = float2(
+        IsNonFiniteF32(wa.x) ? 0.0f : wa.x,
+        IsNonFiniteF32(wa.y) ? 0.0f : wa.y);
+    wb = float2(
+        IsNonFiniteF32(wb.x) ? 0.0f : wb.x,
+        IsNonFiniteF32(wb.y) ? 0.0f : wb.y);
     uHalfWaWb[id.xy] = float4(wa, wb);
 }

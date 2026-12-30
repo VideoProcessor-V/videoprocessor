@@ -77,16 +77,20 @@ void CSWeightedBlurH(uint3 id : SV_DispatchThreadID) {
     for (int d = -rad; d <= rad; ++d) {
         float fd = float(d);
         float k = exp(-(fd * fd) * invTwoSig2);
-        kSum += k;
         int sx = clamp(int(id.x) + d, 0, maxX);
         float4 s = tWorkA.Load(int3(sx, y, 0));
-        if (IsNonFiniteF32(s.x) || IsNonFiniteF32(s.y) || IsNonFiniteF32(s.z)) {
-            continue;
-        }
         if (gBlurWeightOnly != 0u) {
+            if (IsNonFiniteF32(s.z)) {
+                continue;
+            }
+            kSum += k;
             accV.x += k * s.z;
             accW += k;
         } else {
+            if (IsNonFiniteF32(s.x) || IsNonFiniteF32(s.y) || IsNonFiniteF32(s.z)) {
+                continue;
+            }
+            kSum += k;
             float wt = s.z + gWeightEps;
             accV += (k * wt) * s.xy;
             accW += k * wt;
@@ -118,12 +122,12 @@ void CSWeightedBlurV(uint3 id : SV_DispatchThreadID) {
     for (int d = -rad; d <= rad; ++d) {
         float fd = float(d);
         float k = exp(-(fd * fd) * invTwoSig2);
-        kSum += k;
         int sy = clamp(int(id.y) + d, 0, maxY);
         float4 s = tWorkA.Load(int3(x, sy, 0));
         if (IsNonFiniteF32(s.x) || IsNonFiniteF32(s.y) || IsNonFiniteF32(s.z)) {
             continue;
         }
+        kSum += k;
         accV += k * s.xy;
         accW += k * s.z;
     }
@@ -211,10 +215,22 @@ void CSPyramidDown(uint3 id : SV_DispatchThreadID) {
     int srcW = int(gW);
     int srcH = int(gH);
     float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (sx < srcW && sy < srcH)         sum += tWorkA.Load(int3(sx, sy, 0));
-    if (sx + 1 < srcW && sy < srcH)     sum += tWorkA.Load(int3(sx + 1, sy, 0));
-    if (sx < srcW && sy + 1 < srcH)     sum += tWorkA.Load(int3(sx, sy + 1, 0));
-    if (sx + 1 < srcW && sy + 1 < srcH) sum += tWorkA.Load(int3(sx + 1, sy + 1, 0));
+    if (sx < srcW && sy < srcH) {
+        float4 v = tWorkA.Load(int3(sx, sy, 0));
+        if (!AnyNonFiniteF32(v.xy) && !IsNonFiniteF32(v.z) && !IsNonFiniteF32(v.w)) sum += v;
+    }
+    if (sx + 1 < srcW && sy < srcH) {
+        float4 v = tWorkA.Load(int3(sx + 1, sy, 0));
+        if (!AnyNonFiniteF32(v.xy) && !IsNonFiniteF32(v.z) && !IsNonFiniteF32(v.w)) sum += v;
+    }
+    if (sx < srcW && sy + 1 < srcH) {
+        float4 v = tWorkA.Load(int3(sx, sy + 1, 0));
+        if (!AnyNonFiniteF32(v.xy) && !IsNonFiniteF32(v.z) && !IsNonFiniteF32(v.w)) sum += v;
+    }
+    if (sx + 1 < srcW && sy + 1 < srcH) {
+        float4 v = tWorkA.Load(int3(sx + 1, sy + 1, 0));
+        if (!AnyNonFiniteF32(v.xy) && !IsNonFiniteF32(v.z) && !IsNonFiniteF32(v.w)) sum += v;
+    }
     uOut[id.xy] = sum;
 }
 
