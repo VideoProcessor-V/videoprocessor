@@ -1166,6 +1166,35 @@ namespace Tests
 			Assert::IsTrue(gpuMd3.valid && cpuMd3.valid);
 			Assert::IsFalse(gpuMd3.requiresBlackFrame || cpuMd3.requiresBlackFrame,
 				L"Negative control: valid no_md header must not set requiresBlackFrame");
+
+			// 4. Re-lock with a valid DV metadata frame at seq 4u so m_hasPacketLoss resets cleanly,
+			//    then verify exact 23 / 24 / 25 frame DM hold expiration boundary at 24000/1001 Hz (m_packetLossLimit == 24).
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
+				static_cast<int>(gpuFmt.AnalyzeFrame(VideoFrame(validDv.data(), 4u, 0, nullptr))));
+			Assert::IsTrue(cpuFmt.FormatVideoFrame(VideoFrame(validDv.data(), 4u, 0, nullptr), cpuOut.data()));
+			for (uint64_t lost = 1u; lost <= 25u; ++lost)
+			{
+				const uint64_t seq = 4u + lost;
+				std::fill(cpuOut.begin(), cpuOut.end(), 0xCDu);
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(gpuFmt.AnalyzeFrame(VideoFrame(headerlessNonZero.data(), seq, 0, nullptr))),
+					L"Header-less frame during/after DM hold must return BLACK on GPU");
+				Assert::IsTrue(cpuFmt.FormatVideoFrame(VideoFrame(headerlessNonZero.data(), seq, 0, nullptr), cpuOut.data()));
+				Assert::IsTrue(std::all_of(cpuOut.begin(), cpuOut.end(), [](BYTE b) { return b == 0u; }),
+					L"Header-less frame during/after DM hold must stay zeroed on CPU");
+				const VpvDolbyVisionMetadata gMd = gpuFmt.GetVpvDolbyVisionMetadata();
+				const VpvDolbyVisionMetadata cMd = cpuFmt.GetVpvDolbyVisionMetadata();
+				Assert::IsTrue(gMd.requiresBlackFrame && cMd.requiresBlackFrame);
+				if (lost < 24u)
+				{
+					Assert::IsTrue(gMd.valid && cMd.valid, L"DM must stay valid through lost frame 23");
+					Assert::IsTrue(gMd.reusedPreviousDm && cMd.reusedPreviousDm);
+				}
+				else
+				{
+					Assert::IsFalse(gMd.valid || cMd.valid, L"DM must expire at lost frame 24 and stay invalid at 25");
+				}
+			}
 		}
 	};
 }

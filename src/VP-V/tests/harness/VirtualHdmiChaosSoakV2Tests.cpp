@@ -3011,7 +3011,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			std::vector<MemorySample> warpRecMemSamples;
 			LiveTransitionProgressTracker warpRecProgress(/*transitionFrameIdx=*/optRec.warmupFrames);
 			optRec.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
-				std::memcpy(slotBuf.data(), sdrLetterboxP010.data(), (std::min)(sdrLetterboxP010.size(), slotBuf.size()));
+				if (!slotBuf.empty() && !sdrLetterboxP010.empty())
+					std::memcpy(slotBuf.data(), sdrLetterboxP010.data(), (std::min)(sdrLetterboxP010.size(), slotBuf.size()));
 				if (!env.hardwareMode && f >= 0 && (f % 2 == 0))
 				{
 					MemorySample ms{};
@@ -3128,6 +3129,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				bool budgetStepApplied = false;
 				LiveTransitionProgressTracker delayProgress(kBudgetStepFrame);
 				optDefault250.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					if (!slotBuf.empty() && !sdrLetterboxP010.empty())
 					std::memcpy(slotBuf.data(), sdrLetterboxP010.data(), (std::min)(sdrLetterboxP010.size(), slotBuf.size()));
 					if (f == kBudgetStepFrame && !budgetStepApplied && h.extension != nullptr)
 					{

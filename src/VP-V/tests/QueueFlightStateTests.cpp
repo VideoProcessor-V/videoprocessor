@@ -16,7 +16,9 @@
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <vprenderer/OptionalRendererLayout.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <deque>
 #include <fstream>
@@ -1332,7 +1334,44 @@ namespace QueueFlightStateTestsNs
 				{
 					const size_t actionsCall = gateBody.find("BuildDequeueDropActions");
 					const size_t ovfKindIf = gateBody.find("Kind::OverflowGap");
-					if (actionsCall == std::string::npos || ovfKindIf == std::string::npos || flagDecl > ovfKindIf)
+					if (actionsCall == std::string::npos || ovfKindIf == std::string::npos || actionsCall > ovfKindIf || flagDecl > ovfKindIf)
+						return false;
+					const size_t argsOpen = gateBody.find('(', actionsCall);
+					if (argsOpen == std::string::npos)
+						return false;
+					int parenDepth = 0;
+					size_t argsClose = std::string::npos;
+					size_t firstComma = std::string::npos;
+					size_t secondComma = std::string::npos;
+					for (size_t i = argsOpen + 1u; i < gateBody.size(); ++i)
+					{
+						const char ch = gateBody[i];
+						if (ch == '(')
+							++parenDepth;
+						else if (ch == ')')
+						{
+							if (parenDepth == 0) { argsClose = i; break; }
+							--parenDepth;
+						}
+						else if (ch == ',' && parenDepth == 0)
+						{
+							if (firstComma == std::string::npos)
+								firstComma = i;
+							else if (secondComma == std::string::npos)
+							{
+								secondComma = i;
+								break;
+							}
+						}
+					}
+					if (firstComma == std::string::npos || (secondComma == std::string::npos && argsClose == std::string::npos))
+						return false;
+					const size_t argEnd = secondComma != std::string::npos ? secondComma : argsClose;
+					std::string secondArg = gateBody.substr(firstComma + 1u, argEnd - (firstComma + 1u));
+					const auto notSpace = [](unsigned char ch) { return !std::isspace(ch); };
+					secondArg.erase(secondArg.begin(), std::find_if(secondArg.begin(), secondArg.end(), notSpace));
+					secondArg.erase(std::find_if(secondArg.rbegin(), secondArg.rend(), notSpace).base(), secondArg.end());
+					if (secondArg != "pendingDropOverflowCount")
 						return false;
 					const size_t kindOpen = gateBody.find('{', ovfKindIf);
 					if (kindOpen == std::string::npos)

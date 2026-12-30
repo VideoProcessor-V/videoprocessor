@@ -736,6 +736,11 @@ namespace SkeletonLaneTestsNs
 		{
 			constexpr uint64_t kFrames = 28u; // >= 3 full ring wraps
 			Rig rig(0, 1, true, false, size_t(kFrames) + 4u);
+			Assert::IsTrue(kFrames >= 2u * uint64_t(rig.graph.nodes[0].ring),
+				L"F182 precondition: test must execute at least 2 full ring laps of kA");
+			if (rig.graph.nodes.size() > 1)
+				Assert::IsTrue(kFrames >= 2u * uint64_t(rig.graph.nodes[1].ring),
+					L"F182 precondition: test must execute at least 2 full ring laps of kB");
 			rig.fa.enforceF182HeaderSeq = true;
 			rig.fb.enforceF182HeaderSeq = true;
 			uint64_t accepted = 0;

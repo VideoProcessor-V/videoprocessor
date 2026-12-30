@@ -3,6 +3,8 @@
 //
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
+#include <algorithm>
+#include <cmath>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
@@ -436,7 +438,13 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(("DM loss: immediate black at frame " + std::to_string(blackAt + 1) +
 				", DM cleared after " + std::to_string(dmLostAt + 1) + " damaged frame(s)\n").c_str());
 			Assert::AreEqual(0, blackAt, L"header-less frame after DV lock must turn BLACK on the first damaged frame");
-			Assert::IsTrue(dmLostAt > 0, L"retained DM clears cleanly at the loss limit");
+			// Match VpvDolbyVisionTunnelFormatter.cpp:34,885: kPacketLossSeconds = 24 * 1001 / 24000.
+			const double rate = picture.state->displayMode->RefreshRateHz();
+			const double effRate = rate > 0.0 ? rate : (24000.0 / 1001.0);
+			const int expectedLossLimit = static_cast<int>((std::max)(1.0,
+				std::floor(effRate * (24.0 * 1001.0 / 24000.0) + 0.5)));
+			Assert::AreEqual(expectedLossLimit - 1, dmLostAt,
+				L"retained DM must clear on the exact m_packetLossLimit boundary frame");
 			Assert::IsFalse(analyzed.GetDolbyVisionTunnelMetadata().valid || analyzed.GetDolbyVisionTunnelMetadata().allowSdrFallback,
 				L"after DV lock a lost DM is neither trusted nor allowed the SDR passthrough (the packed pixels)");
 			// Still lost: stays BLACK.
