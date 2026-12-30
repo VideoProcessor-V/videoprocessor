@@ -1703,6 +1703,28 @@ namespace VideoProcessorTest
 				Assert::AreEqual(uint32_t{ 1u }, actions[0].count);
 			}
 
+			// F1-04 defensive overflow regression check: prevSourceSequence == UINT64_MAX must NOT wrap
+			// prevSourceSequence + 1u to 0u or treat sequence 0 as a candidate drift survivor.
+			{
+				constexpr uint64_t kMaxSeq = (std::numeric_limits<uint64_t>::max)();
+				const std::vector<DequeueDropAction> actions = BuildDequeueDropActions(
+					{ 0u }, 0u, 1u, kMaxSeq, kMaxSeq, 1u, 1u, false, nullptr);
+				bool sawDriftDrop = false;
+				for (const DequeueDropAction& a : actions)
+				{
+					if (a.kind == DequeueDropAction::Kind::DriftDrop)
+					{
+						sawDriftDrop = true;
+						Assert::AreNotEqual(uint64_t{ 0u }, a.survivorSeq,
+							L"F1-04: prevSourceSequence == UINT64_MAX must not wrap candidateDriftSurvivor to 0u");
+						Assert::AreEqual(kMaxSeq, a.survivorSeq,
+							L"F1-04: DriftDrop survivor must stay at live sourceSequence when prevSourceSequence == UINT64_MAX");
+					}
+				}
+				Assert::IsTrue(sawDriftDrop,
+					L"F1-04: defensive overflow regression check must emit a DriftDrop action");
+			}
+
 			// Negative control (H5 pre-fix suffix subtraction): BuildPendingDropChunks(..., driftDropDelta=1u)
 			// silently drops adjacent queue drop 102; passing driftDropDelta=0u preserves {101, 102}.
 			{
@@ -1912,27 +1934,55 @@ namespace VideoProcessorTest
 			//     Ignores no-op walks (processedFrames == 0) and non-finite/negative samples; resets on epoch change.
 			{
 				ArrivalWalkEwmaState ewma;
-				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 0u, 5.0),
+				const ArrivalWalkEwmaEpoch epoch1 = MakeMotionWalkEpoch(1u, 0u);
+				const ArrivalWalkEwmaEpoch epoch2 = MakeMotionWalkEpoch(2u, 0u);
+				Assert::IsTrue(MakeLedWalkEpoch(1u, 1u) != MakeLedWalkEpoch(1u, 257u),
+					L"BH1-6: MakeLedWalkEpoch must not alias wantedFrames modulo 256");
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, epoch1, 0u, 5.0),
 					L"BH1-6: no-op walk (0 frames) must not initialize or pollute EWMA");
 				Assert::IsFalse(ewma.valid);
-				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 2u, -1.0),
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, epoch1, 2u, -1.0),
 					L"BH1-6: negative sample must be ignored");
-				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 2u, std::numeric_limits<double>::quiet_NaN()),
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, epoch1, 2u, std::numeric_limits<double>::quiet_NaN()),
 					L"BH1-6: NaN sample must be ignored");
-				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, 1u, 2u, 4.0));
+				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, epoch1, 2u, 4.0));
 				Assert::IsTrue(ewma.valid);
+				Assert::AreEqual(uint64_t{ 1u }, ewma.epoch.frameGen);
+				Assert::AreEqual(uint64_t{ 0u }, ewma.epoch.subkey);
 				Assert::AreEqual(4.0, ewma.ms, 1e-9);
 				// Second sample with alpha = 1 / DelayBudget::kDesignDepth (0.25): 4.0 + 0.25 * (8.0 - 4.0) = 5.0.
-				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, 1u, 1u, 8.0));
+				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, epoch1, 1u, 8.0));
 				const double expected = 4.0 + (1.0 / static_cast<double>(DelayBudget::kDesignDepth)) * (8.0 - 4.0);
 				Assert::AreEqual(expected, ewma.ms, 1e-9);
 				// No-op walk leaves EWMA unchanged.
-				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, 1u, 0u, 99.0));
+				Assert::IsFalse(UpdateArrivalWalkEwma(ewma, epoch1, 0u, 99.0));
 				Assert::AreEqual(expected, ewma.ms, 1e-9);
 				// Epoch change resets immediately without blending stale old-mode timing.
-				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, 2u, 1u, 1.5));
-				Assert::AreEqual(uint64_t{ 2u }, ewma.epoch);
+				Assert::IsTrue(UpdateArrivalWalkEwma(ewma, epoch2, 1u, 1.5));
+				Assert::AreEqual(uint64_t{ 2u }, ewma.epoch.frameGen);
+				Assert::AreEqual(uint64_t{ 0u }, ewma.epoch.subkey);
 				Assert::AreEqual(1.5, ewma.ms, 1e-9);
+			}
+			// F1-01 UBSan-targeted regression test for std::llround(+inf) UB at LowLatencyScheduler.cpp:378:
+			// extreme rateRatio (tSrc / tDisp overflowing int64_t / +inf) must be guarded cleanly without UB,
+			// negative/wrapped vsyncDelta, or non-finite timestamps.
+			{
+				VpQueueTiming::LowLatency::LowLatencyScheduler sched;
+				VpQueueTiming::LowLatency::FrameInput in;
+				in.sourceRateHz = 1e-300;
+				in.displayRateHz = 1e30;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				in.sourceTimeSeconds = 0.0;
+				const VpQueueTiming::LowLatency::ScheduleDecision d0 = sched.ScheduleFrame(in);
+				Assert::IsTrue(d0.valid, L"F1-01: initial frame with extreme rateRatio must produce a valid decision");
+
+				in.sourceTimeSeconds = 1.0 / 24.0;
+				const VpQueueTiming::LowLatency::ScheduleDecision d1 = sched.ScheduleFrame(in);
+				Assert::IsTrue(d1.valid, L"F1-01: subsequent frame with extreme rateRatio must remain valid without UB");
+				Assert::IsTrue(std::isfinite(d1.targetVsyncTimeSeconds),
+					L"F1-01: targetVsyncTimeSeconds must remain finite under extreme rateRatio");
+				Assert::IsTrue(d1.vsyncDelta >= 0,
+					L"F1-01: vsyncDelta must not wrap negative under extreme rateRatio");
 			}
 		}
 	};

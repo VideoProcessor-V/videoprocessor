@@ -1017,6 +1017,10 @@ namespace Tests
 
 				G::Record rec;
 				Assert::IsTrue(est.Held().ReadLatest(0, rec));
+				Assert::IsTrue(rec.evalSeq > 1u,
+					L"H1: latest ChainEstimator record must advance past the initial frame");
+				Assert::IsTrue(rec.measured[0].n >= 1440 - 2,
+					L"H1: horizontal estimate must advance past 960 to at least ~1440 (not stuck at 0 or 960)");
 				Assert::IsTrue(std::abs(rec.measured[0].n - 2880) > 10,
 					L"H1: ChainEstimator must NOT skip non-sub-harmonic 1920 and jump 1440 -> 2880");
 				Assert::IsTrue(rec.measured[0].n <= 1920 + 2,

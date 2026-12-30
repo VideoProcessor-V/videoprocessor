@@ -1000,8 +1000,8 @@ namespace VideoProcessorTest
 					const auto wait23 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
 					while (prodUp->GetStats().frames < 6u && std::chrono::steady_clock::now() < wait23)
 						std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					AnalysisLumaSource emptySrc;
-					prodUp->Submit(21u, 5u, emptySrc);
+					const AnalysisLumaSource validSrc = MakeValidP010Source(buf);
+					prodUp->Submit(21u, 5u, validSrc);
 					Assert::AreEqual(1ull, prodUp->GetStats().duplicateSubmits,
 						L"T4 dup negative control: direct Producer::Submit of older seq 21 must increment duplicateSubmits");
 				}
@@ -1766,8 +1766,8 @@ namespace VideoProcessorTest
 				while (producer->GetStats().submits == 0 && std::chrono::steady_clock::now() < wait80)
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 				const uint64_t prodDupBefore = producer->GetStats().duplicateSubmits;
-				AnalysisLumaSource emptySrc;
-				producer->Submit(79u, 8u, emptySrc);
+				const AnalysisLumaSource validSrc = MakeValidP010Source(buf);
+				producer->Submit(79u, 8u, validSrc);
 				Assert::AreEqual(prodDupBefore + 1u, producer->GetStats().duplicateSubmits,
 					L"M13: Producer::Submit ring catches duplicate/non-monotonic submit directly");
 			}

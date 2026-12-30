@@ -1507,24 +1507,82 @@ namespace VideoProcessorTest
 			std::ifstream in(captureImplPath, std::ios::binary);
 			Assert::IsTrue(in.is_open(), L"F105: could not open CaptureImpl.inl");
 			const std::string rawImpl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			// L2: strip C/C++ comments before checking live call sites so commented-out code cannot satisfy the assertion.
+			// L2/F3-01: strip C/C++ comments while skipping string, char, and raw string literals
+			// so commented-out code cannot satisfy the assertion and literal "//" or "/*" cannot corrupt scanning.
+			// Note: CaptureImpl.inl's host-level VpvCloseEarlyUploadVram / UnpackRawPayload->EngageFallback wiring
+			// is not yet exported as a standalone callable seam, so this live-code check complements the runtime
+			// EarlyUploadPolicy::HandleEarlyUploadDisallowed assertions above.
 			std::string liveImpl;
 			liveImpl.reserve(rawImpl.size());
 			for (size_t i = 0; i < rawImpl.size(); ++i)
 			{
-				if (rawImpl[i] == '/' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '/')
+				const char c = rawImpl[i];
+				if (c == '/' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '/')
 				{
 					while (i < rawImpl.size() && rawImpl[i] != '\n') ++i;
-					liveImpl.push_back('\n');
+					if (i < rawImpl.size()) liveImpl.push_back('\n');
 				}
-				else if (rawImpl[i] == '/' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '*')
+				else if (c == '/' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '*')
 				{
 					i += 2;
 					while (i + 1 < rawImpl.size() && !(rawImpl[i] == '*' && rawImpl[i + 1] == '/')) ++i;
 					++i;
+					liveImpl.push_back(' ');
+				}
+				else if (c == 'R' && i + 1 < rawImpl.size() && rawImpl[i + 1] == '"' &&
+					(i == 0 || !((rawImpl[i - 1] >= 'a' && rawImpl[i - 1] <= 'z') ||
+						(rawImpl[i - 1] >= 'A' && rawImpl[i - 1] <= 'Z') ||
+						(rawImpl[i - 1] >= '0' && rawImpl[i - 1] <= '9') ||
+						rawImpl[i - 1] == '_')))
+				{
+					const size_t openParen = rawImpl.find('(', i + 2);
+					if (openParen != std::string::npos)
+					{
+						const std::string delim = rawImpl.substr(i + 2, openParen - (i + 2));
+						const std::string closeSeq = ")" + delim + "\"";
+						const size_t closePos = rawImpl.find(closeSeq, openParen + 1);
+						const size_t endIdx = (closePos != std::string::npos) ? (closePos + closeSeq.size()) : rawImpl.size();
+						liveImpl.append(rawImpl, i, endIdx - i);
+						i = endIdx - 1;
+					}
+					else
+					{
+						liveImpl.push_back(c);
+					}
+				}
+				else if (c == '"' || c == '\'')
+				{
+					auto isHexDigit = [](char ch) -> bool {
+						return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+					};
+					const bool isDigitSep = (c == '\'') && i > 0 && i + 1 < rawImpl.size() &&
+						isHexDigit(rawImpl[i - 1]) && isHexDigit(rawImpl[i + 1]) &&
+						!(i >= 2 && rawImpl[i - 2] == 'u' && rawImpl[i - 1] == '8');
+					if (isDigitSep)
+					{
+						liveImpl.push_back(c);
+					}
+					else
+					{
+						const char quote = c;
+						liveImpl.push_back(rawImpl[i++]);
+						while (i < rawImpl.size())
+						{
+							liveImpl.push_back(rawImpl[i]);
+							if (rawImpl[i] == '\\' && i + 1 < rawImpl.size())
+							{
+								liveImpl.push_back(rawImpl[++i]);
+							}
+							else if (rawImpl[i] == quote)
+							{
+								break;
+							}
+							++i;
+						}
+					}
 				}
 				else
-					liveImpl.push_back(rawImpl[i]);
+					liveImpl.push_back(c);
 			}
 			const size_t disallowCall = liveImpl.find("EarlyUploadPolicy::HandleEarlyUploadDisallowed(");
 			Assert::IsTrue(disallowCall != std::string::npos,
@@ -1539,6 +1597,44 @@ namespace VideoProcessorTest
 			const size_t engageCall = liveImpl.find("EngageFallback(id, reason);", finishCall);
 			Assert::IsTrue(engageCall != std::string::npos && (engageCall - finishCall) < 500,
 				L"F105: UnpackRawPayload FinishSession callback must engage fallback via EngageFallback(id, reason)");
+		}
+
+		// F2-03 pre-fix RED regression test: when failedDuringDrain == true AND decision.FallbackReason()
+		// is non-empty, HandleEarlyUploadDisallowed MUST still report the async device-open failure text
+		// (combined with FallbackReason) instead of dropping it.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F2_03_HandleEarlyUploadDisallowed_PreservesAsyncFailureWithFallbackReason)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F2_03_HandleEarlyUploadDisallowed_PreservesAsyncFailureWithFallbackReason)
+		{
+			EarlyUploadPolicy::Decision d{};
+			d.early = false;
+			d.reason = EarlyUploadPolicy::Reason::NoDevice;
+			const std::string baseReason = d.FallbackReason();
+			Assert::IsFalse(baseReason.empty(),
+				L"F2-03 precondition: Reason::NoDevice must produce a non-empty FallbackReason");
+
+			std::atomic<bool> earlyOpenAllowed{ true };
+			std::atomic<bool> earlyOpenPending{ true };
+			std::atomic<bool> earlyOpenFailedAsync{ false };
+			std::atomic<bool> earlyOpenSyncFallbackNeeded{ false };
+			bool asyncFailNotified = false;
+			std::string reportedReason;
+
+			const bool sawFail = EarlyUploadPolicy::HandleEarlyUploadDisallowed(
+				d,
+				earlyOpenAllowed, earlyOpenPending, earlyOpenFailedAsync, earlyOpenSyncFallbackNeeded,
+				[&]() { earlyOpenFailedAsync.store(true, std::memory_order_release); },
+				[&]() {},
+				[&](const std::string& why) { reportedReason = why; },
+				[&]() { asyncFailNotified = true; });
+
+			Assert::IsTrue(sawFail, L"F2-03: must return true when worker failed during drain");
+			Assert::IsTrue(asyncFailNotified, L"F2-03: must invoke onAsyncFailure callback");
+			Assert::IsTrue(reportedReason.find(baseReason) != std::string::npos,
+				L"F2-03: syncFallback reason must include decision.FallbackReason()");
+			Assert::IsTrue(reportedReason.find("the second upload device could not be opened") != std::string::npos,
+				L"F2-03: syncFallback reason must preserve async device-open failure text even when FallbackReason() is non-empty");
 		}
 
 		// F171: prove frame_analysis_store on vs off has zero effect when consumer demand is active

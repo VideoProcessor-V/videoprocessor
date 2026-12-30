@@ -3134,18 +3134,36 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::AreEqual(0, anchorMarkerFallbacks,
 					L"LiveHw01: unwarped main anchor frames must always decode via discrete V210 markers (0 continuous fallbacks)");
 
+				const int fbBeforeDj05Extra = continuousMarkerFallbackCount;
 				const double sDj05ExtraShiftPx = runLiveSubframeDejudderLeg("LiveDj-05-Extra");
+				const int fbDj05Extra = continuousMarkerFallbackCount - fbBeforeDj05Extra;
+				Assert::IsTrue(fbDj05Extra <= 1,
+					SweepWide("LiveHw01: LiveDj-05-Extra exceeded per-leg continuousMarkerFallbackCount bound (got " +
+						std::to_string(fbDj05Extra) + ", max=1)").c_str());
+
+				const int fbBeforeInterpAlways = continuousMarkerFallbackCount;
 				const double s10 = runLiveSubframeInterpLeg("LiveInterp-Always", false, &stInterp);
+				const int fbInterpAlways = continuousMarkerFallbackCount - fbBeforeInterpAlways;
+				Assert::IsTrue(fbInterpAlways <= 1,
+					SweepWide("LiveHw01: LiveInterp-Always exceeded per-leg continuousMarkerFallbackCount bound (got " +
+						std::to_string(fbInterpAlways) + ", max=1)").c_str());
 
 				// Multi-run stability loop for the heaviest warped subframe leg (camera_model + fast_objects + interpolation).
 				constexpr int kCamInterpStabilityRuns = 3;
 				double sCam = 0.0;
 				double sCamMin = 1e9;
 				double sCamMax = -1e9;
+				int fbCamPerRun[kCamInterpStabilityRuns] = {};
 				for (int rep = 0; rep < kCamInterpStabilityRuns; ++rep)
 				{
+					const int fbBeforeCam = continuousMarkerFallbackCount;
 					const double runShift = runLiveSubframeInterpLeg(
 						"LiveInterp-CamFastObj-R" + std::to_string(rep + 1), true);
+					fbCamPerRun[rep] = continuousMarkerFallbackCount - fbBeforeCam;
+					Assert::IsTrue(fbCamPerRun[rep] <= 1,
+						SweepWide("LiveHw01: LiveInterp-CamFastObj-R" + std::to_string(rep + 1) +
+							" exceeded per-leg continuousMarkerFallbackCount bound (got " +
+							std::to_string(fbCamPerRun[rep]) + ", max=1)").c_str());
 					Assert::IsTrue(runShift > 1.5,
 						SweepWide("LiveHw01 stability run " + std::to_string(rep + 1) +
 							" must shift same-sourceSequence bar centroid > 1.5 px (got " +
@@ -3165,6 +3183,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					        << " px; markerFallbacks=" << continuousMarkerFallbackCount
 					        << "/" << decodePanFrameSlotCalls
 					        << " (anchorFallbacks=" << anchorMarkerFallbacks
+					        << ", dj05Extra=" << fbDj05Extra
+					        << ", interpAlways=" << fbInterpAlways
+					        << ", camRuns=[" << fbCamPerRun[0] << "," << fbCamPerRun[1] << "," << fbCamPerRun[2] << "]"
 					        << ", maxAllowed=" << kSubframeDecodeBudget << ")";
 					Logger::WriteMessage(stabMsg.str().c_str());
 				}

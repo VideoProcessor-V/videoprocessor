@@ -513,7 +513,9 @@ namespace Tests
 				buildFrame(badBody, 130u, 128u, st, buf);
 				VpvDolbyVisionTunnelFormatter fmt;
 				fmt.OnVideoState(st);
-				(void)fmt.AnalyzeFrame(VideoFrame(buf.data(), 1u, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(buf.data(), 1u, 0, nullptr))),
+					L"F81 negative control: non-L9 overrun must return BLACK");
 				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(md.valid, L"F81 negative control: non-L9 overrun must reject the DM body");
 			}
@@ -540,7 +542,9 @@ namespace Tests
 			{
 				VpvDolbyVisionTunnelFormatter fmt;
 				fmt.OnVideoState(st);
-				(void)fmt.AnalyzeFrame(VideoFrame(cleanSdr.data(), 1u, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(cleanSdr.data(), 1u, 0, nullptr))),
+					L"F82 negative control: clean SDR without DV metadata returns BLACK from AnalyzeFrame");
 				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(md.valid, L"F82 negative control: SDR frame has no DV metadata");
 				Assert::IsTrue(md.allowSdrFallback, L"F82 negative control: clean SDR RGB8 must still allow SDR fallback");
@@ -564,7 +568,9 @@ namespace Tests
 			{
 				VpvDolbyVisionTunnelFormatter fmt;
 				fmt.OnVideoState(st);
-				(void)fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr))),
+					L"F82: damaged first tunnel frame must return BLACK");
 				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(md.valid, L"F82: damaged first tunnel frame has no valid DM");
 				Assert::IsFalse(md.allowSdrFallback,
@@ -611,12 +617,16 @@ namespace Tests
 				fmt.OnVideoState(stProgressive);
 				const uint64_t holdLimit = fmt.UnconfirmedTunnelHoldFrames();
 				Assert::IsTrue(holdLimit >= 2ull, L"S1/S2: derived pre-lock hold limit must be >= 2 pictures");
-				(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr))),
+					L"S1/S2: held unconfirmed picture must return BLACK");
 				const VpvDolbyVisionMetadata mdHeld = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(mdHeld.valid, L"S1/S2: smooth non-DV SDR frame has no valid DV metadata");
 				Assert::IsFalse(mdHeld.allowSdrFallback,
 					L"S1/S2: first unconfirmed picture matching Cue 2 is held black within UnconfirmedTunnelHoldFrames()");
-				(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr))),
+					L"S1/S2: released non-DV SDR without valid DM returns BLACK from AnalyzeFrame");
 				const VpvDolbyVisionMetadata mdReleased = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(mdReleased.valid, L"S1/S2: released non-DV SDR has no valid DV metadata");
 				Assert::IsFalse(mdReleased.requiresBlackFrame, L"S1/S2: released progressive SDR must not require black frame");
@@ -645,7 +655,9 @@ namespace Tests
 			{
 				VpvDolbyVisionTunnelFormatter fmt;
 				fmt.OnVideoState(stInterlaced);
-				(void)fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr))),
+					L"F82 interlaced: non-DV frame returns BLACK from AnalyzeFrame");
 				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(md.valid, L"F82 interlaced: interlaced raster never locks DV");
 				Assert::IsFalse(md.requiresBlackFrame, L"F82 interlaced: !m_tunnelCapable must not force black frame");
@@ -658,7 +670,9 @@ namespace Tests
 			{
 				VpvDolbyVisionTunnelFormatter fmt;
 				fmt.OnVideoState(stProgressive);
-				(void)fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr));
+				Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+					static_cast<int>(fmt.AnalyzeFrame(VideoFrame(damagedTunnel.data(), 1u, 0, nullptr))),
+					L"F82 negative control: damaged first progressive tunnel frame must return BLACK");
 				const VpvDolbyVisionMetadata md = fmt.GetVpvDolbyVisionMetadata();
 				Assert::IsFalse(md.valid, L"F82 negative control: damaged first progressive tunnel frame has no valid DM");
 				Assert::IsFalse(md.allowSdrFallback,
@@ -786,8 +800,12 @@ namespace Tests
 
 			// 2. Feed header-less tunnel black across > 2 s (61 source pictures > 48-frame SDR exit window):
 			//    Cue 2 remains active while m_tunnelConfirmed is true, holding black and preventing SDR exit.
-			(void)fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 2u, 0, nullptr));
-			(void)fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 62u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 2u, 0, nullptr))),
+				L"F82 locked Cue 2: header-less tunnel black frame 2 must return BLACK");
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 62u, 0, nullptr))),
+				L"F82 locked Cue 2: header-less tunnel black frame 62 must return BLACK");
 			const VpvDolbyVisionMetadata blackMd = fmt.GetVpvDolbyVisionMetadata();
 			Assert::IsFalse(blackMd.valid, L"F82 locked Cue 2: expired DM clears md.valid");
 			Assert::IsTrue(blackMd.requiresBlackFrame,
@@ -797,8 +815,12 @@ namespace Tests
 
 			// 3. Negative control on the exact same locked formatter: ordinary smooth grey SDR (Cue 1 & Cue 2 false)
 			//    exits to SDR cleanly once >= 48 source pictures elapse without a header or tunnel cue.
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothGreySdr.data(), 63u, 0, nullptr));
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothGreySdr.data(), 115u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothGreySdr.data(), 63u, 0, nullptr))),
+				L"F82 negative control: grey SDR frame 63 returns BLACK from AnalyzeFrame");
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothGreySdr.data(), 115u, 0, nullptr))),
+				L"F82 negative control: grey SDR frame 115 returns BLACK from AnalyzeFrame");
 			const VpvDolbyVisionMetadata exitMd = fmt.GetVpvDolbyVisionMetadata();
 			Assert::IsFalse(exitMd.valid, L"F82 negative control: grey SDR has no DV metadata");
 			Assert::IsFalse(exitMd.requiresBlackFrame,
@@ -874,27 +896,35 @@ namespace Tests
 			Assert::IsTrue(holdLimit >= 2ull, L"S1/S2: derived pre-lock hold limit must be >= 2 pictures");
 
 			// Episode 1 starts at counter=10 so counter=1 later is strictly < m_unconfirmedTunnelStartCounter.
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u, 0, nullptr))),
+				L"S1/S2 Episode 1: initial unconfirmed frame must return BLACK");
 			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"S1/S2 Episode 1: initial unconfirmed tunnel-like frame must hold black");
 			Assert::AreEqual(static_cast<size_t>(1), logCapture.CountContaining(kHoldLogNeedle),
 				L"S1/S2 Episode 1: pre-lock hold must log once on episode entry");
 
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 11u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 11u, 0, nullptr))),
+				L"S1/S2 Episode 1: second unconfirmed frame must return BLACK");
 			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"S1/S2 Episode 1: second frame within hold limit must stay held black");
 			Assert::AreEqual(static_cast<size_t>(1), logCapture.CountContaining(kHoldLogNeedle),
 				L"S1/S2 Episode 1: pre-lock hold log must be once per episode");
 
 			// Release cleanly at UnconfirmedTunnelHoldFrames().
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u + holdLimit - 1u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u + holdLimit - 1u, 0, nullptr))),
+				L"S1/S2 Episode 1: released non-DV frame returns BLACK from AnalyzeFrame");
 			const VpvDolbyVisionMetadata ep1Released = fmt.GetVpvDolbyVisionMetadata();
 			Assert::IsFalse(ep1Released.valid);
 			Assert::IsTrue(ep1Released.allowSdrFallback,
 				L"S1/S2 Episode 1: must release to SDR at UnconfirmedTunnelHoldFrames()");
 
 			// Negative control: monotonic forward counter while released stays released without re-arming or re-logging.
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u + holdLimit, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u + holdLimit, 0, nullptr))),
+				L"S1/S2 negative control: forward non-DV frame returns BLACK from AnalyzeFrame");
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"S1/S2 negative control: forward counter while released must not re-arm pre-lock hold");
 			Assert::AreEqual(static_cast<size_t>(1), logCapture.CountContaining(kHoldLogNeedle),
@@ -902,7 +932,9 @@ namespace Tests
 
 			// Episode 2: backwards counter (1 < 10) without OnVideoState must re-arm the pre-lock hold
 			// and emit the pre-lock hold diagnostic exactly once for the new episode.
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr))),
+				L"S1/S2 Episode 2: re-armed initial frame must return BLACK");
 			const VpvDolbyVisionMetadata ep2Rearmed = fmt.GetVpvDolbyVisionMetadata();
 			Assert::IsFalse(ep2Rearmed.valid);
 			Assert::IsFalse(ep2Rearmed.allowSdrFallback,
@@ -910,13 +942,17 @@ namespace Tests
 			Assert::AreEqual(static_cast<size_t>(2), logCapture.CountContaining(kHoldLogNeedle),
 				L"S1/S2 Episode 2: re-armed pre-lock hold must emit its diagnostic log once for Episode 2");
 
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 2u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 2u, 0, nullptr))),
+				L"S1/S2 Episode 2: second held frame must return BLACK");
 			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"S1/S2 Episode 2: subsequent frame within hold limit must stay held black");
 			Assert::AreEqual(static_cast<size_t>(2), logCapture.CountContaining(kHoldLogNeedle),
 				L"S1/S2 Episode 2: pre-lock hold log must stay once per episode");
 
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr))),
+				L"S1/S2 Episode 2: released non-DV frame returns BLACK from AnalyzeFrame");
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"S1/S2 Episode 2: re-armed episode must release cleanly again at UnconfirmedTunnelHoldFrames()");
 		}
@@ -943,23 +979,33 @@ namespace Tests
 			Assert::IsTrue(holdLimit >= 2ull, L"M6: derived pre-lock hold limit must be >= 2 pictures");
 
 			// Episode 1: starts strictly at counter == 0.
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 0u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 0u, 0, nullptr))),
+				L"M6 Episode 1: counter=0 must return BLACK");
 			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"M6 Episode 1: counter=0 must hold black");
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit - 1u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit - 1u, 0, nullptr))),
+				L"M6 Episode 1: released non-DV frame returns BLACK from AnalyzeFrame");
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"M6 Episode 1: must release to SDR at holdLimit - 1");
 
 			// Negative control: forward progression past release stays released.
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr))),
+				L"M6 negative control: forward non-DV frame returns BLACK from AnalyzeFrame");
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"M6 negative control: forward counter after release stays released");
 
 			// Episode 2: loop back to counter == 0 WITHOUT OnVideoState (pre-fix 0 < 0 == false failed to re-arm!).
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 0u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 0u, 0, nullptr))),
+				L"M6 Episode 2: counter=0 re-arm must return BLACK");
 			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"M6 Episode 2: looping back to counter=0 without OnVideoState MUST re-arm pre-lock black hold");
-			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit - 1u, 0, nullptr));
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit - 1u, 0, nullptr))),
+				L"M6 Episode 2: released non-DV frame returns BLACK from AnalyzeFrame");
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"M6 Episode 2: re-armed 0-based episode must release cleanly again at holdLimit - 1");
 		}

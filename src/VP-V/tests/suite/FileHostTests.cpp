@@ -13,9 +13,11 @@
 #include <VP-V/modules/input/capture/filesource/FileHost.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 #include <Windows.h>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -432,6 +434,36 @@ namespace Tests
 				Assert::IsTrue(host.ReloadIfChanged(reloadErr), FileHostWide(reloadErr).c_str());
 				Assert::IsTrue(host.LastSidecarWarning().empty(),
 					L"L7: valid vpv.cfg reload must clear LastSidecarWarning()");
+			}
+
+			// F2-04 pre-fix RED regression test: Start() failing on a corrupt/missing primary config
+			// MUST clear any stale LastSidecarWarning() carried over from a previous session.
+			{
+				VpvTestSupport::ScopedTempDir dir("vpfilehost-f204-stale-warn");
+				writeText(dir.path + "\\VideoProcessor.cfg", kFileHostBillConfig);
+				writeText(dir.path + "\\vpv.cfg", "[general\nfile_av_offset_ms: -40\n");
+				const std::wstring module = FileHostWide(dir.path);
+				FileSource::FileHostEnvironment environment = FileSource::FileHostEnvironment::System();
+				environment.installDir = [](std::wstring&) { return false; };
+				environment.moduleDirectory = [module]() { return module; };
+				environment.localAppData = []() { return std::wstring(); };
+
+				FileSource::FileHost host(environment);
+				HostGuard hostGuard(host);
+				std::string error;
+				Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
+				Assert::IsFalse(host.LastSidecarWarning().empty(),
+					L"F2-04 precondition: initial Start() with corrupt vpv.cfg must populate LastSidecarWarning()");
+
+				std::string failErr;
+				host.Stop();
+				// Re-start with a removed primary config on the same host instance so Start() fails.
+				std::error_code ec;
+				std::filesystem::remove(dir.path + "\\VideoProcessor.cfg", ec);
+				Assert::IsFalse(host.Start(failErr, false),
+					L"F2-04 precondition: Start() with removed VideoProcessor.cfg must return false");
+				Assert::IsTrue(host.LastSidecarWarning().empty(),
+					L"F2-04: failed Start() must clear stale LastSidecarWarning() from the previous session");
 			}
 
 			// Part B: corrupt vpv.cfg edit during ReloadIfChanged() is rejected and preserves last valid state.

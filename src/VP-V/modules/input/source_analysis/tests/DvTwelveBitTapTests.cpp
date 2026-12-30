@@ -522,6 +522,40 @@ namespace DvTwelveBitTapTestsNs
 			Assert::AreEqual<uint64_t>(0, VpFrameAnalysis::DvTapRefusals());
 		}
 
+		// F4-01 pre-fix RED regression test: when SourceViewOf12 fails on a valid kPackedDolbyVision422 source
+		// (using the real unallocatable 2^22 x 2^18 = 2 TB plane trigger from AllocationFailureIsTheVisibleRefusal),
+		// TapViewOf MUST return false with *refused == true rather than falling back to the 10-bit shift-6 SourceViewOf path.
+		TEST_METHOD(F4_01_TapViewOf_DoesNotFallbackToTenBitWhenSourceViewOf12Fails)
+		{
+			ComputeOnceScope coScope;
+			DvRefusalScope refusalScope;
+			static const uint8_t neverRead = 0;
+			VpvAnalysisLumaSource source;
+			source.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+			source.encoding = VideoFrameEncoding::R210;
+			source.rgbBitAlignment = 2;
+			source.width = 1 << 22;
+			source.height = 1 << 18;
+			source.rowBytes = static_cast<size_t>(source.width) * 4;
+			source.dataBytes = source.rowBytes * static_cast<size_t>(source.height);
+			source.data = &neverRead;
+			Assert::IsTrue(source.IsValid(),
+				L"F4-01: source must be valid so only the 12-bit plane allocation can refuse it");
+			SourceFrameView view;
+			bool refused = false;
+			bool ok = false;
+			{
+				::ComputeOnce::FrameScope scope(1, "test", 0);
+				ok = VpFrameAnalysis::TapViewOf(source, view, &refused);
+			}
+			Assert::IsTrue(refused,
+				L"F4-01: failed SourceViewOf12 on valid kPackedDolbyVision422 must set *refused = true");
+			Assert::IsFalse(ok,
+				L"F4-01: TapViewOf must return false when SourceViewOf12 fails on valid kPackedDolbyVision422 (no 10-bit shift-6 fallback)");
+			Assert::AreEqual<uint64_t>(1, VpFrameAnalysis::DvTapRefusals(),
+				L"F4-01: refusal must be counted once");
+		}
+
 		// W3: the pooled plane is bounded (12) but a full pool allocates an unpooled plane, so a consumer holding many views cannot push
 		// frames into the ten-bit fallback. Forty distinct ramps are held at once: every view keeps its own plane (distinct pointers) and
 		// still reads ITS ramp (a recycled plane would show another frame's codes), and nothing is refused.

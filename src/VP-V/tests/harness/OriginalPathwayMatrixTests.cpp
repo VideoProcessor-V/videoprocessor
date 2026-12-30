@@ -3281,8 +3281,8 @@ namespace Tests
 					(L"F9: StageVpNlsShaderSourceForWarmup must substitute " + WideOf(name)).c_str());
 				Assert::IsTrue(activeSrc.find(kGuard) != std::string::npos,
 					(L"F9: staged VP-V shader must carry radius_pow guard for " + WideOf(name)).c_str());
-				Assert::IsTrue(activeSrc.find("0.85") != std::string::npos,
-					(L"F9: staged VP-V shader must expand fixed parameters for " + WideOf(name)).c_str());
+				Assert::IsTrue(activeSrc.find("float strength = clamp(float(0.85), 0.0, 1.0);") != std::string::npos,
+					(L"F9: staged VP-V shader must expand fixed strength parameter to 0.85 for " + WideOf(name)).c_str());
 				Vpv::RendererHost::RestoreBillNlsShaderSource(&hostTag, activeSrc);
 				Assert::AreEqual(origSrc, activeSrc,
 					(L"F9: RestoreBillNlsShaderSource must restore Bill's exact source for " + WideOf(name)).c_str());
@@ -3339,25 +3339,83 @@ namespace Tests
 				Assert::IsNull(nullOut);
 			}
 
+			// F3-01: strip C/C++ comments while skipping string, char, and raw string literals.
+			// Note: CoreSegments.inl / LvrHostRenderEntrance.cpp hook-dispatch wiring is not yet exported
+			// as a standalone host-level seam, so these live-code checks complement the RouteNlsHookForPathway
+			// and StageVpNlsShaderSourceForWarmup runtime assertions above.
 			const std::string coreCode = readText(repoRoot + "src\\VP-V\\segments\\CoreSegments.inl");
 			auto stripComments = [](const std::string& src) -> std::string {
 				std::string out;
 				out.reserve(src.size());
 				for (size_t i = 0; i < src.size(); ++i)
 				{
-					if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/')
+					const char c = src[i];
+					if (c == '/' && i + 1 < src.size() && src[i + 1] == '/')
 					{
 						while (i < src.size() && src[i] != '\n') ++i;
-						out.push_back('\n');
+						if (i < src.size()) out.push_back('\n');
 					}
-					else if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*')
+					else if (c == '/' && i + 1 < src.size() && src[i + 1] == '*')
 					{
 						i += 2;
 						while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
 						++i;
+						out.push_back(' ');
+					}
+					else if (c == 'R' && i + 1 < src.size() && src[i + 1] == '"' &&
+						(i == 0 || !((src[i - 1] >= 'a' && src[i - 1] <= 'z') ||
+							(src[i - 1] >= 'A' && src[i - 1] <= 'Z') ||
+							(src[i - 1] >= '0' && src[i - 1] <= '9') ||
+							src[i - 1] == '_')))
+					{
+						const size_t openParen = src.find('(', i + 2);
+						if (openParen != std::string::npos)
+						{
+							const std::string delim = src.substr(i + 2, openParen - (i + 2));
+							const std::string closeSeq = ")" + delim + "\"";
+							const size_t closePos = src.find(closeSeq, openParen + 1);
+							const size_t endIdx = (closePos != std::string::npos) ? (closePos + closeSeq.size()) : src.size();
+							out.append(src, i, endIdx - i);
+							i = endIdx - 1;
+						}
+						else
+						{
+							out.push_back(c);
+						}
+					}
+					else if (c == '"' || c == '\'')
+					{
+						auto isHexDigit = [](char ch) -> bool {
+							return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+						};
+						const bool isDigitSep = (c == '\'') && i > 0 && i + 1 < src.size() &&
+							isHexDigit(src[i - 1]) && isHexDigit(src[i + 1]) &&
+							!(i >= 2 && src[i - 2] == 'u' && src[i - 1] == '8');
+						if (isDigitSep)
+						{
+							out.push_back(c);
+						}
+						else
+						{
+							const char quote = c;
+							out.push_back(src[i++]);
+							while (i < src.size())
+							{
+								out.push_back(src[i]);
+								if (src[i] == '\\' && i + 1 < src.size())
+								{
+									out.push_back(src[++i]);
+								}
+								else if (src[i] == quote)
+								{
+									break;
+								}
+								++i;
+							}
+						}
 					}
 					else
-						out.push_back(src[i]);
+						out.push_back(c);
 				}
 				return out;
 			};
