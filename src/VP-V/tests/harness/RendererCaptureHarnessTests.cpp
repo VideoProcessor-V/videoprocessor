@@ -13803,6 +13803,9 @@ namespace Tests
 				codesVpvOff, wVpvOff, hVpvOff, codesVpvOffLeg, wVpvOffLeg, hVpvOffLeg);
 
 			// 2. M-03: Panning dejudder_strength=0.25 bit-exact self-DLL checks (optical_flow=off for cross-build determinism).
+			//    F3-04 scope note: this cross-build leg intentionally disables optical flow (optical_flow: off) to verify
+			//    bit-exact non-OF panning determinism; live optical_flow: on camera status and negative-control behavior
+			//    are verified separately in section 3 below.
 			const std::string panBaseExact = std::string(kStillPictureSettings) +
 				"temporal_dither: off\ndejudder_strength: 0.25\noptical_flow: off\n";
 			const std::string panOrigCamOn = panBaseExact + "[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_model: on\n";
@@ -14176,33 +14179,35 @@ namespace Tests
 			Assert::IsTrue(uniqueFilmFrames > 100ull, (L"Test(c): insufficient pulldown frames sent: " + HarnessWide(msg)).c_str());
 			Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
 				(L"Test(c): requires >= 80% NVIDIA ahead pairs used in time: " + HarnessWide(msg) + L"\n" + r.Tail()).c_str());
-			// M-04 proportional lower + upper bounds on ahead pairs (rejects both degenerate tiny totalPairs and doubled/60p!).
-			Assert::IsTrue(totalPairs * 10ull >= uniqueFilmFrames * 5ull,
-				(L"Test(c) M-04: ahead pairs must cover >= 50% of unique film frames (rejects degenerate low totalPairs): " +
+			// M-04/F3-02 proportional lower + upper bounds on ahead pairs (rejects both degenerate tiny totalPairs and doubled/60p!).
+			Assert::IsTrue(totalPairs * 4ull >= uniqueFilmFrames * 3ull,
+				(L"Test(c) F3-02: ahead pairs must cover >= 75% of unique film frames (rejects degenerate low totalPairs): " +
 					HarnessWide(msg) + L"\n" + r.Tail()).c_str());
 			Assert::IsTrue(totalPairs <= uniqueFilmFrames + 16ull,
 				(L"Test(c): NVOF pairs must run ~1:1 with unique 23.976p film cadence (not doubled/60p): " + HarnessWide(msg) + L"\n" + r.Tail()).c_str());
-			// M-04 direct NVOF invocation rate & submit count checks (not only ahead-schedule taken+missed!).
-			Assert::IsTrue(standingRateCount > 0 && lastStandingPairsPerSec >= 12.0 && lastStandingPairsPerSec <= 32.0,
-				(L"Test(c) M-04: direct NVOF 'motion engine standing for de-judder' rate must be in [12.0, 32.0] pairs/s (23.976p film cadence): " +
+			// M-04/F3-02 direct NVOF invocation rate & submit count checks (not only ahead-schedule taken+missed!).
+			Assert::IsTrue(standingRateCount > 0 && lastStandingPairsPerSec >= 20.0 && lastStandingPairsPerSec <= 27.5,
+				(L"Test(c) F3-02: direct NVOF 'motion engine standing for de-judder' rate must be in [20.0, 27.5] pairs/s (23.976p film cadence): " +
 					HarnessWide(msg) + L"\n" + r.Tail()).c_str());
-			if (sawProducerSubmits)
-			{
-				Assert::IsTrue(producerSubmits > 0ull && producerSubmits <= uniqueFilmFrames + 32ull,
-					(L"Test(c) M-04: direct NVOF producer submits must match 1:1 unique film cadence (<= uniqueFilm + 32): " +
-						HarnessWide(msg) + L"\n" + r.Tail()).c_str());
-			}
+			// F3-01/P3-F3-01: unconditionally require direct NVOF producer submits logging; >= 60% lower bound accounts
+			// for the 5.0 s vectorStatsTick interval (VectorEngine.cpp:799) on a 20.0 s run.
+			Assert::IsTrue(sawProducerSubmits,
+				(L"Test(c) F3-01: must log direct NVOF 'producer submits ..., producer dups ...': " +
+					HarnessWide(msg) + L"\n" + r.Tail()).c_str());
+			Assert::IsTrue(producerSubmits * 10ull >= uniqueFilmFrames * 6ull && producerSubmits <= uniqueFilmFrames + 32ull,
+				(L"Test(c) P3-F3-01: direct NVOF producer submits must match 1:1 unique film cadence (>= 60% accounting for 5 s stats-tick window, <= uniqueFilm + 32): " +
+					HarnessWide(msg) + L"\n" + r.Tail()).c_str());
 			Assert::IsTrue(sawActiveOn,
 				(L"Test(c): scene camera must reach active 'on, solid ...' state on 3:2 pulldown: " + HarnessWide(msg) + L"\n" + r.Tail()).c_str());
 			Assert::IsFalse(scSummaryLine.empty(),
 				(L"Test(c): teardown must log 'SceneCamera: summary'\n" + r.Tail()).c_str());
-			// M-04 proportional 3:2 pulldown cadence bounds on SceneCamera summary & player repeat skipping (rejects degenerate 1/1).
-			Assert::IsTrue(scTotal >= uniqueFilmFrames / 2ull,
-				(L"Test(c) M-04: SceneCamera: summary scTotal must be >= uniqueFilmFrames/2: " + HarnessWide(msg)).c_str());
-			Assert::IsTrue(scActive >= uniqueFilmFrames / 4ull,
-				(L"Test(c) M-04: SceneCamera: summary scActive must be >= uniqueFilmFrames/4 (rejects degenerate active=1): " + HarnessWide(msg)).c_str());
-			Assert::IsTrue(totalRepeatsSkipped >= uniqueFilmFrames / 2ull,
-				(L"Test(c) M-04: live player 3:2 pulldown repeats skipped must be >= uniqueFilmFrames/2 (rejects degenerate repeat=1): " + HarnessWide(msg)).c_str());
+			// M-04/F3-02 proportional 3:2 pulldown cadence bounds on SceneCamera summary & player repeat skipping (rejects degenerate 1/1).
+			Assert::IsTrue(scTotal * 4ull >= uniqueFilmFrames * 3ull,
+				(L"Test(c) F3-02: SceneCamera: summary scTotal must be >= 0.75 * uniqueFilmFrames: " + HarnessWide(msg)).c_str());
+			Assert::IsTrue(scActive * 2ull >= uniqueFilmFrames,
+				(L"Test(c) F3-02: SceneCamera: summary scActive must be >= 0.50 * uniqueFilmFrames (rejects degenerate active=1): " + HarnessWide(msg)).c_str());
+			Assert::IsTrue(pulldownSkipped >= uniqueFilmFrames,
+				(L"Test(c) F3-02: live player 3:2 pulldown repeats skipped must be >= uniqueFilmFrames directly (not conflated with scRepeat): " + HarnessWide(msg)).c_str());
 			Assert::IsTrue(totalRepeatsSkipped >= scActive,
 				(L"Test(c) M-04: on 3:2 pulldown (~60% repeats vs ~40% film advances), repeats skipped must be >= scActive: " + HarnessWide(msg)).c_str());
 		}

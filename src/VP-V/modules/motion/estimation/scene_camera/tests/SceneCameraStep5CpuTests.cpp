@@ -2665,5 +2665,58 @@ namespace VideoProcessorTest
 				Assert::IsNull(producer.Take(3, 10).get(), L"no cross-generation pair 3->10 may be published");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Phase1ShaderSourceGuardsAndNormalization)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Phase1ShaderSourceGuardsAndNormalization)
+		{
+			const std::string_view src = VpSceneCamera::SceneCameraHlslSource();
+			Assert::IsTrue(!src.empty(), L"embedded scene_camera.hlsl source must be non-empty");
+
+			// F1-03: NaN-safe negated comparisons in ShSolve(), Past(), and Write().
+			Assert::IsTrue(src.find("!(Ps[o + 55] >= 400)") != std::string_view::npos,
+				L"F1-03: ShSolve() must use NaN-safe !(Ps[o + 55] >= 400)");
+			Assert::IsTrue(src.find("!(Hs[49] > 0.0)") != std::string_view::npos,
+				L"F1-03: Past() must use NaN-safe !(Hs[49] > 0.0)");
+			Assert::IsTrue(src.find("!(Hs[124] > 0.0)") != std::string_view::npos,
+				L"F1-03: Write() must use NaN-safe !(Hs[124] > 0.0)");
+			Assert::IsTrue(src.find("Ps[o + 55] < 400") == std::string_view::npos,
+				L"F1-03: ShSolve() must not retain NaN-unsafe Ps[o + 55] < 400");
+			Assert::IsTrue(src.find("Hs[49] <= 0.0") == std::string_view::npos,
+				L"F1-03: Past() must not retain NaN-unsafe Hs[49] <= 0.0");
+			Assert::IsTrue(src.find("Hs[124] <= 0.0") == std::string_view::npos,
+				L"F1-03: Write() must not retain NaN-unsafe Hs[124] <= 0.0");
+
+			// F1-05: non-negative clamp and finite guard before sqrt in Final().
+			Assert::IsTrue(src.find("float rawE = pl ? e1 : e2;") != std::string_view::npos,
+				L"F1-05: Final() must compute float rawE = pl ? e1 : e2;");
+			Assert::IsTrue(src.find("isfinite(rawE) ? sqrt(max(rawE, 0.0)) : 9.0") != std::string_view::npos,
+				L"F1-05: Final() must use isfinite(rawE) ? sqrt(max(rawE, 0.0)) : 9.0");
+
+			// F1-04: finite guard before mutating Hs[30] in ShSolve().
+			Assert::IsTrue(src.find("float newOff = Hs[30] - M[8][9];") != std::string_view::npos,
+				L"F1-04: ShSolve() must compute float newOff = Hs[30] - M[8][9];");
+			Assert::IsTrue(src.find("if (isfinite(newOff)) Hs[30] = newOff;") != std::string_view::npos,
+				L"F1-04: ShSolve() must guard Hs[30] update with if (isfinite(newOff)) Hs[30] = newOff;");
+
+			// F1-01: Check() must normalize h by h[8] before computing cofactors and detH.
+			const size_t checkStart = src.find("void Check()");
+			Assert::IsTrue(checkStart != std::string_view::npos, L"Check() entry point must exist");
+			const size_t checkEnd = src.find("[numthreads", checkStart);
+			const std::string_view checkBody = (checkEnd != std::string_view::npos)
+				? src.substr(checkStart, checkEnd - checkStart)
+				: src.substr(checkStart);
+			const bool hasH8Norm =
+				checkBody.find("/ h[8]") != std::string_view::npos ||
+				checkBody.find("/h[8]") != std::string_view::npos ||
+				checkBody.find("1.0 / h[8]") != std::string_view::npos ||
+				checkBody.find("1.0f / h[8]") != std::string_view::npos ||
+				checkBody.find("1 / h[8]") != std::string_view::npos ||
+				checkBody.find("h[i] /=") != std::string_view::npos ||
+				checkBody.find("h[i] *=") != std::string_view::npos;
+			Assert::IsTrue(hasH8Norm,
+				L"F1-01: Check() must normalize h by h[8] before evaluating cofactors and detH");
+		}
 	};
 }

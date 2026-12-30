@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <string>
 
 namespace HardwarePrerequisites
@@ -146,6 +147,32 @@ namespace HardwarePrerequisites
 			return std::string("set ") + envName + " to the reference VideoProcessorVPRenderer.dll";
 		if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
 			return std::string(envName) + " names a missing file: " + path;
+		if (std::string(envName) == "VP_TEST_PRE_CAMERA_DLL")
+		{
+			HMODULE active = GetModuleHandleW(L"VideoProcessorVPRenderer.dll");
+			if (!active)
+				active = GetModuleHandleW(L"VideoProcessorVPRendererBeta.dll");
+			if (active)
+			{
+				wchar_t activePath[MAX_PATH * 4] = {};
+				wchar_t activeFull[MAX_PATH * 4] = {};
+				wchar_t envWide[MAX_PATH * 4] = {};
+				wchar_t envFull[MAX_PATH * 4] = {};
+				const DWORD activeLen = GetModuleFileNameW(active, activePath, ARRAYSIZE(activePath));
+				const int wideLen = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, envWide, ARRAYSIZE(envWide));
+				if (activeLen > 0 && activeLen < ARRAYSIZE(activePath) && wideLen > 0)
+				{
+					const DWORD afLen = GetFullPathNameW(activePath, ARRAYSIZE(activeFull), activeFull, nullptr);
+					const DWORD efLen = GetFullPathNameW(envWide, ARRAYSIZE(envFull), envFull, nullptr);
+					if (afLen > 0 && afLen < ARRAYSIZE(activeFull) && efLen > 0 && efLen < ARRAYSIZE(envFull) &&
+						_wcsicmp(activeFull, envFull) == 0)
+					{
+						kind = Kind::BaselineIncompatible;
+						return std::string(envName) + " must not resolve to the active VideoProcessorVPRenderer.dll: " + path;
+					}
+				}
+			}
+		}
 		HMODULE probe = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 		kind = Kind::BaselineIncompatible;
 		if (!probe)
