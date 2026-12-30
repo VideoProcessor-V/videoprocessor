@@ -198,7 +198,7 @@ namespace Vpv
 				CameraLink::DumpConfig cfg;
 				cfg.directory = dir;
 				cfg.clip = CameraLink::CameraDump::ClipFromEnvironment();
-				cfg.mode = (cam.ModelWanted() && cam.meas.Any()) ? "engine_camera" : "engine";
+				cfg.mode = (cam.ModelWanted() && cam.Measurement().Any()) ? "engine_camera" : "engine";
 				if (st.dumpWriter && st.dumpWriter->Config().directory == cfg.directory && st.dumpWriter->Config().clip == cfg.clip &&
 					st.dumpWriter->Config().mode == cfg.mode)
 				{

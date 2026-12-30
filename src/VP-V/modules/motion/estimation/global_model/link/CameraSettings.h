@@ -217,30 +217,23 @@ namespace Vpv
 			// Something is set that the legacy extension must report (retired keys or problems).
 			bool Wanted() const { return !originalPathway && AnySet(); }
 
-			// What the consumers are allowed to read: everything off unless the model is wanted.
+			// Retired legacy switches (CAMERA-BUILD-SPEC-2 s2 / Entry #40 Must-Fix 1):
+			// ALL runtime consumer accessors unconditionally read as OFF/empty whatever stands in the
+			// config file, so legacy keys (e.g. camera_use_dejudder: on) can never wake up the old
+			// camera link or consumer bindings when camera_model defaults ON. Raw parsed fields above
+			// remain intact for downgrade-safe config round-trips and "no longer used" status notices.
 			CameraModel::MeasurementSwitches Measurement() const
 			{
-				return ModelWanted() ? meas : CameraModel::MeasurementSwitches();
+				return CameraModel::MeasurementSwitches();
 			}
-			UseSwitches Use() const { return ModelWanted() ? use : UseSwitches(); }
-			OverlayMode Overlay() const { return ModelWanted() ? overlay : OverlayMode::Off; }
-			bool LabelsGpu() const { return ModelWanted() && labelsGpu; }
-			// The ahead fit runs only with the model (it changes how the fit is fed, nothing else).
-			bool AheadFit() const { return ModelWanted() && aheadFit; }
-			// The fitter refinements apply only with the model.
-			FitSwitches Fit() const { return ModelWanted() ? fit : FitSwitches(); }
-			// Profile-defaulted fit switches when camera_model is active: enables waterExclude and dynTexture by default
-			// when profileDefaultsOn is true unless explicitly overridden in [vpv.camera].
-			FitSwitches ActiveProfileFit(bool profileDefaultsOn = true) const
+			UseSwitches Use() const { return UseSwitches(); }
+			OverlayMode Overlay() const { return OverlayMode::Off; }
+			bool LabelsGpu() const { return false; }
+			bool AheadFit() const { return false; }
+			FitSwitches Fit() const { return FitSwitches(); }
+			FitSwitches ActiveProfileFit(bool /*profileDefaultsOn*/ = true) const
 			{
-				if (!ModelWanted())
-					return FitSwitches();
-				FitSwitches out = fit;
-				if (!out.waterExcludeExplicit)
-					out.waterExclude = profileDefaultsOn;
-				if (!out.dynTextureExplicit)
-					out.dynTexture = profileDefaultsOn;
-				return out;
+				return FitSwitches();
 			}
 			// The same settings with every key forced off when the Original pathway is on (problems are dropped: nothing is shown).
 			CameraSettings Effective() const

@@ -14,17 +14,22 @@
 #include <VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.h>
 #include <VP-V/modules/motion/estimation/scene_camera/SceneCameraInput.h>
 
+#include <libplacebo/cache.h>
 #include <libplacebo/gpu.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
+struct ID3D11Device;
 struct ID3D11Texture2D;
 
 namespace VpSceneCamera
@@ -142,6 +147,144 @@ namespace VpSceneCamera
 		return r;
 	}
 
+	// Derived from camera block grid geometry (Rule 1): half of one 16 x 16 reference block
+	// (8 px at 1080p, equivalent to 16 source px at 4K) is the exact half-quantum dead-band
+	// that prevents few-line active-picture jitter around a 16 px block edge from clearing
+	// temporal camera memory every frame, while genuine aspect-ratio changes (> half a block)
+	// immediately commit the new crop and clear history when the active block grid changes.
+	static constexpr int kCropHysteresisPx = kBlockSizePx / 2;
+
+	// Resolves a pair's active picture rectangle [left, top, right, bottom) in source raster pixels
+	// from the pair's own frames A and B (FrameAnalysis Identity.picture), falling back to the
+	// host's latest trusted picture only when neither frame carries a valid area (or when A and B
+	// are disjoint). Returns true when a non-empty rect was resolved; false writes {0,0,0,0} (whole raster).
+	inline bool ResolvePairPictureRect(
+		bool hasA, const int rectA[4], int wA, int hA,
+		bool hasB, const int rectB[4], int wB, int hB,
+		int rasterW, int rasterH,
+		bool hasFallback, const int fallback[4],
+		int outRect[4]) noexcept
+	{
+		if (!outRect)
+			return false;
+		outRect[0] = outRect[1] = outRect[2] = outRect[3] = 0;
+		if (rasterW <= 0 || rasterH <= 0)
+			return false;
+
+		auto clampValid = [rasterW, rasterH](bool has, const int r[4], int w, int h, int clamped[4]) noexcept -> bool {
+			if (!has || !r || w != rasterW || h != rasterH)
+				return false;
+			clamped[0] = (std::max)(0, (std::min)(rasterW, r[0]));
+			clamped[1] = (std::max)(0, (std::min)(rasterH, r[1]));
+			clamped[2] = (std::max)(0, (std::min)(rasterW, r[2]));
+			clamped[3] = (std::max)(0, (std::min)(rasterH, r[3]));
+			return clamped[2] > clamped[0] && clamped[3] > clamped[1];
+		};
+
+		int cA[4] = { 0, 0, 0, 0 };
+		int cB[4] = { 0, 0, 0, 0 };
+		const bool okA = clampValid(hasA, rectA, wA, hA, cA);
+		const bool okB = clampValid(hasB, rectB, wB, hB, cB);
+
+		if (okA && okB)
+		{
+			const int inter[4] = {
+				(std::max)(cA[0], cB[0]),
+				(std::max)(cA[1], cB[1]),
+				(std::min)(cA[2], cB[2]),
+				(std::min)(cA[3], cB[3])
+			};
+			if (inter[2] > inter[0] && inter[3] > inter[1])
+			{
+				for (int i = 0; i < 4; ++i)
+					outRect[i] = inter[i];
+				return true;
+			}
+		}
+		else if (okA)
+		{
+			for (int i = 0; i < 4; ++i)
+				outRect[i] = cA[i];
+			return true;
+		}
+		else if (okB)
+		{
+			for (int i = 0; i < 4; ++i)
+				outRect[i] = cB[i];
+			return true;
+		}
+
+		int cFb[4] = { 0, 0, 0, 0 };
+		if (clampValid(hasFallback, fallback, rasterW, rasterH, cFb))
+		{
+			for (int i = 0; i < 4; ++i)
+				outRect[i] = cFb[i];
+			return true;
+		}
+		return false;
+	}
+
+	// Stateful half-block crop hysteresis (Entry #40 Should-Fix 5).
+	struct CropHysteresisState
+	{
+		bool hasCommitted = false;
+		int committedPx[4] = { 0, 0, kRefWidth, kRefHeight };
+		ActiveBlockRect activeRect{};
+	};
+
+	// Updates committed active-picture bounds in 1080p reference pixels [left, top, right, bottom)
+	// with half-block dead-band hysteresis (kCropHysteresisPx = 8 px). Empty/invalid input normalizes
+	// to the full 1920x1080 reference frame. Returns true when state.activeRect is non-empty; sets
+	// outClearedHistory = true iff the edge moved by more than kCropHysteresisPx AND changed activeRect.
+	inline bool UpdateCropWithHysteresis(
+		CropHysteresisState& state,
+		const int inPx[4],
+		bool& outClearedHistory) noexcept
+	{
+		outClearedHistory = false;
+		int normPx[4] = { 0, 0, kRefWidth, kRefHeight };
+		if (inPx && inPx[2] > inPx[0] && inPx[3] > inPx[1])
+		{
+			normPx[0] = (std::max)(0, (std::min)(kRefWidth, inPx[0]));
+			normPx[1] = (std::max)(0, (std::min)(kRefHeight, inPx[1]));
+			normPx[2] = (std::max)(0, (std::min)(kRefWidth, inPx[2]));
+			normPx[3] = (std::max)(0, (std::min)(kRefHeight, inPx[3]));
+			if (normPx[2] <= normPx[0] || normPx[3] <= normPx[1])
+			{
+				normPx[0] = 0;
+				normPx[1] = 0;
+				normPx[2] = kRefWidth;
+				normPx[3] = kRefHeight;
+			}
+		}
+
+		if (!state.hasCommitted)
+		{
+			for (int i = 0; i < 4; ++i)
+				state.committedPx[i] = normPx[i];
+			state.activeRect = ComputeActiveBlockRect(normPx[0], normPx[1], normPx[2], normPx[3]);
+			state.hasCommitted = true;
+			return !state.activeRect.Empty();
+		}
+
+		int maxDelta = 0;
+		for (int i = 0; i < 4; ++i)
+		{
+			const int d = std::abs(normPx[i] - state.committedPx[i]);
+			if (d > maxDelta)
+				maxDelta = d;
+		}
+		if (maxDelta <= kCropHysteresisPx)
+			return !state.activeRect.Empty();
+
+		const ActiveBlockRect nextRect = ComputeActiveBlockRect(normPx[0], normPx[1], normPx[2], normPx[3]);
+		outClearedHistory = (nextRect != state.activeRect);
+		for (int i = 0; i < 4; ++i)
+			state.committedPx[i] = normPx[i];
+		state.activeRect = nextRect;
+		return !state.activeRect.Empty();
+	}
+
 	// Solid-test lag n = clamp(round(filmRateHz / 8), 3, 4) (Spec Section 4).
 	inline int ComputeLagMax(double filmRateHz) noexcept
 	{
@@ -195,6 +338,61 @@ namespace VpSceneCamera
 	// Test-only reset of the process-wide precompiled shader blob cache (NEVER called in production).
 	void ResetSceneCameraShaderCacheForTest();
 
+	// Disk shader cache in existing libplacebo pl_cache (Entry #40 Should-Fix 4):
+	// content-addressed 37-shader DXBC bundle ("VPVSCAM1") verified by HLSL hash and FNV-1a checksum.
+	uint64_t SceneCameraShaderCacheKey() noexcept;
+	bool HasSceneCameraShadersInPlCache(pl_cache cache) noexcept;
+	bool TryLoadSceneCameraShadersFromPlCache(pl_cache cache, std::string* outError = nullptr);
+	bool SerializeSceneCameraShadersToPlCacheBlob(std::vector<uint8_t>& outPlCacheBlob);
+
+	// Off-draw-thread D3D11_1 device resource prebuild stage (Entry #40 Should-Fix 3):
+	// creates all 37 ID3D11ComputeShaders + ~27 MB buffers/textures on the warm-up worker thread
+	// (strictly ID3D11Device::Create*, never touching ID3D11DeviceContext or pl_d3d11_wrap) so first
+	// use and off->on re-enables adopt in O(1) with 0 shaders / 0 bytes created on the drawing thread.
+	bool PrebuildSceneCameraDeviceResources(
+		ID3D11Device* device,
+		std::string* outError = nullptr,
+		const std::atomic<bool>* cancel = nullptr);
+	bool HasPrebuiltSceneCameraDeviceResources(ID3D11Device* device) noexcept;
+	bool IsSceneCameraPrebuildInFlight(ID3D11Device* device) noexcept;
+	void SetSceneCameraPrebuildInFlight(ID3D11Device* device, bool inFlight) noexcept;
+	void ReleasePrebuiltSceneCameraDeviceResources(ID3D11Device* device = nullptr);
+
+	// Exact per-reason silent and active pair counters (Entry #40 Must-Fix 2; Spec Section 9).
+	struct SilentReasonCounts
+	{
+		uint64_t totalPairs = 0;
+		uint64_t activePairs = 0;
+		uint64_t warmingUp = 0;
+		uint64_t repeat = 0;
+		uint64_t unknownSceneVerdict = 0;
+		uint64_t cut = 0;
+		uint64_t fade = 0;
+		uint64_t unsupportedSize = 0;
+		uint64_t unsupportedRate = 0;
+		uint64_t estSplit = 0;
+		uint64_t noOpticalFlow = 0;
+		uint64_t motionLate = 0;
+		uint64_t gap = 0;
+		uint64_t emptyPictureArea = 0;
+		uint64_t tooFewSolidBlocks = 0;
+		uint64_t sessionDisabled = 0;
+		uint64_t samePairReused = 0;
+	};
+
+	// Render-thread initialization and per-step timing telemetry (Entry #40 Should-Fix 3).
+	struct TimingTelemetry
+	{
+		uint64_t shadersCreatedOnDrawThread = 0;
+		uint64_t bytesCreatedOnDrawThread = 0;
+		uint64_t prebuiltAdoptions = 0;
+		uint64_t spreadInitSteps = 0;
+		double maxInitStepMs = 0.0;
+		double maxPrepareMs = 0.0;
+		double maxExecuteMs = 0.0;
+		double maxTotalStepMs = 0.0;
+	};
+
 	struct PairInput
 	{
 		pl_gpu gpu = nullptr;
@@ -209,6 +407,7 @@ namespace VpSceneCamera
 		double filmRateHz = 0.0;
 		bool opticalFlowEnabled = true;
 		bool estSplit = false;
+		bool u7Known = false;                // Entry #40 Must-Fix 2: fail-closed when U7 scene verdict is unknown
 		bool u7Cut = false;
 		bool u7Fade = false;
 		bool isRepeat = false;
@@ -288,7 +487,13 @@ namespace VpSceneCamera
 		// Records an external interop/copy/execute failure from MotionWarp so it is never swallowed silently.
 		void NoteExternalFailure(const std::string& reason, bool fatal = false);
 
-		// Thread-safe status, session-availability & diagnostic failure counters (UI / FallbackCatalog).
+		// When true (real player), EnsureInitialized prefers prebuilt off-thread adoption, waits while
+		// prebuild is in flight, or spreads draw-thread creation across bounded slices (never 37 shaders
+		// + 27 MB in a single render step). Default false keeps direct unit tests running on pair 0.
+		void SetPreferAsyncOrSpreadInit(bool on) noexcept;
+		bool GetPreferAsyncOrSpreadInit() const noexcept;
+
+		// Thread-safe status, session-availability, silent-reason, timing & diagnostic counters.
 		std::string StatusText() const;
 		bool SessionDisabled() const noexcept;
 		std::string SessionDisabledReason() const;
@@ -297,6 +502,10 @@ namespace VpSceneCamera
 		uint64_t ReadbackErrorCount() const noexcept;
 		uint64_t ExecuteFailureCount() const noexcept;
 		std::string LastExecuteError() const;
+		SilentReasonCounts GetSilentReasonCounts() const;
+		uint64_t UnknownSceneVerdictCount() const noexcept;
+		TimingTelemetry GetTimingTelemetry() const;
+		void ResetTimingTelemetryForTest();
 
 		// Test-only synchronous drain for deterministic readback verification (NEVER called in production).
 		void FlushReadbacksForTest();

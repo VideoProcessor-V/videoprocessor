@@ -1,6 +1,7 @@
 ﻿// Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
+#include <DebugLog.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/modules/input/source_analysis/picture/shared/PictureRect.h>
@@ -4657,6 +4658,17 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		int innerPicture[4];
 		VpUnit::PictureRect::Halved(pictureGiven, innerPicture);
 		inner->SetPictureArea(innerPicture[0], innerPicture[1], innerPicture[2], innerPicture[3]);
+		if (sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] && sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1])
+		{
+			int innerScenePicture[4];
+			VpUnit::PictureRect::Halved(sceneCameraPictureGiven, innerScenePicture);
+			inner->SetSceneCameraPictureArea(innerScenePicture[0], innerScenePicture[1], innerScenePicture[2], innerScenePicture[3]);
+		}
+		else
+		{
+			inner->SetSceneCameraPictureArea(0, 0, 0, 0);
+		}
+		inner->SetSceneCameraDeferInit(sceneCameraDeferInit);
 		inner->innerOfLowRes = true;
 		inner->lumaInCodes = true;
 		// B3: the inner reads levels 2 / 4 / 6 of the same frames, only when this instance read the product (one level of nesting:
@@ -6216,7 +6228,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// Off (settings.sceneCamera == false) or warmUpEstimate: 0 passes, 0 MB, 0 shaders.
 			if (settings.sceneCamera && !warmUpEstimate && !searchOnly)
 			{
-				(void)RunSceneCameraStep(a, b, u7Cut, u7Fade);
+				(void)RunSceneCameraStep(a, b, u7Known, u7Cut, u7Fade);
 			}
 		}
 		const bool wantDitherOcclusion = (occlusionSlot == 0 || occlusionSlot == 1);
@@ -6464,6 +6476,42 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		return sceneCameraExternalFailures + (sceneCameraEngine ? sceneCameraEngine->ExecuteFailureCount() : 0u);
 	}
 
+	void MotionWarp::SetSceneCameraDeferInit(bool on) noexcept
+	{
+		sceneCameraDeferInit = on;
+		if (sceneCameraEngine)
+			sceneCameraEngine->SetPreferAsyncOrSpreadInit(on);
+		if (inner)
+			inner->SetSceneCameraDeferInit(on);
+	}
+
+	VpSceneCamera::SilentReasonCounts MotionWarp::SceneCameraSilentReasonCounts() const
+	{
+		if (!base.sceneCamera)
+			return VpSceneCamera::SilentReasonCounts{};
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraSilentReasonCounts();
+		return sceneCameraEngine ? sceneCameraEngine->GetSilentReasonCounts() : VpSceneCamera::SilentReasonCounts{};
+	}
+
+	uint64_t MotionWarp::SceneCameraUnknownSceneVerdictCount() const
+	{
+		if (!base.sceneCamera)
+			return 0u;
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraUnknownSceneVerdictCount();
+		return sceneCameraEngine ? sceneCameraEngine->UnknownSceneVerdictCount() : 0u;
+	}
+
+	VpSceneCamera::TimingTelemetry MotionWarp::SceneCameraTimingTelemetry() const
+	{
+		if (!base.sceneCamera)
+			return VpSceneCamera::TimingTelemetry{};
+		if (HalvesForSearch() && settings.lowResAll && inner)
+			return inner->SceneCameraTimingTelemetry();
+		return sceneCameraEngine ? sceneCameraEngine->GetTimingTelemetry() : VpSceneCamera::TimingTelemetry{};
+	}
+
 	void MotionWarp::SetSceneCameraCorrectionModeForTest(VpSceneCamera::CorrectionMode mode)
 	{
 		sceneCameraCorrectionMode = static_cast<uint8_t>(mode);
@@ -6492,8 +6540,41 @@ if (b.x < blocks.x && b.y < blocks.y) {
 
 	void MotionWarp::ReleaseSceneCamera()
 	{
+		const bool releasePrebuilt = !innerOfLowRes && (base.sceneCamera || settings.sceneCamera || sceneCameraEngine != nullptr);
 		if (sceneCameraEngine)
 		{
+			const VpSceneCamera::SilentReasonCounts sc = sceneCameraEngine->GetSilentReasonCounts();
+			if (sc.totalPairs > 0u)
+			{
+				const VpSceneCamera::TimingTelemetry tt = sceneCameraEngine->GetTimingTelemetry();
+				DebugLog::Log(
+					"SceneCamera: summary total=%llu active=%llu silent(warm=%llu repeat=%llu u7Unknown=%llu cut=%llu fade=%llu "
+					"size=%llu rate=%llu split=%llu noFlow=%llu late=%llu gap=%llu emptyCrop=%llu fewBlocks=%llu disabled=%llu) "
+					"reused=%llu init(prebuilt=%llu spread=%llu drawShaders=%llu drawMB=%.2f maxInitMs=%.2f maxStepMs=%.2f)",
+					static_cast<unsigned long long>(sc.totalPairs),
+					static_cast<unsigned long long>(sc.activePairs),
+					static_cast<unsigned long long>(sc.warmingUp),
+					static_cast<unsigned long long>(sc.repeat),
+					static_cast<unsigned long long>(sc.unknownSceneVerdict),
+					static_cast<unsigned long long>(sc.cut),
+					static_cast<unsigned long long>(sc.fade),
+					static_cast<unsigned long long>(sc.unsupportedSize),
+					static_cast<unsigned long long>(sc.unsupportedRate),
+					static_cast<unsigned long long>(sc.estSplit),
+					static_cast<unsigned long long>(sc.noOpticalFlow),
+					static_cast<unsigned long long>(sc.motionLate),
+					static_cast<unsigned long long>(sc.gap),
+					static_cast<unsigned long long>(sc.emptyPictureArea),
+					static_cast<unsigned long long>(sc.tooFewSolidBlocks),
+					static_cast<unsigned long long>(sc.sessionDisabled),
+					static_cast<unsigned long long>(sc.samePairReused),
+					static_cast<unsigned long long>(tt.prebuiltAdoptions),
+					static_cast<unsigned long long>(tt.spreadInitSteps),
+					static_cast<unsigned long long>(tt.shadersCreatedOnDrawThread),
+					static_cast<double>(tt.bytesCreatedOnDrawThread) / (1024.0 * 1024.0),
+					tt.maxInitStepMs,
+					tt.maxTotalStepMs);
+			}
 			sceneCameraEngine->Shutdown();
 			sceneCameraEngine.reset();
 		}
@@ -6507,6 +6588,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		}
 		if (inner)
 			inner->ReleaseSceneCamera();
+		if (releasePrebuilt && gpu)
+		{
+			const pl_d3d11 d3d = pl_d3d11_get(gpu);
+			if (d3d && d3d->device)
+				VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(d3d->device);
+		}
 	}
 
 	void MotionWarp::ForgetSceneCameraHistory()
@@ -6515,7 +6602,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			sceneCameraEngine->ForgetHistory("waiting");
 	}
 
-	bool MotionWarp::RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Cut, bool u7Fade)
+	bool MotionWarp::RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Known, bool u7Cut, bool u7Fade)
 	{
 		sceneCameraAuxEngineValid = false;
 		if (!settings.sceneCamera || warmUpEstimate || searchOnly || !field)
@@ -6523,6 +6610,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		if (!sceneCameraEngine)
 		{
 			sceneCameraEngine = std::make_unique<VpSceneCamera::SceneCameraEngine>(gpu);
+			sceneCameraEngine->SetPreferAsyncOrSpreadInit(sceneCameraDeferInit);
 			sceneCameraEngine->SetCorrectionMode(static_cast<VpSceneCamera::CorrectionMode>(sceneCameraCorrectionMode));
 			sceneCameraEngine->SetTrustOption(static_cast<VpSceneCamera::TrustOption>(sceneCameraTrustMode));
 		}
@@ -6540,11 +6628,14 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		in.filmRateHz = settings.sourceHz;
 		in.opticalFlowEnabled = settings.opticalFlow;
 		in.estSplit = settings.estSplit;
+		in.u7Known = u7Known;
 		in.u7Cut = u7Cut;
 		in.u7Fade = u7Fade;
 		in.isRepeat = sceneCameraRepeatFrame;
+		const bool hasScenePicture = sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] &&
+			sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1];
 		for (int i = 0; i < 4; ++i)
-			in.pictureRect[i] = pictureGiven[i];
+			in.pictureRect[i] = hasScenePicture ? sceneCameraPictureGiven[i] : pictureGiven[i];
 		in.flow = ActiveExternalFlow();
 		in.nvofFwdTex = SharedNvofFlowTexture(0);
 		in.nvofBwdTex = SharedNvofFlowTexture(1);

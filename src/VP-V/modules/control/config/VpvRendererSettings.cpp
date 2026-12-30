@@ -826,7 +826,13 @@ namespace VpvRendererSettings
 		if (tryChoice("fast_objects", raw))
 		{
 			if (raw == "on" || raw == "off")
-				settings.fastObjects = raw == "on";
+			{
+				// Entry #40 Should-Fix 6: Config locks fast_objects off, so treat stored "on" as off
+				// at runtime while preserving the stored value untouched in the config file.
+				settings.fastObjects = false;
+				if (raw == "on")
+					DebugLog::Log("profile '%s': fast_objects is locked off at runtime (stored value 'on' kept in file)", rule.section.c_str());
+			}
 			else
 			{
 				DebugLog::Log("profile '%s': invalid fast_objects '%s'; keeping %s",

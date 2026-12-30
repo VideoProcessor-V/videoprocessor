@@ -21,6 +21,8 @@ namespace VpSceneCamera
 {
 	class SceneCameraEngine;
 	struct SceneCameraRecord;
+	struct SilentReasonCounts;
+	struct TimingTelemetry;
 	enum class CorrectionMode : uint8_t;
 	enum class TrustOption : int32_t;
 }
@@ -657,6 +659,14 @@ namespace Dejudder
 		pl_tex SnapSceneCameraAux() const { return SnapSetRead().cameraAux; }
 		int SceneCameraAuxCellSizePx() const { return 16; }
 		void SetSceneCameraMeta(uint64_t streamEra, int outerW, int outerH, bool outerLowResAll, bool repeatFrame = false);
+		void SetSceneCameraPictureArea(int left, int top, int right, int bottom)
+		{
+			sceneCameraPictureGiven[0] = left;
+			sceneCameraPictureGiven[1] = top;
+			sceneCameraPictureGiven[2] = right;
+			sceneCameraPictureGiven[3] = bottom;
+		}
+		void SetSceneCameraDeferInit(bool on) noexcept;
 		bool SceneCameraRecordOf(uint64_t toSeq, uint64_t streamEra, VpSceneCamera::SceneCameraRecord& out) const;
 		void WithdrawSceneCameraFromCut(uint64_t cutSeq, uint64_t streamEra);
 		void SweepSceneCameraLateCuts(uint64_t streamEra, const std::function<bool(uint64_t)>& isConfirmedCut);
@@ -666,6 +676,9 @@ namespace Dejudder
 		uint64_t SceneCameraReadbackDrops() const;
 		uint64_t SceneCameraReadbackErrors() const;
 		uint64_t SceneCameraExecuteFailures() const;
+		VpSceneCamera::SilentReasonCounts SceneCameraSilentReasonCounts() const;
+		uint64_t SceneCameraUnknownSceneVerdictCount() const;
+		VpSceneCamera::TimingTelemetry SceneCameraTimingTelemetry() const;
 		// Internal test-only switches (NOT exposed in Config; Spec Section 6 & Order item b).
 		void SetSceneCameraCorrectionModeForTest(VpSceneCamera::CorrectionMode mode);
 		void SetSceneCameraTrustOptionForTest(VpSceneCamera::TrustOption opt);
@@ -790,7 +803,7 @@ namespace Dejudder
 			// H2's state belongs to the old settings (audit 2026-10-14).
 			if (value.holdHysteresis != settings.holdHysteresis || value.estSplit != settings.estSplit)
 				holdResetPending = true;
-			if (!value.sceneCamera && (sceneCameraEngine || sceneCameraAuxUp || snapSceneCameraAux || inner))
+			if (!value.sceneCamera && (settings.sceneCamera || sceneCameraEngine || sceneCameraAuxUp || snapSceneCameraAux || inner))
 				ReleaseSceneCamera();
 			settings = value;
 		}
@@ -949,10 +962,12 @@ namespace Dejudder
 		int sceneCameraOuterW = 0, sceneCameraOuterH = 0;
 		bool sceneCameraOuterLowResAll = false;
 		bool sceneCameraRepeatFrame = false;
+		int sceneCameraPictureGiven[4] = { 0, 0, 0, 0 };
+		bool sceneCameraDeferInit = false;
 		uint8_t sceneCameraCorrectionMode = 1; // VpSceneCamera::CorrectionMode::CameraRule
 		int32_t sceneCameraTrustMode = 0;      // VpSceneCamera::TrustOption::A_KeepMatcher
 		uint64_t sceneCameraExternalFailures = 0;
-		bool RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Cut, bool u7Fade);
+		bool RunSceneCameraStep(const Planes& a, const Planes& b, bool u7Known, bool u7Cut, bool u7Fade);
 		void ReleaseSceneCamera();
 		void ForgetSceneCameraHistory();
 		pl_tex stillField = nullptr, stillSub = nullptr;   // the identical-block pass's scratch outputs (copied back)
