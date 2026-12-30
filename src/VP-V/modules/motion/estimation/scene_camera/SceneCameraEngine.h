@@ -623,7 +623,8 @@ namespace VpSceneCamera
 		pl_tex FieldOutTex() const noexcept;
 		pl_tex AuxTex() const noexcept;
 		bool LastFieldModified() const noexcept;
-		// M-06: true iff the most recently prepared/executed pair produced active camera output (not silent {9,0,0,0}).
+		// M-06: true iff the most recently dispatched pair used active CPU mode (not silent {9,0,0,0}).
+		// GPU-side Check() rejection is observed asynchronously via RecordOf() after readback.
 		bool LastPairActive() const noexcept;
 
 		// Internal test-only switches (NOT exposed in Config; Spec Section 6 & Order item b).

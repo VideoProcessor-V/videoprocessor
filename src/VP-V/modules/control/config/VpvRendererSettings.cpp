@@ -218,12 +218,12 @@ namespace
 	}
 
 	// CAMERA-BUILD-SPEC-2 s2: resolves [vpv.camera] camera_model through the ONE shared helper.
-	void ApplySceneCameraModelSetting(const ConfigFile& config, bool configReadable, VpvRenderer::Fields& settings)
+	void ApplySceneCameraModelSetting(const ConfigFile& config, bool configReadable, VpvRenderer::Fields& settings, bool emitWarnings = true)
 	{
 		const Vpv::Camera::CameraModelDecision dec =
 			Vpv::Camera::ResolveCameraModelConfig(config, settings.pipelineOriginalPathway, configReadable);
 		settings.sceneCameraModel = dec.enabled;
-		if (dec.invalid && !settings.pipelineOriginalPathway)
+		if (emitWarnings && dec.invalid && !settings.pipelineOriginalPathway)
 		{
 			const std::string prob = "camera_model '" + dec.rawValue + "' (on|off); ";
 			if (settings.pipelineSettingsProblems.find(prob) == std::string::npos)
@@ -1553,7 +1553,7 @@ namespace VpvRendererSettings
 		const auto* cameraValues = config.GetSectionValues("vpv.camera");
 		settings.vpvSkeletonValues = skeletonValues ? *skeletonValues : std::map<std::string, std::string>();
 		settings.vpvCameraValues = cameraValues ? *cameraValues : std::map<std::string, std::string>();
-		ApplySceneCameraModelSetting(config, !sidecarFailed, settings);
+		ApplySceneCameraModelSetting(config, !sidecarFailed, settings, false);
 	}
 
 	// ---- ReadGlobal: the global pipeline keys ([vpv] first, then [vprenderer]) ----

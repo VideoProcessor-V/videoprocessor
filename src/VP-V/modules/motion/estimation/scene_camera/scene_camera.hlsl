@@ -230,7 +230,7 @@ void solve(inout float M[9][10], int n) {
 }
 [numthreads(8,8,1)] void ShSum(int3 g : SV_GroupID, int3 p : SV_DispatchThreadID, int t : SV_GroupIndex) {
   int i, j, n = 0; float J[9]; [unroll] for (i = 0; i < 9; i++) J[i] = 0; float w = 0, r = 0, c = 0, cn = 0; int2 q = p.xy*4 + 2, b = int2((uint2)q >> 3u);
-  if (inb(b) && S[NB + id(b)] > 0) { float sc = .5*W; float2 X = float2(2*q.x + 1 - .5*W, 2*q.y + 1 - .5*H), m = (X + cam(20, X) + .5*float2(W, H) - 1)*.5; if (m.x > 1 && m.y > 1 && m.x < 958 && m.y < 538) { r = pic(B, m) - A.Load(int3(q, 0))*255. - Hs[30]; float s2 = 2*Hs[31], e = 1 + (r/s2)*(r/s2); w = 1/(e*e); c = min(abs(r), 20.); cn = 1; float2 gd = GB.SampleLevel(L0, (m + .5)/float2(960, 540), 0)*sc*.5; float2 x = X/sc; float3 z = float3(Hs[20]*x.x + Hs[21]*x.y + Hs[22]/sc, Hs[23]*x.x + Hs[24]*x.y + Hs[25]/sc, Hs[26]*sc*x.x + Hs[27]*sc*x.y + Hs[28]); if (abs(z.z) > 1e-30) { float d = 1/z.z, u = z.x*d, v = z.y*d, k = -(gd.x*u + gd.y*v); J[0] = gd.x*x.x*d; J[1] = gd.x*x.y*d; J[2] = gd.x*d; J[3] = gd.y*x.x*d; J[4] = gd.y*x.y*d; J[5] = gd.y*d; J[6] = k*x.x*d; J[7] = k*x.y*d; J[8] = -1; } else { w = 0; c = 0; cn = 0; } } }
+  if (inb(b) && S[NB + id(b)] > 0) { float sc = .5*W; float2 X = float2(2*q.x + 1 - .5*W, 2*q.y + 1 - .5*H), m = (X + cam(20, X) + .5*float2(W, H) - 1)*.5; if (m.x > 1 && m.y > 1 && m.x < 958 && m.y < 538) { r = pic(B, m) - A.Load(int3(q, 0))*255. - Hs[30]; float s2 = 2*Hs[31], e = 1 + (r/s2)*(r/s2); w = 1/(e*e); c = min(abs(r), 20.); cn = 1; float2 gd = GB.SampleLevel(L0, (m + .5)/float2(960, 540), 0)*sc*.5; float2 x = X/sc; float3 z = float3(Hs[20]*x.x + Hs[21]*x.y + Hs[22]/sc, Hs[23]*x.x + Hs[24]*x.y + Hs[25]/sc, Hs[26]*sc*x.x + Hs[27]*sc*x.y + Hs[28]); if (abs(z.z) > 1e-6 && isfinite(z.z)) { float d = 1/z.z, u = z.x*d, v = z.y*d, k = -(gd.x*u + gd.y*v); J[0] = gd.x*x.x*d; J[1] = gd.x*x.y*d; J[2] = gd.x*d; J[3] = gd.y*x.x*d; J[4] = gd.y*x.y*d; J[5] = gd.y*d; J[6] = k*x.x*d; J[7] = k*x.y*d; J[8] = -1; bool jOk = true; [unroll] for (i = 0; i < 9; i++) if (!isfinite(J[i])) jOk = false; if (!jOk) { [unroll] for (i = 0; i < 9; i++) J[i] = 0; w = 0; c = 0; cn = 0; } } else { w = 0; c = 0; cn = 0; } } }
   [loop] for (i = 0; i < 9; i++) [loop] for (j = i; j < 9; j++) gp[t][n++] = w*J[i]*J[j]; gp[t][45] = c; GroupMemoryBarrierWithGroupSync(); if (t < 46) { float s = 0; [loop] for (i = 0; i < 64; i++) s += gp[i][t]; Ps[(g.y*30 + g.x)*64 + t] = s; } GroupMemoryBarrierWithGroupSync();
   [unroll] for (i = 0; i < 9; i++) gp[t][i] = w*J[i]*r; gp[t][9] = cn; gp[t][10] = w*abs(r); gp[t][11] = w; GroupMemoryBarrierWithGroupSync(); if (t < 12) { float s = 0; [loop] for (i = 0; i < 64; i++) s += gp[i][t]; Ps[(g.y*30 + g.x)*64 + 46 + t] = s; }
 }
@@ -241,7 +241,7 @@ void solve(inout float M[9][10], int n) {
   if (P1i) return;
   float M[9][10]; [loop] for (i = 0; i < 9; i++) [loop] for (j = i; j < 9; j++) { M[i][j] = Ps[o + n]; M[j][i] = Ps[o + n]; n++; } [loop] for (i = 0; i < 9; i++) { M[i][9] = Ps[o + 46 + i]; M[i][i] = M[i][i]*1.001 + 1e-9; } solve(M, 9); float sc = .5*W; float newS = 1.25*Ps[o + 56]/max(Ps[o + 57], 1); if (isfinite(newS)) Hs[31] = max(newS, .5); float newOff = Hs[30] - M[8][9]; if (isfinite(newOff)) Hs[30] = newOff;
   float G[9] = { Hs[20], Hs[21], Hs[22]/sc, Hs[23], Hs[24], Hs[25]/sc, Hs[26]*sc, Hs[27]*sc, Hs[28] }; [loop] for (i = 0; i < 8; i++) G[i] -= M[i][9];
-  if (abs(G[8]) > 1e-30 && isfinite(G[8])) { float k = 1/G[8]; Hs[20] = G[0]*k; Hs[21] = G[1]*k; Hs[22] = G[2]*k*sc; Hs[23] = G[3]*k; Hs[24] = G[4]*k; Hs[25] = G[5]*k*sc; Hs[26] = G[6]*k/sc; Hs[27] = G[7]*k/sc; Hs[28] = 1; }
+  bool gOk = (abs(G[8]) > 1e-6); [unroll] for (i = 0; i < 9; i++) if (!isfinite(G[i])) gOk = false; if (gOk) { float k = 1/G[8]; float H2[8] = { G[0]*k, G[1]*k, G[2]*k*sc, G[3]*k, G[4]*k, G[5]*k*sc, G[6]*k/sc, G[7]*k/sc }; bool hOk = true; [unroll] for (i = 0; i < 8; i++) if (!isfinite(H2[i])) hOk = false; if (hOk) { [unroll] for (i = 0; i < 8; i++) Hs[20 + i] = H2[i]; Hs[28] = 1; } }
 }
 
 // ---------- [NEW] Check: validate finite camera & inverse after Step 5 (never overwrites previous Hs[40..49] before Meas)
@@ -287,7 +287,7 @@ void solve(inout float M[9][10], int n) {
     }
   }
   if (ok) {
-    [loop] for (i = 0; i < 9; i++) Hs[50 + i] = invH[i];
+    [loop] for (i = 0; i < 9; i++) { Hs[i] = h[i]; Hs[50 + i] = invH[i]; }
     Hs[124] = 1.0;
     Hs[125] = isfinite(S[2*NB + 69]) ? S[2*NB + 69] : 0.0;
     Hs[126] = isfinite(S[2*NB + 67]) ? S[2*NB + 67] : 0.0;
@@ -352,8 +352,8 @@ groupshared float g6[64][6];
   if (P0i == 2) Hs[66] = (s[0] + 5)/(s[1] + 5);
 }
 [numthreads(8,8,1)] void Prior(int3 p : SV_DispatchThreadID) {
-  if (!inb(p.xy)) return; int b = id(p.xy); float a = 1/Hs[64]; float3 I = float3(a, 0, a); float2 mu = 0;
-  [loop] for (int k = 3; k >= 0; k--) { float4 r = Rg[k*NB + b]; float3 Ai = Pi[(NB*(k + 1) + b)*3].xyz; float v = KAP*r.z + NU*NU*(k + 1) + GLOB*Hs[60 + k]; float3 Ik = inv(Ai + float3(v, 0, v)); float x = .5*qf(inv(inv(Ik + float3(1e-6, 0, 1e-6)) + inv(I)), r.xy - mu); I /= pow(max(x, 1), SEQ); float3 N = I + Ik; mu = mv(inv(N), mv(I, mu) + mv(Ik, r.xy)); I = N; }
+  if (!inb(p.xy)) return; int b = id(p.xy); float a = (Hs[64] > 0.0 && isfinite(Hs[64])) ? (1/Hs[64]) : 0.0; float3 I = float3(a, 0, a); float2 mu = 0;
+  [loop] for (int k = 3; k >= 0; k--) { float4 r = Rg[k*NB + b]; float3 Ai = Pi[(NB*(k + 1) + b)*3].xyz; float v = KAP*r.z + NU*NU*(k + 1) + GLOB*Hs[60 + k]; float3 Ik = inv(Ai + float3(v, 0, v)); float x = .5*qf(inv(inv(Ik + float3(1e-6, 0, 1e-6)) + inv(I)), r.xy - mu); if (!isfinite(x)) x = 1.0; I /= pow(max(x, 1), SEQ); float3 N = I + Ik; mu = mv(inv(N), mv(I, mu) + mv(Ik, r.xy)); I = N; }
   float3 co = inv(I); float4 J = JR[2*b]; float3 Q = inv(J.xyz); float2 R = JR[2*b + 1].xy; float chi = qf(inv(Q + co), R - mu), w = 1 + chi/OWN; Pi[3*b + 2] = float4(1/(w*w), chi, 0, 0); Pi[3*b] = float4(co, 0); Pi[3*b + 1] = float4(mu, 0, 0); bool good = J.w < MQ*MQ; float in_ = good ? min(1/(J.w + .02), 25.) : 0; T[(NB*4 + b)*2] = float4(min(.5*chi, CCAP)*in_, in_, 0, 0);
 }
 

@@ -6651,29 +6651,20 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			for (int i = 0; i < 4; ++i)
 				in.pictureRect[i] = 0;
 		}
+		else if (picStatus == VpSceneCamera::PairPictureStatus::Known &&
+			sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] &&
+			sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1])
+		{
+			in.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
+			for (int i = 0; i < 4; ++i)
+				in.pictureRect[i] = sceneCameraPictureGiven[i];
+		}
 		else
 		{
-			const bool hasScenePicture = sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] &&
-				sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1];
-			const bool hasFallbackPicture = pictureGiven[2] > pictureGiven[0] && pictureGiven[3] > pictureGiven[1];
-			if (hasScenePicture)
-			{
-				in.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
-				for (int i = 0; i < 4; ++i)
-					in.pictureRect[i] = sceneCameraPictureGiven[i];
-			}
-			else if (hasFallbackPicture)
-			{
-				in.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
-				for (int i = 0; i < 4; ++i)
-					in.pictureRect[i] = pictureGiven[i];
-			}
-			else
-			{
-				in.pictureStatus = VpSceneCamera::PairPictureStatus::Unknown;
-				for (int i = 0; i < 4; ++i)
-					in.pictureRect[i] = 0;
-			}
+			// Preserve explicit Unknown (M-21 transient-unknown preservation); never promote stale/outward pictureGiven.
+			in.pictureStatus = VpSceneCamera::PairPictureStatus::Unknown;
+			for (int i = 0; i < 4; ++i)
+				in.pictureRect[i] = 0;
 		}
 		in.flow = ActiveExternalFlow();
 		in.nvofFwdTex = SharedNvofFlowTexture(0);

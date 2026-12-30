@@ -1071,10 +1071,18 @@ namespace VpMotionWarmup
 			// is still compiling shaders, publishing the disk cache, or prebuilding device resources.
 			if (sceneCameraWorker && !activeSceneCameraJobKey.empty())
 			{
-				if (sceneCameraWorker->Get(activeSceneCameraJobKey) == NlsPipelinePreparation::Status::Pending)
+				const auto scStatus = sceneCameraWorker->Get(activeSceneCameraJobKey);
+				if (scStatus == NlsPipelinePreparation::Status::Pending)
 					return;
 				activeSceneCameraJobKey.clear();
 				sceneCameraShaderCompileSubmitted = false;
+				if (scStatus != NlsPipelinePreparation::Status::Ready)
+				{
+					if (!sceneCameraCachePublishedFlag || !sceneCameraCachePublishedFlag->load(std::memory_order_acquire))
+						sceneCameraCachePublishSubmitted = false;
+					if (!VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(context.device))
+						sceneCameraDeviceSubmitted = false;
+				}
 			}
 
 			// Fast read-only disk-cache lookup (zero mutation of pl_cache, zero D3DCompile on cache hit).
@@ -1156,6 +1164,16 @@ namespace VpMotionWarmup
 			uint64_t inFlightToken = 0;
 			if (wantDevicePrebuild)
 				inFlightToken = VpSceneCamera::AcquireSceneCameraPrebuildInFlightToken(context.device);
+			struct SubmitTokenGuard
+			{
+				ID3D11Device* dev = nullptr;
+				uint64_t token = 0;
+				~SubmitTokenGuard()
+				{
+					if (token != 0 && dev)
+						VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(dev, token);
+				}
+			} submitTokenGuard{ context.device, inFlightToken };
 
 			const bool submitted = sceneCameraWorker->Submit(jobKey, [devRef, wantPublishCache, wantDevicePrebuild, jobCancel, pub, pubFlag, inFlightToken]() {
 				struct InFlightGuard
@@ -1212,6 +1230,7 @@ namespace VpMotionWarmup
 			});
 			if (submitted)
 			{
+				submitTokenGuard.token = 0;
 				{
 					std::lock_guard<std::mutex> lk(cancelMutex);
 					if (sceneCameraCancel)
@@ -1225,10 +1244,6 @@ namespace VpMotionWarmup
 					sceneCameraCachePublishSubmitted = true;
 				if (wantDevicePrebuild)
 					sceneCameraDeviceSubmitted = true;
-			}
-			else if (inFlightToken != 0)
-			{
-				VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(context.device, inFlightToken);
 			}
 		}
 

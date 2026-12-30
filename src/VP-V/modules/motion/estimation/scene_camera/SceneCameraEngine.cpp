@@ -477,12 +477,12 @@ namespace VpSceneCamera
 				return;
 			ID3D11ShaderResourceView* nullSrvs[kNumSrvSlots] = {};
 			ID3D11UnorderedAccessView* nullUavs[kNumUavSlots] = {};
-			ID3D11Buffer* nullCbs[2] = {};
+			ID3D11Buffer* nullCbs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
 			ID3D11SamplerState* nullSamplers[1] = {};
 			ctx->CSSetShader(nullptr, nullptr, 0);
 			ctx->CSSetShaderResources(0, static_cast<UINT>(kNumSrvSlots), nullSrvs);
 			ctx->CSSetUnorderedAccessViews(0, static_cast<UINT>(kNumUavSlots), nullUavs, nullptr);
-			ctx->CSSetConstantBuffers(0, 2, nullCbs);
+			ctx->CSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, nullCbs);
 			ctx->CSSetSamplers(0, 1, nullSamplers);
 		}
 
@@ -1478,6 +1478,7 @@ namespace VpSceneCamera
 		bool lastEraValid = false;
 		bool lastFieldModified = false;
 		bool lastPairActive = false;
+		bool lastAuxIntact = false;
 		CorrectionMode lastExecutedCorrectionMode = CorrectionMode::CameraRule;
 		TrustOption lastExecutedTrustOption = TrustOption::A_KeepMatcher;
 		ActiveBlockRect lastExecutedActiveRect{};
@@ -1671,6 +1672,15 @@ namespace VpSceneCamera
 			allocatedBytes = 0;
 			lastFieldModified = false;
 			lastPairActive = false;
+			lastAuxIntact = false;
+			if (overlayMaskActive && pendingOverlayMask.size() == static_cast<size_t>(kBlockCount))
+				overlayMaskDirty = true;
+			else
+			{
+				overlayMaskActive = false;
+				overlayMaskDirty = false;
+				pendingOverlayMask.clear();
+			}
 			lastExecutedActiveRect = ActiveBlockRect{};
 			lastFromSeq = 0;
 			lastToSeq = 0;
@@ -2527,7 +2537,10 @@ namespace VpSceneCamera
 		const auto prepStart = std::chrono::steady_clock::now();
 		auto finish = [&](PrepareResult res) -> PrepareResult {
 			if (res == PrepareResult::Silent)
+			{
 				im.lastPairActive = false;
+				im.lastAuxIntact = false;
+			}
 			const double ms = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - prepStart).count();
 			im.RecordPrepareTiming(ms, res == PrepareResult::RunGpu);
@@ -2584,7 +2597,7 @@ namespace VpSceneCamera
 		}
 
 		// Spec Section 7: Film rate above 36 Hz (50/60p) -> silent.
-		if (in.filmRateHz > kMaxFilmRateHz)
+		if (!(in.filmRateHz <= kMaxFilmRateHz))
 		{
 			im.IncrementSilentReason(&SilentReasonCounts::unsupportedRate);
 			ForgetHistory("not used at this frame rate");
@@ -2687,6 +2700,8 @@ namespace VpSceneCamera
 			in.fromSeq != 0 && in.toSeq != 0 &&
 			in.fromSeq == im.lastFromSeq && in.toSeq == im.lastToSeq &&
 			im.lastEraValid && in.streamEra == im.lastEra &&
+			im.lastAuxIntact &&
+			!im.overlayMaskDirty &&
 			im.correctionMode == im.lastExecutedCorrectionMode &&
 			im.trustOption == im.lastExecutedTrustOption)
 		{
@@ -3034,6 +3049,7 @@ namespace VpSceneCamera
 		im.lastEraValid = true;
 		im.lastFieldModified = historyReady && (mode == CorrectionMode::CameraRule);
 		im.lastPairActive = historyReady && (mode == CorrectionMode::CameraRule);
+		im.lastAuxIntact = true;
 		im.lastExecutedCorrectionMode = mode;
 		im.lastExecutedTrustOption = trust;
 		im.lastExecutedActiveRect = im.cropState.activeRect;
@@ -3063,7 +3079,10 @@ namespace VpSceneCamera
 			ok = RunCorrection(in, historyReady, m_impl->correctionMode, m_impl->trustOption, out);
 		}
 		if (!ok)
+		{
 			m_impl->lastPairActive = false;
+			m_impl->lastAuxIntact = false;
+		}
 		const double execMs = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - execStart).count();
 		{
@@ -3176,6 +3195,7 @@ namespace VpSceneCamera
 			im.lastToSeq = 0;
 			im.lastFieldModified = false;
 			im.lastPairActive = false;
+			im.lastAuxIntact = false;
 			im.cropState = CropHysteresisState{};
 			im.lumaTracker.Reset();
 			im.gpuResetPending = true;
