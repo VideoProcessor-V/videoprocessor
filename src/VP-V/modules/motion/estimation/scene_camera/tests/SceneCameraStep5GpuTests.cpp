@@ -5709,6 +5709,11 @@ namespace VideoProcessorTest
 				pl_gpu_flush(dev.Gpu());
 				VpSceneCamera::PairOutput out{};
 				Assert::IsTrue(eng.ExecutePreparedPair(base34, out));
+				Assert::IsTrue(out.auxValid, L"BH3-1 Case 5b: trustOption change execute must mark auxValid");
+				Assert::IsFalse(out.samePairReused, L"BH3-1 Case 5b: trustOption change execute must not report samePairReused");
+				Assert::AreEqual(eng.LastFieldModified(), out.fieldModified);
+				Assert::IsTrue(eng.LastPairActive() == out.fieldModified,
+					L"BH3-1 Case 5b: LastPairActive must match dispatched fieldModified");
 			}
 
 			// Case 6: Crop hysteresis check on exact same (3, 4, era=1):

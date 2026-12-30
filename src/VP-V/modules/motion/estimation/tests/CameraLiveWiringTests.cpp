@@ -485,6 +485,7 @@ namespace VideoProcessorTest
 			rig.Start(6);
 			Assert::IsNull(rig.ext.AdapterOf(rig.Host()));
 			Assert::IsNull(rig.engine.hook);
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_link: no longer used"));
 		}
 
 		TEST_METHOD(TheCameraOnWithoutResyncEventIsAVisibleFallback)

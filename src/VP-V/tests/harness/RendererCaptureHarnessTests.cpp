@@ -13515,6 +13515,14 @@ namespace Tests
 						(wLabel + L": Camera: status line must be present when camera_model: on: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
 					Assert::IsTrue(out.sawCameraActiveOn,
 						(wLabel + L": Camera: status line must reach active 'on, solid ...' state when camera_model: on: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
+					if (!out.sceneCameraSummary.empty())
+					{
+						unsigned long long scTotal = 0, scAct = 0;
+						Assert::AreEqual(2, std::sscanf(out.sceneCameraSummary.c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct),
+							(wLabel + L": malformed SceneCamera summary line").c_str());
+						Assert::IsTrue(scAct > 0,
+							(wLabel + L": SceneCamera summary must record active pairs > 0 when camera_model: on: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
+					}
 				}
 				else
 				{
@@ -13539,16 +13547,22 @@ namespace Tests
 				std::free(repEnv);
 			}
 			auto medianDouble = [](std::vector<double> v) -> double {
+				if (v.empty()) return 0.0;
 				std::sort(v.begin(), v.end());
-				return v[v.size() / 2u];
+				const size_t mid = v.size() / 2u;
+				return (v.size() % 2u == 1u) ? v[mid] : 0.5 * (v[mid - 1u] + v[mid]);
 			};
 			auto medianU64 = [](std::vector<unsigned long long> v) -> unsigned long long {
+				if (v.empty()) return 0ull;
 				std::sort(v.begin(), v.end());
-				return v[v.size() / 2u];
+				const size_t mid = v.size() / 2u;
+				return (v.size() % 2u == 1u) ? v[mid] : (v[mid - 1u] + (v[mid] - v[mid - 1u]) / 2ull);
 			};
 			auto medianInt = [](std::vector<int> v) -> int {
+				if (v.empty()) return 0;
 				std::sort(v.begin(), v.end());
-				return v[v.size() / 2u];
+				const size_t mid = v.size() / 2u;
+				return (v.size() % 2u == 1u) ? v[mid] : static_cast<int>(static_cast<int64_t>(v[mid - 1u]) + (static_cast<int64_t>(v[mid]) - static_cast<int64_t>(v[mid - 1u])) / 2);
 			};
 
 			struct FormatCase { const char* formatName; bool dv; };
@@ -13738,7 +13752,7 @@ namespace Tests
 				plan.captureAtSeconds = panning ? 2.5 : 2.0;
 				plan.retryRefusedCapture = true;
 				if (panning)
-					plan.step = [](int n) { return FrameStep{ true, n < 24 ? n : 24, 0 }; };
+					plan.step = [](int n) { return FrameStep{ true, n, 0 }; };
 				else
 					plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
 				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", panning ? 5.0 : 4.0, true, extra, false, &plan);
@@ -13899,7 +13913,8 @@ namespace Tests
 					if (pos != std::string::npos)
 					{
 						unsigned long long scTotal = 0, scAct = 0;
-						std::sscanf(it->substr(pos).c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct);
+						Assert::AreEqual(2, std::sscanf(it->substr(pos).c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct),
+							L"M-03 negative control: malformed SceneCamera summary line");
 						outScActive = scAct;
 						break;
 					}
