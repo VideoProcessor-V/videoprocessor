@@ -905,7 +905,8 @@ EventSignals ClassifyEvents(const SourceStats::Record& prev, const SourceStats::
                 const int ry1 = activeRect.y1 - kLocalRadius;
                 const int rx0 = activeRect.x0 + kLocalRadius;
                 const int rx1 = activeRect.x1 - kLocalRadius;
-                const int nInt = (ry1 - ry0) * (rx1 - rx0);
+                const bool rectValid = (ry1 > ry0 && rx1 > rx0);
+                const int nInt = rectValid ? ((ry1 - ry0) * (rx1 - rx0)) : 0;
                 auto AlignedMeanStep = [&](const double a[kGridH][kGridW], const double b[kGridH][kGridW]) -> double {
                     if (nInt <= 0)
                         return 0.0;
@@ -1472,7 +1473,7 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                 if (dMean * int64_t(run.direction) <= 0)
                     return false;
             } else {
-                if (stepMean * double(run.direction) <= 0.0)
+                if (!(stepMean * double(run.direction) > 0.0))
                     return false;
             }
             if (!stepSlopeOk)
@@ -2302,12 +2303,12 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
     const int y1 = rect.y1 - R;
     const int x0 = rect.x0 + R;
     const int x1 = rect.x1 - R;
-    const int nInt = (y1 - y0) * (x1 - x0);
-    if (nInt <= 0) {
+    if (y1 <= y0 || x1 <= x0) {
         if (outVx) *outVx = 0.0;
         if (outVy) *outVy = 0.0;
         return;
     }
+    const int nInt = (y1 - y0) * (x1 - x0);
     const double kN = double(nInt);
     const int rad = (std::min)(searchRadius, R);
 
@@ -2325,6 +2326,7 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
             syy += dy * dy;
         }
 
+    constexpr double kAlignCorrDenomEps = 1e-12;
     auto evalShift = [&](int sy, int sx, double* outA, double* outC, double* outSxx, double* outCorr) {
         double sxSum = 0.0;
         for (int y = y0; y < y1; ++y)
@@ -2344,7 +2346,7 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
         *outA = a;
         *outC = c;
         *outSxx = sxx;
-        *outCorr = den > 1e-12 ? sxy / den : 0.0;
+        *outCorr = den > kAlignCorrDenomEps ? sxy / den : 0.0;
     };
 
     auto evalEFade = [&](int sy, int sx, double a, double c) -> double {
@@ -2461,7 +2463,8 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
         const double maxFy = (std::min)(double(R) - double(bestSy), 0.5);
         const double nfx = (std::min)(maxFx, (std::max)(minFx, fx + du));
         const double nfy = (std::min)(maxFy, (std::max)(minFy, fy + dv));
-        if (std::fabs(nfx - fx) < 1e-4 && std::fabs(nfy - fy) < 1e-4)
+        constexpr double kAlignSubpixelConvergeEps = 1e-4;
+        if (std::fabs(nfx - fx) < kAlignSubpixelConvergeEps && std::fabs(nfy - fy) < kAlignSubpixelConvergeEps)
             break;
 
         const double nhfy = 0.5 * nfy;
@@ -2492,7 +2495,7 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
         const double na = nsxx > 1e-6 ? nsxy / nsxx : 0.0;
         const double nc = nmy - na * nmx;
         const double nden = std::sqrt((nsxx > 0.0 ? nsxx : 0.0) * (nsyy > 0.0 ? nsyy : 0.0));
-        const double ncorr = nden > 1e-12 ? nsxy / nden : 0.0;
+        const double ncorr = nden > kAlignCorrDenomEps ? nsxy / nden : 0.0;
         double nef = 0.0;
         for (int y = y0; y < y1; ++y)
             for (int x = x0; x < x1; ++x)

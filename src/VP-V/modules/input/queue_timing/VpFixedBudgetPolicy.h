@@ -117,7 +117,7 @@ namespace VpQueueTiming
 	{
 		if (timeLeftMicros <= 0)
 			return false;
-		int64_t requiredMicros = 1000;
+		int64_t requiredMicros = DelayBudget::kOsTimerMinSleepUs;
 		if (sampleCount > 0 && std::isfinite(measuredMeanWalkMs) && measuredMeanWalkMs >= 0.0)
 		{
 			const double scaled = measuredMeanWalkMs * 1000.0;
@@ -167,7 +167,7 @@ namespace VpQueueTiming
 		{
 			if (in.timeLeftMicros <= 0)
 				return out;
-			constexpr int64_t kColdStartFloorUs = 1000;
+			constexpr int64_t kColdStartFloorUs = DelayBudget::kOsTimerMinSleepUs;
 			auto subsystemRequiredUs = [](uint64_t count, double totalMs) -> int64_t {
 				if (count == 0)
 					return kColdStartFloorUs;
@@ -217,6 +217,33 @@ namespace VpQueueTiming
 		return out;
 	}
 
+	// BH1-6 / F1-02 / F4-03: collision-free two-word epoch key for arrival-walk EWMA state.
+	// Replaces lossy bit-shift / & 0xFF packing so full 64-bit frameGeneration and subkey values
+	// never alias across modes or lookahead depths.
+	struct ArrivalWalkEwmaEpoch
+	{
+		uint64_t frameGen = 0;
+		uint64_t subkey = 0;
+		bool operator==(const ArrivalWalkEwmaEpoch& o) const noexcept
+		{
+			return frameGen == o.frameGen && subkey == o.subkey;
+		}
+		bool operator!=(const ArrivalWalkEwmaEpoch& o) const noexcept
+		{
+			return !(*this == o);
+		}
+	};
+
+	inline ArrivalWalkEwmaEpoch MakeMotionWalkEpoch(uint64_t gen, uint64_t mode) noexcept
+	{
+		return ArrivalWalkEwmaEpoch{ gen, mode };
+	}
+
+	inline ArrivalWalkEwmaEpoch MakeLedWalkEpoch(uint64_t gen, uint64_t wantedFrames) noexcept
+	{
+		return ArrivalWalkEwmaEpoch{ gen, wantedFrames };
+	}
+
 	// BH1-6: bounded EWMA update for arrival-walk timing margin (alpha derived from
 	// DelayBudget::kDesignDepth = 4). Resets on epoch (format/mode/depth) change and ignores
 	// no-op walks (processedFrames == 0) and non-finite/negative samples.
@@ -224,12 +251,12 @@ namespace VpQueueTiming
 	{
 		double ms = 0.0;
 		bool valid = false;
-		uint64_t epoch = 0;
+		ArrivalWalkEwmaEpoch epoch{};
 	};
 
 	inline bool UpdateArrivalWalkEwma(
 		ArrivalWalkEwmaState& state,
-		uint64_t epoch,
+		ArrivalWalkEwmaEpoch epoch,
 		size_t processedFrames,
 		double sampleMs) noexcept
 	{

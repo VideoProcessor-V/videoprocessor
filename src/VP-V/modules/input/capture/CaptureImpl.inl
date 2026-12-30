@@ -654,6 +654,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 			},
 			[&self]() {
 				self.earlyOpenFailed = true;
+				DebugLog::Log("Early upload: second upload device failed to open during drain; disabling early upload");
 			});
 		return;
 	}

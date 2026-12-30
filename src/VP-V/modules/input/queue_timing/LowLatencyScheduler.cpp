@@ -374,7 +374,8 @@ namespace LowLatency
 				// slips while genuine clock drift above nominal cadence (e.g. 29.97->60) STILL counts and
 				// emits repeatPriorVsyncs for DXGI Present(1 + repeatPriorVsyncs).
 				const double rateRatio = tSrc / tDisp;
-				const int64_t nearestCadenceStep = (rateRatio >= (1.0 + kHalfRefreshBoundary))
+				const bool safeRateRatio = std::isfinite(rateRatio) && rateRatio > 0.0 && rateRatio <= kMaxSafeVsyncStep;
+				const int64_t nearestCadenceStep = (safeRateRatio && rateRatio >= (1.0 + kHalfRefreshBoundary))
 					? (std::max)(int64_t{ 1 }, static_cast<int64_t>(std::llround(rateRatio)))
 					: int64_t{ 1 };
 				const bool nearIntegerCadence = (nearestCadenceStep >= 2) &&
@@ -481,7 +482,7 @@ namespace LowLatency
 					// steps up to ceil(rateRatio) (3 refreshes on 3:2) are normal cadence holds, not slips;
 					// any excess beyond that ceiling, or any slip above an integer cadence step (e.g. 29.97->60
 					// vsyncDelta=3 > nominalStep=2), IS recorded as a real repeat slip with repeatPriorVsyncs > 0.
-					const int64_t maxNominalStep = (!nearIntegerCadence && rateRatio >= (1.0 + kHalfRefreshBoundary))
+					const int64_t maxNominalStep = (safeRateRatio && !nearIntegerCadence && rateRatio >= (1.0 + kHalfRefreshBoundary))
 						? static_cast<int64_t>(std::ceil(rateRatio - 1e-9))
 						: nominalStep;
 					// M4: compare dimensionless relative offset (rateRatio - (N + 0.5)) / (N + 0.5) against
@@ -493,7 +494,9 @@ namespace LowLatency
 					//    record a 1-refresh Drop slip (repeatPriorVsyncs = 0).
 					// Exact half-integer cadences (24->60, 23.976->59.94), integer cadences (30->60), and
 					// non-near-half cadences (24->70, rel +0.167) emit zero spurious slips.
-					const int64_t baseFloorStep = static_cast<int64_t>(std::floor(rateRatio));
+					const int64_t baseFloorStep = safeRateRatio
+						? static_cast<int64_t>(std::floor(rateRatio))
+						: int64_t{ 0 };
 					const double baseHalf = static_cast<double>(baseFloorStep) + kHalfRefreshBoundary;
 					const double relHalfExcess = (baseHalf > 0.0) ? ((rateRatio - baseHalf) / baseHalf) : 0.0;
 					const bool fractionalPulldownRepeatSlip = !nearIntegerCadence &&

@@ -1651,16 +1651,18 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 		{
 			const double handoffMs =
 				std::chrono::duration<double, std::milli>(SteadyClock::now() - handoffStarted).count();
-			s->motionHandoffMaxMs = (std::max)(
-				s->motionHandoffMaxMs.load(std::memory_order_relaxed),
-				handoffMs);
-			s->motionHandoffTotalMs =
-				s->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs;
-			s->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
-			const uint64_t motionEpoch =
-				(s->publishedFrameGeneration.load(std::memory_order_acquire) << 4) ^
-				static_cast<uint64_t>(s->EffectiveLatencyMode());
+			const VpQueueTiming::ArrivalWalkEwmaEpoch motionEpoch =
+				VpQueueTiming::MakeMotionWalkEpoch(
+					s->publishedFrameGeneration.load(std::memory_order_acquire),
+					static_cast<uint64_t>(s->EffectiveLatencyMode()));
 			std::lock_guard<std::mutex> ewmaLock(s->arrivalWalkEwmaMutex);
+			s->motionHandoffMaxMs.store(
+				(std::max)(s->motionHandoffMaxMs.load(std::memory_order_relaxed), handoffMs),
+				std::memory_order_relaxed);
+			s->motionHandoffTotalMs.store(
+				s->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs,
+				std::memory_order_relaxed);
+			s->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
 			(void)VpQueueTiming::UpdateArrivalWalkEwma(s->motionWalkEwma, motionEpoch, motionWalkedCount, handoffMs);
 		}
 	}
@@ -1783,14 +1785,15 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 		{
 			const double ledWalkMs =
 				std::chrono::duration<double, std::milli>(SteadyClock::now() - ledWalkStarted).count();
+			const VpQueueTiming::ArrivalWalkEwmaEpoch ledEpoch =
+				VpQueueTiming::MakeLedWalkEpoch(
+					s->publishedFrameGeneration.load(std::memory_order_acquire),
+					static_cast<uint64_t>(wantedFuture));
+			std::lock_guard<std::mutex> ewmaLock(s->arrivalWalkEwmaMutex);
 			s->ledWalkTotalMs.store(
 				s->ledWalkTotalMs.load(std::memory_order_relaxed) + ledWalkMs,
 				std::memory_order_relaxed);
 			s->ledWalkCount.fetch_add(1, std::memory_order_relaxed);
-			const uint64_t ledEpoch =
-				(s->publishedFrameGeneration.load(std::memory_order_acquire) << 8) ^
-				static_cast<uint64_t>(wantedFuture & 0xFFu);
-			std::lock_guard<std::mutex> ewmaLock(s->arrivalWalkEwmaMutex);
 			(void)VpQueueTiming::UpdateArrivalWalkEwma(s->ledWalkEwma, ledEpoch, ledProcessedFrames, ledWalkMs);
 		}
 	}

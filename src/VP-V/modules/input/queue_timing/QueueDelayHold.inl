@@ -360,8 +360,8 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		}
 		if (motionRunning)
 		{
-			const uint64_t motionEpoch =
-				(curFrameGen << 4) ^ static_cast<uint64_t>(impl->EffectiveLatencyMode());
+			const VpQueueTiming::ArrivalWalkEwmaEpoch motionEpoch =
+				VpQueueTiming::MakeMotionWalkEpoch(curFrameGen, static_cast<uint64_t>(impl->EffectiveLatencyMode()));
 			const bool valid = motionSnap.valid && motionSnap.epoch == motionEpoch;
 			walkIn.motionWalkCount = valid ? 1u : 0u;
 			walkIn.motionWalkTotalMs = valid ? motionSnap.ms : 0.0;
@@ -370,8 +370,8 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		walkIn.ledWanted = ledWanted;
 		if (ledWanted)
 		{
-			const uint64_t ledEpoch =
-				(curFrameGen << 8) ^ static_cast<uint64_t>(ledWantedFrames & 0xFFu);
+			const VpQueueTiming::ArrivalWalkEwmaEpoch ledEpoch =
+				VpQueueTiming::MakeLedWalkEpoch(curFrameGen, static_cast<uint64_t>(ledWantedFrames));
 			const bool valid = ledSnap.valid && ledSnap.epoch == ledEpoch;
 			walkIn.ledWalkCount = valid ? 1u : 0u;
 			walkIn.ledWalkTotalMs = valid ? ledSnap.ms : 0.0;

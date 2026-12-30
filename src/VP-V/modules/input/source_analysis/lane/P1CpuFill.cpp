@@ -192,14 +192,32 @@ namespace Vpv
 					SyncRegistration(demand);
 				}
 
-				void NoteDv12Fallback()
+				void NoteDv12Fallback(const void* host = nullptr)
 				{
 					dv12Fallbacks_.fetch_add(1, std::memory_order_relaxed);
+					if (host == nullptr)
+						return;
+					std::lock_guard<std::mutex> lock(mutex_);
+					if (HostEntry* entry = FindOrAddLocked(host, false))
+						++entry->dv12Fallbacks;
 				}
 
 				uint64_t Dv12Fallbacks() const
 				{
 					return dv12Fallbacks_.load(std::memory_order_relaxed);
+				}
+
+				// host == nullptr returns the process-wide aggregate count for legacy callers;
+				// non-null host returns the isolated per-host count cleared on Forget.
+				uint64_t Dv12Fallbacks(const void* host) const
+				{
+					if (host == nullptr)
+						return dv12Fallbacks_.load(std::memory_order_relaxed);
+					std::lock_guard<std::mutex> lock(mutex_);
+					for (const HostEntry& h : hosts_)
+						if (h.host == host)
+							return h.dv12Fallbacks;
+					return 0;
 				}
 
 				void SetForceDv12FallbackForTesting(bool force)
@@ -276,6 +294,7 @@ namespace Vpv
 					bool offered = false;
 					uint64_t entrances = 0;
 					uint64_t lastOfferAt = 0;
+					uint64_t dv12Fallbacks = 0;
 					std::deque<Offer> ring;
 
 					bool Active() const
@@ -372,7 +391,7 @@ namespace Vpv
 							haveView = !forced && VpFrameAnalysis::ShareViewOf12(req.seq, src, view, req.host);
 							if (!haveView)
 							{
-								self->NoteDv12Fallback();
+								self->NoteDv12Fallback(req.host);
 								out.declineReason = forced
 									? "p1_cpu: test forced dv12 fallback"
 									: "p1_cpu: dv12 ShareViewOf12 failed; refusing 10-bit shift-6 fallback under 12-bit shift-4 contract";
@@ -386,6 +405,8 @@ namespace Vpv
 						}
 						if (!haveView || !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShiftFor(view.msbShift, isDv12))
 						{
+							if (isDv12 && haveView)
+								self->NoteDv12Fallback(req.host);
 							out.declineReason = isDv12
 								? "p1_cpu: dv12 tap msbShift mismatch"
 								: "p1_cpu: source view unavailable";
@@ -993,10 +1014,10 @@ namespace Vpv
 						return;
 					if (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
 						return;
-					const uint64_t n = state_->Dv12Fallbacks();
+					const uint64_t n = state_->Dv12Fallbacks(ctx.host);
 					if (n != 0)
 					{
-						lines.push_back("p1_cpu: DV 12-bit ShareViewOf12 refused; declined fill ("
+						lines.push_back("p1_cpu: DV 12-bit tap refused (ShareViewOf12 failed or msbShift mismatch); declined fill ("
 							+ std::to_string(n) + " fill(s))");
 					}
 				}

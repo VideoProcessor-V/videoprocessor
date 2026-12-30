@@ -392,6 +392,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 				}
 				else
 				{
+					s->ReleaseFallback("dv12_tap_fallback");
 					VpFrameAnalysis::DecodeSharedLuma(vpvSource);
 					haveView = VpFrameAnalysis::TapViewOf(vpvSource, view);
 				}
@@ -405,9 +406,21 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 							"dv12_tap_fallback",
 							"DV 12-bit tap msbShift mismatch; skipped render-entrance tap (" + std::to_string(n) + " frame(s))"));
 					}
+					else
+					{
+						DebugLog::Log(
+							"Render entrance: non-DV12 tap msbShift mismatch (got %d); skipping tap delivery",
+							static_cast<int>(view.msbShift));
+						s->SyncFallback(FallbackCatalog::Engaged(
+							"tap_msb_shift_mismatch",
+							"non-DV12 tap msbShift mismatch (got " + std::to_string(static_cast<int>(view.msbShift))
+							+ "); skipped render-entrance tap"));
+					}
 				}
 				if (haveView)
 				{
+					s->ReleaseFallback("dv12_tap_fallback");
+					s->ReleaseFallback("tap_msb_shift_mismatch");
 					view.seq = sourceSequence;
 					VpFrameAnalysis::SourceFrameTap::Deliver(s, view);
 				}

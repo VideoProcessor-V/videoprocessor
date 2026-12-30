@@ -724,7 +724,8 @@ namespace VpFrameAnalysis
 		{
 			if (SourceViewOf12(source, view))
 				return true;
-			if (refused) *refused = true;   // refused and counted in SourceViewOf12: the 10-bit view below, visibly
+			if (refused) *refused = true;   // refused and counted in SourceViewOf12: never mix 10-bit shift-6 bytes into a DV12 caller
+			return false;
 		}
 		return SourceViewOf(source, view);
 	}

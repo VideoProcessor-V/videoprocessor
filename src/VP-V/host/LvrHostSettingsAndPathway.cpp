@@ -34,10 +34,12 @@
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/scaling/output/PicturePrecision.h>
 #include <ProfileSectionIdentity.h>
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <vector>
@@ -2255,15 +2257,21 @@ void VpvHostAccess::OnQueueFramePolicyUpdated(LibplaceboVideoRenderer& r)
 			desiredDepth = r.m_frameQueueDesiredDepth;
 			maxSize = r.m_frameQueueMaxSize;
 		}
-		size_t effectiveTarget = desiredDepth;
+		const size_t baseTarget = desiredDepth < (std::numeric_limits<size_t>::max)()
+			? (desiredDepth + 1)
+			: desiredDepth;
+		size_t effectiveTarget = maxSize > 0 ? (std::min)(maxSize, baseTarget) : baseTarget;
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		{
 			const RendererState::QueueHold hold = rs->CurrentQueueHold();
 			if (hold.active && hold.targetFrames > 0)
 			{
+				const size_t holdTarget = hold.targetFrames < (std::numeric_limits<size_t>::max)()
+					? (hold.targetFrames + 1)
+					: hold.targetFrames;
 				const size_t holdWant = (std::min)(
-					maxSize > 0 ? maxSize : (hold.targetFrames + 1),
-					hold.targetFrames + 1);
+					maxSize > 0 ? maxSize : holdTarget,
+					holdTarget);
 				effectiveTarget = (std::max)(effectiveTarget, holdWant);
 			}
 		}
@@ -2284,15 +2292,21 @@ void VpvHostAccess::OnFrameQueueMaxSizeUpdated(LibplaceboVideoRenderer& r)
 			desiredDepth = r.m_frameQueueDesiredDepth;
 			maxSize = r.m_frameQueueMaxSize;
 		}
-		size_t effectiveTarget = desiredDepth;
+		const size_t baseTarget = desiredDepth < (std::numeric_limits<size_t>::max)()
+			? (desiredDepth + 1)
+			: desiredDepth;
+		size_t effectiveTarget = maxSize > 0 ? (std::min)(maxSize, baseTarget) : baseTarget;
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		{
 			const RendererState::QueueHold hold = rs->CurrentQueueHold();
 			if (hold.active && hold.targetFrames > 0)
 			{
+				const size_t holdTarget = hold.targetFrames < (std::numeric_limits<size_t>::max)()
+					? (hold.targetFrames + 1)
+					: hold.targetFrames;
 				const size_t holdWant = (std::min)(
-					maxSize > 0 ? maxSize : (hold.targetFrames + 1),
-					hold.targetFrames + 1);
+					maxSize > 0 ? maxSize : holdTarget,
+					holdTarget);
 				effectiveTarget = (std::max)(effectiveTarget, holdWant);
 			}
 		}

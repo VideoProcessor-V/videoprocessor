@@ -224,10 +224,11 @@ namespace EarlyUploadPolicy
 		if (failedDuringDrain)
 		{
 			onAsyncFailure();
+			const std::string asyncMsg = "the second upload device could not be opened";
 			const std::string why = decision.FallbackReason();
 			syncFallback(why.empty()
-				? std::string("the second upload device could not be opened")
-				: why);
+				? asyncMsg
+				: (asyncMsg + " (" + why + ")"));
 			return true;
 		}
 		const std::string why = decision.FallbackReason();

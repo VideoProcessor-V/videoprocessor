@@ -157,6 +157,10 @@ namespace FileSource
 	bool FileHost::Start(std::string& error, bool watch)
 	{
 		error.clear();
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			lastSidecarWarning.clear();
+		}
 		std::wstring path;
 		if (!LocateConfiguration(environment, path))
 		{
@@ -182,6 +186,7 @@ namespace FileSource
 		{
 			std::lock_guard<std::mutex> guard(mutex);
 			configPath = path;
+			lastSidecarWarning.clear();
 			ConfigFile config;
 			if (LoadLocked(path, config, error))
 			{

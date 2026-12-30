@@ -442,9 +442,11 @@ inline std::vector<DequeueDropAction> BuildDequeueDropActions(
         return actions;
     }
 
-    const uint64_t candidateDriftSurvivor = prevSourceSequence + 1u;
+    const bool canComputeSurvivor =
+        prevSourceSequence > 0u && prevSourceSequence < (std::numeric_limits<uint64_t>::max)();
+    const uint64_t candidateDriftSurvivor = canComputeSurvivor ? (prevSourceSequence + 1u) : 0u;
     const bool candidateSurvivorEvicted =
-        (driftDropDelta == 1u && prevSourceSequence > 0u &&
+        (driftDropDelta == 1u && canComputeSurvivor &&
          std::find(pendingDrops.begin(), pendingDrops.end(), candidateDriftSurvivor) != pendingDrops.end());
 
     if (!pendingDrops.empty())

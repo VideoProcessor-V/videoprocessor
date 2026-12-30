@@ -131,6 +131,8 @@ namespace SourceIdentity
 				for (int li = 0; li < ls.count; ++li)
 				{
 					const double* line = ls.Line(li);
+					if (line == nullptr)
+						continue;
 					int start = 0;
 					bool done = false;
 					while (!done)
