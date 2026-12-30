@@ -3863,18 +3863,19 @@ namespace CutFadeJudgeFadeRunTestsNs
 		TEST_METHOD(H2_LetterboxedFadeMatchesActiveContentOnlyWhileUnmaskedBarsDiverge)
 		{
 			using namespace VpUnit::CutFadeJudge;
-			constexpr uint32_t kBarRows = 22u; // 24.4% top + 24.4% bottom letterbox -> 51.1% active picture (>= 50% IsValidBarRect floor; 4 full bar rows inside 28x14 interior)
+			constexpr uint32_t kBarRows = 20u; // Exact 4 grid rows top + 4 bottom (20/90*18 = 4.0) -> 10 active rows (320/576 = 55.6% >= 50% GridOf active-cell floor; 4 full bar rows inside 28x14 interior)
 			constexpr uint32_t kActiveY0 = kBarRows;
 			constexpr uint32_t kActiveY1 = kH - kBarRows;
 			constexpr uint32_t kActiveH = kActiveY1 - kActiveY0;
 
 			// Realistic slightly elevated static letterbox bar matte (3 8-bit codes above active shadow black:
 			// passes IsValidBarRect's <= p01 + 4-code uniform-bar bound while exceeding kFadeMinSpread = 1 code).
-			// With 65% of active width in dark shadow (excluded from litCells) and 35% lit fading scene,
-			// masked active cells have 100% fade coverage whereas inside the 28x14 interior unmasked
-			// 4-row static elevated bars drop coverage below 50% (kFadeSpatialCoverage), genuinely degrading Play().
+			// With 60% of active width in dark shadow (excluded from litCells) and 40% lit fading scene,
+			// masked active cells (6 interior rows x ~11 lit cols) have 100% fade coverage whereas inside the
+			// unmasked 28x14 interior, 4 static elevated bar rows (112 static cells) vs ~110 fading active cells
+			// drop sameSign/litCells below 50% (kFadeSpatialCoverage), genuinely degrading Play().
 			constexpr uint16_t kStaticBarMatte = static_cast<uint16_t>(kBlack + 768);
-			const uint32_t kShadowCols = (kW * 65u) / 100u;
+			const uint32_t kShadowCols = (kW * 60u) / 100u;
 			auto makeLetterboxRecord = [&](double gain, uint32_t k, bool setBarRect) -> Record {
 				std::vector<uint16_t> half(size_t(kW) * kH, kStaticBarMatte);
 				for (uint32_t y = kActiveY0; y < kActiveY1; ++y)
@@ -3957,6 +3958,13 @@ namespace CutFadeJudgeFadeRunTestsNs
 				L"H2 precondition: letterbox record must carry a valid black-bar rect");
 			Assert::IsFalse(VpUnit::SourceStats::IsValidBarRect(unmaskedRecs[0]),
 				L"H2 negative-control precondition: unmasked record has no bar rect");
+			Grid gMaskedCheck, gUnmaskedCheck;
+			GridOf(maskedRecs[0], &gMaskedCheck);
+			GridOf(unmaskedRecs[0], &gUnmaskedCheck);
+			Assert::IsTrue(gMaskedCheck.rectFound,
+				L"H2 precondition: GridOf must accept the 32x18 active cell rect (>= 50% grid cells)");
+			Assert::IsFalse(gUnmaskedCheck.rectFound,
+				L"H2 negative-control precondition: unmasked GridOf has no active cell rect");
 
 			const std::vector<Pair> maskedRes = Play(maskedRecs);
 			const std::vector<Pair> unmaskedRes = Play(unmaskedRecs);

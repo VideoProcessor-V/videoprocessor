@@ -1805,6 +1805,90 @@ namespace LookAheadWalkTest
 			Assert::AreEqual(uint64_t(11), feed->fed[0]);
 		}
 
+		// Arrival walks inside WaitForDequeueLocked pass publishLaneLead=false so transient !CanDequeueLocked()
+		// queue sizes (e.g. target-1 while waiting for the next frame) still feed SourceRing & motionAheadFrames
+		// WITHOUT firing FramePhase::CollectAhead and tripping false skeleton_queue_starve.
+		// Negative control: publishLaneLead=true (dequeue-time CollectPreviewAhead) DOES fire FramePhase::CollectAhead.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CollectQueueAhead_ArrivalWalkSuppressesCollectAheadLaneLeadWhileFeeding)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CollectQueueAhead_ArrivalWalkSuppressesCollectAheadLaneLeadWhileFeeding)
+		{
+			struct RegistryGuard
+			{
+				RegistryGuard() { RendererExtension::ResetForTesting(); }
+				~RegistryGuard() { RendererExtension::ResetForTesting(); }
+			} regGuard;
+
+			struct SpyExtension final : RendererExtension::IRendererExtension
+			{
+				const void* targetHost = nullptr;
+				int collectAheadCalls = 0;
+				size_t lastViewSize = 999;
+				bool OnFrame(RendererExtension::FrameContext& c) override
+				{
+					if (c.phase == RendererExtension::FramePhase::CollectAhead && c.host == targetHost && c.phaseData != nullptr)
+					{
+						++collectAheadCalls;
+						lastViewSize = static_cast<const RendererExtension::QueueView*>(c.phaseData)->size;
+					}
+					return false;
+				}
+			};
+			struct CountingFeed final : VpSkeleton::ISourceRingFeed
+			{
+				int callCount = 0;
+				size_t lastCount = 0;
+				bool Wanted() const override { return true; }
+				void Feed(const VpSkeleton::AheadFrame*, size_t count) override
+				{
+					++callCount;
+					lastCount = count;
+				}
+			};
+
+			FakeImpl impl;
+			impl.motionProducer = std::make_shared<FakeProducer>();
+			impl.motionAheadDepth.store(4);
+			impl.queuedFutureFrames.store(4); // Last dequeue-time steady lead was 4 (target=5)
+			impl.queueAheadCapacity.store(4);
+
+			auto* spy = new SpyExtension();
+			spy->targetHost = &impl;
+			RendererExtension::Register(std::unique_ptr<RendererExtension::IRendererExtension>(spy));
+
+			std::shared_ptr<CountingFeed> feed = std::make_shared<CountingFeed>();
+			Assert::IsTrue(VpSkeleton::SourceRingFeeds::Register(&impl, feed));
+			struct FeedGuard { const void* h; ~FeedGuard() { VpSkeleton::SourceRingFeeds::Unregister(h); } } feedGuard{ &impl };
+
+			// Mid-wait queue has 4 frames (target-1 waiting for frame 5 -> 3 future frames).
+			std::vector<FakeQueued> queue;
+			for (int i = 0; i < 4; ++i)
+			{
+				queue.push_back(OneFrame());
+				queue.back().sourceSequence = static_cast<unsigned long long>(i + 1);
+			}
+
+			// Primary (arrival walk, publishLaneLead=false): feeds SourceRing & motionAheadFrames, 0 CollectAhead calls.
+			std::vector<FakeQueued> outArrival;
+			MotionAhead::CollectQueueAhead(&impl, queue, outArrival, /*publishLaneLead=*/false);
+			Assert::AreEqual(0, spy->collectAheadCalls,
+				L"Arrival walk (publishLaneLead=false) must NOT emit FramePhase::CollectAhead laneLead dip");
+			Assert::AreEqual(1, feed->callCount, L"Arrival walk must still feed SourceRing");
+			Assert::AreEqual<size_t>(4u, feed->lastCount, L"Arrival walk feeds all 4 queued frames to SourceRing");
+			Assert::AreEqual<size_t>(4u, outArrival.size(), L"Arrival walk still collects motionAheadFrames");
+			Assert::AreEqual<size_t>(4u, impl.queuedFutureFrames.load(), L"queuedFutureFrames remains intact");
+
+			// Negative control (dequeue-time sample, publishLaneLead=true): emits FramePhase::CollectAhead with real lead.
+			impl.queuedFutureFrames.store(3);
+			std::vector<FakeQueued> outDequeue;
+			MotionAhead::CollectQueueAhead(&impl, queue, outDequeue, /*publishLaneLead=*/true);
+			Assert::AreEqual(1, spy->collectAheadCalls,
+				L"Negative control: dequeue-time walk (publishLaneLead=true) must emit FramePhase::CollectAhead");
+			Assert::AreEqual<size_t>(3u, spy->lastViewSize,
+				L"Negative control: dequeue-time CollectAhead reports true queue lead (3)");
+		}
+
 		// Sub-cause deferral counters (epoch vs lane) and steady sub-rate gap anchor:
 		// 1) Isolated gapBefore (steadySubRateGap == false) defers with EpochBoundary (epoch++, lane unchanged).
 		// 2) Steady sub-rate gapBefore (steadySubRateGap == true) clears blockingGap and submits cleanly.
