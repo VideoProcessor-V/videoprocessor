@@ -843,6 +843,11 @@ namespace VpMotionWarmup
 			sceneCameraWarmupActive = false;
 			sceneCameraDeviceSubmitted = false;
 			sceneCameraCachePublished = false;
+			sceneCameraCacheProbedInvalid = false;
+			sceneCameraCachePublishSubmitted = false;
+			sceneCameraShaderCompileSubmitted = false;
+			activeSceneCameraJobKey.clear();
+			sceneCameraCachePublishedFlag = std::make_shared<std::atomic<bool>>(false);
 			++sceneCameraJobEpoch;
 			worker.Invalidate(true);
 			{
@@ -871,6 +876,11 @@ namespace VpMotionWarmup
 			CancelMotionJob();
 			CancelSceneCameraBackgroundWarmup(true);
 			sceneCameraCachePublished = false;
+			sceneCameraCacheProbedInvalid = false;
+			sceneCameraCachePublishSubmitted = false;
+			sceneCameraShaderCompileSubmitted = false;
+			activeSceneCameraJobKey.clear();
+			sceneCameraCachePublishedFlag = std::make_shared<std::atomic<bool>>(false);
 			if (activeWorker)
 				activeWorker->Invalidate(true);
 			{
@@ -900,6 +910,11 @@ namespace VpMotionWarmup
 			CancelMotionJob();
 			CancelSceneCameraBackgroundWarmup(true);
 			sceneCameraCachePublished = false;
+			sceneCameraCacheProbedInvalid = false;
+			sceneCameraCachePublishSubmitted = false;
+			sceneCameraShaderCompileSubmitted = false;
+			activeSceneCameraJobKey.clear();
+			sceneCameraCachePublishedFlag = std::make_shared<std::atomic<bool>>(false);
 			if (activeWorker)
 				activeWorker->Invalidate(true);
 			worker.Invalidate(true);
@@ -1001,7 +1016,12 @@ namespace VpMotionWarmup
 		void CancelSceneCameraBackgroundWarmup(bool forgetCompleted)
 		{
 			if (forgetCompleted)
+			{
 				sceneCameraCachePublished = false;
+				sceneCameraCacheProbedInvalid = false;
+				sceneCameraCachePublishSubmitted = false;
+				sceneCameraCachePublishedFlag = std::make_shared<std::atomic<bool>>(false);
+			}
 			if (!sceneCameraWarmupActive && !trackedSceneCameraDevice && !sceneCameraDeviceSubmitted)
 				return;
 			{
@@ -1019,8 +1039,13 @@ namespace VpMotionWarmup
 			}
 			sceneCameraWarmupActive = false;
 			sceneCameraDeviceSubmitted = false;
-			if (forgetCompleted)
-				++sceneCameraJobEpoch;
+			sceneCameraShaderCompileSubmitted = false;
+			activeSceneCameraJobKey.clear();
+			if (!forgetCompleted && (!sceneCameraCachePublishedFlag || !sceneCameraCachePublishedFlag->load(std::memory_order_acquire)))
+				sceneCameraCachePublishSubmitted = false;
+			// Always advance the epoch when cancelling or releasing staged resources so repeated
+			// on->off->on cycles never hit a retained Status::Ready entry after its bundle was destroyed.
+			++sceneCameraJobEpoch;
 		}
 
 		void EnsureSceneCameraBackgroundWarmup(const Context& context)
@@ -1033,31 +1058,63 @@ namespace VpMotionWarmup
 			if (trackedSceneCameraDevice && trackedSceneCameraDevice != context.device)
 				CancelSceneCameraBackgroundWarmup(true);
 
+			// M-17: latch sceneCameraCachePublished ONLY after PublishBlobIfNotCancelled returned true.
+			if (!sceneCameraCachePublished && sceneCameraCachePublishedFlag &&
+				sceneCameraCachePublishedFlag->load(std::memory_order_acquire))
+			{
+				sceneCameraCachePublished = true;
+				sceneCameraCacheProbedInvalid = false;
+				sceneCameraCachePublishSubmitted = false;
+			}
+
+			// Never cancel/replace an in-flight scene-camera warm-up job on subsequent frames while it
+			// is still compiling shaders, publishing the disk cache, or prebuilding device resources.
+			if (sceneCameraWorker && !activeSceneCameraJobKey.empty())
+			{
+				if (sceneCameraWorker->Get(activeSceneCameraJobKey) == NlsPipelinePreparation::Status::Pending)
+					return;
+				activeSceneCameraJobKey.clear();
+				sceneCameraShaderCompileSubmitted = false;
+			}
+
 			// Fast read-only disk-cache lookup (zero mutation of pl_cache, zero D3DCompile on cache hit).
-			if (!VpSceneCamera::AreSceneCameraShadersReady() && context.cacheEnabled && context.cache)
+			// M-01/M-17: never re-probe an already-invalidated cache entry every frame while republishing.
+			if (!VpSceneCamera::AreSceneCameraShadersReady() && context.cacheEnabled && context.cache &&
+				!sceneCameraCacheProbedInvalid)
 			{
 				std::string cacheErr;
-				if (VpSceneCamera::TryLoadSceneCameraShadersFromPlCache(context.cache, &cacheErr))
+				if (VpSceneCamera::TryLoadSceneCameraShadersFromPlCache(context.cache, &cacheErr, context.device))
 				{
 					sceneCameraCachePublished = true;
+					sceneCameraCacheProbedInvalid = false;
+					sceneCameraCachePublishSubmitted = false;
+					if (sceneCameraCachePublishedFlag)
+						sceneCameraCachePublishedFlag->store(true, std::memory_order_release);
 					DebugLog::Log("Scene camera shaders: loaded 37 DXBC binaries from shared disk cache");
 				}
 				else if (!cacheErr.empty())
 				{
+					sceneCameraCacheProbedInvalid = true;
+					sceneCameraCachePublished = false;
 					DebugLog::Log("Scene camera shaders: cached DXBC bundle invalid (%s); recompiling in background", cacheErr.c_str());
 				}
 			}
 
 			const bool inPlCache = sceneCameraCachePublished
 				? true
-				: ((context.cacheEnabled && context.cache)
-					? VpSceneCamera::HasSceneCameraShadersInPlCache(context.cache)
+				: ((context.cacheEnabled && context.cache && !sceneCameraCacheProbedInvalid && !sceneCameraCachePublishSubmitted)
+					? VpSceneCamera::HasSceneCameraShadersInPlCache(context.cache, context.device)
 					: false);
 			if (inPlCache)
+			{
 				sceneCameraCachePublished = true;
+				sceneCameraCacheProbedInvalid = false;
+			}
 
-			const bool needShaders = !VpSceneCamera::AreSceneCameraShadersReady();
-			const bool needPublishCache = context.cacheEnabled && context.cache && !inPlCache && !sceneCameraCachePublished;
+			const bool needShaders = !VpSceneCamera::AreSceneCameraShadersReady() && !sceneCameraShaderCompileSubmitted;
+			const bool needPublishCache = context.cacheEnabled && context.cache &&
+				!sceneCameraCachePublished && !sceneCameraCachePublishSubmitted &&
+				(sceneCameraCacheProbedInvalid || !inPlCache);
 			const bool canPrebuildDevice = (context.device != nullptr) &&
 				((context.device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0);
 			const bool needDevicePrebuild = canPrebuildDevice &&
@@ -1089,20 +1146,23 @@ namespace VpMotionWarmup
 			const bool wantDevicePrebuild = needDevicePrebuild;
 			auto jobCancel = std::make_shared<std::atomic<bool>>(false);
 			std::shared_ptr<Published> pub = published;
+			std::shared_ptr<std::atomic<bool>> pubFlag = sceneCameraCachePublishedFlag;
+			// M-10: per-job token so a cancelled older job can never clear a newer job's in-flight state.
+			uint64_t inFlightToken = 0;
 			if (wantDevicePrebuild)
-				VpSceneCamera::SetSceneCameraPrebuildInFlight(context.device, true);
+				inFlightToken = VpSceneCamera::AcquireSceneCameraPrebuildInFlightToken(context.device);
 
-			const bool submitted = sceneCameraWorker->Submit(jobKey, [devRef, wantPublishCache, wantDevicePrebuild, jobCancel, pub]() {
+			const bool submitted = sceneCameraWorker->Submit(jobKey, [devRef, wantPublishCache, wantDevicePrebuild, jobCancel, pub, pubFlag, inFlightToken]() {
 				struct InFlightGuard
 				{
 					ID3D11Device* dev = nullptr;
-					bool active = false;
+					uint64_t token = 0;
 					~InFlightGuard()
 					{
-						if (active && dev)
-							VpSceneCamera::SetSceneCameraPrebuildInFlight(dev, false);
+						if (token != 0 && dev)
+							VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(dev, token);
 					}
-				} inFlightGuard{ devRef.Get(), wantDevicePrebuild };
+				} inFlightGuard{ devRef.Get(), inFlightToken };
 
 				if (jobCancel->load(std::memory_order_acquire))
 					return false;
@@ -1121,9 +1181,13 @@ namespace VpMotionWarmup
 				if (wantPublishCache)
 				{
 					std::vector<uint8_t> cacheBlob;
-					if (VpSceneCamera::SerializeSceneCameraShadersToPlCacheBlob(cacheBlob) && !cacheBlob.empty())
+					if (VpSceneCamera::SerializeSceneCameraShadersToPlCacheBlob(cacheBlob, devRef.Get()) && !cacheBlob.empty())
 					{
-						(void)PublishBlobIfNotCancelled(*pub, "scene_camera_dxbc_v1", std::move(cacheBlob), jobCancel.get());
+						if (PublishBlobIfNotCancelled(*pub, "scene_camera_dxbc_v1", std::move(cacheBlob), jobCancel.get()))
+						{
+							if (pubFlag)
+								pubFlag->store(true, std::memory_order_release);
+						}
 					}
 				}
 				if (jobCancel->load(std::memory_order_acquire))
@@ -1149,14 +1213,17 @@ namespace VpMotionWarmup
 						sceneCameraCancel->store(true, std::memory_order_release);
 					sceneCameraCancel = std::move(jobCancel);
 				}
+				activeSceneCameraJobKey = jobKey;
+				if (needShaders)
+					sceneCameraShaderCompileSubmitted = true;
 				if (wantPublishCache)
-					sceneCameraCachePublished = true;
+					sceneCameraCachePublishSubmitted = true;
 				if (wantDevicePrebuild)
 					sceneCameraDeviceSubmitted = true;
 			}
-			else if (wantDevicePrebuild)
+			else if (inFlightToken != 0)
 			{
-				VpSceneCamera::SetSceneCameraPrebuildInFlight(context.device, false);
+				VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(context.device, inFlightToken);
 			}
 		}
 
@@ -1167,6 +1234,11 @@ namespace VpMotionWarmup
 		bool sceneCameraWarmupActive = false;
 		bool sceneCameraDeviceSubmitted = false;
 		bool sceneCameraCachePublished = false;
+		bool sceneCameraCacheProbedInvalid = false;
+		bool sceneCameraCachePublishSubmitted = false;
+		bool sceneCameraShaderCompileSubmitted = false;
+		std::string activeSceneCameraJobKey;
+		std::shared_ptr<std::atomic<bool>> sceneCameraCachePublishedFlag = std::make_shared<std::atomic<bool>>(false);
 		uint64_t sceneCameraJobEpoch = 1;
 		uint64_t reaperOwnerId = 0;
 		mutable std::mutex cancelMutex;

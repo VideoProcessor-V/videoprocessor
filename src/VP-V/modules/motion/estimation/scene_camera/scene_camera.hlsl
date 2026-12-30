@@ -200,6 +200,9 @@ groupshared float gp[64][46];
   [loop] for (i = 0; i < 8; i++) [loop] for (j = i; j < 8; j++) gp[t][n++] = w*(J[i]*J[j] + K_[i]*K_[j]); [loop] for (i = 0; i < 8; i++) gp[t][36 + i] = w*(J[i]*y.x + K_[i]*y.y);
   GroupMemoryBarrierWithGroupSync(); if (t < 44) { float s = 0; [loop] for (i = 0; i < 64; i++) s += gp[i][t]; Ps[(g.y*15 + g.x)*64 + t] = s; }
 }
+// M-26: Unpivoted Gaussian elimination is preserved verbatim from card.hlsl for S20/skil0 bit-exactness (P0_3).
+// Degenerate pivots (|M[i][i]| <= 1e-30) zero their row; Check() rejects any resulting singular/non-finite H via detH.
+// Tries() also clamps candidate scale/roll to +/-25% (0.75..1.25), falling back to identity beyond that range.
 void solve(inout float M[9][10], int n) {
   [loop] for (int i = 0; i < 9; i++) {
     if (i < n) {
@@ -254,6 +257,10 @@ void solve(inout float M[9][10], int n) {
   if (!(abs(h[8]) > 1e-30)) ok = false;
   float a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7], k = h[8];
   float m[9] = { e*k - f*hh, c*hh - b*k, b*f - c*e, f*g - d*k, a*k - c*g, c*d - a*f, d*hh - e*g, b*g - a*hh, a*e - b*d };
+  // M-08: reject singular/rank-deficient 3x3 homographies using the exact cofactor determinant.
+  // Valid homographies with h[8]=1 and scale within +/-25% satisfy |detH| >= 0.56 >> 1e-12 (Rule-1 singularity guard).
+  float detH = a*m[0] + b*m[3] + c*m[6];
+  if (!(abs(detH) > 1e-12) || !isfinite(detH)) ok = false;
   if (!(abs(m[8]) > 1e-30) || !isfinite(m[8])) ok = false;
   float invH[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
   if (ok) {

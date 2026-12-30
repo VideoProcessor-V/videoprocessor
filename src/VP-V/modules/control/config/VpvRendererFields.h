@@ -167,6 +167,7 @@ namespace VpvRenderer
 		bool fastObjects = false;
 		// FC #10 (fast_object_storm_ceiling): strong compact blobs above which a scene counts as a clutter storm; whole 1..32
 		// (FastObjects kMaxBlobs); default 4 = FastObjects::kDefaultStormCeiling. Feeds FastObjects::Config::stormCeiling.
+		// Preserved in the config file and round-tripped for compatibility; inert at runtime while fast_objects is locked off.
 		int fastObjectStormCeiling = 4;
 		double sourceResolutionEvidenceSeconds = 10.0;
 		// Stage 12 §2b/§2d: VP's own debander (off | auto | on) and whether the

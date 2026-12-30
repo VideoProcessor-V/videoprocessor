@@ -103,6 +103,8 @@ namespace FrameAnalysis
 		// The active-picture rectangle the record measured: copied from Bill's crop decision (read
 		// only), or the full raster when none is known. The record says which crop it measured.
 		Rect picture;
+		// M-22: true when `picture` was filled with the full-raster fallback because no crop was known.
+		bool pictureFromFallback = false;
 		uint64_t geometryGeneration = 0;
 		uint64_t sourceGeneration = 0;  // AnalysisLumaSource::generation of the measured view
 	};

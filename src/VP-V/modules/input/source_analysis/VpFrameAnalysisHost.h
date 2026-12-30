@@ -199,6 +199,7 @@ namespace VpFrameAnalysis
 			identity.colorspace = static_cast<uint32_t>(source.colorspace);
 			identity.range = source.CodesFullRange() || source.fullRangeYuv ?
 				FrameAnalysis::SourceRange::Full : FrameAnalysis::SourceRange::Limited;
+			identity.pictureFromFallback = picture.Empty();
 			identity.picture = picture.Empty() ? FrameAnalysis::Rect{ 0, 0, source.width, source.height } : picture;
 			identity.sourceGeneration = source.generation;
 			bool recordAlreadyBegun = false;

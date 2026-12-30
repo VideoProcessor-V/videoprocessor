@@ -2578,31 +2578,31 @@ namespace Vpv
 		{
 			struct Box { const char* key; const char* label; const char* tip; bool unwired; };
 			static const Box kBoxes[] = {
-				{ "camera_labels_gpu", "Compute the labels on the GPU", "Key camera_labels_gpu. The per-block camera / object labels are computed on the GPU instead of uploaded from the fit.", false },
-				{ "camera_meas_model_global", "Measurement: the model as the global candidate", "Key camera_meas_model_global. The camera model replaces the separate global search (D1).", false },
-				{ "camera_meas_guided_candidate", "Measurement: the model's prediction as a candidate", "Key camera_meas_guided_candidate. Adds the model's per-block prediction to the candidates only.", false },
-				{ "camera_meas_narrow_window", "Measurement: narrow the search around the prediction", "Key camera_meas_narrow_window. Camera blocks are searched in a small window around the prediction; a failed check searches in full.", false },
-				{ "camera_meas_e1_skip", "Measurement: skip the second sweep where the model agrees", "Key camera_meas_e1_skip.", false },
-				{ "camera_meas_static_gate", "Measurement: static blocks from the model", "Key camera_meas_static_gate. Zero motion with high confidence is taken from the model.", false },
-				{ "camera_meas_cut_skip", "Measurement: no search across a cut", "Key camera_meas_cut_skip.", false },
-				{ "camera_meas_fade_normalised", "Measurement: gain-corrected cost in a fade", "Key camera_meas_fade_normalised.", false },
-				{ "camera_meas_flash_bridge", "Measurement: bridge a flash frame", "Key camera_meas_flash_bridge.", false },
-				{ "camera_meas_temporal_seed", "Measurement: seed from the previous vector", "Key camera_meas_temporal_seed.", false },
-				{ "camera_meas_tiny_mover_roi", "Measurement: finer grid for tiny movers", "Key camera_meas_tiny_mover_roi.", false },
+				{ "camera_labels_gpu", "Compute the labels on the GPU", "Key camera_labels_gpu. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_model_global", "Measurement: the model as the global candidate", "Key camera_meas_model_global. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_guided_candidate", "Measurement: the model's prediction as a candidate", "Key camera_meas_guided_candidate. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_narrow_window", "Measurement: narrow the search around the prediction", "Key camera_meas_narrow_window. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_e1_skip", "Measurement: skip the second sweep where the model agrees", "Key camera_meas_e1_skip. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_static_gate", "Measurement: static blocks from the model", "Key camera_meas_static_gate. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_cut_skip", "Measurement: no search across a cut", "Key camera_meas_cut_skip. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_fade_normalised", "Measurement: gain-corrected cost in a fade", "Key camera_meas_fade_normalised. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_flash_bridge", "Measurement: bridge a flash frame", "Key camera_meas_flash_bridge. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_temporal_seed", "Measurement: seed from the previous vector", "Key camera_meas_temporal_seed. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_meas_tiny_mover_roi", "Measurement: finer grid for tiny movers", "Key camera_meas_tiny_mover_roi. Retired and unused; stored value is kept untouched in the file with no effect.", false },
 				// SLICE7-H-01: downstream consumers for these 5 switches are not yet wired; keep disabled in UI.
-				{ "camera_use_grain", "Use in the grain map (not yet wired)", "Key camera_use_grain. Not yet wired in downstream modules (disabled).", true },
-				{ "camera_use_detail", "Use in the detail steps (not yet wired)", "Key camera_use_detail. Not yet wired in downstream modules (disabled).", true },
-				{ "camera_use_dither", "Use in the dither vectors (not yet wired)", "Key camera_use_dither. Not yet wired in downstream modules (disabled).", true },
-				{ "camera_use_deband", "Use in the debander (not yet wired)", "Key camera_use_deband. Not yet wired in downstream modules (disabled).", true },
-				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Not yet wired in downstream modules (disabled).", true },
-				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
-				{ "camera_use_drive", "Use in Dynamic Drive (pan damping)", "Key camera_use_drive. Enables P7 camera pan-energy damping in LED Dynamic Drive (default off).", false },
+				{ "camera_use_grain", "Use in the grain map (not yet wired)", "Key camera_use_grain. Retired and unused; stored value is kept untouched in the file with no effect.", true },
+				{ "camera_use_detail", "Use in the detail steps (not yet wired)", "Key camera_use_detail. Retired and unused; stored value is kept untouched in the file with no effect.", true },
+				{ "camera_use_dither", "Use in the dither vectors (not yet wired)", "Key camera_use_dither. Retired and unused; stored value is kept untouched in the file with no effect.", true },
+				{ "camera_use_deband", "Use in the debander (not yet wired)", "Key camera_use_deband. Retired and unused; stored value is kept untouched in the file with no effect.", true },
+				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Retired and unused; stored value is kept untouched in the file with no effect.", true },
+				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder. Retired and unused; stored value is kept untouched in the file with no effect.", false },
+				{ "camera_use_drive", "Use in Dynamic Drive (pan damping)", "Key camera_use_drive. Retired and unused; stored value is kept untouched in the file with no effect.", false },
 				{ "camera_fit_water_exclude", "Fit: leave out water blocks",
-					"Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Default on when Camera model is on (set off explicitly to disable).", false },
+					"Key camera_fit_water_exclude. Retired and unused; stored value is kept untouched in the file with no effect.", false },
 				{ "camera_fit_dyn_texture", "Fit: dynamic-texture veto",
-					"Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera. Default on when Camera model is on (set off explicitly to disable).", false },
+					"Key camera_fit_dyn_texture. Retired and unused; stored value is kept untouched in the file with no effect.", false },
 				{ "camera_fit_static_camera", "Fit: static-camera hypothesis",
-					"Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit. Default off.", false },
+					"Key camera_fit_static_camera. Retired and unused; stored value is kept untouched in the file with no effect.", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Legacy camera switches (no longer used)"),
@@ -2615,8 +2615,7 @@ namespace Vpv
 			overlay->addItem(QStringLiteral("Labels (camera / object / untrusted)"), QStringLiteral("labels"));
 			overlay->addItem(QStringLiteral("Residual magnitude"), QStringLiteral("residual"));
 			overlay->addItem(QStringLiteral("Model vectors"), QStringLiteral("vectors"));
-			overlay->setToolTip(QStringLiteral("Key camera_model_overlay. A diagnostic overlay; never a default. It cannot draw yet: a "
-				"request is shown under Fallbacks engaged."));
+			overlay->setToolTip(QStringLiteral("Key camera_model_overlay. Retired and unused; stored value is kept untouched in the file with no effect."));
 			card.Form()->addRow(QStringLiteral("Diagnostic overlay"), overlay);
 
 			std::vector<QCheckBox*> boxes;

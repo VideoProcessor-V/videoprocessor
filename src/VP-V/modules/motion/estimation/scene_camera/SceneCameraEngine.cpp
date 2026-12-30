@@ -13,11 +13,13 @@
 #include "SceneCameraShaderSource.h"
 
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/core/WarmCacheMarker.h>
 
 #include <libplacebo/d3d11.h>
 
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -30,6 +32,7 @@
 #include <limits>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -120,10 +123,15 @@ namespace VpSceneCamera
 		constexpr int kNumSrvSlots = 11; // t0..t10
 		constexpr int kNumUavSlots = 21; // u0..u20 (D3D_FEATURE_LEVEL_11_1 supports 64 UAV slots)
 		constexpr int kReadbackSlots = 4;
-		constexpr size_t kRecordRingSize = 16;
+		// M-19 (Rule 1): power-of-two ring capacity = 4x kReadbackSlots (exceeds max look-ahead queue
+		// depth + async readback latency while keeping linear scans over records and skippedUnknownSeqs bounded).
+		constexpr size_t kRecordRingSize = static_cast<size_t>(kReadbackSlots) * 4u;
+		static_assert(kRecordRingSize == 16u && (kRecordRingSize & (kRecordRingSize - 1u)) == 0u,
+			"kRecordRingSize must be 16 and power-of-two");
 
-		// Derived from async readback pipeline depth (kReadbackSlots = 4): bounds incremental
-		// draw-thread fallback creation to at most 4 shaders or 4 GPU resources per render step.
+		// M-19 (Rule 1): derived from async readback pipeline depth (kReadbackSlots = 4); bounds
+		// incremental draw-thread fallback creation to at most 4 shaders or 4 GPU resources per step
+		// (37 shaders -> 10 steps; 43 resource items -> 11 steps).
 		constexpr int kShadersPerDrawStep = kReadbackSlots;
 		constexpr int kResourcesPerDrawStep = kReadbackSlots;
 		// 16 structured buffers + 1 tmp + 15 ring textures (5 pic + 5 soft + 5 sl) + 3 field/aux
@@ -173,7 +181,34 @@ namespace VpSceneCamera
 			return Fnv1aBytes(SceneCameraHlslData(), SceneCameraHlslSize());
 		}
 
-		uint64_t ComputeSceneCameraCacheKey() noexcept
+		// M-12: Mix compile-time D3D_COMPILER_VERSION and loaded d3dcompiler_47.dll PE stamp/checksum
+		// (zero extra link libs) so compiler updates automatically miss stale VPVSCAM1 cache blobs.
+		uint64_t GetD3dCompilerRuntimeFingerprint() noexcept
+		{
+			uint64_t h = Fnv1aCString("d3dcompiler", 14695981039346656037ULL);
+			const uint32_t compilerVer = static_cast<uint32_t>(D3D_COMPILER_VERSION);
+			h = Fnv1aBytes(&compilerVer, sizeof(compilerVer), h);
+			const HMODULE mod = GetModuleHandleW(L"d3dcompiler_47.dll");
+			if (mod)
+			{
+				const uint8_t* const base = reinterpret_cast<const uint8_t*>(mod);
+				const IMAGE_DOS_HEADER* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+				if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 4096)
+				{
+					const IMAGE_NT_HEADERS* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+					if (nt->Signature == IMAGE_NT_SIGNATURE)
+					{
+						const uint32_t ts = nt->FileHeader.TimeDateStamp;
+						const uint32_t cs = nt->OptionalHeader.CheckSum;
+						h = Fnv1aBytes(&ts, sizeof(ts), h);
+						h = Fnv1aBytes(&cs, sizeof(cs), h);
+					}
+				}
+			}
+			return h;
+		}
+
+		uint64_t ComputeSceneCameraCacheKey(ID3D11Device* device) noexcept
 		{
 			uint64_t h = Fnv1aCString("vpv-scene-camera-dxbc-v1", 14695981039346656037ULL);
 			h = Fnv1aBytes(SceneCameraHlslData(), SceneCameraHlslSize(), h);
@@ -184,7 +219,98 @@ namespace VpSceneCamera
 			h = Fnv1aCString("cs_5_0", h);
 			const uint32_t flags = static_cast<uint32_t>(kSceneCamCompileFlags);
 			h = Fnv1aBytes(&flags, sizeof(flags), h);
+			const uint64_t compilerFp = GetD3dCompilerRuntimeFingerprint();
+			h = Fnv1aBytes(&compilerFp, sizeof(compilerFp), h);
+			if (device)
+			{
+				int32_t luidHigh = 0;
+				uint32_t luidLow = 0;
+				const int fl = static_cast<int>(device->GetFeatureLevel());
+				ComPtr<IDXGIDevice> dxgiDevice;
+				ComPtr<IDXGIAdapter> adapter;
+				DXGI_ADAPTER_DESC desc{};
+				if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()))) &&
+					SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) &&
+					SUCCEEDED(adapter->GetDesc(&desc)))
+				{
+					luidHigh = desc.AdapterLuid.HighPart;
+					luidLow = desc.AdapterLuid.LowPart;
+				}
+				try
+				{
+					const std::string envTag = VpWarmCacheMarker::FormatAdapterEnvTag(luidHigh, luidLow, fl, false);
+					h = Fnv1aBytes(envTag.data(), envTag.size(), h);
+				}
+				catch (...)
+				{
+				}
+			}
 			return h != 0u ? h : 1u;
+		}
+
+		// M-01 + M-18: Single shared full validator for VPVSCAM1 cache objects used by BOTH
+		// HasSceneCameraShadersInPlCache and TryLoadSceneCameraShadersFromPlCache.
+		bool ValidateVpvScam1Payload(
+			const uint8_t* data,
+			size_t size,
+			uint32_t (&outSizes)[kEngineShaderCount],
+			std::string* outError)
+		{
+			if (!data || size == 0)
+			{
+				if (outError) *outError = "empty VPVSCAM1 cache payload";
+				return false;
+			}
+			if (size > kSceneCamPlCacheObjectCapBytes)
+			{
+				if (outError) *outError = "VPVSCAM1 payload exceeds object size cap";
+				return false;
+			}
+			const size_t minBytes = kSceneCamCacheHeaderBytes + static_cast<size_t>(kEngineShaderCount) * sizeof(uint32_t);
+			if (size < minBytes)
+			{
+				if (outError) *outError = "truncated VPVSCAM1 cache header";
+				return false;
+			}
+			const uint64_t magic = ReadU64LE(data + 0u);
+			const uint32_t version = ReadU32LE(data + 8u);
+			const uint32_t count = ReadU32LE(data + 12u);
+			const uint64_t hlslHash = ReadU64LE(data + 16u);
+			const uint64_t payloadFnv = ReadU64LE(data + 24u);
+			if (magic != kSceneCamCacheMagic || version != kSceneCamCacheVersion || count != static_cast<uint32_t>(kEngineShaderCount))
+			{
+				if (outError) *outError = "VPVSCAM1 header magic/version/count mismatch";
+				return false;
+			}
+			if (hlslHash != ComputeSceneCameraHlslHash())
+			{
+				if (outError) *outError = "VPVSCAM1 HLSL source hash mismatch";
+				return false;
+			}
+			const uint64_t computedFnv = Fnv1aBytes(data + kSceneCamCacheHeaderBytes, size - kSceneCamCacheHeaderBytes);
+			if (computedFnv != payloadFnv)
+			{
+				if (outError) *outError = "VPVSCAM1 payload checksum mismatch";
+				return false;
+			}
+			uint64_t totalPayload = 0;
+			const uint8_t* const table = data + kSceneCamCacheHeaderBytes;
+			for (int i = 0; i < kEngineShaderCount; ++i)
+			{
+				outSizes[i] = ReadU32LE(table + static_cast<size_t>(i) * sizeof(uint32_t));
+				if (outSizes[i] == 0u)
+				{
+					if (outError) *outError = "VPVSCAM1 zero-length DXBC entry";
+					return false;
+				}
+				totalPayload += static_cast<uint64_t>(outSizes[i]);
+			}
+			if (totalPayload == 0u || totalPayload != static_cast<uint64_t>(size - minBytes))
+			{
+				if (outError) *outError = "VPVSCAM1 payload byte length mismatch";
+				return false;
+			}
+			return true;
 		}
 
 		struct SceneCameraCB1
@@ -359,18 +485,6 @@ namespace VpSceneCamera
 			return std::fabs(m[8]) > 1e-30f;
 		}
 
-		uint32_t ComputeMaxZeroInitBytes() noexcept
-		{
-			uint32_t maxInitBytes = static_cast<uint32_t>(kHalfWidth) * static_cast<uint32_t>(kHalfHeight) * 4u;
-			for (int i = 0; i < kNumBuffers; ++i)
-			{
-				const uint32_t bytes = static_cast<uint32_t>(kBufCounts[i]) * static_cast<uint32_t>(kBufStrides[i]);
-				if (bytes > maxInitBytes)
-					maxInitBytes = bytes;
-			}
-			return maxInitBytes;
-		}
-
 		bool SnapshotCompiledBlobs(ComPtr<ID3DBlob> (&outBlobs)[kEngineShaderCount])
 		{
 			EngineBlobCache& cache = SharedEngineBlobCache();
@@ -485,7 +599,7 @@ namespace VpSceneCamera
 			sd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
 			D3D11_SUBRESOURCE_DATA init{};
 			init.pSysMem = zeroInit;
-			HRESULT hr = dev->CreateBuffer(&sd, &init, &outBuf);
+			HRESULT hr = dev->CreateBuffer(&sd, zeroInit ? &init : nullptr, &outBuf);
 			if (FAILED(hr))
 			{
 				err = FormatHr("CreateBuffer(summary) failed", hr);
@@ -523,7 +637,17 @@ namespace VpSceneCamera
 			md.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 			md.StructureByteStride = sizeof(uint32_t);
 			D3D11_SUBRESOURCE_DATA init{};
-			init.pSysMem = zeroInit;
+			std::vector<uint32_t> fallbackZero;
+			if (zeroInit)
+			{
+				init.pSysMem = zeroInit;
+			}
+			else
+			{
+				// M-24: SRV-only overlay mask (32 KB) cannot be cleared via UAV; zero-init locally instead of allocating 2.6 MB.
+				fallbackZero.assign(static_cast<size_t>(kBlockCount), 0u);
+				init.pSysMem = fallbackZero.data();
+			}
 			HRESULT hr = dev->CreateBuffer(&md, &init, &outBuf);
 			if (FAILED(hr))
 			{
@@ -693,17 +817,8 @@ namespace VpSceneCamera
 				++outShadersCreated;
 			}
 
-			std::vector<uint32_t> zeroWords;
-			try
-			{
-				zeroWords.assign((ComputeMaxZeroInitBytes() + 3u) / 4u, 0u);
-			}
-			catch (...)
-			{
-				err = "out of system memory";
-				return false;
-			}
-
+			// M-24: create GPU buffers/textures with nullptr initial data (eliminates ~2.6 MB CPU zero buffer
+			// and upload traffic); callers clear all UAVs on the GPU via ClearAllGpuResourcesOnContext().
 			uint64_t totalBytes = 0;
 			for (int i = 0; i < kNumBuffers; ++i)
 			{
@@ -711,14 +826,14 @@ namespace VpSceneCamera
 					return false;
 				char label[16] = {};
 				std::snprintf(label, sizeof(label), "B[%d]", i);
-				if (!CreateStructuredBufOnDevice(dev, kBufCounts[i], kBufStrides[i], zeroWords.data(), out.bufs[i], err, label))
+				if (!CreateStructuredBufOnDevice(dev, kBufCounts[i], kBufStrides[i], nullptr, out.bufs[i], err, label))
 					return false;
 				totalBytes += out.bufs[i].bytes;
 			}
 			if (isCancelled())
 				return false;
 			// PRECISION-OK CAMERA-SPEC-2: half-picture scratch texture (R16_FLOAT, card.cpp:33 contract)
-			if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R16_FLOAT, 2u, 0u, zeroWords.data(), out.tmp, err, "tmp"))
+			if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R16_FLOAT, 2u, 0u, nullptr, out.tmp, err, "tmp"))
 				return false;
 			totalBytes += out.tmp.bytes;
 
@@ -729,19 +844,19 @@ namespace VpSceneCamera
 				char label[24] = {};
 				std::snprintf(label, sizeof(label), "pic[%d]", i);
 				// PRECISION-OK NVOF-8BIT: CAMERA-BUILD-SPEC-2 s3 960x540 8-bit half-picture contract
-				if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R8_UNORM, 1u, 0u, zeroWords.data(), out.pic[i], err, label))
+				if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R8_UNORM, 1u, 0u, nullptr, out.pic[i], err, label))
 					return false;
 				totalBytes += out.pic[i].bytes;
 
 				std::snprintf(label, sizeof(label), "soft[%d]", i);
 				// PRECISION-OK CAMERA-SPEC-2: solid-test blurred half-picture texture (card.cpp:33)
-				if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R16_FLOAT, 2u, 0u, zeroWords.data(), out.soft[i], err, label))
+				if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R16_FLOAT, 2u, 0u, nullptr, out.soft[i], err, label))
 					return false;
 				totalBytes += out.soft[i].bytes;
 
 				std::snprintf(label, sizeof(label), "sl[%d]", i);
 				// PRECISION-OK CAMERA-SPEC-2: Scharr slope half-picture texture (card.cpp:33)
-				if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R16G16_FLOAT, 4u, 0u, zeroWords.data(), out.sl[i], err, label))
+				if (!CreateTexOnDevice(dev, kHalfWidth, kHalfHeight, DXGI_FORMAT_R16G16_FLOAT, 4u, 0u, nullptr, out.sl[i], err, label))
 					return false;
 				totalBytes += out.sl[i].bytes;
 			}
@@ -749,9 +864,9 @@ namespace VpSceneCamera
 				return false;
 
 			// Native D3D11 textures wrapped for libplacebo (120 x 68 RGBA32F: fieldIn, fieldOut, auxOut).
-			if (!CreateTexOnDevice(dev, kMatcherFieldCols, kMatcherFieldRows, DXGI_FORMAT_R32G32B32A32_FLOAT, 16u, D3D11_BIND_RENDER_TARGET, zeroWords.data(), out.fieldIn, err, "fieldIn") ||
-				!CreateTexOnDevice(dev, kMatcherFieldCols, kMatcherFieldRows, DXGI_FORMAT_R32G32B32A32_FLOAT, 16u, D3D11_BIND_RENDER_TARGET, zeroWords.data(), out.fieldOut, err, "fieldOut") ||
-				!CreateTexOnDevice(dev, kMatcherFieldCols, kMatcherFieldRows, DXGI_FORMAT_R32G32B32A32_FLOAT, 16u, D3D11_BIND_RENDER_TARGET, zeroWords.data(), out.auxOut, err, "auxOut"))
+			if (!CreateTexOnDevice(dev, kMatcherFieldCols, kMatcherFieldRows, DXGI_FORMAT_R32G32B32A32_FLOAT, 16u, D3D11_BIND_RENDER_TARGET, nullptr, out.fieldIn, err, "fieldIn") ||
+				!CreateTexOnDevice(dev, kMatcherFieldCols, kMatcherFieldRows, DXGI_FORMAT_R32G32B32A32_FLOAT, 16u, D3D11_BIND_RENDER_TARGET, nullptr, out.fieldOut, err, "fieldOut") ||
+				!CreateTexOnDevice(dev, kMatcherFieldCols, kMatcherFieldRows, DXGI_FORMAT_R32G32B32A32_FLOAT, 16u, D3D11_BIND_RENDER_TARGET, nullptr, out.auxOut, err, "auxOut"))
 			{
 				return false;
 			}
@@ -760,12 +875,12 @@ namespace VpSceneCamera
 				return false;
 
 			uint64_t summaryBytes = 0;
-			if (!CreateSummaryOnDevice(dev, zeroWords.data(), out.summaryBuf, out.summaryUav, summaryBytes, err))
+			if (!CreateSummaryOnDevice(dev, nullptr, out.summaryBuf, out.summaryUav, summaryBytes, err))
 				return false;
 			totalBytes += summaryBytes;
 
 			uint64_t maskBytes = 0;
-			if (!CreateOverlayMaskOnDevice(dev, zeroWords.data(), out.overlayMaskBuf, out.overlayMaskSrv, maskBytes, err))
+			if (!CreateOverlayMaskOnDevice(dev, nullptr, out.overlayMaskBuf, out.overlayMaskSrv, maskBytes, err))
 				return false;
 			totalBytes += maskBytes;
 
@@ -791,10 +906,13 @@ namespace VpSceneCamera
 		{
 			std::mutex mutex;
 			uint64_t globalEpoch = 1;
+			uint64_t nextInFlightToken = 1;
 			std::unordered_map<ID3D11Device*, uint64_t> deviceEpochs;
 			std::unordered_map<ID3D11Device*, std::unique_ptr<PrebuiltDeviceResources>> staged;
 			std::unordered_map<ID3D11Device*, int> activeBuilds;
-			std::unordered_map<ID3D11Device*, bool> externalInFlight;
+			// M-10: per-job token set prevents a cancelled older job from clearing a newer job's in-flight flag.
+			std::unordered_map<ID3D11Device*, std::unordered_set<uint64_t>> externalInFlightTokens;
+			std::unordered_map<ID3D11Device*, bool> legacyExternalInFlight;
 		};
 
 		PrebuildStage& SharedPrebuildStage()
@@ -906,13 +1024,16 @@ namespace VpSceneCamera
 			cache.blobs[i].Reset();
 	}
 
-	uint64_t SceneCameraShaderCacheKey() noexcept
+	uint64_t SceneCameraShaderCacheKey(ID3D11Device* device) noexcept
 	{
-		static const uint64_t kKey = ComputeSceneCameraCacheKey();
-		return kKey;
+		if (!device)
+		{
+			return ComputeSceneCameraCacheKey(nullptr);
+		}
+		return ComputeSceneCameraCacheKey(device);
 	}
 
-	bool HasSceneCameraShadersInPlCache(pl_cache cache) noexcept
+	bool HasSceneCameraShadersInPlCache(pl_cache cache, ID3D11Device* device) noexcept
 	{
 		if (!cache)
 			return false;
@@ -920,18 +1041,20 @@ namespace VpSceneCamera
 		{
 			uint64_t targetKey = 0;
 			bool found = false;
-		} probe{ SceneCameraShaderCacheKey(), false };
+		} probe{ SceneCameraShaderCacheKey(device), false };
 		pl_cache_iterate(cache, [](void* priv, pl_cache_obj obj) {
 			Probe* p = static_cast<Probe*>(priv);
-			if (p->found || obj.key != p->targetKey || !obj.data || obj.size < kSceneCamCacheHeaderBytes)
+			if (p->found || obj.key != p->targetKey || !obj.data || obj.size == 0)
 				return;
-			if (ReadU64LE(static_cast<const uint8_t*>(obj.data)) == kSceneCamCacheMagic)
+			// M-01 + M-18: run the full validator (size cap, magic/version/count, HLSL hash, FNV-1a, exact table sum).
+			uint32_t sizes[kEngineShaderCount] = {};
+			if (ValidateVpvScam1Payload(static_cast<const uint8_t*>(obj.data), obj.size, sizes, nullptr))
 				p->found = true;
 		}, &probe);
 		return probe.found;
 	}
 
-	bool TryLoadSceneCameraShadersFromPlCache(pl_cache cache, std::string* outError)
+	bool TryLoadSceneCameraShadersFromPlCache(pl_cache cache, std::string* outError, ID3D11Device* device)
 	{
 		if (AreSceneCameraShadersReady())
 			return true;
@@ -941,67 +1064,37 @@ namespace VpSceneCamera
 		struct Lookup
 		{
 			uint64_t targetKey = 0;
+			bool oversized = false;
 			std::vector<uint8_t> raw;
-		} lookup{ SceneCameraShaderCacheKey(), {} };
+		} lookup{ SceneCameraShaderCacheKey(device), false, {} };
 		pl_cache_iterate(cache, [](void* priv, pl_cache_obj obj) {
 			Lookup* l = static_cast<Lookup*>(priv);
-			if (!l->raw.empty() || obj.key != l->targetKey || !obj.data || obj.size == 0)
+			if (!l->raw.empty() || l->oversized || obj.key != l->targetKey || !obj.data || obj.size == 0)
 				return;
+			// M-18: check object size cap BEFORE copying obj.data into memory.
+			if (obj.size > kSceneCamPlCacheObjectCapBytes)
+			{
+				l->oversized = true;
+				return;
+			}
 			const uint8_t* bytes = static_cast<const uint8_t*>(obj.data);
 			l->raw.assign(bytes, bytes + obj.size);
 		}, &lookup);
 
+		if (lookup.oversized)
+		{
+			if (outError) *outError = "VPVSCAM1 payload exceeds object size cap";
+			return false;
+		}
 		if (lookup.raw.empty())
 			return false;
 
-		const size_t minBytes = kSceneCamCacheHeaderBytes + static_cast<size_t>(kEngineShaderCount) * sizeof(uint32_t);
-		if (lookup.raw.size() < minBytes)
-		{
-			if (outError) *outError = "truncated VPVSCAM1 cache header";
-			return false;
-		}
-		const uint8_t* const p = lookup.raw.data();
-		const uint64_t magic = ReadU64LE(p + 0u);
-		const uint32_t version = ReadU32LE(p + 8u);
-		const uint32_t count = ReadU32LE(p + 12u);
-		const uint64_t hlslHash = ReadU64LE(p + 16u);
-		const uint64_t payloadFnv = ReadU64LE(p + 24u);
-		if (magic != kSceneCamCacheMagic || version != kSceneCamCacheVersion || count != static_cast<uint32_t>(kEngineShaderCount))
-		{
-			if (outError) *outError = "VPVSCAM1 header magic/version/count mismatch";
-			return false;
-		}
-		if (hlslHash != ComputeSceneCameraHlslHash())
-		{
-			if (outError) *outError = "VPVSCAM1 HLSL source hash mismatch";
-			return false;
-		}
-		const uint64_t computedFnv = Fnv1aBytes(p + kSceneCamCacheHeaderBytes, lookup.raw.size() - kSceneCamCacheHeaderBytes);
-		if (computedFnv != payloadFnv)
-		{
-			if (outError) *outError = "VPVSCAM1 payload checksum mismatch";
-			return false;
-		}
-
 		uint32_t sizes[kEngineShaderCount] = {};
-		uint64_t totalPayload = 0;
-		const uint8_t* const table = p + kSceneCamCacheHeaderBytes;
-		for (int i = 0; i < kEngineShaderCount; ++i)
-		{
-			sizes[i] = ReadU32LE(table + static_cast<size_t>(i) * sizeof(uint32_t));
-			if (sizes[i] == 0u)
-			{
-				if (outError) *outError = "VPVSCAM1 zero-length DXBC entry";
-				return false;
-			}
-			totalPayload += static_cast<uint64_t>(sizes[i]);
-		}
-		if (totalPayload != static_cast<uint64_t>(lookup.raw.size() - minBytes))
-		{
-			if (outError) *outError = "VPVSCAM1 payload byte length mismatch";
+		if (!ValidateVpvScam1Payload(lookup.raw.data(), lookup.raw.size(), sizes, outError))
 			return false;
-		}
 
+		const size_t minBytes = kSceneCamCacheHeaderBytes + static_cast<size_t>(kEngineShaderCount) * sizeof(uint32_t);
+		const uint8_t* const p = lookup.raw.data();
 		ComPtr<ID3DBlob> loaded[kEngineShaderCount];
 		const uint8_t* cursor = p + minBytes;
 		for (int i = 0; i < kEngineShaderCount; ++i)
@@ -1029,7 +1122,7 @@ namespace VpSceneCamera
 		return true;
 	}
 
-	bool SerializeSceneCameraShadersToPlCacheBlob(std::vector<uint8_t>& outPlCacheBlob)
+	bool SerializeSceneCameraShadersToPlCacheBlob(std::vector<uint8_t>& outPlCacheBlob, ID3D11Device* device)
 	{
 		outPlCacheBlob.clear();
 		ComPtr<ID3DBlob> blobs[kEngineShaderCount];
@@ -1073,7 +1166,7 @@ namespace VpSceneCamera
 		if (!temp)
 			return false;
 		pl_cache_obj obj{};
-		obj.key = SceneCameraShaderCacheKey();
+		obj.key = SceneCameraShaderCacheKey(device);
 		obj.data = payload.data();
 		obj.size = payload.size();
 		obj.free = nullptr; // libplacebo memdups the payload
@@ -1100,6 +1193,13 @@ namespace VpSceneCamera
 		if (!device)
 		{
 			if (outError) *outError = "no Direct3D 11 device";
+			return false;
+		}
+		// M-11: refuse to prebuild on a removed/reset device.
+		const HRESULT removedEntry = device->GetDeviceRemovedReason();
+		if (FAILED(removedEntry))
+		{
+			if (outError) *outError = FormatHr("Direct3D 11 device removed", removedEntry);
 			return false;
 		}
 		if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1)
@@ -1159,6 +1259,13 @@ namespace VpSceneCamera
 		}
 		if (cancel && cancel->load(std::memory_order_acquire))
 			return false;
+		// M-11: re-check device-removed status before committing staged resources.
+		const HRESULT removedCommit = device->GetDeviceRemovedReason();
+		if (FAILED(removedCommit))
+		{
+			if (outError) *outError = FormatHr("Direct3D 11 device removed", removedCommit);
+			return false;
+		}
 
 		// Declare staged VRAM outside stage.mutex so VramUsers mutex never nests inside stage.mutex.
 		VpSkeleton::VramUsers::Instance().MarkActive(bundle.get(), VpSkeleton::kUserCameraModel, true);
@@ -1206,8 +1313,46 @@ namespace VpSceneCamera
 		const auto itAct = stage.activeBuilds.find(device);
 		if (itAct != stage.activeBuilds.end() && itAct->second > 0)
 			return true;
-		const auto itExt = stage.externalInFlight.find(device);
-		return itExt != stage.externalInFlight.end() && itExt->second;
+		const auto itTok = stage.externalInFlightTokens.find(device);
+		if (itTok != stage.externalInFlightTokens.end() && !itTok->second.empty())
+			return true;
+		const auto itExt = stage.legacyExternalInFlight.find(device);
+		return itExt != stage.legacyExternalInFlight.end() && itExt->second;
+	}
+
+	uint64_t AcquireSceneCameraPrebuildInFlightToken(ID3D11Device* device) noexcept
+	{
+		if (!device)
+			return 0;
+		PrebuildStage& stage = SharedPrebuildStage();
+		std::lock_guard<std::mutex> lock(stage.mutex);
+		try
+		{
+			uint64_t token = stage.nextInFlightToken++;
+			if (token == 0)
+				token = stage.nextInFlightToken++;
+			stage.externalInFlightTokens[device].insert(token);
+			return token;
+		}
+		catch (...)
+		{
+			return 0;
+		}
+	}
+
+	void ReleaseSceneCameraPrebuildInFlightToken(ID3D11Device* device, uint64_t token) noexcept
+	{
+		if (!device || token == 0)
+			return;
+		PrebuildStage& stage = SharedPrebuildStage();
+		std::lock_guard<std::mutex> lock(stage.mutex);
+		auto it = stage.externalInFlightTokens.find(device);
+		if (it != stage.externalInFlightTokens.end())
+		{
+			it->second.erase(token);
+			if (it->second.empty())
+				stage.externalInFlightTokens.erase(it);
+		}
 	}
 
 	void SetSceneCameraPrebuildInFlight(ID3D11Device* device, bool inFlight) noexcept
@@ -1217,9 +1362,9 @@ namespace VpSceneCamera
 		PrebuildStage& stage = SharedPrebuildStage();
 		std::lock_guard<std::mutex> lock(stage.mutex);
 		if (inFlight)
-			stage.externalInFlight[device] = true;
+			stage.legacyExternalInFlight[device] = true;
 		else
-			stage.externalInFlight.erase(device);
+			stage.legacyExternalInFlight.erase(device);
 	}
 
 	void ReleasePrebuiltSceneCameraDeviceResources(ID3D11Device* device)
@@ -1231,7 +1376,8 @@ namespace VpSceneCamera
 			if (device == nullptr)
 			{
 				++stage.globalEpoch;
-				stage.externalInFlight.clear();
+				stage.externalInFlightTokens.clear();
+				stage.legacyExternalInFlight.clear();
 				for (auto& entry : stage.staged)
 				{
 					if (entry.second)
@@ -1242,7 +1388,8 @@ namespace VpSceneCamera
 			else
 			{
 				++stage.deviceEpochs[device];
-				stage.externalInFlight.erase(device);
+				stage.externalInFlightTokens.erase(device);
+				stage.legacyExternalInFlight.erase(device);
 				const auto it = stage.staged.find(device);
 				if (it != stage.staged.end())
 				{
@@ -1307,10 +1454,10 @@ namespace VpSceneCamera
 		bool afterCut = false;
 		uint64_t lastFromSeq = 0;
 		uint64_t lastToSeq = 0;
-		uint64_t lastSkippedUnknownToSeq = 0;
 		uint64_t lastEra = 0;
 		bool lastEraValid = false;
 		bool lastFieldModified = false;
+		bool lastPairActive = false;
 		CropHysteresisState cropState{};
 		uint64_t clearEpoch = 1;
 		int lastFitPairIndex = -1;
@@ -1322,14 +1469,21 @@ namespace VpSceneCamera
 		int spreadShaderIdx = 0;
 		int spreadResourceIdx = 0;
 		ComPtr<ID3DBlob> spreadBlobs[kEngineShaderCount];
-		std::vector<uint32_t> spreadZeroWords;
 
 		CorrectionMode correctionMode = CorrectionMode::CameraRule;
 		TrustOption trustOption = TrustOption::A_KeepMatcher;
 
+		// M-09: bounded ring of frames skipped while !u7Known so SweepLateCuts can withdraw on late cuts.
+		struct SkippedUnknownEntry
+		{
+			uint64_t seq = 0;
+			uint64_t streamEra = 0;
+		};
 		mutable std::mutex stateMutex;
 		std::array<SceneCameraRecord, kRecordRingSize> records{};
 		size_t recordWriteIdx = 0;
+		std::array<SkippedUnknownEntry, kRecordRingSize> skippedUnknownSeqs{};
+		size_t skippedUnknownWriteIdx = 0;
 		std::string statusText = "none: waiting";
 		std::atomic<bool> sessionDisabled{ false };
 		std::string sessionDisabledReason;
@@ -1400,6 +1554,9 @@ namespace VpSceneCamera
 			const std::string clean = TrimErrorForReason(reason);
 			const std::string shown = clean.empty() ? std::string("unavailable") : clean;
 			EmitThrottledWarn(gpu, 1u, "disabled for session: " + shown);
+			// M-11: drop any staged prebuilt resources for this device BEFORE releasing the ComPtr ref.
+			if (device)
+				ReleasePrebuiltSceneCameraDeviceResources(device.Get());
 			ReleaseResources();
 			{
 				std::lock_guard<std::mutex> lock(stateMutex);
@@ -1486,17 +1643,47 @@ namespace VpSceneCamera
 			spreadResourceIdx = 0;
 			for (int i = 0; i < kEngineShaderCount; ++i)
 				spreadBlobs[i].Reset();
-			std::vector<uint32_t>().swap(spreadZeroWords);
 			allocatedBytes = 0;
 			lastFieldModified = false;
+			lastPairActive = false;
 			lastFromSeq = 0;
 			lastToSeq = 0;
-			lastSkippedUnknownToSeq = 0;
 			lastPrepareMs = 0.0;
 			pairCursor = 0;
 			hasPrev = false;
 			cropState = CropHysteresisState{};
 			lumaTracker.Reset();
+			{
+				std::lock_guard<std::mutex> lock(stateMutex);
+				skippedUnknownSeqs.fill(SkippedUnknownEntry{});
+				skippedUnknownWriteIdx = 0;
+			}
+		}
+
+		// M-24: zero all UAV-backed buffers and textures directly on the GPU (no 2.6 MB CPU zero buffer).
+		void ClearAllGpuResourcesOnContext() noexcept
+		{
+			if (!ctx)
+				return;
+			const UINT zeroUint4[4] = { 0u, 0u, 0u, 0u };
+			const FLOAT zeroFloat4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			for (int i = 0; i < kNumBuffers; ++i)
+			{
+				if (bufs[i].u)
+					ctx->ClearUnorderedAccessViewUint(bufs[i].u.Get(), zeroUint4);
+			}
+			if (summaryUav)
+				ctx->ClearUnorderedAccessViewUint(summaryUav.Get(), zeroUint4);
+			if (tmp.u) ctx->ClearUnorderedAccessViewFloat(tmp.u.Get(), zeroFloat4);
+			for (int i = 0; i < kRingSlots; ++i)
+			{
+				if (pic[i].u) ctx->ClearUnorderedAccessViewFloat(pic[i].u.Get(), zeroFloat4);
+				if (soft[i].u) ctx->ClearUnorderedAccessViewFloat(soft[i].u.Get(), zeroFloat4);
+				if (sl[i].u) ctx->ClearUnorderedAccessViewFloat(sl[i].u.Get(), zeroFloat4);
+			}
+			if (fieldIn.u) ctx->ClearUnorderedAccessViewFloat(fieldIn.u.Get(), zeroFloat4);
+			if (fieldOut.u) ctx->ClearUnorderedAccessViewFloat(fieldOut.u.Get(), zeroFloat4);
+			if (auxOut.u) ctx->ClearUnorderedAccessViewFloat(auxOut.u.Get(), zeroFloat4);
 		}
 
 		bool WrapSharedPlTextures()
@@ -1563,6 +1750,8 @@ namespace VpSceneCamera
 			}
 			allocatedBytes = bundle.allocatedBytes;
 			ready = true;
+			// M-24: zero all adopted UAV-backed resources directly on the GPU before first use.
+			ClearAllGpuResourcesOnContext();
 			gpuResetPending = false;
 			// Declare live Impl owner BEFORE releasing staged owner so kUserCameraModel never drops to 0.
 			UpdateVramDeclaration();
@@ -1573,7 +1762,7 @@ namespace VpSceneCamera
 		bool CreateSingleSpreadResourceItem(int idx, uint64_t& outItemBytes, std::string& err)
 		{
 			outItemBytes = 0;
-			const void* const zeroPtr = spreadZeroWords.data();
+			const void* const zeroPtr = nullptr;
 			if (idx >= 0 && idx < kNumBuffers)
 			{
 				char label[16] = {};
@@ -1658,7 +1847,8 @@ namespace VpSceneCamera
 			{
 				if (!WrapSharedPlTextures())
 					return false;
-				std::vector<uint32_t>().swap(spreadZeroWords);
+				// M-24: zero all UAV-backed buffers/textures directly on the GPU (no 2.6 MB CPU zero buffer).
+				ClearAllGpuResourcesOnContext();
 				spreadActive = false;
 				ready = true;
 				gpuResetPending = false;
@@ -1686,15 +1876,6 @@ namespace VpSceneCamera
 				{
 					device.Reset();
 					ctx.Reset();
-					return false;
-				}
-				try
-				{
-					spreadZeroWords.assign((ComputeMaxZeroInitBytes() + 3u) / 4u, 0u);
-				}
-				catch (...)
-				{
-					LatchSessionDisabled("out of system memory");
 					return false;
 				}
 				spreadActive = true;
@@ -1788,6 +1969,14 @@ namespace VpSceneCamera
 			if (!d3d || !d3d->device)
 			{
 				LatchSessionDisabled("not a Direct3D 11 device");
+				return false;
+			}
+			// M-11: drop staged resources and disable session immediately if the device was removed/reset.
+			const HRESULT removedHr = d3d->device->GetDeviceRemovedReason();
+			if (FAILED(removedHr))
+			{
+				ReleasePrebuiltSceneCameraDeviceResources(d3d->device);
+				LatchSessionDisabled(FormatHr("Direct3D 11 device removed", removedHr));
 				return false;
 			}
 			if (d3d->device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1)
@@ -2204,13 +2393,18 @@ namespace VpSceneCamera
 		im.hasPrev = false;
 		im.lastFromSeq = 0;
 		im.lastToSeq = 0;
-		im.lastSkippedUnknownToSeq = 0;
 		im.lastFieldModified = false;
+		im.lastPairActive = false;
 		im.cropState = CropHysteresisState{};
 		im.lumaTracker.Reset();
 		im.gpuResetPending = true;
 		++im.clearEpoch;
 		im.afterCut = (reason != nullptr && std::strcmp(reason, "waiting after a cut") == 0);
+		{
+			std::lock_guard<std::mutex> lock(im.stateMutex);
+			im.skippedUnknownSeqs.fill(Impl::SkippedUnknownEntry{});
+			im.skippedUnknownWriteIdx = 0;
+		}
 		if (reason && reason[0])
 			im.SetSilentStatus(reason);
 	}
@@ -2231,6 +2425,9 @@ namespace VpSceneCamera
 				{
 					rec = SceneCameraRecord{};
 				}
+				Impl::SkippedUnknownEntry& sk = im.skippedUnknownSeqs[i];
+				if (sk.seq != 0 && (streamEra == 0 || sk.streamEra == streamEra))
+					sk = Impl::SkippedUnknownEntry{};
 			}
 		}
 		ForgetHistory("waiting after a cut");
@@ -2242,22 +2439,29 @@ namespace VpSceneCamera
 			return;
 		Impl& im = *m_impl;
 		im.PollReadbacks(false);
-		uint64_t earliestCut = 0;
+		uint64_t candidates[kRecordRingSize * 2u] = {};
+		size_t candidateCount = 0;
 		{
 			std::lock_guard<std::mutex> lock(im.stateMutex);
 			for (size_t i = 0; i < kRecordRingSize; ++i)
 			{
 				const SceneCameraRecord& rec = im.records[i];
-				if (rec.toFrame <= 0)
-					continue;
-				if (streamEra != 0 && rec.streamEra != streamEra)
-					continue;
-				const uint64_t seq = static_cast<uint64_t>(rec.toFrame);
-				if (isConfirmedCut(seq))
-				{
-					if (earliestCut == 0 || seq < earliestCut)
-						earliestCut = seq;
-				}
+				if (rec.toFrame > 0 && (streamEra == 0 || rec.streamEra == streamEra))
+					candidates[candidateCount++] = static_cast<uint64_t>(rec.toFrame);
+				// M-09: also scan frames skipped while !u7Known so late-confirmed cuts trigger withdrawal.
+				const Impl::SkippedUnknownEntry& sk = im.skippedUnknownSeqs[i];
+				if (sk.seq != 0 && (streamEra == 0 || sk.streamEra == streamEra))
+					candidates[candidateCount++] = sk.seq;
+			}
+		}
+		uint64_t earliestCut = 0;
+		for (size_t i = 0; i < candidateCount; ++i)
+		{
+			const uint64_t seq = candidates[i];
+			if (isConfirmedCut(seq))
+			{
+				if (earliestCut == 0 || seq < earliestCut)
+					earliestCut = seq;
 			}
 		}
 		if (earliestCut != 0)
@@ -2271,6 +2475,8 @@ namespace VpSceneCamera
 		Impl& im = *m_impl;
 		const auto prepStart = std::chrono::steady_clock::now();
 		auto finish = [&](PrepareResult res) -> PrepareResult {
+			if (res == PrepareResult::Silent)
+				im.lastPairActive = false;
 			const double ms = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - prepStart).count();
 			im.RecordPrepareTiming(ms, res == PrepareResult::RunGpu);
@@ -2352,16 +2558,38 @@ namespace VpSceneCamera
 			return finish(PrepareResult::Silent);
 		}
 
-		// Entry #40 Must-Fix 2: Unknown U7 scene verdict -> silent, shown, KEEP temporal memory as after a repeat.
+		// Entry #40 Must-Fix 2 + M-02/M-09: Unknown U7 scene verdict -> silent, shown, KEEP all temporal
+		// memory (pairCursor, hasPrev, lastToSeq, GPU buffers/ring, records) intact.
+		// We intentionally do NOT bypass the contiguity check (in.fromSeq != im.lastToSeq) with a
+		// skipped-unknown shortcut:
+		//   - If the SAME pair (e.g. 4->5) is retried once U7 arrives (u7Known == true),
+		//     in.fromSeq (4) == im.lastToSeq (4) is contiguous and resumes immediately active with kept memory.
+		//   - If a non-repeat pair (4->5) is permanently skipped and (5->6) arrives next,
+		//     in.fromSeq (5) != im.lastToSeq (4) MUST fire ForgetHistory("waiting") so Hold never compares
+		//     soft[1] vs soft[4] across a missing displacement and Meas never fuses stale Rg[4*NB]/Hs[40..48].
 		if (!in.u7Known)
 		{
 			im.IncrementSilentReason(&SilentReasonCounts::unknownSceneVerdict);
 			im.unknownSceneVerdictCount.fetch_add(1u, std::memory_order_relaxed);
 			im.SetSilentStatus("scene verdict unknown");
-			const bool contiguousFromLast = (in.fromSeq != 0 && in.toSeq == in.fromSeq + 1u) &&
-				(im.lastToSeq == 0 || in.fromSeq == im.lastToSeq ||
-					(im.lastSkippedUnknownToSeq != 0 && in.fromSeq == im.lastSkippedUnknownToSeq));
-			im.lastSkippedUnknownToSeq = contiguousFromLast ? in.toSeq : 0u;
+			if (in.toSeq != 0)
+			{
+				std::lock_guard<std::mutex> lock(im.stateMutex);
+				bool seen = false;
+				for (size_t i = 0; i < kRecordRingSize; ++i)
+				{
+					if (im.skippedUnknownSeqs[i].seq == in.toSeq && im.skippedUnknownSeqs[i].streamEra == in.streamEra)
+					{
+						seen = true;
+						break;
+					}
+				}
+				if (!seen)
+				{
+					im.skippedUnknownSeqs[im.skippedUnknownWriteIdx] = Impl::SkippedUnknownEntry{ in.toSeq, in.streamEra };
+					im.skippedUnknownWriteIdx = (im.skippedUnknownWriteIdx + 1u) % kRecordRingSize;
+				}
+			}
 			return finish(PrepareResult::Silent);
 		}
 
@@ -2397,7 +2625,10 @@ namespace VpSceneCamera
 			return finish(PrepareResult::Silent);
 		}
 
-		// Spec Section 7: Gap pair or discontinuity -> clear (while preserving continuity across a skipped unknown-verdict pair).
+		// Spec Section 7 + M-02: Gap pair or discontinuity -> clear.
+		// No skipped-unknown bypass: retrying the same pair preserves in.fromSeq == im.lastToSeq and resumes
+		// immediately active; skipping ahead past a permanently skipped pair triggers ForgetHistory("waiting")
+		// so Hold and Meas never bridge across a missing displacement or stale past residuals.
 		if (in.fromSeq != 0 && in.toSeq != 0)
 		{
 			if (in.toSeq != in.fromSeq + 1u)
@@ -2407,21 +2638,18 @@ namespace VpSceneCamera
 				return finish(PrepareResult::Silent);
 			}
 			if (im.lastToSeq != 0 && in.fromSeq != im.lastToSeq)
-			{
-				if (im.lastSkippedUnknownToSeq != 0 && in.fromSeq == im.lastSkippedUnknownToSeq)
-					im.lastSkippedUnknownToSeq = 0;
-				else
-					ForgetHistory("waiting");
-			}
-			else
-			{
-				im.lastSkippedUnknownToSeq = 0;
-			}
+				ForgetHistory("waiting");
 		}
 
-		// Spec Section 7 + Entry #40 Should-Fix 5: Active picture area with derived half-block hysteresis (8 px at 1080p).
+		// Spec Section 7 + Entry #40 Should-Fix 5 + M-20/M-21: Active picture area with half-block hysteresis (8 px at 1080p).
+		const PairPictureStatus effectivePicStatus =
+			(in.pictureStatus != PairPictureStatus::Unknown)
+				? in.pictureStatus
+				: ((in.pictureRect[2] > in.pictureRect[0] && in.pictureRect[3] > in.pictureRect[1])
+					? PairPictureStatus::Known
+					: PairPictureStatus::Unknown);
 		bool cropClearedHistory = false;
-		const bool cropNonEmpty = UpdateCropWithHysteresis(im.cropState, in.pictureRect, cropClearedHistory);
+		const bool cropNonEmpty = UpdateCropWithHysteresis(im.cropState, in.pictureRect, effectivePicStatus, cropClearedHistory);
 		if (cropClearedHistory)
 		{
 			const CropHysteresisState savedCrop = im.cropState;
@@ -2451,7 +2679,7 @@ namespace VpSceneCamera
 		if (!im.cropState.hasCommitted)
 		{
 			bool reinitCleared = false;
-			if (!UpdateCropWithHysteresis(im.cropState, in.pictureRect, reinitCleared))
+			if (!UpdateCropWithHysteresis(im.cropState, in.pictureRect, effectivePicStatus, reinitCleared))
 			{
 				im.IncrementSilentReason(&SilentReasonCounts::emptyPictureArea);
 				ForgetHistory("waiting");
@@ -2736,6 +2964,7 @@ namespace VpSceneCamera
 		im.lastEra = in.streamEra;
 		im.lastEraValid = true;
 		im.lastFieldModified = historyReady && (mode == CorrectionMode::CameraRule);
+		im.lastPairActive = historyReady && (mode == CorrectionMode::CameraRule);
 
 		out.fieldModified = im.lastFieldModified;
 		out.auxValid = true;
@@ -2761,6 +2990,8 @@ namespace VpSceneCamera
 			// Exactly ONE correction mode runs (Order item b: never two in a row).
 			ok = RunCorrection(in, historyReady, m_impl->correctionMode, m_impl->trustOption, out);
 		}
+		if (!ok)
+			m_impl->lastPairActive = false;
 		const double execMs = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - execStart).count();
 		{
@@ -2815,6 +3046,11 @@ namespace VpSceneCamera
 		return m_impl && m_impl->ready && m_impl->lastFieldModified;
 	}
 
+	bool SceneCameraEngine::LastPairActive() const noexcept
+	{
+		return m_impl && m_impl->ready && m_impl->lastPairActive;
+	}
+
 	void SceneCameraEngine::SetCorrectionMode(CorrectionMode mode) noexcept
 	{
 		if (m_impl)
@@ -2866,12 +3102,17 @@ namespace VpSceneCamera
 			im.hasPrev = false;
 			im.lastFromSeq = 0;
 			im.lastToSeq = 0;
-			im.lastSkippedUnknownToSeq = 0;
 			im.lastFieldModified = false;
+			im.lastPairActive = false;
 			im.cropState = CropHysteresisState{};
 			im.lumaTracker.Reset();
 			im.gpuResetPending = true;
 			++im.clearEpoch;
+			{
+				std::lock_guard<std::mutex> lock(im.stateMutex);
+				im.skippedUnknownSeqs.fill(Impl::SkippedUnknownEntry{});
+				im.skippedUnknownWriteIdx = 0;
+			}
 		}
 	}
 

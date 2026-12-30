@@ -4566,16 +4566,17 @@ if (q.x < s.x && q.y < s.y) {
 }
 )GLSL";
 
-		// CAMERA-BUILD-SPEC-2 s6: enlarge scene-camera auxiliary error + marks (120x68 -> 240x135 at 4K lowRes=all):
-		// double stated error (.r) only for active/marked blocks (v.g > 0.0) so silent pairs (v.r == 9.0, v.g == 0.0)
-		// remain exact 9.0 matching Spec s4, copy marks (.g) and reserved fields (.ba).
+		// CAMERA-BUILD-SPEC-2 s6 + M-06: enlarge scene-camera auxiliary error + marks (120x68 -> 240x135 at 4K lowRes=all).
+		// error_scale is 2.0 on active camera pairs and 1.0 on silent pairs. Guarding on (v.g > 0.0 || v.r != 9.0)
+		// scales every active block (including unmarked active blocks with v.g == 0.0) while preserving the exact 9.0
+		// sentinel on silent pairs, GPU-rejected Hs[124] <= 0.0 frames, out-of-crop black-bar cells, row 68, and NaN fallbacks.
 		const char* const SCENE_CAM_AUX_UP_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 s = imageSize(dst);
 if (q.x < s.x && q.y < s.y) {
     vec4 v = texelFetch(src, min(q / 2, textureSize(src, 0) - ivec2(1)), 0);
-    if (v.g > 0.0)
-        v.r *= 2.0;
+    if (v.g > 0.0 || v.r != 9.0)
+        v.r *= error_scale;
     imageStore(dst, q, v);
 }
 )GLSL";
@@ -4658,15 +4659,23 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		int innerPicture[4];
 		VpUnit::PictureRect::Halved(pictureGiven, innerPicture);
 		inner->SetPictureArea(innerPicture[0], innerPicture[1], innerPicture[2], innerPicture[3]);
-		if (sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] && sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1])
+		if (static_cast<VpSceneCamera::PairPictureStatus>(sceneCameraPictureStatus) == VpSceneCamera::PairPictureStatus::EmptyDisjoint)
 		{
-			int innerScenePicture[4];
-			VpUnit::PictureRect::Halved(sceneCameraPictureGiven, innerScenePicture);
-			inner->SetSceneCameraPictureArea(innerScenePicture[0], innerScenePicture[1], innerScenePicture[2], innerScenePicture[3]);
+			inner->SetSceneCameraPictureAreaStatus(0, 0, 0, 0, VpSceneCamera::PairPictureStatus::EmptyDisjoint);
+		}
+		else if (sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] && sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1])
+		{
+			int innerScenePicture[4] = { 0, 0, 0, 0 };
+			if (VpSceneCamera::HalvePictureRectInward(sceneCameraPictureGiven, innerScenePicture))
+				inner->SetSceneCameraPictureAreaStatus(
+					innerScenePicture[0], innerScenePicture[1], innerScenePicture[2], innerScenePicture[3],
+					VpSceneCamera::PairPictureStatus::Known);
+			else
+				inner->SetSceneCameraPictureAreaStatus(0, 0, 0, 0, VpSceneCamera::PairPictureStatus::EmptyDisjoint);
 		}
 		else
 		{
-			inner->SetSceneCameraPictureArea(0, 0, 0, 0);
+			inner->SetSceneCameraPictureAreaStatus(0, 0, 0, 0, VpSceneCamera::PairPictureStatus::Unknown);
 		}
 		inner->SetSceneCameraDeferInit(sceneCameraDeferInit);
 		inner->innerOfLowRes = true;
@@ -4795,9 +4804,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					auxParams.host_readable = settings.hostReadable && auxFmt && (auxFmt->caps & PL_FMT_CAP_HOST_READABLE);
 					if (auxFmt && pl_tex_recreate(gpu, &sceneCameraAuxUp, &auxParams))
 					{
+						const float errorScale = (inner->sceneCameraEngine && inner->sceneCameraEngine->LastPairActive()) ? 2.0f : 1.0f;
+						const pl_shader_var av[1] = { { pl_var_float("error_scale"), &errorScale, true } };
 						const pl_shader_desc ad[2] = { Sampled("src", innerAux, false), Storage("dst", sceneCameraAuxUp) };
 						if (Dispatch("VideoProcessor de-judder: scene camera aux to source grid (lowRes)", nullptr,
-								SCENE_CAM_AUX_UP_BODY, ad, 2, nullptr, 0, sceneCameraAuxUp->params.w, sceneCameraAuxUp->params.h, 8))
+								SCENE_CAM_AUX_UP_BODY, ad, 2, av, 1, sceneCameraAuxUp->params.w, sceneCameraAuxUp->params.h, 8))
 							sceneCameraAuxUpValid = true;
 						else if (inner->sceneCameraEngine)
 							inner->sceneCameraEngine->NoteExternalFailure("enlarge scene camera aux dispatch failed", false);
@@ -6632,10 +6643,37 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		in.u7Cut = u7Cut;
 		in.u7Fade = u7Fade;
 		in.isRepeat = sceneCameraRepeatFrame;
-		const bool hasScenePicture = sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] &&
-			sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1];
-		for (int i = 0; i < 4; ++i)
-			in.pictureRect[i] = hasScenePicture ? sceneCameraPictureGiven[i] : pictureGiven[i];
+		const auto picStatus = static_cast<VpSceneCamera::PairPictureStatus>(sceneCameraPictureStatus);
+		if (picStatus == VpSceneCamera::PairPictureStatus::EmptyDisjoint)
+		{
+			in.pictureStatus = VpSceneCamera::PairPictureStatus::EmptyDisjoint;
+			for (int i = 0; i < 4; ++i)
+				in.pictureRect[i] = 0;
+		}
+		else
+		{
+			const bool hasScenePicture = sceneCameraPictureGiven[2] > sceneCameraPictureGiven[0] &&
+				sceneCameraPictureGiven[3] > sceneCameraPictureGiven[1];
+			const bool hasFallbackPicture = pictureGiven[2] > pictureGiven[0] && pictureGiven[3] > pictureGiven[1];
+			if (hasScenePicture)
+			{
+				in.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
+				for (int i = 0; i < 4; ++i)
+					in.pictureRect[i] = sceneCameraPictureGiven[i];
+			}
+			else if (hasFallbackPicture)
+			{
+				in.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
+				for (int i = 0; i < 4; ++i)
+					in.pictureRect[i] = pictureGiven[i];
+			}
+			else
+			{
+				in.pictureStatus = VpSceneCamera::PairPictureStatus::Unknown;
+				for (int i = 0; i < 4; ++i)
+					in.pictureRect[i] = 0;
+			}
+		}
 		in.flow = ActiveExternalFlow();
 		in.nvofFwdTex = SharedNvofFlowTexture(0);
 		in.nvofBwdTex = SharedNvofFlowTexture(1);

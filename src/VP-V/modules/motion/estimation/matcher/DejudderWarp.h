@@ -25,6 +25,7 @@ namespace VpSceneCamera
 	struct TimingTelemetry;
 	enum class CorrectionMode : uint8_t;
 	enum class TrustOption : int32_t;
+	enum class PairPictureStatus : uint8_t;
 }
 namespace VpSkeleton
 {
@@ -665,6 +666,15 @@ namespace Dejudder
 			sceneCameraPictureGiven[1] = top;
 			sceneCameraPictureGiven[2] = right;
 			sceneCameraPictureGiven[3] = bottom;
+			sceneCameraPictureStatus = (right > left && bottom > top) ? 1u : 0u;
+		}
+		void SetSceneCameraPictureAreaStatus(int left, int top, int right, int bottom, VpSceneCamera::PairPictureStatus status)
+		{
+			sceneCameraPictureGiven[0] = left;
+			sceneCameraPictureGiven[1] = top;
+			sceneCameraPictureGiven[2] = right;
+			sceneCameraPictureGiven[3] = bottom;
+			sceneCameraPictureStatus = static_cast<uint8_t>(status);
 		}
 		void SetSceneCameraDeferInit(bool on) noexcept;
 		bool SceneCameraRecordOf(uint64_t toSeq, uint64_t streamEra, VpSceneCamera::SceneCameraRecord& out) const;
@@ -963,6 +973,7 @@ namespace Dejudder
 		bool sceneCameraOuterLowResAll = false;
 		bool sceneCameraRepeatFrame = false;
 		int sceneCameraPictureGiven[4] = { 0, 0, 0, 0 };
+		uint8_t sceneCameraPictureStatus = 0; // VpSceneCamera::PairPictureStatus::Unknown
 		bool sceneCameraDeferInit = false;
 		uint8_t sceneCameraCorrectionMode = 1; // VpSceneCamera::CorrectionMode::CameraRule
 		int32_t sceneCameraTrustMode = 0;      // VpSceneCamera::TrustOption::A_KeepMatcher
@@ -1330,4 +1341,20 @@ namespace Dejudder
 		const char* ActiveGrainDefine() const;
 		void AppendGrainBindings(pl_shader_desc* descs, int& numDescs, pl_shader_var* vars, int& numVars) const;
 	};
+
+	// M-15: shared host fallback-sync helper for the scene camera model's session-disabled status.
+	// Called by VectorEngineEstimateHost so tests and production exercise the exact same seam.
+	inline void SyncSceneCameraHostFallback(
+		bool originalPathway,
+		bool sceneCameraModel,
+		const MotionWarp* dejudder,
+		const std::function<void(const FallbackCatalog::Decision&)>& syncFallback)
+	{
+		if (!syncFallback)
+			return;
+		if (!originalPathway && sceneCameraModel && dejudder != nullptr && dejudder->SceneCameraSessionDisabled())
+			syncFallback(FallbackCatalog::Engaged("camera_model", dejudder->SceneCameraSessionDisabledReason()));
+		else
+			syncFallback(FallbackCatalog::Released("camera_model"));
+	}
 }

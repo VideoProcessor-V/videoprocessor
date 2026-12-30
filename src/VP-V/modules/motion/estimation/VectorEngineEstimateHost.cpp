@@ -497,44 +497,9 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	// and reads what it did right after. No hook registered (camera guidance off) = the matcher's Estimate only, as
 	// before: nothing bound, no extra GPU work. Never for the warm-up's dummy A -> A estimate.
 	dejudder->SetWarmUp(vectorEstimate.motionEngineWarming);
-	// CAMERA-BUILD-SPEC-2 s7 (Entry #40 Should-Fix 5): resolve the scene camera's active picture area
-	// from this pair's own frames A and B in FrameAnalysis (read-only, non-blocking), falling back to
-	// dejudderPicture only when neither frame carries a valid Identity.picture (or A/B are disjoint).
+	// CAMERA-BUILD-SPEC-2 s7 (Entry #40 Should-Fix 5, M-14, M-20, M-22): resolve the scene camera's active picture area
+	// from this pair's own frames A and B in FrameAnalysis via the shared host seam helper.
 	{
-		bool hasA = false, hasB = false;
-		int rectA[4] = { 0, 0, 0, 0 };
-		int rectB[4] = { 0, 0, 0, 0 };
-		int wA = 0, hA = 0, wB = 0, hB = 0;
-		if (aSequence != 0)
-		{
-			FrameAnalysis::Record recA;
-			if (frameAnalysis.Store().Read(aSequence, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kIdentity, recA) == FrameAnalysis::ReadStatus::Ok &&
-				!recA.id.picture.Empty())
-			{
-				hasA = true;
-				rectA[0] = recA.id.picture.left;
-				rectA[1] = recA.id.picture.top;
-				rectA[2] = recA.id.picture.right;
-				rectA[3] = recA.id.picture.bottom;
-				wA = recA.id.width;
-				hA = recA.id.height;
-			}
-		}
-		if (bSequence != 0)
-		{
-			FrameAnalysis::Record recB;
-			if (frameAnalysis.Store().Read(bSequence, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kIdentity, recB) == FrameAnalysis::ReadStatus::Ok &&
-				!recB.id.picture.Empty())
-			{
-				hasB = true;
-				rectB[0] = recB.id.picture.left;
-				rectB[1] = recB.id.picture.top;
-				rectB[2] = recB.id.picture.right;
-				rectB[3] = recB.id.picture.bottom;
-				wB = recB.id.width;
-				hB = recB.id.height;
-			}
-		}
 		const bool hasFallback = dejudderPicture.available &&
 			dejudderPicture.rasterWidth == width && dejudderPicture.rasterHeight == height &&
 			dejudderPicture.right > dejudderPicture.left && dejudderPicture.bottom > dejudderPicture.top;
@@ -542,13 +507,14 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			dejudderPicture.left, dejudderPicture.top, dejudderPicture.right, dejudderPicture.bottom
 		};
 		int pairPicture[4] = { 0, 0, 0, 0 };
-		VpSceneCamera::ResolvePairPictureRect(
-			hasA, rectA, wA, hA,
-			hasB, rectB, wB, hB,
+		const VpSceneCamera::PairPictureStatus pairPictureStatus = VpSceneCamera::ResolveHostPairPictureArea(
+			frameAnalysis.Store(),
+			aSequence, bSequence,
 			width, height,
 			hasFallback, fallbackRect,
 			pairPicture);
-		dejudder->SetSceneCameraPictureArea(pairPicture[0], pairPicture[1], pairPicture[2], pairPicture[3]);
+		dejudder->SetSceneCameraPictureAreaStatus(
+			pairPicture[0], pairPicture[1], pairPicture[2], pairPicture[3], pairPictureStatus);
 	}
 	// CAMERA-BUILD-SPEC-2 (Entry #40 Should-Fix 3): on the live player, adopt background-prebuilt
 	// device resources or spread fallback creation across draw steps so first-frame draw never stalls.
@@ -584,10 +550,11 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	if (!vectorEstimate.motionEngineWarming)
 	{
 		Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
-		if (vpvSettings.sceneCameraModel && dejudder->SceneCameraSessionDisabled())
-			SyncFallback(FallbackCatalog::Engaged("camera_model", dejudder->SceneCameraSessionDisabledReason()));
-		else
-			SyncFallback(FallbackCatalog::Released("camera_model"));
+		Dejudder::SyncSceneCameraHostFallback(
+			false,
+			vpvSettings.sceneCameraModel,
+			dejudder.get(),
+			[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
 		UpdateSceneCameraStatus(vpvSettings.sceneCameraModel ? dejudder->SceneCameraStatusText() : std::string());
 	}
 	dejudder->SetWarmUp(false);

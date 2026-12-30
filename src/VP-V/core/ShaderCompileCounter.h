@@ -190,28 +190,29 @@ public:
 		const FrameResult gap = CountGap(shared);
 		FrameResult unlogged = gap;
 		FinishStages(unlogged);   // the adoption window's own gap growth is counted, as before; its owners are dropped here
-		auto countWarmMarkers = [](pl_cache c) -> int {
+		auto countMetadataMarkers = [](pl_cache c) -> int {
 			if (!c)
 				return 0;
 			int markers = 0;
 			pl_cache_iterate(c, [](void* priv, pl_cache_obj obj) {
 				constexpr uint64_t kWarmMarkerMagic = 0x5650565741524D31ULL;   // "VPVWARM1"
+				constexpr uint64_t kSceneCamMagic   = 0x5650565343414D31ULL;   // "VPVSCAM1"
 				if (obj.data != nullptr && obj.size >= 32)
 				{
 					uint64_t magic = 0;
 					std::memcpy(&magic, obj.data, sizeof(magic));
-					if (magic == kWarmMarkerMagic)
+					if (magic == kWarmMarkerMagic || magic == kSceneCamMagic)
 						++(*static_cast<int*>(priv));
 				}
 			}, &markers);
 			return markers;
 		};
 		const int before = pl_cache_objects(shared);
-		const int markersBefore = countWarmMarkers(shared);
+		const int markersBefore = countMetadataMarkers(shared);
 		if (pl_cache_load(shared, data, size) < 0)
 			return 0;
 		const Reading after = Read(shared);
-		const int markersAfter = countWarmMarkers(shared);
+		const int markersAfter = countMetadataMarkers(shared);
 		const int markerDelta = markersAfter > markersBefore ? (markersAfter - markersBefore) : 0;
 		mark_ = after;   // the adopted objects are nobody's growth
 		markValid_ = true;
