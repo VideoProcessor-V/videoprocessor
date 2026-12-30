@@ -129,14 +129,19 @@ namespace CameraSettingsTestsNs
 					(L"listed as unknown: " + std::wstring(k.begin(), k.end())).c_str());
 			Assert::IsTrue(s.problems.empty(), L"an unknown key is not an invalid value");
 			Assert::IsTrue(s.AnySet(), L"a set fit key counts as set");
-			// Owner 28 Dec 2026 camera spec: missing camera_model defaults ON, so explicit camera_model: off gates Fit().
-			Assert::IsTrue(s.model && s.Fit() == s.fit, L"missing camera_model defaults on so Fit() sees parsed fit keys");
+			// Entry #40 Must-Fix 1: camera_fit_* are retired at runtime (Fit() and ActiveProfileFit() always read OFF),
+			// while raw parsed fields remain preserved for downgrade-safe config round-trips.
+			Assert::IsTrue(s.model && s.ModelWanted(), L"missing camera_model defaults on");
+			Assert::IsFalse(s.Fit().Any(), L"retired camera_fit_* accessors always read off even with camera_model on");
+			Assert::IsFalse(s.ActiveProfileFit(true).Any(), L"ActiveProfileFit() always reads off");
 			CameraSettings off = s;
 			off.model = false;
 			Assert::IsFalse(off.Fit().Any(), L"camera_model off: the fit keys are inert");
 			CameraSettings m = s;
 			m.model = true;
-			Assert::IsTrue(m.Fit() == s.fit, L"camera_model on: the fit keys apply");
+			Assert::IsTrue(m.ModelWanted() && m.fit.waterExclude && !m.fit.dynTexture && m.fit.staticCamera, L"raw fit fields preserved");
+			Assert::IsFalse(m.Fit().Any(), L"Entry #40 Must-Fix 1: camera_model on still keeps Fit() off");
+			Assert::IsFalse(m.ActiveProfileFit(true).Any(), L"Entry #40 Must-Fix 1: ActiveProfileFit(true) stays off");
 			m.originalPathway = true;
 			Assert::IsFalse(m.Effective().Fit().Any(), L"the Original pathway forces every fit key off");
 			Assert::IsTrue(Validate("camera_fit_water_exclude", "maybe") == Verdict::Invalid, L"an invalid value is refused");
@@ -253,23 +258,26 @@ namespace CameraSettingsTestsNs
 						Assert::IsFalse(s.use.*(other.member));
 			}
 
-			// Seg-02 NEW-04 (SLICE7-H-01): camera_use_drive consumes scalar P7/P9 pan speed only and must NOT
-			// trigger P8 GPU label work (LabelsWiredAny / WiredAny remain false), while negative control
-			// camera_use_dejudder DOES set LabelsWiredAny / WiredAny.
+			// Entry #40 Must-Fix 1: raw parsed UseSwitches preserve the file values (and SLICE7-H-01 helper
+			// predicates remain pinned on raw use), while runtime Use() unconditionally returns all-OFF.
 			const CameraSettings driveOnly = TempCfg("[vpv.camera]\ncamera_model: on\ncamera_use_drive: on\n").Load();
-			Assert::IsTrue(driveOnly.Use().drive);
-			Assert::IsTrue(driveOnly.Use().WiredConsumersAny());
-			Assert::IsFalse(driveOnly.Use().LabelsWiredAny(),
+			Assert::IsTrue(driveOnly.ModelWanted() && driveOnly.use.drive, L"raw camera_use_drive preserved");
+			Assert::IsTrue(driveOnly.use.WiredConsumersAny());
+			Assert::IsFalse(driveOnly.use.LabelsWiredAny(),
 				L"NEW-04: camera_use_drive must NOT request P8 GPU labels");
-			Assert::IsFalse(driveOnly.Use().WiredAny(),
+			Assert::IsFalse(driveOnly.use.WiredAny(),
 				L"NEW-04: WiredAny() P8 label gate must stay false for camera_use_drive alone");
+			Assert::IsFalse(driveOnly.Use().Any(),
+				L"Entry #40 Must-Fix 1: retired camera_use_drive must read OFF from Use()");
 
 			const CameraSettings dejudderOnly = TempCfg("[vpv.camera]\ncamera_model: on\ncamera_use_dejudder: on\n").Load();
-			Assert::IsTrue(dejudderOnly.Use().dejudder);
-			Assert::IsTrue(dejudderOnly.Use().WiredConsumersAny());
-			Assert::IsTrue(dejudderOnly.Use().LabelsWiredAny(),
-				L"negative control: camera_use_dejudder must request P8 GPU labels");
-			Assert::IsTrue(dejudderOnly.Use().WiredAny());
+			Assert::IsTrue(dejudderOnly.ModelWanted() && dejudderOnly.use.dejudder, L"raw camera_use_dejudder preserved");
+			Assert::IsTrue(dejudderOnly.use.WiredConsumersAny());
+			Assert::IsTrue(dejudderOnly.use.LabelsWiredAny(),
+				L"negative control: raw camera_use_dejudder flag sets LabelsWiredAny");
+			Assert::IsTrue(dejudderOnly.use.WiredAny());
+			Assert::IsFalse(dejudderOnly.Use().Any(),
+				L"Entry #40 Must-Fix 1: retired camera_use_dejudder must read OFF from Use()");
 		}
 
 		TEST_METHOD(TheFileTextRoundTrips)
@@ -364,11 +372,19 @@ namespace CameraSettingsTestsNs
 			Assert::IsFalse(s.Use().Any());
 			Assert::IsTrue(s.Overlay() == OverlayMode::Off);
 			Assert::IsFalse(s.LabelsGpu());
+			// Entry #40 Must-Fix 1: even when camera_model is ON, every retired runtime accessor stays OFF
+			// while raw parsed fields remain intact for downgrade safety.
 			s.model = true;
-			Assert::IsTrue(s.Measurement().Any());
-			Assert::IsTrue(s.Use().grain && s.Use().dejudder);
-			Assert::IsTrue(s.Overlay() == OverlayMode::Vectors);
-			Assert::IsTrue(s.LabelsGpu());
+			Assert::IsTrue(s.ModelWanted(), L"negative control: camera_model IS active");
+			Assert::IsFalse(s.Measurement().Any());
+			Assert::IsFalse(s.Use().Any());
+			Assert::IsTrue(s.Overlay() == OverlayMode::Off);
+			Assert::IsFalse(s.LabelsGpu());
+			Assert::IsFalse(s.AheadFit());
+			Assert::IsFalse(s.Fit().Any());
+			Assert::IsFalse(s.ActiveProfileFit(true).Any());
+			Assert::IsTrue(s.meas.modelGlobal && s.use.grain && s.use.dejudder && s.overlay == OverlayMode::Vectors && s.labelsGpu,
+				L"raw legacy fields preserved untouched");
 		}
 	};
 }

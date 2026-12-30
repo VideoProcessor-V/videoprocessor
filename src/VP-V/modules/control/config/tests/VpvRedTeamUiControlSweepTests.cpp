@@ -906,8 +906,8 @@ namespace
 				"fast_objects: on\nfast_object_storm_ceiling: " + std::to_string(kStormSteps[i]) + "\n";
 			const QString stormHost = writePair(stormDir, kRtBaseHostIni, stormVpv.c_str());
 			const RtParsedSnapshot snap = rtLoadParsedSnapshot(stormHost);
-			require(snap.fields.fastObjects && snap.fields.fastObjectStormCeiling == kStormSteps[i],
-				"fast_object_storm_ceiling parsed mismatch");
+			require(!snap.fields.fastObjects && snap.fields.fastObjectStormCeiling == kStormSteps[i],
+				"Entry #40 Should-Fix 6: stored fast_objects=on must read false at runtime while fast_object_storm_ceiling still parses");
 			require(snap.fields.fastObjectStormCeiling > prevStorm, "fast_object_storm_ceiling must be strictly monotonic");
 			prevStorm = snap.fields.fastObjectStormCeiling;
 		}

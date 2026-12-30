@@ -72,7 +72,8 @@ namespace CameraOverlayOffTestsNs
 				s.overlay = m;
 				Assert::IsTrue(s.Overlay() == OverlayMode::Off, L"the model is off");
 				s.model = true;
-				Assert::IsTrue(s.Overlay() == m);
+				Assert::IsTrue(s.ModelWanted() && s.overlay == m, L"raw overlay preserved while camera_model is on");
+				Assert::IsTrue(s.Overlay() == OverlayMode::Off, L"Entry #40 Must-Fix 1: retired camera_model_overlay always reads Off at runtime");
 				s.originalPathway = true;
 				Assert::IsTrue(s.Overlay() == OverlayMode::Off, L"Original forces it off");
 				StatusInput in = Running();

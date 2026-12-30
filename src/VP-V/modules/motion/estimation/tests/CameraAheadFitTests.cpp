@@ -1241,7 +1241,8 @@ namespace VideoProcessorTest
 			Assert::IsFalse(c.AheadFit(), L"inert while camera_model is off");
 			Assert::IsTrue(c.AnySet() && c.Wanted(), L"shown as set");
 			c.model = true;
-			Assert::IsTrue(c.AheadFit());
+			Assert::IsTrue(c.ModelWanted() && c.aheadFit, L"raw aheadFit preserved while camera_model is on");
+			Assert::IsFalse(c.AheadFit(), L"Entry #40 Must-Fix 1: retired camera_ahead_fit always reads OFF at runtime");
 			c.originalPathway = true;
 			Assert::IsFalse(c.Effective().AheadFit() || c.Effective().aheadFit);
 			Assert::IsTrue(Vpv::Camera::Validate("camera_ahead_fit", "maybe") == Vpv::Camera::Verdict::Invalid);

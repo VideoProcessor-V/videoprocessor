@@ -13273,7 +13273,18 @@ namespace Tests
 				bool sawCameraStatus = false;
 				bool sawCameraActiveOn = false;
 				std::string lastCameraStatus;
+				std::string sceneCameraSummary;
 				std::wstring tail;
+			};
+
+			auto findSceneCameraSummary = [](const RunResult& r) -> std::string {
+				for (auto it = r.log.rbegin(); it != r.log.rend(); ++it)
+				{
+					const size_t pos = it->find("SceneCamera: summary");
+					if (pos != std::string::npos)
+						return it->substr(pos);
+				}
+				return std::string();
 			};
 
 			// Build one deterministic 2D aperiodic-in-Y, 128 px-periodic-in-X multi-scale texture (exact
@@ -13468,10 +13479,11 @@ namespace Tests
 					CountLogged(r, "De-judder motion: optical-flow engine (computed on demand") +
 					CountLogged(r, "De-judder motion: block searches (no optical-flow pair computed ahead)");
 				out.droppedFrames = r.trend.empty() ? 0ull : r.trend.back().dropped;
+				out.sceneCameraSummary = findSceneCameraSummary(r);
 
-				char summary[640];
+				char summary[960];
 				std::snprintf(summary, sizeof(summary),
-					"P0-2 [%s]: used=%llu missed=%llu share=%.1f%% (total %llu/%llu) renderTimeFallbacks=%d dropped=%llu camera=\"%s\" fallbacks=\"%s\"\n",
+					"P0-2 [%s]: used=%llu missed=%llu share=%.1f%% (total %llu/%llu) renderTimeFallbacks=%d dropped=%llu camera=\"%s\" fallbacks=\"%s\" scSummary=\"%s\"\n",
 					label,
 					out.metrics.taken,
 					out.metrics.missed,
@@ -13481,7 +13493,8 @@ namespace Tests
 					out.renderTimeNvofFallbacks,
 					static_cast<unsigned long long>(out.droppedFrames),
 					out.lastCameraStatus.empty() ? "(absent)" : out.lastCameraStatus.c_str(),
-					r.fallbacksStatus.c_str());
+					r.fallbacksStatus.c_str(),
+					out.sceneCameraSummary.empty() ? "(none)" : out.sceneCameraSummary.c_str());
 				Logger::WriteMessage(summary);
 
 				AssertSourceKeptTime(r, wLabel.c_str());
@@ -13522,21 +13535,401 @@ namespace Tests
 				const LegOutcome off = runLeg(offLabel.c_str(), fc.dv, false);
 				const LegOutcome on = runLeg(onLabel.c_str(), fc.dv, true);
 
-				char cmp[384];
+				char cmp[640];
 				std::snprintf(cmp, sizeof(cmp),
-					"P0-2 Parity [%s]: OFF=%.1f%% (%llu/%llu, drops=%llu) vs ON=%.1f%% (%llu/%llu, drops=%llu) camera=\"%s\"\n",
+					"P0-2 Parity [%s]: OFF=%.1f%% (%llu/%llu, missed=%llu, drops=%llu, rtFallbacks=%d) vs ON=%.1f%% (%llu/%llu, missed=%llu, drops=%llu, rtFallbacks=%d) camera=\"%s\"\n",
 					fc.formatName,
-					off.metrics.shareUsedPct(), off.metrics.taken, off.metrics.taken + off.metrics.missed,
-					static_cast<unsigned long long>(off.droppedFrames),
-					on.metrics.shareUsedPct(), on.metrics.taken, on.metrics.taken + on.metrics.missed,
-					static_cast<unsigned long long>(on.droppedFrames),
+					off.metrics.shareUsedPct(), off.metrics.taken, off.metrics.taken + off.metrics.missed, off.metrics.missed,
+					static_cast<unsigned long long>(off.droppedFrames), off.renderTimeNvofFallbacks,
+					on.metrics.shareUsedPct(), on.metrics.taken, on.metrics.taken + on.metrics.missed, on.metrics.missed,
+					static_cast<unsigned long long>(on.droppedFrames), on.renderTimeNvofFallbacks,
 					on.lastCameraStatus.c_str());
 				Logger::WriteMessage(cmp);
+				if (!on.sceneCameraSummary.empty())
+					Logger::WriteMessage(("P0-2 SceneCamera summary [" + std::string(fc.formatName) + "]: " + on.sceneCameraSummary + "\n").c_str());
 
-				Assert::IsTrue(on.metrics.shareUsedPct() >= off.metrics.shareUsedPct() - 5.0,
-					(HarnessWide(fc.formatName) + L": camera_model=on pairs-in-time share must not degrade vs camera_model=off: " +
+				// Entry #40 Test (a): zero slack — pairs in time, misses, dropped frames, and render-time fallbacks
+				// with camera_model=on must NOT be worse than camera_model=off.
+				Assert::IsTrue(on.metrics.shareUsedPct() >= off.metrics.shareUsedPct(),
+					(HarnessWide(fc.formatName) + L": camera_model=on pairs-in-time share must be >= camera_model=off (no slack): " +
+						HarnessWide(cmp) + L"\nOFF tail:\n" + off.tail + L"\nON tail:\n" + on.tail).c_str());
+				Assert::IsTrue(on.metrics.missed <= off.metrics.missed,
+					(HarnessWide(fc.formatName) + L": camera_model=on missed pairs must be <= camera_model=off: " +
+						HarnessWide(cmp) + L"\nOFF tail:\n" + off.tail + L"\nON tail:\n" + on.tail).c_str());
+				Assert::IsTrue(on.droppedFrames <= off.droppedFrames,
+					(HarnessWide(fc.formatName) + L": camera_model=on dropped frames must be <= camera_model=off: " +
+						HarnessWide(cmp) + L"\nOFF tail:\n" + off.tail + L"\nON tail:\n" + on.tail).c_str());
+				Assert::IsTrue(on.renderTimeNvofFallbacks <= off.renderTimeNvofFallbacks,
+					(HarnessWide(fc.formatName) + L": camera_model=on render-time NVOF fallbacks must be <= camera_model=off: " +
 						HarnessWide(cmp) + L"\nOFF tail:\n" + off.tail + L"\nON tail:\n" + on.tail).c_str());
 			}
+		}
+
+		// Entry #40 Test (b): real Original mode and VP-V camera_model=off bit-for-bit picture parity
+		// through the real VideoProcessorVPRenderer.dll player path. When VP_TEST_PRE_CAMERA_DLL is set
+		// to a pre-camera (985feb71c) DLL, also verifies 0-code bit-exact equality against that build.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SceneCameraOriginalAndOffBitExactPictureParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SceneCameraOriginalAndOffBitExactPictureParity)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("SceneCameraOriginalAndOffBitExactPictureParity")) return;
+
+			constexpr int kW = 1920;
+			constexpr int kH = 1080;
+			constexpr int kPoolFrames = 16;
+			constexpr int kShiftPx = 4;
+			constexpr int kPeriodX = 64;
+			auto hash01 = [](uint32_t x, uint32_t y, uint32_t seed) -> float {
+				uint32_t h = x * 0x27d4eb2du ^ y * 0x165667b1u ^ seed * 0x9e3779b9u;
+				h ^= h >> 15;
+				h *= 0x85ebca6bu;
+				h ^= h >> 13;
+				h *= 0xc2b2ae35u;
+				h ^= h >> 16;
+				return static_cast<float>(h & 0x00ffffffu) / static_cast<float>(0x01000000u);
+			};
+			auto smoothNoiseOctave = [&](int x, int y, int cellX, int cellY, uint32_t seed) -> float {
+				const int nx = kPeriodX / cellX;
+				const int gx0 = (x / cellX) % nx;
+				const int gx1 = (gx0 + 1) % nx;
+				const int gy0 = y / cellY;
+				const int gy1 = gy0 + 1;
+				const float tx = static_cast<float>(x % cellX) / static_cast<float>(cellX);
+				const float ty = static_cast<float>(y % cellY) / static_cast<float>(cellY);
+				const float sx = tx * tx * (3.0f - 2.0f * tx);
+				const float sy = ty * ty * (3.0f - 2.0f * ty);
+				const float c00 = hash01(static_cast<uint32_t>(gx0), static_cast<uint32_t>(gy0), seed);
+				const float c10 = hash01(static_cast<uint32_t>(gx1), static_cast<uint32_t>(gy0), seed);
+				const float c01 = hash01(static_cast<uint32_t>(gx0), static_cast<uint32_t>(gy1), seed);
+				const float c11 = hash01(static_cast<uint32_t>(gx1), static_cast<uint32_t>(gy1), seed);
+				const float top = c00 + (c10 - c00) * sx;
+				const float bot = c01 + (c11 - c01) * sx;
+				return top + (bot - top) * sy;
+			};
+			std::vector<uint16_t> picture(static_cast<size_t>(kW) * kH);
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+				{
+					const float t = 0.55f * smoothNoiseOctave(x, y, 8, 8, 1u)
+						+ 0.30f * smoothNoiseOctave(x, y, 16, 16, 2u)
+						+ 0.15f * smoothNoiseOctave(x, y, 32, 32, 3u);
+					picture[static_cast<size_t>(y) * kW + static_cast<size_t>(x)] = static_cast<uint16_t>(100.0f + t * 800.0f);
+				}
+			}
+
+			auto captureCodes = [&](const char* label, const std::string& extra, const std::string& dllOverride, int& outW, int& outH) -> std::vector<int> {
+				struct DllRestoreGuard
+				{
+					std::string prev;
+					explicit DllRestoreGuard(const std::string& next) : prev(g_harnessRendererDll) { g_harnessRendererDll = next; }
+					~DllRestoreGuard() { g_harnessRendererDll = prev; }
+				} dllGuard(dllOverride);
+
+				g_harnessWidth = kW;
+				g_harnessHeight = kH;
+				g_harnessLumaPicture = picture;
+				g_harnessLumaShift = kShiftPx;
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.waitForRendering = true;
+				plan.captureAtSeconds = 2.0;
+				plan.retryRefusedCapture = true;
+				plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, true, extra, false, &plan);
+				g_harnessLumaPicture.clear();
+				g_harnessLumaShift = 0;
+
+				const std::wstring wLabel = HarnessWide(label);
+				Assert::IsTrue(r.created && r.presented, (wLabel + L": must create and present\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.captureMetadata.empty(), (wLabel + L": capture metadata missing\n" + r.Tail()).c_str());
+				const std::vector<int> codes = LoadCaptureCodesExact(r.captureMetadata, outW, outH);
+				Assert::IsFalse(codes.empty(), (wLabel + L": failed to load capture codes").c_str());
+				return codes;
+			};
+
+			auto assertBitExact = [](const char* label, const std::vector<int>& a, int aw, int ah, const std::vector<int>& b, int bw, int bh) {
+				const std::wstring wLabel = HarnessWide(label);
+				Assert::AreEqual(aw, bw, (wLabel + L": capture width mismatch").c_str());
+				Assert::AreEqual(ah, bh, (wLabel + L": capture height mismatch").c_str());
+				Assert::AreEqual(a.size(), b.size(), (wLabel + L": capture code count mismatch").c_str());
+				int maxDiff = 0;
+				size_t diffCount = 0;
+				for (size_t i = 0; i < a.size(); ++i)
+				{
+					const int d = std::abs(a[i] - b[i]);
+					if (d > maxDiff) maxDiff = d;
+					if (d != 0) ++diffCount;
+				}
+				char msg[256];
+				std::snprintf(msg, sizeof(msg), "Test(b) [%s]: %dx%d diffCount=%zu maxDiff=%d\n", label, aw, ah, diffCount, maxDiff);
+				Logger::WriteMessage(msg);
+				Assert::AreEqual<size_t>(0u, diffCount, (wLabel + L": expected 0-code bit-exact equality; " + HarnessWide(msg)).c_str());
+			};
+
+			const std::string baseExact = std::string(kStillPictureSettings) + "temporal_dither: off\n";
+			const std::string origCamOn = baseExact + "[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_model: on\n";
+			const std::string origCamOff = baseExact + "[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_model: off\n";
+			const std::string vpvCamOff = baseExact + "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model: off\n";
+			const std::string vpvCamOffLegacy = baseExact +
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[vprenderer.Default]\nfast_objects: on\n"
+				"[vpv.camera]\ncamera_model: off\ncamera_use_dejudder: on\ncamera_use_drive: on\ncamera_model_overlay: labels\n";
+
+			int wOrigOn = 0, hOrigOn = 0, wOrigOff = 0, hOrigOff = 0;
+			const std::vector<int> codesOrigOn = captureCodes("Original camera_model=on", origCamOn, "", wOrigOn, hOrigOn);
+			const std::vector<int> codesOrigOff = captureCodes("Original camera_model=off", origCamOff, "", wOrigOff, hOrigOff);
+			assertBitExact("Original camera_model=on vs camera_model=off", codesOrigOn, wOrigOn, hOrigOn, codesOrigOff, wOrigOff, hOrigOff);
+
+			int wVpvOff = 0, hVpvOff = 0, wVpvOffLeg = 0, hVpvOffLeg = 0;
+			const std::vector<int> codesVpvOff = captureCodes("VP-V camera_model=off", vpvCamOff, "", wVpvOff, hVpvOff);
+			const std::vector<int> codesVpvOffLeg = captureCodes("VP-V camera_model=off + legacy switches", vpvCamOffLegacy, "", wVpvOffLeg, hVpvOffLeg);
+			assertBitExact("VP-V camera_model=off vs camera_model=off + retired switches + fast_objects",
+				codesVpvOff, wVpvOff, hVpvOff, codesVpvOffLeg, wVpvOffLeg, hVpvOffLeg);
+
+			// Optional cross-build bit-exact comparison against pre-camera (985feb71c) DLL when provided.
+			char* preDllEnv = nullptr;
+			size_t preDllLen = 0;
+			std::string preCameraDll;
+			if (_dupenv_s(&preDllEnv, &preDllLen, "VP_TEST_PRE_CAMERA_DLL") == 0 && preDllEnv && preDllEnv[0] != '\0')
+				preCameraDll = preDllEnv;
+			std::free(preDllEnv);
+			if (!preCameraDll.empty())
+			{
+				Assert::IsTrue(GetFileAttributesA(preCameraDll.c_str()) != INVALID_FILE_ATTRIBUTES,
+					(L"VP_TEST_PRE_CAMERA_DLL not found: " + HarnessWide(preCameraDll)).c_str());
+				int wPreOrig = 0, hPreOrig = 0, wPreOff = 0, hPreOff = 0;
+				const std::vector<int> codesPreOrig = captureCodes("Pre-camera 985feb71c Original", origCamOff, preCameraDll, wPreOrig, hPreOrig);
+				const std::vector<int> codesPreOff = captureCodes("Pre-camera 985feb71c VP-V off", vpvCamOff, preCameraDll, wPreOff, hPreOff);
+				assertBitExact("Current vs 985feb71c Original mode", codesOrigOff, wOrigOff, hOrigOff, codesPreOrig, wPreOrig, hPreOrig);
+				assertBitExact("Current vs 985feb71c VP-V camera_model=off", codesVpvOff, wVpvOff, hVpvOff, codesPreOff, wPreOff, hPreOff);
+			}
+			else
+			{
+				Logger::WriteMessage("Test(b): self-DLL bit-exact checks passed; set VP_TEST_PRE_CAMERA_DLL to also compare against pre-camera build 985feb71c.\n");
+			}
+
+			// Negative control: panning 2D textured V210 stream with camera_model=on activates 'on, solid ...'.
+			g_harnessWidth = kW;
+			g_harnessHeight = kH;
+			g_harnessQueueCapacity = 16;
+			g_harnessDelayBudgetMs = 200;
+			g_harnessLumaPicture = picture;
+			g_harnessLumaShift = kShiftPx;
+			bool sawActiveOn = false;
+			std::string lastCam;
+			double lastPoll = 4.0;
+			FramePlan negPlan;
+			negPlan.rateNumerator = 24000;
+			negPlan.rateDenominator = 1001;
+			negPlan.preRenderCount = kPoolFrames;
+			negPlan.tick = [&](IVideoRenderer& rend, double elapsedSec) {
+				if (elapsedSec < 5.0 || elapsedSec - lastPoll < 1.5)
+					return;
+				lastPoll = elapsedSec;
+				CString modSt;
+				if (VpvCalls::GetModuleStatus(&rend, "vp", modSt))
+				{
+					const std::string text = CStringA(modSt).GetString();
+					size_t at = text.compare(0, 7, "camera=") == 0 ? 7 : text.find("\ncamera=");
+					if (at != std::string::npos)
+					{
+						if (at != 7) at += 8;
+						const size_t end = text.find('\n', at);
+						const std::string line = end == std::string::npos ? text.substr(at) : text.substr(at, end - at);
+						lastCam = line;
+						if (line.compare(0, 3, "on,") == 0)
+							sawActiveOn = true;
+					}
+				}
+			};
+			const RunResult negRes = Run(VideoFrameEncoding::V210, "gpu", 12.0, true,
+				"dejudder_strength: 0.25\ncapture_upload: early\n[vpv.camera]\ncamera_model: on\n", false, &negPlan);
+			g_harnessDelayBudgetMs = 0;
+			g_harnessLumaPicture.clear();
+			g_harnessLumaShift = 0;
+			if (!negRes.cameraStatus.empty())
+			{
+				lastCam = negRes.cameraStatus;
+				if (lastCam.compare(0, 3, "on,") == 0)
+					sawActiveOn = true;
+			}
+			Assert::IsTrue(sawActiveOn,
+				(L"Test(b) negative control: panning 2D stream with camera_model=on must reach 'on, solid ...' (last=\"" +
+					HarnessWide(lastCam) + L"\")\n" + negRes.Tail()).c_str());
+		}
+
+		// Entry #40 Test (c): real 3:2 pulldown (23.976p in 59.94p) through the real player path + real NVIDIA NVOF unit.
+		// Proves zero second NVOF camera session, 1:1 NVOF pair cadence per unique film frame (not doubled/60p),
+		// scene camera reaching 'on, solid ...', and teardown SceneCamera summary showing active > 0 and repeat > 0.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SceneCameraPulldownAndSingleNvofPairLivePlayerProof)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SceneCameraPulldownAndSingleNvofPairLivePlayerProof)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("SceneCameraPulldownAndSingleNvofPairLivePlayerProof")) return;
+
+			constexpr int kW = 1920;
+			constexpr int kH = 1080;
+			constexpr int kPoolFrames = 16;
+			constexpr int kShiftPx = 4;
+			constexpr int kPeriodX = 64;
+			auto hash01 = [](uint32_t x, uint32_t y, uint32_t seed) -> float {
+				uint32_t h = x * 0x27d4eb2du ^ y * 0x165667b1u ^ seed * 0x9e3779b9u;
+				h ^= h >> 15;
+				h *= 0x85ebca6bu;
+				h ^= h >> 13;
+				h *= 0xc2b2ae35u;
+				h ^= h >> 16;
+				return static_cast<float>(h & 0x00ffffffu) / static_cast<float>(0x01000000u);
+			};
+			auto smoothNoiseOctave = [&](int x, int y, int cellX, int cellY, uint32_t seed) -> float {
+				const int nx = kPeriodX / cellX;
+				const int gx0 = (x / cellX) % nx;
+				const int gx1 = (gx0 + 1) % nx;
+				const int gy0 = y / cellY;
+				const int gy1 = gy0 + 1;
+				const float tx = static_cast<float>(x % cellX) / static_cast<float>(cellX);
+				const float ty = static_cast<float>(y % cellY) / static_cast<float>(cellY);
+				const float sx = tx * tx * (3.0f - 2.0f * tx);
+				const float sy = ty * ty * (3.0f - 2.0f * ty);
+				const float c00 = hash01(static_cast<uint32_t>(gx0), static_cast<uint32_t>(gy0), seed);
+				const float c10 = hash01(static_cast<uint32_t>(gx1), static_cast<uint32_t>(gy0), seed);
+				const float c01 = hash01(static_cast<uint32_t>(gx0), static_cast<uint32_t>(gy1), seed);
+				const float c11 = hash01(static_cast<uint32_t>(gx1), static_cast<uint32_t>(gy1), seed);
+				const float top = c00 + (c10 - c00) * sx;
+				const float bot = c01 + (c11 - c01) * sx;
+				return top + (bot - top) * sy;
+			};
+			std::vector<uint16_t> picture(static_cast<size_t>(kW) * kH);
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+				{
+					const float t = 0.55f * smoothNoiseOctave(x, y, 8, 8, 1u)
+						+ 0.30f * smoothNoiseOctave(x, y, 16, 16, 2u)
+						+ 0.15f * smoothNoiseOctave(x, y, 32, 32, 3u);
+					picture[static_cast<size_t>(y) * kW + static_cast<size_t>(x)] = static_cast<uint16_t>(100.0f + t * 800.0f);
+				}
+			}
+
+			const std::string extra = "dejudder_strength: 0.25\ncapture_upload: early\n[vpv.camera]\ncamera_model: on\n";
+			// Warm shader cache first so the timed pulldown leg measures steady-state NVOF + camera behavior.
+			{
+				g_harnessWidth = kW;
+				g_harnessHeight = kH;
+				g_harnessQueueCapacity = 16;
+				g_harnessDelayBudgetMs = 200;
+				g_harnessLumaPicture = picture;
+				g_harnessLumaShift = kShiftPx;
+				FramePlan warm;
+				warm.rateNumerator = 60000;
+				warm.rateDenominator = 1001;
+				warm.preRenderCount = kPoolFrames;
+				warm.step = [](int n) { return FrameStep{ true, (n / 5) * 2 + ((n % 5) >= 2 ? 1 : 0), 0 }; };
+				const RunResult warmRes = Run(VideoFrameEncoding::V210, "gpu", 25.0, true, extra, false, &warm,
+					"De-judder: motion estimated", 0.25);
+				g_harnessDelayBudgetMs = 0;
+				g_harnessLumaPicture.clear();
+				g_harnessLumaShift = 0;
+				Assert::IsTrue(warmRes.stopSeenSeconds >= 0.0,
+					(L"Test(c) pre-warm did not reach 'De-judder: motion estimated'\n" + warmRes.Tail()).c_str());
+			}
+
+			g_harnessWidth = kW;
+			g_harnessHeight = kH;
+			g_harnessQueueCapacity = 16;
+			g_harnessDelayBudgetMs = 200;
+			g_harnessLumaPicture = picture;
+			g_harnessLumaShift = kShiftPx;
+
+			bool sawActiveOn = false;
+			std::string lastCam;
+			double lastPoll = 8.0;
+			FramePlan plan;
+			plan.rateNumerator = 60000;
+			plan.rateDenominator = 1001;
+			plan.preRenderCount = kPoolFrames;
+			plan.step = [](int n) { return FrameStep{ true, (n / 5) * 2 + ((n % 5) >= 2 ? 1 : 0), 0 }; };
+			plan.tick = [&](IVideoRenderer& rend, double elapsedSec) {
+				if (elapsedSec < 9.0 || elapsedSec - lastPoll < 2.0)
+					return;
+				lastPoll = elapsedSec;
+				CString modSt;
+				if (VpvCalls::GetModuleStatus(&rend, "vp", modSt))
+				{
+					const std::string text = CStringA(modSt).GetString();
+					size_t at = text.compare(0, 7, "camera=") == 0 ? 7 : text.find("\ncamera=");
+					if (at != std::string::npos)
+					{
+						if (at != 7) at += 8;
+						const size_t end = text.find('\n', at);
+						const std::string line = end == std::string::npos ? text.substr(at) : text.substr(at, end - at);
+						lastCam = line;
+						if (line.compare(0, 3, "on,") == 0)
+							sawActiveOn = true;
+					}
+				}
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 20.0, true, extra, false, &plan);
+			g_harnessDelayBudgetMs = 0;
+			g_harnessLumaPicture.clear();
+			g_harnessLumaShift = 0;
+			if (!r.cameraStatus.empty())
+			{
+				lastCam = r.cameraStatus;
+				if (lastCam.compare(0, 3, "on,") == 0)
+					sawActiveOn = true;
+			}
+
+			const AheadPairMetrics m = ParseAheadPairMetrics(r);
+			const unsigned long long totalPairs = m.totalTaken + m.totalMissed;
+			const unsigned long long uniqueFilmFrames = (static_cast<unsigned long long>(r.framesSent) * 2ull + 4ull) / 5ull;
+
+			unsigned long long scTotal = 0, scActive = 0, scWarm = 0, scRepeat = 0;
+			std::string scSummaryLine;
+			for (auto it = r.log.rbegin(); it != r.log.rend(); ++it)
+			{
+				const size_t pos = it->find("SceneCamera: summary");
+				if (pos != std::string::npos)
+				{
+					scSummaryLine = it->substr(pos);
+					std::sscanf(scSummaryLine.c_str(),
+						"SceneCamera: summary total=%llu active=%llu silent(warm=%llu repeat=%llu",
+						&scTotal, &scActive, &scWarm, &scRepeat);
+					break;
+				}
+			}
+
+			char msg[640];
+			std::snprintf(msg, sizeof(msg),
+				"Test(c) pulldown: framesSent=%zu uniqueFilm~%llu nvofTotalPairs=%llu used=%llu missed=%llu share=%.1f%% scTotal=%llu scActive=%llu scRepeat=%llu camera=\"%s\" summary=\"%s\"\n",
+				r.framesSent, uniqueFilmFrames, totalPairs, m.taken, m.missed, m.shareUsedPct(),
+				scTotal, scActive, scRepeat, lastCam.c_str(), scSummaryLine.c_str());
+			Logger::WriteMessage(msg);
+
+			Assert::IsTrue(r.presented, (L"Test(c): must present 3:2 pulldown frames\n" + r.Tail()).c_str());
+			Assert::AreEqual(0, CountLogged(r, "the camera fit's own optical-flow session"),
+				(L"Test(c): must NEVER open a second NVOF camera session\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("nvof camera session") == std::string::npos,
+				(L"Test(c): 'nvof camera session' fallback must never engage\n" + r.Tail()).c_str());
+			Assert::IsTrue(uniqueFilmFrames > 100ull, (L"Test(c): insufficient pulldown frames sent: " + HarnessWide(msg)).c_str());
+			Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
+				(L"Test(c): requires >= 80% NVIDIA ahead pairs used in time: " + HarnessWide(msg) + L"\n" + r.Tail()).c_str());
+			Assert::IsTrue(totalPairs <= uniqueFilmFrames + 16ull,
+				(L"Test(c): NVOF pairs must run ~1:1 with unique 23.976p film cadence (not doubled/60p): " + HarnessWide(msg) + L"\n" + r.Tail()).c_str());
+			Assert::IsTrue(sawActiveOn,
+				(L"Test(c): scene camera must reach active 'on, solid ...' state on 3:2 pulldown: " + HarnessWide(msg) + L"\n" + r.Tail()).c_str());
+			Assert::IsFalse(scSummaryLine.empty(),
+				(L"Test(c): teardown must log 'SceneCamera: summary'\n" + r.Tail()).c_str());
+			Assert::IsTrue(scActive > 0ull,
+				(L"Test(c): SceneCamera: summary must report active > 0: " + HarnessWide(msg)).c_str());
+			Assert::IsTrue(scRepeat > 0ull,
+				(L"Test(c): SceneCamera: summary must report repeat > 0 (player repeat detection kept memory alive): " + HarnessWide(msg)).c_str());
 		}
 	};
 }

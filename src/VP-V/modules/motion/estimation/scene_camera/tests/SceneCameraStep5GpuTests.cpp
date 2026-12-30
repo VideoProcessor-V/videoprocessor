@@ -54,6 +54,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/WarmCacheMarker.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/estimation/EstimateState.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
@@ -82,6 +83,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -698,12 +700,94 @@ namespace VideoProcessorTest
 			in.filmRateHz = filmRateHz;
 			in.opticalFlowEnabled = true;
 			in.estSplit = false;
+			in.u7Known = true;
 			in.u7Cut = false;
 			in.u7Fade = false;
 			in.isRepeat = false;
 			in.flow = flow;
 			return in;
 		}
+
+		// Plain U7 scene-verdict callback for standalone MotionWarp tests (Entry #40 Must-Fix 2: fail-closed default).
+		bool Step5GpuKnownNoCutNoFadeVerdict(uint64_t, bool& cutOut, bool& fadeOut, const char** whyOut)
+		{
+			cutOut = false;
+			fadeOut = false;
+			if (whyOut)
+				*whyOut = nullptr;
+			return true;
+		}
+
+		void Step5GpuBindKnownVerdict(Dejudder::MotionWarp& warp, uint64_t seq)
+		{
+			warp.SetSceneVerdictReader(&Step5GpuKnownNoCutNoFadeVerdict);
+			warp.SetSkeletonMemo(nullptr, seq);
+		}
+
+		std::atomic<uint64_t> g_step5GpuUnknownVerdictSeq{ 0 };
+
+		bool Step5GpuVerdictWithUnknownSeq(uint64_t seq, bool& cutOut, bool& fadeOut, const char** whyOut)
+		{
+			cutOut = false;
+			fadeOut = false;
+			if (g_step5GpuUnknownVerdictSeq.load(std::memory_order_acquire) == seq)
+			{
+				if (whyOut)
+					*whyOut = "test: verdict unknown";
+				return false;
+			}
+			if (whyOut)
+				*whyOut = nullptr;
+			return true;
+		}
+
+		struct Step5GpuScopedUnknownVerdictSeq
+		{
+			explicit Step5GpuScopedUnknownVerdictSeq(uint64_t seq)
+			{
+				g_step5GpuUnknownVerdictSeq.store(seq, std::memory_order_release);
+			}
+			~Step5GpuScopedUnknownVerdictSeq()
+			{
+				g_step5GpuUnknownVerdictSeq.store(0u, std::memory_order_release);
+			}
+			Step5GpuScopedUnknownVerdictSeq(const Step5GpuScopedUnknownVerdictSeq&) = delete;
+			Step5GpuScopedUnknownVerdictSeq& operator=(const Step5GpuScopedUnknownVerdictSeq&) = delete;
+		};
+
+		struct Step5GpuScopedPrebuildCleanup
+		{
+			ID3D11Device* device = nullptr;
+			explicit Step5GpuScopedPrebuildCleanup(ID3D11Device* d) : device(d) {}
+			~Step5GpuScopedPrebuildCleanup()
+			{
+				if (device)
+				{
+					VpSceneCamera::SetSceneCameraPrebuildInFlight(device, false);
+					VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(device);
+				}
+				if (!VpSceneCamera::AreSceneCameraShadersReady())
+				{
+					std::string ignoreErr;
+					(void)VpSceneCamera::PrecompileAllSceneCameraShaders(&ignoreErr);
+				}
+			}
+			Step5GpuScopedPrebuildCleanup(const Step5GpuScopedPrebuildCleanup&) = delete;
+			Step5GpuScopedPrebuildCleanup& operator=(const Step5GpuScopedPrebuildCleanup&) = delete;
+		};
+
+		struct Step5GpuPlCacheGuard
+		{
+			pl_cache cache = nullptr;
+			~Step5GpuPlCacheGuard()
+			{
+				if (cache)
+					pl_cache_destroy(&cache);
+			}
+			Step5GpuPlCacheGuard() = default;
+			Step5GpuPlCacheGuard(const Step5GpuPlCacheGuard&) = delete;
+			Step5GpuPlCacheGuard& operator=(const Step5GpuPlCacheGuard&) = delete;
+		};
 
 		// Minimal IVectorEngine adapter forwarding SceneCameraOf to a live MotionWarp for end-to-end SkeletonMemo proof.
 		struct Step5GpuWarpVectorEngineAdapter : VpMotion::IVectorEngine
@@ -1410,6 +1494,7 @@ namespace VideoProcessorTest
 			{
 				warpOff.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpOff.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpOff, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpOff.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, 0, false));
 			}
@@ -1432,6 +1517,7 @@ namespace VideoProcessorTest
 			{
 				warpOn.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpOn.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpOn, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpOn.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, 0, false));
 			}
@@ -1527,6 +1613,7 @@ namespace VideoProcessorTest
 			{
 				warpNone.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpNone.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpNone, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpNone.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, 0, false));
 			}
@@ -1705,10 +1792,12 @@ namespace VideoProcessorTest
 			{
 				warp1080.SetExternalFlow(flows[0]);
 				warp1080.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warp1080, 2);
 				Assert::IsTrue(warp1080.Estimate(frames1080[0]->planes, frames1080[1]->planes, -1, false));
 
 				warp4K.SetExternalFlow(flows[0]);
 				warp4K.SetSceneCameraMeta(1, 3840, 2160, true, false);
+				Step5GpuBindKnownVerdict(warp4K, 2);
 				Assert::IsTrue(warp4K.Estimate(frames4K[0]->planes, frames4K[1]->planes, -1, false));
 
 				Assert::IsNotNull(warp4K.SceneCameraAux(), L"4K lowRes=all silent pair still exposes 240x135 aux");
@@ -1728,11 +1817,13 @@ namespace VideoProcessorTest
 			{
 				warp1080.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warp1080.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warp1080, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warp1080.Estimate(frames1080[static_cast<size_t>(p)]->planes,
 					frames1080[static_cast<size_t>(p + 1)]->planes, -1, false));
 
 				warp4K.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warp4K.SetSceneCameraMeta(1, 3840, 2160, true, false);
+				Step5GpuBindKnownVerdict(warp4K, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warp4K.Estimate(frames4K[static_cast<size_t>(p)]->planes,
 					frames4K[static_cast<size_t>(p + 1)]->planes, -1, false));
 			}
@@ -1805,6 +1896,7 @@ namespace VideoProcessorTest
 				Dejudder::MotionWarp warpSearch(dev.log, dev.Gpu(), sSearch);
 				warpSearch.SetExternalFlow(flows[0]);
 				warpSearch.SetSceneCameraMeta(1, 3840, 2160, false, false);
+				Step5GpuBindKnownVerdict(warpSearch, 2);
 				Assert::IsTrue(warpSearch.Estimate(frames4K[0]->planes, frames4K[1]->planes, -1, false));
 				Assert::IsNull(warpSearch.SceneCameraAux(),
 					L"negative control: 4K lowRes=search (searchOnly inner) must stay silent with null SceneCameraAux");
@@ -2425,11 +2517,13 @@ namespace VideoProcessorTest
 			{
 				warpRule.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpRule.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpRule, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpRule.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, 0, false));
 
 				warpNone.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpNone.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpNone, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpNone.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, 0, false));
 
@@ -2951,6 +3045,7 @@ namespace VideoProcessorTest
 
 				estState.dejudder->SetExternalFlow(flows[static_cast<size_t>(p)]);
 				estState.dejudder->SetSceneCameraMeta(epoch, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(*estState.dejudder, toSeq);
 				const bool ok = vecEngine.Estimate(
 					fromSeq, toSeq, /*ahead=*/false, 24.0, epoch, /*hookable=*/true, *estState.dejudder,
 					[&]() {
@@ -3058,6 +3153,7 @@ namespace VideoProcessorTest
 				Dejudder::MotionWarp warp110(dev110.log, dev110.Gpu(), Step5GpuMakeMatcherSettings(true, false));
 				warp110.SetExternalFlow(flows[0]);
 				warp110.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warp110, 2);
 				Assert::IsTrue(warp110.Estimate(f110A.planes, f110B.planes, 0, false));
 				Assert::IsTrue(warp110.SceneCameraSessionDisabled(), L"FL 11_0 MotionWarp must latch SceneCameraSessionDisabled");
 				Assert::IsTrue(warp110.SceneCameraSessionDisabledReason().find("11.1") != std::string::npos);
@@ -3116,6 +3212,7 @@ namespace VideoProcessorTest
 				{
 					warp4K.SetExternalFlow(flows[static_cast<size_t>(p)]);
 					warp4K.SetSceneCameraMeta(1, 3840, 2160, true, false);
+					Step5GpuBindKnownVerdict(warp4K, static_cast<uint64_t>(p + 2));
 					Assert::IsTrue(warp4K.Estimate(frames4K[static_cast<size_t>(p)]->planes,
 						frames4K[static_cast<size_t>(p + 1)]->planes, -1, false));
 				}
@@ -3382,11 +3479,13 @@ namespace VideoProcessorTest
 			{
 				warpOff.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpOff.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpOff, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpOff.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, /*occlusionSlot=*/0, /*grainError=*/true));
 
 				warpOn.SetExternalFlow(flows[static_cast<size_t>(p)]);
 				warpOn.SetSceneCameraMeta(1, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warpOn, static_cast<uint64_t>(p + 2));
 				Assert::IsTrue(warpOn.Estimate(frames[static_cast<size_t>(p)]->planes,
 					frames[static_cast<size_t>(p + 1)]->planes, /*occlusionSlot=*/0, /*grainError=*/true));
 			}
@@ -3776,6 +3875,7 @@ namespace VideoProcessorTest
 					const Step5GpuFrameTextures& b) {
 					w.SetExternalFlow(fl);
 					w.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+					Step5GpuBindKnownVerdict(w, b.planes.sequence);
 					Assert::IsTrue(w.Estimate(a.planes, b.planes, 0, false));
 				};
 
@@ -3967,6 +4067,701 @@ namespace VideoProcessorTest
 			// Destroying SceneCameraEngine after gpuA -> gpuB switch must leave 0 leaked bytes in kUserCameraModel!
 			Assert::AreEqual(uint64_t(0), Step5GpuCameraModelVramBytes(),
 				L"destroying SceneCameraEngine after gpuA->gpuB device recreate must leave kUserCameraModel at exact 0 bytes");
+		}
+
+		// Entry #40 Must-Fix 2 (GpuWarp):
+		// Unknown U7 scene verdict (u7Known == false) must keep scene camera silent for that pair,
+		// visibly report "none: scene verdict unknown", increment unknown-verdict telemetry, and KEEP
+		// temporal memory as after a repeat (unlike a real fade, which clears memory).
+		// Exercises BOTH direct SceneCameraEngine AND live Dejudder::MotionWarp::Estimate + SetSceneVerdictReader.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_MustFix2_UnknownSceneVerdictSilentKeepsMemory)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_MustFix2_UnknownSceneVerdictSilentKeepsMemory)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			constexpr int kFrames = 9; // Pairs 1->2..8->9
+			std::vector<std::unique_ptr<Step5GpuFrameTextures>> frames(kFrames);
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(kFrames); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < kFrames; ++i)
+			{
+				frames[static_cast<size_t>(i)] = std::make_unique<Step5GpuFrameTextures>();
+				Assert::IsTrue(frames[static_cast<size_t>(i)]->Create(
+					dev.Gpu(), 1920, 1080, static_cast<uint64_t>(i + 1), fieldGen, opt, i));
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			}
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows;
+			for (int i = 0; i < kFrames - 1; ++i)
+				flows.push_back(Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]));
+
+			// Part A: Direct SceneCameraEngine.
+			{
+				std::vector<float> matcher120x68(120u * 68u * 4u, 0.0f);
+				for (int b = 0; b < VpSceneCamera::kBlockCount; ++b)
+				{
+					matcher120x68[static_cast<size_t>(b) * 4u + 0u] = 6.25f;
+					matcher120x68[static_cast<size_t>(b) * 4u + 1u] = -2.25f;
+					matcher120x68[static_cast<size_t>(b) * 4u + 2u] = 1.0f;
+				}
+				VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+				VpSceneCamera::PairOutput out{};
+				// Prime 4 consecutive pairs (1->2, 2->3, 3->4, 4->5) with u7Known = true.
+				for (int p = 0; p < 4; ++p)
+				{
+					const VpSceneCamera::PairInput in = Step5GpuMakePairInput(
+						dev.Gpu(), static_cast<uint64_t>(p + 1), static_cast<uint64_t>(p + 2), 1u, flows[static_cast<size_t>(p)].get());
+					Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::RunGpu);
+					Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+					pl_gpu_flush(dev.Gpu());
+					Assert::IsTrue(eng.ExecutePreparedPair(in, out));
+				}
+				Assert::IsTrue(out.fieldModified, L"pair 4->5 must be active before unknown-verdict pair");
+
+				// Feed pair 5->6 with u7Known = false (u7Cut=false, u7Fade=false).
+				VpSceneCamera::PairInput unknownIn = Step5GpuMakePairInput(dev.Gpu(), 5u, 6u, 1u, flows[4].get());
+				unknownIn.u7Known = false;
+				unknownIn.u7Cut = false;
+				unknownIn.u7Fade = false;
+				Assert::IsTrue(eng.PrepareForPair(unknownIn) == VpSceneCamera::PrepareResult::Silent,
+					L"u7Known == false must return PrepareResult::Silent");
+				Assert::AreEqual(std::string("none: scene verdict unknown"), eng.StatusText(),
+					L"unknown verdict must set exact status 'none: scene verdict unknown'");
+				Assert::AreEqual(uint64_t(1), eng.UnknownSceneVerdictCount(),
+					L"UnknownSceneVerdictCount() must increment to 1");
+				Assert::AreEqual(uint64_t(1), eng.GetSilentReasonCounts().unknownSceneVerdict,
+					L"SilentReasonCounts::unknownSceneVerdict must increment to 1");
+
+				// Feed pair 6->7 immediately with u7Known = true: temporal memory must be KEPT!
+				const VpSceneCamera::PairInput afterUnknownIn = Step5GpuMakePairInput(dev.Gpu(), 6u, 7u, 1u, flows[5].get());
+				Assert::IsTrue(eng.PrepareForPair(afterUnknownIn) == VpSceneCamera::PrepareResult::RunGpu,
+					L"pair 6->7 immediately after unknown verdict must run GPU");
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				Assert::IsTrue(eng.ExecutePreparedPair(afterUnknownIn, out));
+				Assert::IsTrue(out.fieldModified,
+					L"pair 6->7 immediately after unknown verdict must stay ACTIVE (memory kept, no waiting reset)");
+
+				// Negative control (same input stream): real fade (u7Known=true, u7Fade=true) MUST clear memory!
+				VpSceneCamera::PairInput fadeIn = Step5GpuMakePairInput(dev.Gpu(), 7u, 8u, 1u, flows[6].get());
+				fadeIn.u7Known = true;
+				fadeIn.u7Fade = true;
+				Assert::IsTrue(eng.PrepareForPair(fadeIn) == VpSceneCamera::PrepareResult::Silent,
+					L"negative control: real fade must return Silent");
+				const VpSceneCamera::PairInput afterFadeIn = Step5GpuMakePairInput(dev.Gpu(), 8u, 9u, 1u, flows[7].get());
+				Assert::IsTrue(eng.PrepareForPair(afterFadeIn) == VpSceneCamera::PrepareResult::RunGpu);
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				Assert::IsTrue(eng.ExecutePreparedPair(afterFadeIn, out));
+				Assert::IsFalse(out.fieldModified,
+					L"negative control: real fade must CLEAR temporal memory so pair 8->9 is silent");
+			}
+
+			// Part B: Real Dejudder::MotionWarp::Estimate + SetSceneVerdictReader.
+			{
+				Dejudder::MotionWarp warpOff(dev.log, dev.Gpu(), Step5GpuMakeMatcherSettings(false));
+				Dejudder::MotionWarp warpOn(dev.log, dev.Gpu(), Step5GpuMakeMatcherSettings(true));
+				warpOff.SetSceneVerdictReader(&Step5GpuVerdictWithUnknownSeq);
+				warpOn.SetSceneVerdictReader(&Step5GpuVerdictWithUnknownSeq);
+
+				// Prime seq 2..5 (pairs 1->2..4->5) with known verdict (cut=false, fade=false).
+				for (int p = 0; p < 4; ++p)
+				{
+					const uint64_t toSeq = static_cast<uint64_t>(p + 2);
+					warpOff.SetExternalFlow(flows[static_cast<size_t>(p)]);
+					warpOff.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+					warpOff.SetSkeletonMemo(nullptr, toSeq);
+					Assert::IsTrue(warpOff.Estimate(frames[static_cast<size_t>(p)]->planes,
+						frames[static_cast<size_t>(p + 1)]->planes, 0, false));
+
+					warpOn.SetExternalFlow(flows[static_cast<size_t>(p)]);
+					warpOn.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+					warpOn.SetSkeletonMemo(nullptr, toSeq);
+					Assert::IsTrue(warpOn.Estimate(frames[static_cast<size_t>(p)]->planes,
+						frames[static_cast<size_t>(p + 1)]->planes, 0, false));
+				}
+				warpOn.FlushSceneCameraReadbacksForTest();
+				Assert::IsTrue(warpOn.SceneCameraStatusText().rfind("on,", 0) == 0,
+					L"primed MotionWarp must report active 'on,' status before unknown verdict");
+				const std::vector<float> offField5 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOff.Field());
+				const std::vector<float> onField5 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOn.Field());
+				Assert::IsTrue(std::memcmp(offField5.data(), onField5.data(), offField5.size() * sizeof(float)) != 0,
+					L"primed MotionWarp Field() must differ from camera-off baseline");
+
+				// Seq 6 (pair 5->6): sceneVerdictReader returns false (u7Known = false).
+				{
+					Step5GpuScopedUnknownVerdictSeq unknownScope(6u);
+					warpOff.SetExternalFlow(flows[4]);
+					warpOff.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+					warpOff.SetSkeletonMemo(nullptr, 6u);
+					Assert::IsTrue(warpOff.Estimate(frames[4]->planes, frames[5]->planes, 0, false));
+
+					warpOn.SetExternalFlow(flows[4]);
+					warpOn.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+					warpOn.SetSkeletonMemo(nullptr, 6u);
+					Assert::IsTrue(warpOn.Estimate(frames[4]->planes, frames[5]->planes, 0, false));
+				}
+				const std::vector<float> offField6 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOff.Field());
+				const std::vector<float> onField6 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOn.Field());
+				Assert::AreEqual(0, std::memcmp(offField6.data(), onField6.data(), offField6.size() * sizeof(float)),
+					L"unknown verdict seq 6 must leave MotionWarp Field() 0.0 ULP identical to camera-off baseline");
+				Assert::IsNotNull(warpOn.SceneCameraAux(), L"silent pair after prime must still expose cleared SceneCameraAux");
+				const std::vector<float> aux6 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOn.SceneCameraAux());
+				for (size_t i = 0; i < 120u * 68u; ++i)
+				{
+					Assert::AreEqual(9.0f, aux6[i * 4u + 0u], 0.0f, L"unknown-verdict Aux.r must be silent 9.0");
+					Assert::AreEqual(0.0f, aux6[i * 4u + 1u], 0.0f, L"unknown-verdict Aux.g must be 0.0");
+					Assert::AreEqual(0.0f, aux6[i * 4u + 2u], 0.0f, L"unknown-verdict Aux.b must be 0.0");
+					Assert::AreEqual(0.0f, aux6[i * 4u + 3u], 0.0f, L"unknown-verdict Aux.a must be 0.0");
+				}
+				Assert::AreEqual(std::string("none: scene verdict unknown"), warpOn.SceneCameraStatusText(),
+					L"MotionWarp status must report 'none: scene verdict unknown'");
+				Assert::AreEqual(uint64_t(1), warpOn.SceneCameraUnknownSceneVerdictCount(),
+					L"MotionWarp unknown-verdict counter must equal 1");
+
+				// Seq 7 (pair 6->7): sceneVerdictReader returns true again -> immediately resumes active with NO 2-pair warm-up penalty!
+				warpOff.SetExternalFlow(flows[5]);
+				warpOff.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+				warpOff.SetSkeletonMemo(nullptr, 7u);
+				Assert::IsTrue(warpOff.Estimate(frames[5]->planes, frames[6]->planes, 0, false));
+
+				warpOn.SetExternalFlow(flows[5]);
+				warpOn.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+				warpOn.SetSkeletonMemo(nullptr, 7u);
+				Assert::IsTrue(warpOn.Estimate(frames[5]->planes, frames[6]->planes, 0, false));
+				warpOn.FlushSceneCameraReadbacksForTest();
+
+				const std::vector<float> offField7 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOff.Field());
+				const std::vector<float> onField7 = Step5GpuDownloadRgba32f(dev.Gpu(), warpOn.Field());
+				Assert::IsTrue(std::memcmp(offField7.data(), onField7.data(), offField7.size() * sizeof(float)) != 0,
+					L"seq 7 immediately after unknown verdict must resume modifying MotionWarp Field()");
+				VpSceneCamera::SceneCameraRecord rec7{};
+				Assert::IsTrue(warpOn.SceneCameraRecordOf(7u, 1u, rec7) && rec7.valid,
+					L"seq 7 immediately after unknown verdict must publish valid SceneCameraRecord (zero warm-up penalty)");
+				Assert::IsTrue(warpOn.SceneCameraStatusText().rfind("on,", 0) == 0,
+					L"seq 7 status must immediately return to active 'on,'");
+			}
+		}
+
+		// Entry #40 Should-Fix 3 & 4 (GpuWarp):
+		//   A. Disk pl_cache serialize/reload + off-draw-thread PrebuildSceneCameraDeviceResources adoption
+		//      at startup AND after camera off -> on toggle (0 shaders / 0 bytes created on draw thread),
+		//      logging exact maxInitStepMs and maxTotalStepMs.
+		//   B. Bounded spread-init fallback when prebuild is not staged (<= 4 shaders per step, never ~27 MB
+		//      in one call, completes in 10..32 steps, Shutdown() releases kUserCameraModel to 0 bytes).
+		//   C. In-flight prebuild hold (stays Silent "none: warming up" with 0 shaders / 0 bytes created).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_ShouldFix3And4_PrebuildAdoptionSpreadFallbackAndOffOnTiming)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_ShouldFix3And4_PrebuildAdoptionSpreadFallbackAndOffOnTiming)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuScopedPrebuildCleanup prebuildCleanup(dev.D3dDevice());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			constexpr int kFrames = 5;
+			std::vector<std::unique_ptr<Step5GpuFrameTextures>> frames(kFrames);
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(kFrames); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < kFrames; ++i)
+			{
+				frames[static_cast<size_t>(i)] = std::make_unique<Step5GpuFrameTextures>();
+				Assert::IsTrue(frames[static_cast<size_t>(i)]->Create(
+					dev.Gpu(), 1920, 1080, static_cast<uint64_t>(i + 1), fieldGen, opt, i));
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			}
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows;
+			for (int i = 0; i < kFrames - 1; ++i)
+				flows.push_back(Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]));
+
+			// Part A: Disk pl_cache load + background prebuild adoption at start AND after off -> on.
+			{
+				std::vector<uint8_t> plCacheBlob;
+				Assert::IsTrue(VpSceneCamera::SerializeSceneCameraShadersToPlCacheBlob(plCacheBlob) && !plCacheBlob.empty(),
+					L"SerializeSceneCameraShadersToPlCacheBlob must produce non-empty blob");
+
+				VpSceneCamera::ResetSceneCameraShaderCacheForTest();
+				Assert::IsFalse(VpSceneCamera::AreSceneCameraShadersReady(),
+					L"ResetSceneCameraShaderCacheForTest must clear shader readiness before pl_cache reload");
+
+				Step5GpuPlCacheGuard cacheGuard;
+				pl_cache_params cp = pl_cache_default_params;
+				cp.max_object_size = VpWarmCacheMarker::kPlCacheObjectCapBytes;
+				cp.max_total_size = VpWarmCacheMarker::kPlCacheTotalCapBytes;
+				cacheGuard.cache = pl_cache_create(&cp);
+				Assert::IsNotNull(cacheGuard.cache, L"pl_cache_create failed");
+				Assert::IsTrue(pl_cache_load(cacheGuard.cache, plCacheBlob.data(), plCacheBlob.size()) >= 0,
+					L"pl_cache_load must restore serialized VPVSCAM1 blob");
+				Assert::IsTrue(VpSceneCamera::HasSceneCameraShadersInPlCache(cacheGuard.cache),
+					L"HasSceneCameraShadersInPlCache must detect reloaded VPVSCAM1 entry");
+				std::string loadErr;
+				Assert::IsTrue(VpSceneCamera::TryLoadSceneCameraShadersFromPlCache(cacheGuard.cache, &loadErr),
+					Step5GpuToWide("TryLoadSceneCameraShadersFromPlCache failed: " + loadErr).c_str());
+				Assert::IsTrue(VpSceneCamera::AreSceneCameraShadersReady(),
+					L"AreSceneCameraShadersReady() must be true immediately after pl_cache load");
+
+				auto prebuildOnWorker = [&]() {
+					bool ok = false;
+					std::string err;
+					std::thread worker([&]() {
+						ok = VpSceneCamera::PrebuildSceneCameraDeviceResources(dev.D3dDevice(), &err);
+					});
+					worker.join();
+					Assert::IsTrue(ok, Step5GpuToWide("PrebuildSceneCameraDeviceResources failed: " + err).c_str());
+					Assert::IsTrue(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+						L"staged prebuilt resources must be present after worker finishes");
+					Assert::IsTrue(Step5GpuCameraModelVramBytes() > 0u,
+						L"kUserCameraModel VRAM must be positive while prebuilt bundle is staged");
+				};
+
+				// Start adoption.
+				prebuildOnWorker();
+				Dejudder::Settings s = Step5GpuMakeMatcherSettings(true, false);
+				Dejudder::MotionWarp warp(dev.log, dev.Gpu(), s);
+				warp.SetSceneCameraDeferInit(true);
+				warp.SetExternalFlow(flows[0]);
+				warp.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warp, 2u);
+				Assert::IsTrue(warp.Estimate(frames[0]->planes, frames[1]->planes, 0, false));
+
+				const VpSceneCamera::TimingTelemetry tStart = warp.SceneCameraTimingTelemetry();
+				Assert::AreEqual(uint64_t(1), tStart.prebuiltAdoptions,
+					L"startup pair must adopt staged prebuilt bundle");
+				Assert::AreEqual(uint64_t(0), tStart.shadersCreatedOnDrawThread,
+					L"startup adoption must create 0 shaders on draw thread");
+				Assert::AreEqual(uint64_t(0), tStart.bytesCreatedOnDrawThread,
+					L"startup adoption must allocate 0 bytes on draw thread");
+				Assert::IsFalse(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+					L"prebuilt bundle must be consumed cleanly on adopt");
+				{
+					char msg[192] = {};
+					std::snprintf(msg, sizeof(msg),
+						"[Entry40 SF3/4] Start prebuild adopt: maxInitStepMs=%.3f maxTotalStepMs=%.3f\n",
+						tStart.maxInitStepMs, tStart.maxTotalStepMs);
+					Logger::WriteMessage(msg);
+				}
+
+				// Off -> verify kUserCameraModel drops to exact 0 bytes.
+				s.sceneCamera = false;
+				warp.SetSettings(s);
+				Assert::AreEqual(uint64_t(0), Step5GpuCameraModelVramBytes(),
+					L"toggling camera OFF must drop kUserCameraModel VRAM to exact 0 bytes");
+
+				// Off -> On adoption.
+				prebuildOnWorker();
+				s.sceneCamera = true;
+				warp.SetSettings(s);
+				warp.SetExternalFlow(flows[1]);
+				warp.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(warp, 3u);
+				Assert::IsTrue(warp.Estimate(frames[1]->planes, frames[2]->planes, 0, false));
+
+				const VpSceneCamera::TimingTelemetry tReEnable = warp.SceneCameraTimingTelemetry();
+				Assert::AreEqual(uint64_t(1), tReEnable.prebuiltAdoptions,
+					L"off->on re-enable must adopt staged prebuilt bundle");
+				Assert::AreEqual(uint64_t(0), tReEnable.shadersCreatedOnDrawThread,
+					L"off->on adoption must create 0 shaders on draw thread");
+				Assert::AreEqual(uint64_t(0), tReEnable.bytesCreatedOnDrawThread,
+					L"off->on adoption must allocate 0 bytes on draw thread");
+				Assert::IsFalse(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+					L"off->on prebuilt bundle must be consumed cleanly on adopt");
+				{
+					char msg[192] = {};
+					std::snprintf(msg, sizeof(msg),
+						"[Entry40 SF3/4] Off->On prebuild adopt: maxInitStepMs=%.3f maxTotalStepMs=%.3f\n",
+						tReEnable.maxInitStepMs, tReEnable.maxTotalStepMs);
+					Logger::WriteMessage(msg);
+				}
+			}
+
+			// Part B: Bounded spread-init fallback when prebuild is NOT staged.
+			{
+				VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(dev.D3dDevice());
+				Assert::IsFalse(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()));
+
+				VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+				eng.SetPreferAsyncOrSpreadInit(true);
+				const VpSceneCamera::PairInput in = Step5GpuMakePairInput(dev.Gpu(), 1u, 2u, 1u, flows[0].get());
+
+				uint64_t prevShaders = 0;
+				uint64_t prevBytes = 0;
+				uint64_t maxStepBytes = 0;
+				bool becameReady = false;
+				for (int step = 0; step < 40; ++step)
+				{
+					const VpSceneCamera::PrepareResult res = eng.PrepareForPair(in);
+					const VpSceneCamera::TimingTelemetry tt = eng.GetTimingTelemetry();
+					const uint64_t dShaders = tt.shadersCreatedOnDrawThread - prevShaders;
+					const uint64_t dBytes = tt.bytesCreatedOnDrawThread - prevBytes;
+					prevShaders = tt.shadersCreatedOnDrawThread;
+					prevBytes = tt.bytesCreatedOnDrawThread;
+					if (dBytes > maxStepBytes)
+						maxStepBytes = dBytes;
+
+					Assert::IsTrue(dShaders <= 4u,
+						L"spread-init step must create strictly <= 4 shaders (never all 37 in one call)");
+					Assert::IsTrue(dBytes < 20u * 1024u * 1024u,
+						L"spread-init step must never allocate ~27 MB in a single render step");
+
+					if (res == VpSceneCamera::PrepareResult::Silent)
+					{
+						Assert::AreEqual(std::string("none: warming up"), eng.StatusText(),
+							L"spread-init in progress must report 'none: warming up'");
+						continue;
+					}
+					Assert::IsTrue(res == VpSceneCamera::PrepareResult::RunGpu,
+						L"spread-init completion must transition directly to RunGpu");
+					becameReady = true;
+					const std::vector<float> matcher120x68(120u * 68u * 4u, 0.0f);
+					Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+					pl_gpu_flush(dev.Gpu());
+					VpSceneCamera::PairOutput out{};
+					Assert::IsTrue(eng.ExecutePreparedPair(in, out), L"first ExecutePreparedPair after spread-init must succeed");
+					break;
+				}
+				Assert::IsTrue(becameReady, L"spread-init must complete within bounded steps");
+				const VpSceneCamera::TimingTelemetry tSpread = eng.GetTimingTelemetry();
+				Assert::IsTrue(tSpread.spreadInitSteps >= 10u && tSpread.spreadInitSteps <= 32u,
+					L"spreadInitSteps must be bounded in [10, 32]");
+				Assert::AreEqual(uint64_t(0), tSpread.prebuiltAdoptions);
+				Assert::AreEqual(static_cast<uint64_t>(VpSceneCamera::kEngineShaderCount), tSpread.shadersCreatedOnDrawThread);
+				Assert::IsTrue(eng.AllocatedVramBytes() > 0u && maxStepBytes < eng.AllocatedVramBytes(),
+					L"spread-init must split VRAM allocation across multiple steps");
+				eng.Shutdown();
+				Assert::AreEqual(uint64_t(0), Step5GpuCameraModelVramBytes(),
+					L"Shutdown() after spread-init must release kUserCameraModel to exact 0 bytes");
+			}
+
+			// Part C: In-flight prebuild hold (0 shaders / 0 bytes created on draw thread while worker runs).
+			{
+				VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(dev.D3dDevice());
+				VpSceneCamera::SetSceneCameraPrebuildInFlight(dev.D3dDevice(), true);
+				struct Step5GpuScopedInFlightReset
+				{
+					ID3D11Device* d = nullptr;
+					~Step5GpuScopedInFlightReset()
+					{
+						if (d)
+							VpSceneCamera::SetSceneCameraPrebuildInFlight(d, false);
+					}
+				} inFlightReset{ dev.D3dDevice() };
+
+				VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+				eng.SetPreferAsyncOrSpreadInit(true);
+				const VpSceneCamera::PairInput in = Step5GpuMakePairInput(dev.Gpu(), 1u, 2u, 1u, flows[0].get());
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"in-flight prebuild must hold PrepareForPair Silent");
+				Assert::AreEqual(std::string("none: warming up"), eng.StatusText(),
+					L"in-flight prebuild must report 'none: warming up'");
+				const VpSceneCamera::TimingTelemetry tHold = eng.GetTimingTelemetry();
+				Assert::AreEqual(uint64_t(0), tHold.shadersCreatedOnDrawThread,
+					L"in-flight prebuild hold must create 0 shaders on draw thread");
+				Assert::AreEqual(uint64_t(0), tHold.bytesCreatedOnDrawThread,
+					L"in-flight prebuild hold must allocate 0 bytes on draw thread");
+			}
+		}
+
+		// Entry #40 Should-Fix 5 (GpuWarp):
+		// Letterbox active-picture hysteresis (<= 8 px dead-band across 16-px block boundary keeps
+		// camera active with zero memory clear; 16 px > 8 px shift clears memory cleanly) and 4K
+		// lowRes=all halving of SetSceneCameraPictureArea(0, 256, 3840, 1904) -> inner [0, 128, 1920, 952].
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_ShouldFix5_BlackBarsPairIdentityAndHysteresis)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_ShouldFix5_BlackBarsPairIdentityAndHysteresis)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			constexpr int kFrames1080 = 12; // Pairs 1->2..11->12
+			std::vector<std::unique_ptr<Step5GpuFrameTextures>> frames1080(kFrames1080);
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(kFrames1080); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < kFrames1080; ++i)
+			{
+				frames1080[static_cast<size_t>(i)] = std::make_unique<Step5GpuFrameTextures>();
+				Assert::IsTrue(frames1080[static_cast<size_t>(i)]->Create(
+					dev.Gpu(), 1920, 1080, static_cast<uint64_t>(i + 1), fieldGen, opt, i));
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			}
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows;
+			for (int i = 0; i < kFrames1080 - 1; ++i)
+				flows.push_back(Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]));
+
+			Dejudder::MotionWarp warp(dev.log, dev.Gpu(), Step5GpuMakeMatcherSettings(true, false));
+			auto runCropPair = [&](int p, int left, int top, int right, int bottom) {
+				warp.SetExternalFlow(flows[static_cast<size_t>(p)]);
+				warp.SetSceneCameraMeta(1u, 1920, 1080, false, false);
+				warp.SetSceneCameraPictureArea(left, top, right, bottom);
+				Step5GpuBindKnownVerdict(warp, static_cast<uint64_t>(p + 2));
+				Assert::IsTrue(warp.Estimate(frames1080[static_cast<size_t>(p)]->planes,
+					frames1080[static_cast<size_t>(p + 1)]->planes, 0, false));
+				warp.FlushSceneCameraReadbacksForTest();
+			};
+
+			constexpr int32_t kCommittedBlocks = 120 * (59 - 8); // [0, 128, 1920, 952) -> block rows [8, 59)
+			constexpr int32_t kShiftedBlocks = 120 * (58 - 9);   // [0, 144, 1920, 936) -> block rows [9, 58)
+
+			// Prime 4 pairs (1->2..4->5) at committed letterbox rect (0, 128, 1920, 952).
+			for (int p = 0; p < 4; ++p)
+				runCropPair(p, 0, 128, 1920, 952);
+			VpSceneCamera::SceneCameraRecord rec{};
+			Assert::IsTrue(warp.SceneCameraStatusText().rfind("on,", 0) == 0);
+			Assert::IsTrue(warp.SceneCameraRecordOf(5u, 1u, rec) && rec.valid);
+			Assert::AreEqual(kCommittedBlocks, rec.activeBlocks);
+
+			// Jitter top/bottom within <= kCropHysteresisPx (8 px) across the 16-px block boundary: memory KEPT!
+			const std::array<std::array<int, 4>, 4> jitterRects = { {
+				{ { 0, 130, 1920, 950 } }, // delta = 2 px (crosses row 8->9 edge)
+				{ { 0, 126, 1920, 954 } }, // delta = 2 px
+				{ { 0, 136, 1920, 944 } }, // delta = 8 px (exact dead-band boundary)
+				{ { 0, 120, 1920, 960 } }, // delta = 8 px (exact dead-band boundary)
+			} };
+			for (size_t j = 0; j < jitterRects.size(); ++j)
+			{
+				const int p = 4 + static_cast<int>(j);
+				const uint64_t toSeq = static_cast<uint64_t>(p + 2);
+				runCropPair(p, jitterRects[j][0], jitterRects[j][1], jitterRects[j][2], jitterRects[j][3]);
+				Assert::IsTrue(warp.SceneCameraStatusText().rfind("on,", 0) == 0,
+					L"<= 8 px crop jitter must keep SceneCamera status active ('on,')");
+				Assert::IsTrue(warp.SceneCameraRecordOf(toSeq, 1u, rec) && rec.valid,
+					L"<= 8 px crop jitter must keep memory and publish valid record on every pair");
+				Assert::AreEqual(kCommittedBlocks, rec.activeBlocks,
+					L"<= 8 px crop jitter must keep committed block grid [8, 59) unchanged");
+			}
+
+			// Negative control (same stream): real aspect-ratio shift (0, 144, 1920, 936), delta 16 > 8 px -> CLEARS memory!
+			runCropPair(8, 0, 144, 1920, 936); // pair 9->10
+			Assert::IsFalse(warp.SceneCameraRecordOf(10u, 1u, rec),
+				L"negative control: 16 px aspect-ratio shift must clear memory (pair 9->10 silent)");
+			Assert::AreEqual(std::string("none: waiting"), warp.SceneCameraStatusText(),
+				L"negative control: transition pair after real crop shift must report 'none: waiting'");
+
+			// Re-primes cleanly after 2 pairs with new committed block grid [9, 58).
+			runCropPair(9, 0, 144, 1920, 936);  // pair 10->11 (lag = 2, silent)
+			Assert::IsFalse(warp.SceneCameraRecordOf(11u, 1u, rec));
+			runCropPair(10, 0, 144, 1920, 936); // pair 11->12 (lag = 3, active)
+			Assert::IsTrue(warp.SceneCameraStatusText().rfind("on,", 0) == 0);
+			Assert::IsTrue(warp.SceneCameraRecordOf(12u, 1u, rec) && rec.valid);
+			Assert::AreEqual(kShiftedBlocks, rec.activeBlocks,
+				L"re-primed stream after real crop shift must commit new block grid [9, 58)");
+
+			// 4K lowRes=all halving check: (0, 256, 3840, 1904) -> inner 1080p [0, 128, 1920, 952] -> [8, 59) blocks.
+			{
+				constexpr int kFrames4K = 4;
+				std::vector<std::unique_ptr<Step5GpuFrameTextures>> frames4K(kFrames4K);
+				for (int i = 0; i < kFrames4K; ++i)
+				{
+					frames4K[static_cast<size_t>(i)] = std::make_unique<Step5GpuFrameTextures>();
+					Assert::IsTrue(frames4K[static_cast<size_t>(i)]->Create(
+						dev.Gpu(), 3840, 2160, static_cast<uint64_t>(i + 1), fieldGen, opt, i));
+				}
+				Dejudder::MotionWarp warp4K(dev.log, dev.Gpu(), Step5GpuMakeMatcherSettings(true, true));
+				for (int p = 0; p < kFrames4K - 1; ++p)
+				{
+					warp4K.SetExternalFlow(flows[static_cast<size_t>(p)]);
+					warp4K.SetSceneCameraMeta(1u, 3840, 2160, true, false);
+					warp4K.SetSceneCameraPictureArea(0, 256, 3840, 1904);
+					Step5GpuBindKnownVerdict(warp4K, static_cast<uint64_t>(p + 2));
+					Assert::IsTrue(warp4K.Estimate(frames4K[static_cast<size_t>(p)]->planes,
+						frames4K[static_cast<size_t>(p + 1)]->planes, -1, false));
+				}
+				warp4K.FlushSceneCameraReadbacksForTest();
+				VpSceneCamera::SceneCameraRecord rec4K{};
+				Assert::IsTrue(warp4K.SceneCameraRecordOf(4u, 1u, rec4K) && rec4K.valid,
+					L"4K lowRes=all with letterbox picture area must fit valid camera record");
+				Assert::AreEqual(kCommittedBlocks, rec4K.activeBlocks,
+					L"4K lowRes=all must halve (0, 256, 3840, 1904) -> inner (0, 128, 1920, 952) cleanly");
+			}
+		}
+
+		// Entry #40 Test (d) (GpuWarp):
+		// Real-player invalidation proof: Vpv::MotionHost::ApplyMotionInvalidate itself (with ZERO manual
+		// ForgetHistory() call in the test) wipes a primed MotionWarp's SceneCameraEngine GPU temporal memory
+		// on both a non-releasing Full (LiveQueueReset) and a Gap invalidation, while a steady frame leaves
+		// camera memory intact and active on the very next pair.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_TestD_PlayerApplyMotionInvalidateCallsForgetHistory)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_TestD_PlayerApplyMotionInvalidateCallsForgetHistory)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			constexpr int kFrames = 11; // Pairs 1->2..10->11
+			std::vector<std::unique_ptr<Step5GpuFrameTextures>> frames(kFrames);
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(kFrames); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < kFrames; ++i)
+			{
+				frames[static_cast<size_t>(i)] = std::make_unique<Step5GpuFrameTextures>();
+				Assert::IsTrue(frames[static_cast<size_t>(i)]->Create(
+					dev.Gpu(), 1920, 1080, static_cast<uint64_t>(i + 1), fieldGen, opt, i));
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			}
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows;
+			for (int i = 0; i < kFrames - 1; ++i)
+				flows.push_back(Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]));
+
+			struct Step5GpuInvalidateTestHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			};
+
+			Vpv::Resync::ResyncExtension resyncExt;
+			Step5GpuInvalidateTestHost host;
+			VpMotion::VectorEngine vecEngine(&host);
+			{
+				RendererExtension::LifecycleFacts lf{};
+				lf.host = &host;
+				lf.kind = RendererExtension::Lifecycle::SettingsApplied;
+				lf.subject = "on";
+				resyncExt.OnLifecycle(lf);
+			}
+
+			auto sealFrame = [&](int64_t seq) {
+				RendererExtension::IngressContext ic{};
+				ic.host = &host;
+				ic.seq = seq;
+				ic.queueGeneration = 1;
+				ic.stateKey = 0x1000;
+				ic.formatKey = 7;
+				ic.frameCounter = seq;
+				ic.timestamp = seq * 1000;
+				ic.ticksPerSecond = 24000;
+				ic.measuredRateHz = 24.0;
+				resyncExt.OnIngress(ic);
+
+				RendererExtension::FrameContext fc{};
+				fc.host = &host;
+				fc.phase = RendererExtension::FramePhase::Begin;
+				fc.seq = seq;
+				Assert::IsFalse(resyncExt.OnFrame(fc));
+				vecEngine.motionValidity.NoteKept(static_cast<uint64_t>(seq));
+			};
+
+			std::unique_ptr<Dejudder::MotionWarp> dejudder = std::make_unique<Dejudder::MotionWarp>(
+				dev.log, dev.Gpu(), Step5GpuMakeMatcherSettings(true, false));
+			::Dejudder::AheadSchedule dejudderAhead;
+			Vpv::Dejudder::ExtrasState dejudderExtras;
+			uint64_t estSeq = 0;
+			uint64_t estEpoch = 0;
+			uint64_t liveFieldFrom = 0;
+			bool warmPending = false;
+			AdaptiveDownscale::Module adaptiveDownscale;
+			VpDebander::Module debander;
+			DetailPulse::Module detailPulse;
+			TextureRestore::Module textureRestore;
+			bool releaseDejudderCalled = false;
+
+			Vpv::MotionHost::MotionInvalidateHost invHost{
+				/*originalPathway=*/false,
+				host.resync,
+				vecEngine,
+				dejudder,
+				dejudderAhead,
+				dejudderExtras,
+				estSeq,
+				estEpoch,
+				liveFieldFrom,
+				warmPending,
+				adaptiveDownscale,
+				debander,
+				detailPulse,
+				textureRestore,
+				/*endSnapshotLease=*/[]() {},
+				/*releaseDejudder=*/[&]() { releaseDejudderCalled = true; },
+				/*clearAheadPayload=*/[]() {}
+			};
+
+			// Seal initial frames 1..5 to bind resync readers and consume any startup seal marks before priming.
+			for (int64_t s = 1; s <= 5; ++s)
+				sealFrame(s);
+			Assert::IsTrue(VpMotion::VectorEngine::ResyncBoundFor(&host), L"VectorEngine must bind to ResyncExtension Indicator");
+			Assert::IsTrue(host.resync.Driving(), L"VpResync::Shadow must be in driving mode");
+			Assert::IsTrue(vecEngine.motionResyncReaders.Rearms() > 0, L"motionResyncReaders must be armed on seal");
+			Vpv::MotionHost::ApplyMotionInvalidate(invHost);
+
+			// Keep a constant streamEra passed to SceneCameraEngine so only ApplyMotionInvalidate -> ForgetHistory()
+			// can clear its history (preventing an era-mismatch check from masking a broken ApplyMotionInvalidate!).
+			const uint64_t pinnedEra = vecEngine.FieldEra();
+			auto runPair = [&](int p) {
+				const uint64_t toSeq = static_cast<uint64_t>(p + 2);
+				dejudder->SetExternalFlow(flows[static_cast<size_t>(p)]);
+				dejudder->SetSceneCameraMeta(pinnedEra, 1920, 1080, false, false);
+				Step5GpuBindKnownVerdict(*dejudder, toSeq);
+				Assert::IsTrue(dejudder->Estimate(frames[static_cast<size_t>(p)]->planes,
+					frames[static_cast<size_t>(p + 1)]->planes, 0, false));
+				dejudder->FlushSceneCameraReadbacksForTest();
+			};
+
+			// Prime 4 consecutive pairs (1->2..4->5): active with valid record 5.
+			for (int p = 0; p < 4; ++p)
+				runPair(p);
+			VpSceneCamera::SceneCameraRecord rec{};
+			Assert::IsTrue(dejudder->SceneCameraStatusText().rfind("on,", 0) == 0,
+				L"precondition: SceneCameraEngine must be active before Full invalidation");
+			Assert::IsTrue(dejudder->SceneCameraRecordOf(5u, pinnedEra, rec) && rec.valid,
+				L"precondition: SceneCameraRecordOf(5) must be valid before Full invalidation");
+
+			// 1. Non-releasing Full invalidation (LiveQueueReset -> Cause::QueueReset) -> real ApplyMotionInvalidate!
+			releaseDejudderCalled = false;
+			const std::shared_ptr<VpIndicator::Indicator> ind = host.resync.GetIndicator();
+			Assert::IsNotNull(ind.get());
+			ind->Advance(VpIndicator::kFull, VpResync::Cause::LiveQueueReset, 6u);
+			Assert::IsTrue(VpMotion::VectorEngine::RequestInvalidationFor(&host, MotionValidity::Cause::QueueReset, nullptr));
+			sealFrame(6);
+
+			Vpv::MotionHost::ApplyMotionInvalidate(invHost);
+			Assert::IsFalse(releaseDejudderCalled, L"LiveQueueReset Full must take non-releasing ForgetHistory branch");
+			Assert::AreEqual(std::string("none: waiting"), dejudder->SceneCameraStatusText(),
+				L"ApplyMotionInvalidate must clear SceneCameraEngine status back to 'none: waiting'");
+			runPair(5); // pair 6->7 (same pinnedEra): MUST be silent pair 1 after history clear!
+			Assert::IsFalse(dejudder->SceneCameraRecordOf(7u, pinnedEra, rec),
+				L"pair 6->7 after ApplyMotionInvalidate(Full) must be silent (GPU temporal memory wiped)");
+
+			// 2. Negative control (same wiring): steady frame with NO pending invalidation keeps camera active!
+			runPair(6); // pair 7->8 (lag = 2)
+			runPair(7); // pair 8->9 (lag = 3 -> active)
+			Assert::IsTrue(dejudder->SceneCameraStatusText().rfind("on,", 0) == 0);
+			Assert::IsTrue(dejudder->SceneCameraRecordOf(9u, pinnedEra, rec) && rec.valid);
+
+			sealFrame(9);
+			releaseDejudderCalled = false;
+			Vpv::MotionHost::ApplyMotionInvalidate(invHost);
+			Assert::IsFalse(releaseDejudderCalled);
+			Assert::IsTrue(dejudder->SceneCameraStatusText().rfind("on,", 0) == 0,
+				L"negative control: ApplyMotionInvalidate on steady frame must keep SceneCameraEngine active");
+			runPair(8); // pair 9->10: must remain immediately active!
+			Assert::IsTrue(dejudder->SceneCameraRecordOf(10u, pinnedEra, rec) && rec.valid,
+				L"negative control: steady-frame ApplyMotionInvalidate must not wipe temporal memory");
+
+			// 3. Gap invalidation (non-releasing) -> real ApplyMotionInvalidate!
+			releaseDejudderCalled = false;
+			Assert::IsTrue(VpMotion::VectorEngine::RequestInvalidationFor(&host, MotionValidity::Cause::Gap, "missed frames"));
+			Vpv::MotionHost::ApplyMotionInvalidate(invHost);
+			Assert::IsFalse(releaseDejudderCalled, L"Gap must take non-releasing ForgetHistory branch");
+			Assert::AreEqual(std::string("none: waiting"), dejudder->SceneCameraStatusText(),
+				L"ApplyMotionInvalidate(Gap) must clear SceneCameraEngine status back to 'none: waiting'");
+			runPair(9); // pair 10->11 (same pinnedEra): MUST be silent pair 1 after gap clear!
+			Assert::IsFalse(dejudder->SceneCameraRecordOf(11u, pinnedEra, rec),
+				L"pair 10->11 after ApplyMotionInvalidate(Gap) must be silent (GPU temporal memory wiped)");
 		}
 	};
 }

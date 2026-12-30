@@ -26,7 +26,9 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/motion/consumers/DejudderHistory.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/estimation/EstimateState.h>
+#include <libplacebo/dummy.h>
 #include <VP-V/modules/motion/estimation/GapSeed.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionRecordPublish.h>
@@ -876,8 +878,76 @@ namespace Tests
 				in.searchHeight = 1080;
 				in.filmRateHz = 24.0;
 				in.opticalFlowEnabled = true;
+				in.u7Known = true; // Entry #40 Must-Fix 2: fail-closed when unknown
 				in.flow = &validFlow;
 				return in;
+			};
+
+			// Construct a real CPU-backed Dejudder::MotionWarp (pl_gpu_dummy) so the real player function
+			// Vpv::MotionHost::ApplyMotionInvalidate executes its live releaseDejudder / dejudder->ForgetHistory() paths.
+			struct DummyMotionWarpRig
+			{
+				pl_log log = nullptr;
+				pl_gpu gpu = nullptr;
+				std::unique_ptr<::Dejudder::MotionWarp> dejudder;
+				DummyMotionWarpRig()
+				{
+					pl_log_params lp = pl_log_default_params;
+					log = pl_log_create(PL_API_VER, &lp);
+					pl_gpu_dummy_params dp = pl_gpu_dummy_default_params;
+					gpu = pl_gpu_dummy_create(log, &dp);
+					::Dejudder::Settings ws;
+					ws.sceneCamera = true;
+					if (gpu)
+						dejudder = std::make_unique<::Dejudder::MotionWarp>(log, gpu, ws);
+				}
+				~DummyMotionWarpRig()
+				{
+					dejudder.reset();
+					if (gpu) pl_gpu_dummy_destroy(&gpu);
+					if (log) pl_log_destroy(&log);
+				}
+			} warpRig;
+			Assert::IsNotNull(warpRig.gpu, L"pl_gpu_dummy_create must succeed for CPU ApplyMotionInvalidate test");
+			Assert::IsNotNull(warpRig.dejudder.get(), L"real Dejudder::MotionWarp must construct on pl_gpu_dummy");
+
+			::Dejudder::AheadSchedule dejudderAhead;
+			::Vpv::Dejudder::ExtrasState dejudderExtras;
+			uint64_t dejudderEstimatedSequence = 6;
+			uint64_t dejudderEstimatedEpoch = rig.real.motionValidity.Epoch();
+			uint64_t dejudderLiveFieldFrom = 5;
+			bool motionEngineWarmPending = false;
+			AdaptiveDownscale::Module adaptiveDownscale;
+			VpDebander::Module debander;
+			DetailPulse::Module detailPulse;
+			TextureRestore::Module textureRestore;
+			bool snapshotLeaseEnded = false;
+			bool releaseDejudderCalled = false;
+			bool clearAheadCalled = false;
+			dejudderExtras.dejudderMaskSequence[0] = 6;
+			debander.SetHoldSequenceForTest(6);
+
+			auto runPlayerInvalidate = [&]() {
+				::Vpv::MotionHost::MotionInvalidateHost hostArgs{
+					/*originalPathway=*/false,
+					rig.r.resync,
+					rig.real,
+					warpRig.dejudder,
+					dejudderAhead,
+					dejudderExtras,
+					dejudderEstimatedSequence,
+					dejudderEstimatedEpoch,
+					dejudderLiveFieldFrom,
+					motionEngineWarmPending,
+					adaptiveDownscale,
+					debander,
+					detailPulse,
+					textureRestore,
+					/*endSnapshotLease=*/[&]() { snapshotLeaseEnded = true; },
+					/*releaseDejudder=*/[&]() { releaseDejudderCalled = true; },
+					/*clearAheadPayload=*/[&]() { clearAheadCalled = true; }
+				};
+				::Vpv::MotionHost::ApplyMotionInvalidate(hostArgs);
 			};
 
 			const uint64_t era = rig.real.FieldEra();
@@ -897,21 +967,23 @@ namespace Tests
 				L"negative control: same-era SceneCameraRecord for pair (5, 6) is served before FULL resync");
 			(void)rig.real.motionResyncReaders.TakeHistory(); // clear any baseline mark before frame 7
 
-			// 1. FULL resync at frame 7: advances FieldEra, fires motion-history reset -> ForgetHistory("waiting"),
-			//    and VectorEngine::SceneCameraOf refuses the pre-resync record.
+			// 1. FULL resync at frame 7: advances FieldEra, and the REAL player ApplyMotionInvalidate
+			//    executes the release branch (releaseDejudder + motionEngineWarmPending) without manual ForgetHistory,
+			//    while VectorEngine::SceneCameraOf refuses the pre-resync record.
 			rig.Frame(7, true, Kind::Full);
 			Assert::AreEqual(era + 1, rig.real.FieldEra(), L"FULL advances FieldEra once");
-			const VpMotionResync::HistoryPending fullHist = rig.real.motionResyncReaders.TakeHistory();
-			Assert::IsTrue(fullHist.changed, L"FULL fires motion-history reset reader");
-			if (fullHist.changed)
-				sceneCam.ForgetHistory("waiting");
-			Assert::AreEqual(std::string("none: waiting"), sceneCam.StatusText(),
-				L"FULL history reset clears SceneCameraEngine status back to 'none: waiting'");
+			runPlayerInvalidate();
+			Assert::IsTrue(snapshotLeaseEnded, L"player ApplyMotionInvalidate ends snapshot lease on FULL");
+			Assert::IsTrue(releaseDejudderCalled, L"player ApplyMotionInvalidate invokes releaseDejudder on FULL");
+			Assert::IsFalse(clearAheadCalled, L"FULL takes release branch (not non-release ForgetHistory branch)");
+			Assert::IsTrue(motionEngineWarmPending, L"FULL re-arms motionEngineWarmPending");
+			Assert::AreEqual<uint64_t>(0, dejudderEstimatedSequence, L"FULL resets dejudderEstimatedSequence");
+			Assert::AreEqual<uint64_t>(0, debander.HoldSequence(), L"FULL calls debander.ForgetHold()");
 			Assert::IsFalse(rig.real.SceneCameraOf(6, served),
 				L"FULL era move refuses pre-resync SceneCameraRecord in VectorEngine::SceneCameraOf");
 
-			// 2. Steady frame 8 (negative control: no epoch move): FieldEra unchanged, no history reset,
-			//    SceneCameraEngine retains state, and era+1 SceneCameraRecord continues serving.
+			// 2. Steady frame 8 (negative control: no epoch move): FieldEra unchanged, player ApplyMotionInvalidate
+			//    is a no-op (retains state), SceneCameraEngine retains state, and era+1 SceneCameraRecord keeps serving.
 			VpSceneCamera::PairInput steadyIn = makePairIn(7, 8, era + 1);
 			steadyIn.u7Fade = true;
 			Assert::IsTrue(sceneCam.PrepareForPair(steadyIn) == VpSceneCamera::PrepareResult::Silent);
@@ -922,20 +994,49 @@ namespace Tests
 			matcherView.stored.streamEra = era + 1;
 			matcherView.stored.valid = true;
 
+			snapshotLeaseEnded = false;
+			releaseDejudderCalled = false;
+			clearAheadCalled = false;
+			motionEngineWarmPending = false;
+			dejudderEstimatedSequence = 8;
+			dejudderExtras.dejudderMaskSequence[0] = 8;
+			debander.SetHoldSequenceForTest(8);
+
 			rig.Frame(8);
+			runPlayerInvalidate();
 			Assert::AreEqual(era + 1, rig.real.FieldEra(), L"no epoch move: FieldEra unchanged");
-			Assert::IsFalse(rig.real.motionResyncReaders.TakeHistory().changed,
-				L"negative control: steady frame 8 fires no history reset");
+			Assert::IsFalse(snapshotLeaseEnded || releaseDejudderCalled || clearAheadCalled,
+				L"negative control: steady frame 8 player ApplyMotionInvalidate must NOT reset");
+			Assert::AreEqual<uint64_t>(8, dejudderEstimatedSequence,
+				L"negative control: steady frame 8 leaves dejudderEstimatedSequence intact");
+			Assert::AreEqual<uint64_t>(8, dejudderExtras.dejudderMaskSequence[0],
+				L"negative control: steady frame 8 leaves mask sequence intact");
+			Assert::AreEqual<uint64_t>(8, debander.HoldSequence(),
+				L"negative control: steady frame 8 leaves debander hold intact");
 			Assert::AreEqual(std::string("none: off during a fade"), sceneCam.StatusText(),
 				L"negative control: steady frame 8 leaves SceneCameraEngine state untouched");
 			Assert::IsTrue(rig.real.SceneCameraOf(8, served) && served.valid,
 				L"negative control: steady frame 8 in era+1 serves SceneCameraRecord");
 
 			// 3. Gap discontinuity before frame 9: moves FieldEra immediately, refuses pre-gap record,
+			//    player ApplyMotionInvalidate executes the non-release branch calling real dejudder->ForgetHistory(),
 			//    and SceneCameraEngine::PrepareForPair across the gap clears history back to "none: waiting".
+			snapshotLeaseEnded = false;
+			releaseDejudderCalled = false;
+			clearAheadCalled = false;
+			motionEngineWarmPending = false;
 			Assert::IsTrue(VpMotion::VectorEngine::RequestInvalidationFor(&rig.r, MVCause::Gap, "missed frames"));
 			rig.Frame(9);
 			Assert::AreEqual(era + 2, rig.real.FieldEra(), L"a gap moves FieldEra too");
+			runPlayerInvalidate();
+			Assert::IsTrue(snapshotLeaseEnded, L"player ApplyMotionInvalidate ends snapshot lease on Gap");
+			Assert::IsFalse(releaseDejudderCalled, L"Gap must NOT invoke releaseDejudder");
+			Assert::IsTrue(clearAheadCalled,
+				L"player ApplyMotionInvalidate must execute the non-release branch (dejudder->ForgetHistory + clearAheadPayload) on Gap");
+			Assert::IsFalse(motionEngineWarmPending, L"Gap leaves motionEngineWarmPending false");
+			Assert::AreEqual<uint64_t>(0, dejudderEstimatedSequence, L"Gap resets dejudderEstimatedSequence");
+			Assert::AreEqual<uint64_t>(0, dejudderExtras.dejudderMaskSequence[0], L"Gap clears mask sequence");
+			Assert::AreEqual<uint64_t>(0, debander.HoldSequence(), L"Gap calls debander.ForgetHold()");
 			Assert::IsFalse(rig.real.SceneCameraOf(8, served),
 				L"Gap era move immediately refuses pre-gap SceneCameraRecord in VectorEngine::SceneCameraOf");
 			const VpSceneCamera::PairInput gapIn = makePairIn(7, 9, rig.real.FieldEra());

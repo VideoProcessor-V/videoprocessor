@@ -56,6 +56,8 @@
 #include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
@@ -65,6 +67,8 @@
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VP-V/modules/motion/consumers/DejudderCameraBindings.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/estimation/EstimateState.h>
 #include <VP-V/modules/motion/estimation/MatcherSettings.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
@@ -79,6 +83,8 @@
 #include <VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.h>
 #include <VP-V/modules/motion/estimation/scene_camera/SceneCameraInput.h>
 #include <VP-V/modules/motion/estimation/scene_camera/SceneCameraShaderSource.h>
+
+#include <libplacebo/cache.h>
 
 #include "CppUnitTest.h"
 
@@ -1115,26 +1121,42 @@ namespace VideoProcessorTest
 					VpSceneCamera::FormatStatusLine(false, VpSceneCamera::SceneCameraRecord{}, ""));
 			}
 
-			// VpMotionWarmup::Contract & MatcherSignature must incorporate sceneCamera.
+			// Entry #40 Should-Fix 4: toggling sceneCamera MUST NOT change de-judder's motion cache
+			// MatcherSignature, Contract MakeKey, or Signature (separate warm-up jobs), while a real
+			// matcher-shader setting (estSplit) MUST still change all three.
 			{
 				Dejudder::Settings msOff;
 				msOff.sceneCamera = false;
 				Dejudder::Settings msOn = msOff;
 				msOn.sceneCamera = true;
-				Assert::AreNotEqual(VpMotionWarmup::MatcherSignature(msOff), VpMotionWarmup::MatcherSignature(msOn),
-					L"MatcherSignature must change when sceneCamera toggles");
+				Assert::AreEqual(VpMotionWarmup::MatcherSignature(msOff), VpMotionWarmup::MatcherSignature(msOn),
+					L"Entry #40 Should-Fix 4: MatcherSignature must NOT change when sceneCamera toggles");
 
 				VpMotionWarmup::Contract cOff;
 				cOff.planeFormats = { "r16" };
 				cOff.matchWidth = 1920;
 				cOff.matchHeight = 1080;
+				cOff.matcherSignature = VpMotionWarmup::MatcherSignature(msOff);
 				cOff.sceneCamera = false;
 				VpMotionWarmup::Contract cOn = cOff;
+				cOn.matcherSignature = VpMotionWarmup::MatcherSignature(msOn);
 				cOn.sceneCamera = true;
-				Assert::AreNotEqual(VpMotionWarmup::MakeKey(cOff), VpMotionWarmup::MakeKey(cOn),
-					L"Contract MakeKey must distinguish sceneCamera on vs off");
-				Assert::AreNotEqual(VpMotionWarmup::Signature(cOff), VpMotionWarmup::Signature(cOn),
-					L"Contract Signature must distinguish sceneCamera on vs off");
+				Assert::AreEqual(VpMotionWarmup::MakeKey(cOff), VpMotionWarmup::MakeKey(cOn),
+					L"Entry #40 Should-Fix 4: Contract MakeKey must NOT change when sceneCamera toggles");
+				Assert::AreEqual(VpMotionWarmup::Signature(cOff), VpMotionWarmup::Signature(cOn),
+					L"Entry #40 Should-Fix 4: Contract Signature must NOT change when sceneCamera toggles");
+
+				// Negative control: toggling a real matcher-shader setting MUST invalidate the cache key.
+				Dejudder::Settings msSplit = msOff;
+				msSplit.estSplit = !msOff.estSplit;
+				VpMotionWarmup::Contract cSplit = cOff;
+				cSplit.matcherSignature = VpMotionWarmup::MatcherSignature(msSplit);
+				Assert::AreNotEqual(VpMotionWarmup::MatcherSignature(msOff), VpMotionWarmup::MatcherSignature(msSplit),
+					L"negative control: MatcherSignature must change when estSplit toggles");
+				Assert::AreNotEqual(VpMotionWarmup::MakeKey(cOff), VpMotionWarmup::MakeKey(cSplit),
+					L"negative control: Contract MakeKey must change when estSplit toggles");
+				Assert::AreNotEqual(VpMotionWarmup::Signature(cOff), VpMotionWarmup::Signature(cSplit),
+					L"negative control: Contract Signature must change when estSplit toggles");
 			}
 		}
 
@@ -1544,6 +1566,421 @@ namespace VideoProcessorTest
 					L"negative control: legacy dual-stream failure must engage 'nvof camera session' fallback");
 				contrastProducer->Stop();
 			}
+		}
+
+		// 9. Entry #40 Must-Fix 1: EVERY retired legacy camera switch unconditionally reads as OFF
+		//    from all runtime accessors (under both omitted camera_model and explicit camera_model: on),
+		//    while raw parsed fields and ToConfigText() preserve file values for downgrade safety, and
+		//    the real MotionHost CameraUseDejudderEnabled / SyncDejudderCameraSettings seam stays OFF.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_MustFix1_AllRetiredCameraSwitchesAlwaysReadOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_MustFix1_AllRetiredCameraSwitchesAlwaysReadOff)
+		{
+			using namespace Vpv::Camera;
+
+			struct SwitchCase { const char* key; const char* value; };
+			const SwitchCase kRetiredSwitches[] = {
+				// All 7 camera_use_*
+				{ "camera_use_dejudder", "on" },
+				{ "camera_use_drive", "on" },
+				{ "camera_use_grain", "on" },
+				{ "camera_use_detail", "on" },
+				{ "camera_use_dither", "on" },
+				{ "camera_use_deband", "on" },
+				{ "camera_use_filler", "on" },
+				// All 3 non-off camera_model_overlay values
+				{ "camera_model_overlay", "labels" },
+				{ "camera_model_overlay", "residual" },
+				{ "camera_model_overlay", "vectors" },
+				// Legacy link/GPU keys
+				{ "camera_labels_gpu", "on" },
+				{ "camera_ahead_fit", "on" },
+				// All 10 camera_meas_*
+				{ "camera_meas_model_global", "on" },
+				{ "camera_meas_guided_candidate", "on" },
+				{ "camera_meas_narrow_window", "on" },
+				{ "camera_meas_e1_skip", "on" },
+				{ "camera_meas_static_gate", "on" },
+				{ "camera_meas_cut_skip", "on" },
+				{ "camera_meas_fade_normalised", "on" },
+				{ "camera_meas_flash_bridge", "on" },
+				{ "camera_meas_temporal_seed", "on" },
+				{ "camera_meas_tiny_mover_roi", "on" },
+				// All 3 camera_fit_*
+				{ "camera_fit_water_exclude", "on" },
+				{ "camera_fit_dyn_texture", "on" },
+				{ "camera_fit_static_camera", "on" },
+			};
+
+			for (bool explicitModelOn : { false, true })
+			{
+				for (const SwitchCase& tc : kRetiredSwitches)
+				{
+					std::string cfgText = "[vpv.camera]\n";
+					if (explicitModelOn)
+						cfgText += "camera_model: on\n";
+					cfgText += std::string(tc.key) + ": " + tc.value + "\n";
+					const std::wstring ctx = Step5CpuToWide(
+						std::string(tc.key) + "=" + tc.value + (explicitModelOn ? " (explicit on)" : " (omitted)"));
+
+					Step5CpuTempCfgFile cfg(cfgText);
+					const CameraSettings s = Vpv::Camera::Load(cfg.MakeLoader());
+
+					// Negative control: camera_model IS active.
+					Assert::IsTrue(s.ModelWanted(), (L"camera_model must be active for " + ctx).c_str());
+					Assert::IsTrue(s.problems.empty(), (L"valid retired key must not produce parse error: " + ctx).c_str());
+
+					// Every runtime accessor MUST return OFF/empty unconditionally.
+					Assert::IsFalse(s.Use().Any(), (L"Use().Any() must be false: " + ctx).c_str());
+					Assert::IsFalse(s.Measurement().Any(), (L"Measurement().Any() must be false: " + ctx).c_str());
+					Assert::IsTrue(s.Overlay() == OverlayMode::Off, (L"Overlay() must be Off: " + ctx).c_str());
+					Assert::IsFalse(s.LabelsGpu(), (L"LabelsGpu() must be false: " + ctx).c_str());
+					Assert::IsFalse(s.AheadFit(), (L"AheadFit() must be false: " + ctx).c_str());
+					Assert::IsFalse(s.Fit().Any(), (L"Fit().Any() must be false: " + ctx).c_str());
+					Assert::IsFalse(s.ActiveProfileFit(true).Any(), (L"ActiveProfileFit(true).Any() must be false: " + ctx).c_str());
+
+					// Raw parsed fields and serialized config text MUST preserve file values for downgrade safety.
+					Assert::IsTrue(s.AnyLegacySet(), (L"raw parsed legacy field must remain set: " + ctx).c_str());
+					const std::string saved = ToConfigText(s);
+					const std::string wantLine = std::string(tc.key) + ": " + tc.value + "\n";
+					Assert::IsTrue(saved.find(wantLine) != std::string::npos,
+						(L"ToConfigText must preserve '" + Step5CpuToWide(wantLine) + L"' for " + ctx).c_str());
+				}
+			}
+
+			// Real MotionHost seam: legacy [vpv.camera] camera_use_dejudder: on (with camera_model omitted)
+			// must NEVER wake up CameraUseDejudderEnabled or SyncDejudderCameraSettings.
+			struct HubScope
+			{
+				HubScope() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+				~HubScope() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+			} hubScope;
+
+			Step5CpuTempCfgFile cfgLegacyDejudder("[vpv.camera]\ncamera_use_dejudder: on\n");
+			auto ext = std::make_unique<CameraExtension>(cfgLegacyDejudder.MakeLoader());
+			CameraExtension* extPtr = ext.get();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(ext));
+
+			int host = 42;
+			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
+			struct TapGuard
+			{
+				const void* h;
+				TapGuard(const void* ptr, FrameAnalysis::Store* s) : h(ptr) { VpFrameAnalysis::SourceFrameTap::SetStore(h, s); }
+				~TapGuard() { VpFrameAnalysis::SourceFrameTap::SetStore(h, nullptr); }
+			} tapGuard(&host, &store);
+
+			RendererExtension::LifecycleFacts lf;
+			lf.host = &host;
+			lf.kind = RendererExtension::Lifecycle::SettingsApplied;
+			lf.code = 0; // VP-V pathway
+			extPtr->OnLifecycle(lf);
+
+			// Negative controls: camera_model defaulted ON and raw use.dejudder preserved.
+			Assert::IsTrue(extPtr->CameraSettingsOf(&host).ModelWanted(),
+				L"negative control: camera_model must default ON in live CameraExtension");
+			Assert::IsTrue(extPtr->CameraSettingsOf(&host).use.dejudder,
+				L"negative control: raw camera_use_dejudder field must stay true");
+
+			Assert::IsFalse(Vpv::MotionHost::CameraUseDejudderEnabled(&host),
+				L"Entry #40 Must-Fix 1: MotionHost::CameraUseDejudderEnabled must return false");
+
+			VpMotion::DejudderCameraState bindings;
+			bindings.config.enabled = true; // seed true to prove SyncDejudderCameraSettings forces it off
+			Vpv::MotionHost::SyncDejudderCameraSettings(bindings, &host, false);
+			Assert::IsFalse(bindings.config.enabled,
+				L"Entry #40 Must-Fix 1: SyncDejudderCameraSettings must force bindings.config.enabled false");
+		}
+
+		// 10. Entry #40 Must-Fix 2: Unknown U7 scene verdict fails closed (Silent + visible status + counters)
+		//     instead of being treated as "no cut, no fade".
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_MustFix2_UnknownSceneVerdictFailClosedAndCounters)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_MustFix2_UnknownSceneVerdictFailClosedAndCounters)
+		{
+			const VpSceneCamera::PairInput defaultIn{};
+			Assert::IsFalse(defaultIn.u7Known,
+				L"Entry #40 Must-Fix 2: default-constructed PairInput must have u7Known == false");
+
+			Assert::IsTrue(VpSceneCamera::PrecompileAllSceneCameraShaders(),
+				L"CPU HLSL precompile for SceneCameraEngine");
+			VpSceneCamera::SceneCameraEngine engine(nullptr);
+
+			MotionAhead::Flow validFlow;
+			validFlow.halfW = VpSceneCamera::kHalfWidth;
+			validFlow.halfH = VpSceneCamera::kHalfHeight;
+			validFlow.gridW = VpSceneCamera::kNvofCols;
+			validFlow.gridH = VpSceneCamera::kNvofRows;
+			validFlow.forward.assign(static_cast<size_t>(VpSceneCamera::kNvofCellCount) * 2u, int16_t(32));
+			validFlow.backward.assign(static_cast<size_t>(VpSceneCamera::kNvofCellCount) * 2u, int16_t(-32));
+			const size_t halfBytes = static_cast<size_t>(VpSceneCamera::kHalfWidth) * static_cast<size_t>(VpSceneCamera::kHalfHeight);
+			validFlow.lumaFrom = std::make_shared<const std::vector<uint8_t>>(halfBytes, uint8_t(64));
+			validFlow.lumaTo = std::make_shared<const std::vector<uint8_t>>(halfBytes, uint8_t(96));
+
+			auto makeBase = [&validFlow](uint64_t fromSeq, uint64_t toSeq) {
+				VpSceneCamera::PairInput in{};
+				in.fromSeq = fromSeq;
+				in.toSeq = toSeq;
+				in.streamEra = 1;
+				in.outerWidth = 1920;
+				in.outerHeight = 1080;
+				in.searchWidth = 1920;
+				in.searchHeight = 1080;
+				in.filmRateHz = 24.0;
+				in.opticalFlowEnabled = true;
+				in.flow = &validFlow;
+				return in;
+			};
+
+			VpSceneCamera::PairInput unknownIn = makeBase(1, 2);
+			unknownIn.u7Known = false;
+			unknownIn.u7Cut = false;
+			unknownIn.u7Fade = false;
+			Assert::IsTrue(engine.PrepareForPair(unknownIn) == VpSceneCamera::PrepareResult::Silent,
+				L"unknown U7 verdict must stay Silent");
+			Assert::AreEqual(std::string("none: scene verdict unknown"), engine.StatusText(),
+				L"status must explicitly report 'none: scene verdict unknown' (never 'waiting')");
+			Assert::AreEqual<uint64_t>(1u, engine.UnknownSceneVerdictCount());
+			Assert::AreEqual<uint64_t>(1u, engine.GetSilentReasonCounts().unknownSceneVerdict);
+
+			// Negative control 1: known cut reports cut reason without bumping unknown counter.
+			VpSceneCamera::PairInput cutIn = makeBase(2, 3);
+			cutIn.u7Known = true;
+			cutIn.u7Cut = true;
+			Assert::IsTrue(engine.PrepareForPair(cutIn) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: waiting after a cut"), engine.StatusText());
+			Assert::AreEqual<uint64_t>(1u, engine.GetSilentReasonCounts().cut);
+			Assert::AreEqual<uint64_t>(1u, engine.UnknownSceneVerdictCount());
+
+			// Negative control 2: known fade reports fade reason without bumping unknown counter.
+			VpSceneCamera::PairInput fadeIn = makeBase(3, 4);
+			fadeIn.u7Known = true;
+			fadeIn.u7Fade = true;
+			Assert::IsTrue(engine.PrepareForPair(fadeIn) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: off during a fade"), engine.StatusText());
+			Assert::AreEqual<uint64_t>(1u, engine.GetSilentReasonCounts().fade);
+			Assert::AreEqual<uint64_t>(1u, engine.UnknownSceneVerdictCount());
+		}
+
+		// 11. Entry #40 Should-Fix 4: Disk pl_cache ("VPVSCAM1") round-trip load and corruption/empty guards.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_ShouldFix4_DiskPlCacheRoundTripAndCorruptionGuards)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_ShouldFix4_DiskPlCacheRoundTripAndCorruptionGuards)
+		{
+			struct CacheRewarmGuard
+			{
+				~CacheRewarmGuard() { (void)VpSceneCamera::PrecompileAllSceneCameraShaders(); }
+			} rewarmGuard;
+
+			auto makePlCache = []() -> pl_cache {
+				pl_cache_params cp = pl_cache_default_params;
+				cp.max_object_size = 64u * 1024u * 1024u;
+				cp.max_total_size = 256u * 1024u * 1024u;
+				return pl_cache_create(&cp);
+			};
+			struct PlCacheGuard
+			{
+				pl_cache c = nullptr;
+				~PlCacheGuard() { if (c) pl_cache_destroy(&c); }
+			};
+
+			Assert::IsTrue(VpSceneCamera::PrecompileAllSceneCameraShaders());
+			const uint64_t cacheKey = VpSceneCamera::SceneCameraShaderCacheKey();
+			Assert::AreNotEqual<uint64_t>(0ull, cacheKey, L"cache key must be non-zero");
+
+			std::vector<uint8_t> blob;
+			Assert::IsTrue(VpSceneCamera::SerializeSceneCameraShadersToPlCacheBlob(blob),
+				L"SerializeSceneCameraShadersToPlCacheBlob must succeed after precompile");
+			Assert::IsFalse(blob.empty());
+
+			// Negative control 1: empty pl_cache has no shaders and refuses load.
+			PlCacheGuard emptyCache{ makePlCache() };
+			Assert::IsNotNull(emptyCache.c);
+			Assert::IsFalse(VpSceneCamera::HasSceneCameraShadersInPlCache(emptyCache.c));
+			VpSceneCamera::ResetSceneCameraShaderCacheForTest();
+			Assert::IsFalse(VpSceneCamera::AreSceneCameraShadersReady());
+			Assert::IsFalse(VpSceneCamera::TryLoadSceneCameraShadersFromPlCache(emptyCache.c));
+			Assert::IsFalse(VpSceneCamera::AreSceneCameraShadersReady());
+
+			// Valid pl_cache round-trip: loads all 37 shaders directly without D3DCompile.
+			PlCacheGuard goodCache{ makePlCache() };
+			Assert::IsNotNull(goodCache.c);
+			Assert::IsTrue(pl_cache_load(goodCache.c, blob.data(), blob.size()) > 0,
+				L"pl_cache_load must import serialized VPVSCAM1 bundle");
+			Assert::IsTrue(VpSceneCamera::HasSceneCameraShadersInPlCache(goodCache.c));
+			Assert::IsTrue(VpSceneCamera::TryLoadSceneCameraShadersFromPlCache(goodCache.c));
+			Assert::IsTrue(VpSceneCamera::AreSceneCameraShadersReady(),
+				L"TryLoadSceneCameraShadersFromPlCache must mark shader cache ready");
+
+			// Negative control 2: flipping 1 byte inside the VPVSCAM1 payload MUST fail checksum validation.
+			struct ExtractCtx { uint64_t targetKey; std::vector<uint8_t> raw; } extract{ cacheKey, {} };
+			pl_cache_iterate(goodCache.c, [](void* priv, pl_cache_obj obj) {
+				ExtractCtx* ctx = static_cast<ExtractCtx*>(priv);
+				if (ctx->raw.empty() && obj.key == ctx->targetKey && obj.data && obj.size > 0)
+				{
+					const uint8_t* bytes = static_cast<const uint8_t*>(obj.data);
+					ctx->raw.assign(bytes, bytes + obj.size);
+				}
+			}, &extract);
+			Assert::IsTrue(extract.raw.size() > 64u, L"extracted VPVSCAM1 object must include header and payload");
+			extract.raw[extract.raw.size() - 1u] ^= 0x5Au;
+
+			PlCacheGuard corruptCache{ makePlCache() };
+			Assert::IsNotNull(corruptCache.c);
+			pl_cache_obj corruptObj{};
+			corruptObj.key = cacheKey;
+			corruptObj.data = extract.raw.data();
+			corruptObj.size = extract.raw.size();
+			corruptObj.free = nullptr;
+			Assert::IsTrue(pl_cache_try_set(corruptCache.c, &corruptObj));
+
+			VpSceneCamera::ResetSceneCameraShaderCacheForTest();
+			Assert::IsFalse(VpSceneCamera::AreSceneCameraShadersReady());
+			std::string loadErr;
+			Assert::IsFalse(VpSceneCamera::TryLoadSceneCameraShadersFromPlCache(corruptCache.c, &loadErr),
+				L"corrupted VPVSCAM1 payload must be rejected");
+			Assert::IsFalse(loadErr.empty(), L"corruption refusal must report non-empty error string");
+			Assert::IsFalse(VpSceneCamera::AreSceneCameraShadersReady(),
+				L"corrupted VPVSCAM1 load must leave cache unready");
+		}
+
+		// 12. Entry #40 Should-Fix 5: Pair Identity.picture resolution & derived half-block (8 px) hysteresis.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_ShouldFix5_PairPictureAreaAndHalfBlockHysteresis)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_ShouldFix5_PairPictureAreaAndHalfBlockHysteresis)
+		{
+			Assert::AreEqual(VpSceneCamera::kBlockSizePx / 2, VpSceneCamera::kCropHysteresisPx,
+				L"hysteresis must be derived as half a 16-px block");
+			Assert::AreEqual(8, VpSceneCamera::kCropHysteresisPx);
+
+			const int rA[4] = { 0, 128, 1920, 952 };
+			const int rB[4] = { 16, 132, 1904, 948 };
+			const int rFb[4] = { 0, 200, 1920, 880 };
+			const int rDisjoint[4] = { 0, 960, 1920, 1080 };
+			int out[4] = {};
+
+			// Both A & B valid matching raster -> exact intersection, ignoring different fallback.
+			Assert::IsTrue(VpSceneCamera::ResolvePairPictureRect(
+				true, rA, 1920, 1080, true, rB, 1920, 1080, 1920, 1080, true, rFb, out));
+			Assert::IsTrue(out[0] == 16 && out[1] == 132 && out[2] == 1904 && out[3] == 948);
+
+			// Disjoint A & B -> falls back to valid fallback; without fallback returns false / {0,0,0,0}.
+			Assert::IsTrue(VpSceneCamera::ResolvePairPictureRect(
+				true, rA, 1920, 1080, true, rDisjoint, 1920, 1080, 1920, 1080, true, rFb, out));
+			Assert::IsTrue(out[0] == rFb[0] && out[1] == rFb[1] && out[2] == rFb[2] && out[3] == rFb[3]);
+			Assert::IsFalse(VpSceneCamera::ResolvePairPictureRect(
+				true, rA, 1920, 1080, true, rDisjoint, 1920, 1080, 1920, 1080, false, nullptr, out));
+			Assert::IsTrue(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+
+			// Only A valid / only B valid -> uses known frame's rect.
+			Assert::IsTrue(VpSceneCamera::ResolvePairPictureRect(
+				true, rA, 1920, 1080, false, nullptr, 0, 0, 1920, 1080, true, rFb, out));
+			Assert::IsTrue(out[0] == rA[0] && out[1] == rA[1] && out[2] == rA[2] && out[3] == rA[3]);
+			Assert::IsTrue(VpSceneCamera::ResolvePairPictureRect(
+				false, nullptr, 0, 0, true, rB, 1920, 1080, 1920, 1080, true, rFb, out));
+			Assert::IsTrue(out[0] == rB[0] && out[1] == rB[1] && out[2] == rB[2] && out[3] == rB[3]);
+
+			// Mismatched raster dimensions on A -> ignored; uses B.
+			Assert::IsTrue(VpSceneCamera::ResolvePairPictureRect(
+				true, rA, 1280, 720, true, rB, 1920, 1080, 1920, 1080, true, rFb, out));
+			Assert::IsTrue(out[0] == rB[0] && out[1] == rB[1] && out[2] == rB[2] && out[3] == rB[3]);
+
+			// Neither valid -> uses fallback if valid, else {0,0,0,0}.
+			Assert::IsTrue(VpSceneCamera::ResolvePairPictureRect(
+				false, nullptr, 0, 0, false, nullptr, 0, 0, 1920, 1080, true, rFb, out));
+			Assert::IsTrue(out[0] == rFb[0] && out[1] == rFb[1] && out[2] == rFb[2] && out[3] == rFb[3]);
+			Assert::IsFalse(VpSceneCamera::ResolvePairPictureRect(
+				false, nullptr, 0, 0, false, nullptr, 0, 0, 1920, 1080, false, nullptr, out));
+			Assert::IsTrue(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+
+			// UpdateCropWithHysteresis: initial commit + ±1/±4/±8 px dead-band + >8 px negative control.
+			VpSceneCamera::CropHysteresisState hs{};
+			bool cleared = true;
+			const int baseCrop[4] = { 0, 128, 1920, 952 };
+			Assert::IsTrue(VpSceneCamera::UpdateCropWithHysteresis(hs, baseCrop, cleared));
+			Assert::IsFalse(cleared, L"first commit must not report cleared history");
+			Assert::IsTrue(hs.activeRect.x0 == 0 && hs.activeRect.y0 == 8 && hs.activeRect.x1 == 120 && hs.activeRect.y1 == 59);
+
+			for (int top : { 129, 130, 127, 136, 120 })
+			{
+				const int jitter[4] = { 0, top, 1920, 952 };
+				cleared = true;
+				Assert::IsTrue(VpSceneCamera::UpdateCropWithHysteresis(hs, jitter, cleared));
+				Assert::IsFalse(cleared, (L"jitter top=" + std::to_wstring(top) + L" within ±8 px must NOT clear history").c_str());
+				Assert::AreEqual(128, hs.committedPx[1]);
+				Assert::AreEqual(8, hs.activeRect.y0);
+			}
+
+			// Negative control: genuine shift > 8 px MUST commit and clear history.
+			const int shift9[4] = { 0, 137, 1920, 952 };
+			Assert::IsTrue(VpSceneCamera::UpdateCropWithHysteresis(hs, shift9, cleared));
+			Assert::IsTrue(cleared, L"9 px shift (> 8 px half-block) must clear history");
+			Assert::AreEqual(9, hs.activeRect.y0);
+
+			const int openGate[4] = { 0, 0, 1920, 1080 };
+			Assert::IsTrue(VpSceneCamera::UpdateCropWithHysteresis(hs, openGate, cleared));
+			Assert::IsTrue(cleared, L"aspect-ratio open to full frame must clear history");
+			Assert::AreEqual(0, hs.activeRect.y0);
+
+			// Empty {0,0,0,0} <-> full {0,0,1920,1080} transition is equivalent and must NOT clear history.
+			const int emptyRect[4] = { 0, 0, 0, 0 };
+			Assert::IsTrue(VpSceneCamera::UpdateCropWithHysteresis(hs, emptyRect, cleared));
+			Assert::IsFalse(cleared, L"empty rect normalizes to full frame and must NOT clear history");
+			Assert::IsTrue(VpSceneCamera::UpdateCropWithHysteresis(hs, openGate, cleared));
+			Assert::IsFalse(cleared, L"full frame after empty rect must NOT clear history");
+		}
+
+		// 13. Entry #40 Should-Fix 6: stored fast_objects: on is treated as OFF at runtime while
+		//     remaining valid and preserved untouched in the config file; invalid value still reports InvalidChoice.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Entry40_ShouldFix6_FastObjectsLockedOffAtRuntimeFilePreserved)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Entry40_ShouldFix6_FastObjectsLockedOffAtRuntimeFilePreserved)
+		{
+			struct InvalidChoiceGuard
+			{
+				InvalidChoiceGuard() { InvalidChoice::ResetSessionForTests(); }
+				~InvalidChoiceGuard() { InvalidChoice::ResetSessionForTests(); }
+			} icGuard;
+
+			const std::string vpvOn = "[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\nfast_objects: on\n";
+			Step5CpuTempCfgFile cfgOn(vpvOn);
+			const ConfigFile rawOn = cfgOn.LoadOrFail();
+			ConfigFile cleanedOn;
+			std::vector<Vpv::Schema::RuntimeConfigIssue> issuesOn;
+			Assert::IsTrue(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawOn, cleanedOn, issuesOn),
+				L"stored fast_objects: on must be accepted with zero hard errors");
+			for (const Vpv::Schema::RuntimeConfigIssue& issue : issuesOn)
+				Assert::IsTrue(issue.isWarningOnly, L"stored fast_objects: on must emit no hard errors");
+			std::string keptValue;
+			Assert::IsTrue(cleanedOn.TryGetString("vprenderer.Default", "fast_objects", keptValue));
+			Assert::AreEqual(std::string("on"), keptValue,
+				L"stored fast_objects: on must be preserved untouched in config");
+
+			VpvRenderer::Fields fieldsOn;
+			VpvRendererSettings::ReadProfile(rawOn, "vprenderer.Default", "Default", false, fieldsOn);
+			Assert::IsFalse(fieldsOn.fastObjects,
+				L"Entry #40 Should-Fix 6: stored fast_objects: on must read false at runtime");
+			(void)VpvRendererSettings::PostLoad(fieldsOn, false, nullptr);
+			Assert::IsFalse(fieldsOn.fastObjects,
+				L"Entry #40 Should-Fix 6: PostLoad must keep fastObjects == false");
+			Assert::IsTrue(InvalidChoice::SessionText().empty(),
+				L"valid stored 'on' must NOT trigger InvalidChoice");
+
+			// Negative control: invalid value still reports InvalidChoice and keeps fastObjects false.
+			const std::string vpvBad = "[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\nfast_objects: invalid_val\n";
+			Step5CpuTempCfgFile cfgBad(vpvBad);
+			const ConfigFile rawBad = cfgBad.LoadOrFail();
+			VpvRenderer::Fields fieldsBad;
+			VpvRendererSettings::ReadProfile(rawBad, "vprenderer.Default", "Default", false, fieldsBad);
+			Assert::IsFalse(fieldsBad.fastObjects);
+			const std::string notice = InvalidChoice::SessionText();
+			Assert::IsTrue(notice.find("fast_objects") != std::string::npos && notice.find("invalid_val") != std::string::npos,
+				L"negative control: invalid fast_objects value must report InvalidChoice");
 		}
 	};
 }
