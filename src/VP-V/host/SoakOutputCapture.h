@@ -390,7 +390,7 @@ public:
                 LatchWriteFailure("release_close_exception");
             }
         }
-        if (m_armed && (m_hasActiveSession || !m_everLogged)) {
+        if (m_armed && (m_hasActiveSession || m_sessionOpenFailed || m_writeFailed || !m_everLogged)) {
             m_everLogged = true;
             try {
                 const std::wstring logPath =
@@ -515,10 +515,19 @@ private:
             }
             return;
         }
-        // DXGI_FORMAT_R16G16B16A16_FLOAT:
+        // DXGI_FORMAT_R16G16B16A16_FLOAT (scRGB: linear 1.0 = 80 nits):
         // M13: Reject NaN/±Inf explicitly (emit 0, increment nonFiniteErrors) so NaN is never
-        // clamped to 1023 peak white. Finite HDR linear values > 1.0 are intentionally clamped
-        // to [0, 1] -> [0, 1023] for 10-bit PQ/stamp preview extraction.
+        // clamped to 1023 peak white.
+        // BH2 #3: Encode extended-range BT.709 linear luminance via SMPTE ST 2084 PQ OETF
+        // instead of clamping linear RGB at 1.0 so HDR PQ stamps (e.g. 151 nits = 1.888 linear)
+        // and mix_alpha=0.30 blends (1.331 linear) stay cleanly separated instead of saturating to 1023.
+        constexpr double kScRgbRefNits = 80.0;
+        constexpr double kPqMaxNits = 10000.0;
+        constexpr double kPqM1 = 2610.0 / 16384.0;
+        constexpr double kPqM2 = (2523.0 / 4096.0) * 128.0;
+        constexpr double kPqC1 = 3424.0 / 4096.0;
+        constexpr double kPqC2 = (2413.0 / 4096.0) * 32.0;
+        constexpr double kPqC3 = (2392.0 / 4096.0) * 32.0;
         const uint16_t* px = reinterpret_cast<const uint16_t*>(srcRow);
         for (uint32_t x = 0u; x < w; ++x) {
             const float fr = HalfToFloat(px[x * 4u + 0u]);
@@ -529,10 +538,13 @@ private:
                 dstRow[x] = 0u;
                 continue;
             }
-            const double r = (std::max)(0.0, (std::min)(1.0, static_cast<double>(fr)));
-            const double g = (std::max)(0.0, (std::min)(1.0, static_cast<double>(fg)));
-            const double b = (std::max)(0.0, (std::min)(1.0, static_cast<double>(fb)));
-            const long y = std::lround((kWr * r + kWg * g + kWb * b) * 1023.0);
+            const double yLinear = kWr * static_cast<double>(fr) +
+                                   kWg * static_cast<double>(fg) +
+                                   kWb * static_cast<double>(fb);
+            const double yNorm = (std::max)(0.0, (std::min)(1.0, (yLinear * kScRgbRefNits) / kPqMaxNits));
+            const double p = std::pow(yNorm, kPqM1);
+            const double pq = std::pow((kPqC1 + kPqC2 * p) / (1.0 + kPqC3 * p), kPqM2);
+            const long y = std::lround(pq * 1023.0);
             dstRow[x] = static_cast<uint16_t>((std::max)(0L, (std::min)(1023L, y)));
         }
     }

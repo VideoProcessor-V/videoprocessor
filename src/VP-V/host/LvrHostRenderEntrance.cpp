@@ -1861,6 +1861,12 @@ void VpvHostAccess::AfterPresent(
 	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence, rendered);
 	if (compiled.logLine)
 		DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(compiled.added, sourceSequence, compiled.stages).c_str());
+	if (compiled.grew && compiled.ambiguous)
+		DebugLog::Log(
+			"Shader compile ambiguous (overlapped worker/gen change): +%d objects at source seq %llu (total ambiguous=%llu)",
+			compiled.added,
+			static_cast<unsigned long long>(sourceSequence),
+			static_cast<unsigned long long>(s.shaderCompile.Snapshot().ambiguousCompiles));
 	if (compiled.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
