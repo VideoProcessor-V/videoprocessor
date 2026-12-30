@@ -222,8 +222,8 @@ inline bool IsValidVirtualDimension(uint32_t width,
         return false;
     }
     if ((format == VirtualPixelFormat::R12B || format == VirtualPixelFormat::R12L) &&
-        ((width & 1u) != 0u)) {
-        // VideoState::BytesPerRow() computes (width * 36) / 8, which is exact iff width is even.
+        ((width % 8u) != 0u)) {
+        // R12B/R12L pack 8 pixels per 36-byte group; non-multiples of 8 produce partial/word-split rows.
         return false;
     }
     return true;
@@ -248,8 +248,8 @@ inline size_t ComputeVirtualRowBytes(uint32_t width, VirtualPixelFormat format) 
         break;
     case VirtualPixelFormat::R12B:
     case VirtualPixelFormat::R12L:
-        // Matches VideoState::BytesPerRow(): (width * 36) / 8.
-        if ((width & 1u) != 0u) return 0u;
+        // 8 pixels per 36-byte group; require width % 8 == 0 to match VideoState::BytesPerRow() without word-splitting.
+        if ((width % 8u) != 0u) return 0u;
         row = (w * 36u) / 8u;
         break;
     default:
@@ -1105,11 +1105,13 @@ inline bool CrossCheckSequenceHeaderAgainstManifest(VirtualCaptureConfig& cfg,
         setDiag("manifest pixel_format does not match sequence header defaultFormat");
         return false;
     }
-    if (cfg.manifestExpectedFps.numerator > 0u && cfg.manifestExpectedFps.denominator > 0u &&
-        (cfg.manifestExpectedFps.numerator != hdr.defaultFpsNum ||
-         cfg.manifestExpectedFps.denominator != hdr.defaultFpsDen)) {
-        setDiag("manifest fps does not match sequence header defaultFps");
-        return false;
+    if (cfg.manifestExpectedFps.numerator > 0u && cfg.manifestExpectedFps.denominator > 0u) {
+        if (hdr.defaultFpsDen == 0u ||
+            static_cast<uint64_t>(cfg.manifestExpectedFps.numerator) * static_cast<uint64_t>(hdr.defaultFpsDen) !=
+            static_cast<uint64_t>(hdr.defaultFpsNum) * static_cast<uint64_t>(cfg.manifestExpectedFps.denominator)) {
+            setDiag("manifest fps does not match sequence header defaultFps");
+            return false;
+        }
     }
 
     cfg.width = hdr.defaultWidth;

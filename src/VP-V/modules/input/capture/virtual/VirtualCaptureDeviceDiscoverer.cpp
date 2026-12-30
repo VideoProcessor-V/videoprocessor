@@ -64,50 +64,70 @@ ULONG VirtualCaptureDeviceDiscoverer::Release() {
 }
 
 void VirtualCaptureDeviceDiscoverer::Start() {
-    // Hold m_mutex across the callback so Stop() cannot emit OnCaptureDeviceLost
-    // before Start() finishes emitting OnCaptureDeviceFound.
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_started) return;
-    ACaptureDeviceComPtr created;
-    VirtualCaptureDevice* rawDevice = nullptr;
-    try {
-        rawDevice = new VirtualCaptureDevice(m_config);
-    } catch (const std::bad_alloc&) {
-        DebugLog::Log(
-            "VirtualCaptureDeviceDiscoverer::Start: out of memory creating VirtualCaptureDevice");
-        return;
-    } catch (const std::exception& ex) {
-        DebugLog::Log(
-            "VirtualCaptureDeviceDiscoverer::Start: exception creating VirtualCaptureDevice: %s",
-            ex.what());
-        return;
+    ACaptureDeviceComPtr deviceToAnnounce;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_started || m_stopRequested) return;
+        ACaptureDeviceComPtr created;
+        VirtualCaptureDevice* rawDevice = nullptr;
+        try {
+            rawDevice = new VirtualCaptureDevice(m_config);
+        } catch (const std::bad_alloc&) {
+            DebugLog::Log(
+                "VirtualCaptureDeviceDiscoverer::Start: out of memory creating VirtualCaptureDevice");
+            return;
+        } catch (const std::exception& ex) {
+            DebugLog::Log(
+                "VirtualCaptureDeviceDiscoverer::Start: exception creating VirtualCaptureDevice: %s",
+                ex.what());
+            return;
+        }
+        created.Attach(rawDevice);
+        if (!rawDevice->CanCapture()) {
+            DebugLog::Log(
+                "VirtualCaptureDeviceDiscoverer::Start: created device cannot capture (error=%s); "
+                "device NOT announced",
+                rawDevice->LastFailureError().c_str());
+            return;
+        }
+        m_device = created;
+        m_started = true;
+        m_announceInFlight = true;
+        m_announceThreadId = std::this_thread::get_id();
+        // CVideoProcessorDlg::OnCaptureDeviceFound calls Detach() on its argument, so pass a separate ref.
+        deviceToAnnounce = m_device;
     }
-    created.Attach(rawDevice);
-    if (!rawDevice->CanCapture()) {
-        DebugLog::Log(
-            "VirtualCaptureDeviceDiscoverer::Start: created device cannot capture (error=%s); "
-            "device NOT announced",
-            rawDevice->LastFailureError().c_str());
-        return;
-    }
-    m_device = created;
-    m_started = true;
-    // Announced synchronously on caller's thread (UI thread when started in VpvGuiHost::OnInitDialog).
-    // CVideoProcessorDlg::OnCaptureDeviceFound calls Detach() on its argument, so pass a separate ref.
-    ACaptureDeviceComPtr deviceToAnnounce = m_device;
+    struct AnnounceGuard {
+        VirtualCaptureDeviceDiscoverer* self;
+        ~AnnounceGuard() noexcept {
+            std::lock_guard<std::mutex> lock(self->m_mutex);
+            self->m_announceInFlight = false;
+            self->m_announceThreadId = {};
+            self->m_cv.notify_all();
+        }
+    } guard{ this };
+    // Announced synchronously on caller's thread outside m_mutex to avoid lock-order inversions / re-entrant deadlocks.
     if (deviceToAnnounce) {
         m_callback.OnCaptureDeviceFound(deviceToAnnounce);
     }
 }
 
 void VirtualCaptureDeviceDiscoverer::Stop() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_started && !m_device) return;
-    m_started = false;
-    ACaptureDeviceComPtr deviceToRemove = std::move(m_device);
+    ACaptureDeviceComPtr deviceToRemove;
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_stopRequested = true;
+        const std::thread::id selfId = std::this_thread::get_id();
+        m_cv.wait(lock, [this, selfId]() {
+            return !m_announceInFlight || m_announceThreadId == selfId;
+        });
+        if (!m_started && !m_device) return;
+        m_started = false;
+        deviceToRemove = std::move(m_device);
+    }
     if (deviceToRemove) {
         // Synchronously stop delivery thread & clear callback handler before announcing Lost,
-        // guaranteeing zero frame or Found/Lost callbacks can fire after Stop() returns.
+        // outside m_mutex so callbacks and thread joins never hold the discoverer lock.
         deviceToRemove->StopCapture();
         deviceToRemove->SetCallbackHandler(nullptr);
         m_callback.OnCaptureDeviceLost(deviceToRemove);

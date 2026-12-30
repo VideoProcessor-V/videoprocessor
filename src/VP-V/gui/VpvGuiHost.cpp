@@ -2285,10 +2285,27 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	}
 	if (auto* vdisc = Vpv::SoakV3::VirtualCapture::VirtualCaptureDeviceDiscoverer::CreateIfArmed(dlg))
 	{
+		CComPtr<ACaptureDeviceDiscoverer> discoverer;
+		CComPtr<ACaptureDeviceDiscoverer> discarded;
 		{
 			std::lock_guard<std::mutex> lock(state->virtualCaptureMutex);
-			state->virtualCaptureDiscoverer.Attach(vdisc);
-			state->virtualCaptureDiscoverer->Start();
+			if (!state->virtualCaptureStopped)
+			{
+				state->virtualCaptureDiscoverer.Attach(vdisc);
+				discoverer = state->virtualCaptureDiscoverer;
+			}
+			else
+			{
+				discarded.Attach(vdisc);
+			}
+		}
+		if (discarded)
+		{
+			discarded.Release();
+		}
+		if (discoverer)
+		{
+			discoverer->Start();
 		}
 		if (!state->virtualCaptureTitleMarked && ::IsWindow(dlg.GetSafeHwnd()))
 		{

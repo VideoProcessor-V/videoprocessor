@@ -283,7 +283,6 @@ void RawCaptureRecorder::BeginSegmentLocked(const char* kind)
 	char name[16];
 	snprintf(name, sizeof(name), "seg%02u", ++m_segment);
 	m_segmentFolder = m_session + "\\" + name;
-	CreateDirectories(m_segmentFolder);
 	m_segmentFrames = 0;
 	Job sidecar;
 	sidecar.folder = m_segmentFolder;
@@ -592,33 +591,57 @@ void RawCaptureRecorder::WriterThread()
 		lock.unlock();
 		if (job.sidecarOnly)
 		{
+			CreateDirectories(job.folder);
 			std::ofstream out(job.folder + "\\capture.txt", std::ios::trunc);
 			out << job.sidecar;
-			if (!out)
+			out.flush();
+			const bool flushOk = static_cast<bool>(out);
+			out.close();
+			if (!flushOk || out.fail())
+			{
+				++m_writeFailures;
 				DebugLog::Log("Raw capture: writing capture.txt failed in %s", job.folder.c_str());
+			}
 		}
 		else
 		{
+			if (!job.file.empty() || !job.csvLine.empty())
+				CreateDirectories(job.folder);
 			bool ok = true;
 			if (!job.file.empty())
 			{
 				std::ofstream out(job.folder + "\\" + job.file, std::ios::binary | std::ios::trunc);
 				out.write(reinterpret_cast<const char*>(job.bytes.data()), static_cast<std::streamsize>(job.bytes.size()));
+				out.flush();
 				ok = static_cast<bool>(out);
+				out.close();
+				if (out.fail())
+					ok = false;
 			}
 			if (ok && !job.csvLine.empty())
 			{
 				std::ofstream csv(job.folder + "\\frames.csv", std::ios::app);
 				csv << job.csvLine << "\n";
-				if (!csv)
+				csv.flush();
+				const bool csvOk = static_cast<bool>(csv);
+				csv.close();
+				if (!csvOk || csv.fail())
+				{
+					++m_writeFailures;
 					DebugLog::Log("Raw capture: writing frames.csv failed in %s", job.folder.c_str());
+				}
 			}
 			if (!job.file.empty())
 			{
 				if (ok)
+				{
 					++m_framesWritten;
+				}
 				else
+				{
+					++m_writeFailures;
 					DebugLog::Log("Raw capture: writing %s failed", job.file.c_str());
+				}
 			}
 		}
 		lock.lock();

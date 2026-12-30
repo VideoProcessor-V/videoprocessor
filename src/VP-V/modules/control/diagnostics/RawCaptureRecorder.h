@@ -94,6 +94,7 @@ public:
 	// Written so far (tests).
 	uint64_t FramesWritten() const { return m_framesWritten.load(); }
 	uint64_t FramesSkipped() const { return m_framesSkipped.load(); }
+	uint64_t WriteFailures() const { return m_writeFailures.load(); }
 	std::string SessionFolder() const;
 	// Blocks until the queue is written (tests, shutdown).
 	void Flush();
@@ -131,7 +132,7 @@ private:
 	uint64_t m_burstWritten = 0;
 	uint64_t m_filesCheckedAt = 0;
 	std::atomic<bool> m_startedByFile{ false }, m_recordArmed{ true };
-	std::atomic<uint64_t> m_framesWritten{ 0 }, m_framesSkipped{ 0 };
+	std::atomic<uint64_t> m_framesWritten{ 0 }, m_framesSkipped{ 0 }, m_writeFailures{ 0 };
 	std::deque<Job> m_queue;
 	size_t m_queuedBytes = 0;
 	std::vector<std::vector<uint8_t>> m_pool;

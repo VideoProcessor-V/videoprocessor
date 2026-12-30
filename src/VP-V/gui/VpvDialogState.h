@@ -241,6 +241,7 @@ struct DialogState
 	// Soak V3 Stage 1: zero-Bill-line env-gated virtual capture feeder (OFF by default).
 	std::mutex virtualCaptureMutex;
 	CComPtr<ACaptureDeviceDiscoverer> virtualCaptureDiscoverer;
+	bool virtualCaptureStopped = false;
 	bool virtualCaptureTitleMarked = false;
 };
 

@@ -50,6 +50,7 @@ void StopVirtualCapture(DialogState& state)
 	CComPtr<ACaptureDeviceDiscoverer> discoverer;
 	{
 		std::lock_guard<std::mutex> lock(state.virtualCaptureMutex);
+		state.virtualCaptureStopped = true;
 		discoverer.Attach(state.virtualCaptureDiscoverer.Detach());
 	}
 	if (discoverer)

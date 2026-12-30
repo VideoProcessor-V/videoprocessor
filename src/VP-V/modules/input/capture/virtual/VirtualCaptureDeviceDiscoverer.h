@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 
 #include <ACaptureDeviceDiscoverer.h>
 #include <VP-V/modules/input/capture/virtual/VirtualCaptureConfig.h>
@@ -38,7 +40,11 @@ private:
     const VirtualCaptureConfig m_config;
     std::atomic<ULONG> m_refCount{ 1 };
     std::mutex m_mutex;
+    std::condition_variable m_cv;
     bool m_started = false;
+    bool m_stopRequested = false;
+    bool m_announceInFlight = false;
+    std::thread::id m_announceThreadId;
     ACaptureDeviceComPtr m_device;
 };
 

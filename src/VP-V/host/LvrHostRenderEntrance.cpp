@@ -1555,11 +1555,11 @@ void VpvHostAccess::OnOriginalAfterPresent(
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s)
 		return;
-	s->presentedFrameCount.fetch_add(1u, std::memory_order_relaxed);
 	if (cadenceRepeat)
 		s->presentedRepeatCount.fetch_add(1u, std::memory_order_relaxed);
 	s->lastPresentedGeneration.store(frameGeneration, std::memory_order_relaxed);
 	s->lastPresentedPathwayOriginal.store(true, std::memory_order_relaxed);
+	s->presentedFrameCount.fetch_add(1u, std::memory_order_release);
 	if (s->soakOutputCapture.IsArmed())
 	{
 		s->soakOutputCapture.CommitPresentedFrame(
@@ -1691,11 +1691,11 @@ void VpvHostAccess::AfterPresent(
 	ImplState& s = VpvHostStore::ImplOf(h);
 	if (rendered && submitted)
 	{
-		s.presentedFrameCount.fetch_add(1u, std::memory_order_relaxed);
 		if (cadenceRepeat)
 			s.presentedRepeatCount.fetch_add(1u, std::memory_order_relaxed);
 		s.lastPresentedGeneration.store(frameGeneration, std::memory_order_relaxed);
 		s.lastPresentedPathwayOriginal.store(false, std::memory_order_relaxed);
+		s.presentedFrameCount.fetch_add(1u, std::memory_order_release);
 		if (s.soakOutputCapture.IsArmed())
 		{
 			s.soakOutputCapture.CommitPresentedFrame(

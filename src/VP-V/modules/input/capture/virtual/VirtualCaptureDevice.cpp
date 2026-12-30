@@ -473,6 +473,15 @@ bool VirtualCaptureDevice::LoadPreparedSequence(size_t& outMaxSlotBytes, std::st
                         std::to_string(rec.payloadBytes) + " expected=" +
                         std::to_string(expectedStored));
         }
+        if ((recFmt == VirtualPixelFormat::R12B || recFmt == VirtualPixelFormat::R12L) &&
+            rec.strideBytes != 0u) {
+            const size_t tightRow = ComputeVirtualRowBytes(rec.width, recFmt);
+            if (tightRow == 0u || static_cast<size_t>(rec.strideBytes) != tightRow) {
+                return fail("frame[" + std::to_string(i) + "] R12B/R12L strideBytes=" +
+                            std::to_string(rec.strideBytes) + " must equal tightRow=" +
+                            std::to_string(tightRow));
+            }
+        }
         if (rec.payloadOffset < hdr.payloadOffset ||
             rec.payloadOffset > m_seqFileSize ||
             rec.payloadBytes > (m_seqFileSize - rec.payloadOffset)) {
@@ -1112,7 +1121,7 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 havePrevDelivery = true;
                 prevDeliveryQpc = (wakeQpc > deliveryTargetQpc) ? wakeQpc : deliveryTargetQpc;
             }
-            if (!injectLate && !injectMiss && !injectDrop) {
+            if (!(injectLate && lateDelayTicks > 0) && !injectMiss && !injectDrop) {
                 if (wakeQpc > SaturatingAddInt64(deliveryTargetQpc, periodTicks)) {
                     m_behindCount.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1141,9 +1150,6 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 }
                 ++frameIndex;
                 continue;
-            }
-            if (injectLate && lateDelayTicks > 0) {
-                m_lateCount.fetch_add(1, std::memory_order_relaxed);
             }
 
             SlotBuffer* slot = nullptr;
@@ -1211,6 +1217,9 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
 
             if (delivered) {
                 ++windowDelivered;
+                if (injectLate && lateDelayTicks > 0) {
+                    m_lateCount.fetch_add(1, std::memory_order_relaxed);
+                }
             }
 
             const int64_t nowQpc = static_cast<int64_t>(m_timingClock.TimingClockNow());
