@@ -242,8 +242,7 @@ namespace VpvRendererSettings
 		bool ruleContentGated, VpvRenderer::Fields& settings)
 	{
 		ConfigFile effectiveStorage;
-		bool sidecarFailed = false;
-		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings, &sidecarFailed);
+		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings);
 		// The host's DisplayRule fields this reads, kept under the old name so the moved text is verbatim.
 		const struct { const std::string& section; const std::string& name; bool contentGated; } rule{ ruleSection, ruleName, ruleContentGated };
 		// Hunk B1 (profile-start block: content-gate guard, ignored keys, retired-key log, raw values)
@@ -1479,7 +1478,8 @@ namespace VpvRendererSettings
 	void ReadBase(const ConfigFile& hostConfig, VpvRenderer::Fields& settings)
 	{
 		ConfigFile effectiveStorage;
-		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings);
+		bool sidecarFailed = false;
+		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings, &sidecarFailed);
 		// Base renderer sections ([display], [vpvr.display], [vprenderer]) accept all profile keys per
 		// VpvSchemaValidation::RendererSectionGroup; preserve profileValues so flat base sections stay transparent.
 		const std::string savedProfileValues = settings.profileValues;

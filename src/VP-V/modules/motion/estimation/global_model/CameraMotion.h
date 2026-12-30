@@ -183,7 +183,18 @@ namespace CameraModel
 		SimilarityRates rates;
 		double confidence = 0;
 		Reason reason = Reason::NoInput;
+// Qt defines `signals` as a macro (`Q_SIGNALS` -> `public`) when QT_NO_KEYWORDS is not set;
+// guard this member name so Qt translation units including CameraMotion.h transitively parse cleanly.
+#ifdef signals
+#pragma push_macro("signals")
+#undef signals
+#define VPV_CAMERAMOTION_POP_SIGNALS 1
+#endif
 		Signals signals;
+#ifdef VPV_CAMERAMOTION_POP_SIGNALS
+#pragma pop_macro("signals")
+#undef VPV_CAMERAMOTION_POP_SIGNALS
+#endif
 		bool seededFromNext = false, bridged = false, inFade = false, smoothed = false;
 		// true = the per-block label/residual/model arrays of `blocks` are empty on purpose: the GPU label pass
 		// (CameraModelGpu.h) computes them from the record's params and the thresholds in `blocks`.
