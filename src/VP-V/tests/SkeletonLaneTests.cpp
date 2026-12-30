@@ -735,12 +735,13 @@ namespace SkeletonLaneTestsNs
 		TEST_METHOD(F182_RecycledRingSlotRefreshesLaneHeaderSeqAcrossRingLaps)
 		{
 			constexpr uint64_t kFrames = 28u; // >= 3 full ring wraps
-			Rig rig(0, 1, false, false, size_t(kFrames) + 4u);
+			Rig rig(0, 1, true, false, size_t(kFrames) + 4u);
 			rig.fa.enforceF182HeaderSeq = true;
+			rig.fb.enforceF182HeaderSeq = true;
 			uint64_t accepted = 0;
 			for (uint64_t s = 0; s < kFrames; ++s) {
 				rig.Arrive(s + 1);
-				rig.Pump(1000, true, false, false);
+				rig.Pump(1000, true, true, false);
 				const std::vector<ProductFrameResult>& r = rig.Seal(s);
 				if (rig.Res(r, kA).seal.reason == SealReason::Accepted)
 					++accepted;
@@ -748,7 +749,9 @@ namespace SkeletonLaneTestsNs
 				rig.Release(s);
 			}
 			Assert::AreEqual(uint64_t(0), rig.fa.f182StaleHeaderSeqCount,
-				L"F182: recycled ring slots must have refreshed hdr.seq == job.seq across all ring laps");
+				L"F182: recycled kA ring slots must have refreshed hdr.seq == job.seq across all ring laps");
+			Assert::AreEqual(uint64_t(0), rig.fb.f182StaleHeaderSeqCount,
+				L"F182: recycled kB ring slots must have refreshed hdr.seq == job.seq across all ring laps");
 			Assert::AreEqual(kFrames, accepted,
 				L"F182: every frame across multiple ring laps must seal Accepted from the lane");
 

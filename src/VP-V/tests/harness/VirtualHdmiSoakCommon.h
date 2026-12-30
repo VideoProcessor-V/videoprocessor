@@ -2155,7 +2155,17 @@ namespace SoakCommon
 		timingclocktime_t startTicks = handle.clock.TimingClockNow();
 		timingclocktime_t lastSentStamp = 0;
 		int activePeriodMs = (std::max)(1, opt.framePeriodMs);
-		auto period = std::chrono::milliseconds(activePeriodMs);
+		auto exactPeriodUsFor = [&](int periodMs) -> int64_t {
+			if (opt.rateNum > 0 && opt.rateDen > 0)
+			{
+				const double nomMs = 1000.0 * static_cast<double>(opt.rateDen) / static_cast<double>(opt.rateNum);
+				if (static_cast<int>(std::llround(nomMs)) == periodMs)
+					return (std::max<int64_t>)(1000LL, static_cast<int64_t>(std::llround(nomMs * 1000.0)));
+			}
+			return static_cast<int64_t>(periodMs) * 1000LL;
+		};
+		int64_t activePeriodUs = exactPeriodUsFor(activePeriodMs);
+		auto period = std::chrono::microseconds(activePeriodUs);
 		const bool allowOccluded = opt.allowOccludedOffscreen || (SoakEnv("VP_TEST_ALLOW_OCCLUDED_DESKTOP") == "1");
 
 		uint64_t seq = 0;
@@ -2187,7 +2197,7 @@ namespace SoakCommon
 				std::memcpy(ring[slot].data(), primeBuf.data(), expectedBytes);
 				++seq;
 				const timingclocktime_t stamp = startTicks +
-					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * activePeriodUs) * ticksPerUs);
 				lastSentStamp = stamp;
 				handle.lastFrameCounter = seq;
 				handle.lastSentStamp = stamp;
@@ -2267,10 +2277,11 @@ namespace SoakCommon
 				if (action.newFramePeriodMs > 0)
 				{
 					activePeriodMs = (std::max)(1, action.newFramePeriodMs);
-					period = std::chrono::milliseconds(activePeriodMs);
+					activePeriodUs = exactPeriodUsFor(activePeriodMs);
+					period = std::chrono::microseconds(activePeriodUs);
 				}
 				const timingclocktime_t minNext = lastSentStamp +
-					static_cast<timingclocktime_t>(static_cast<double>(static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+					static_cast<timingclocktime_t>(static_cast<double>(activePeriodUs) * ticksPerUs);
 				const timingclocktime_t nowTicks = handle.clock.TimingClockNow();
 				startTicks = (nowTicks > minNext) ? nowTicks : minNext;
 				logicalTick = 0;
@@ -2330,7 +2341,7 @@ namespace SoakCommon
 				waitUntilRendererActive();
 				{
 					const timingclocktime_t minPrimeTicks = lastSentStamp +
-						static_cast<timingclocktime_t>(static_cast<double>(static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+						static_cast<timingclocktime_t>(static_cast<double>(activePeriodUs) * ticksPerUs);
 					const timingclocktime_t nowPrimeTicks = handle.clock.TimingClockNow();
 					startTicks = (nowPrimeTicks > minPrimeTicks) ? nowPrimeTicks : minPrimeTicks;
 					logicalTick = 0;
@@ -2364,7 +2375,7 @@ namespace SoakCommon
 						std::memcpy(ring[primeSlot].data(), rebuildPrimeBuf.data(), rebuildPrimeBuf.size());
 						++seq;
 						const timingclocktime_t primeStamp = startTicks +
-							static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+							static_cast<timingclocktime_t>(static_cast<double>(logicalTick * activePeriodUs) * ticksPerUs);
 						lastSentStamp = primeStamp;
 						handle.lastFrameCounter = seq;
 						handle.lastSentStamp = primeStamp;
@@ -2376,7 +2387,7 @@ namespace SoakCommon
 						std::this_thread::sleep_until(nextRebuildSync);
 					}
 					const timingclocktime_t minNextAfterPrime = lastSentStamp +
-						static_cast<timingclocktime_t>(static_cast<double>(static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+						static_cast<timingclocktime_t>(static_cast<double>(activePeriodUs) * ticksPerUs);
 					const timingclocktime_t nowAfterPrime = handle.clock.TimingClockNow();
 					startTicks = (nowAfterPrime > minNextAfterPrime) ? nowAfterPrime : minNextAfterPrime;
 					logicalTick = 0;
@@ -2414,7 +2425,7 @@ namespace SoakCommon
 					hasLastSentBuf = true;
 				}
 				const timingclocktime_t stamp = startTicks +
-					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * activePeriodUs) * ticksPerUs);
 				lastSentStamp = stamp;
 				handle.lastFrameCounter = seq;
 				handle.lastSentStamp = stamp;

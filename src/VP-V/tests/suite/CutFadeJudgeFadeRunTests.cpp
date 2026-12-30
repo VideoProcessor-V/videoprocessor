@@ -3868,17 +3868,25 @@ namespace CutFadeJudgeFadeRunTestsNs
 			constexpr uint32_t kActiveY1 = kH - kBarRows;
 			constexpr uint32_t kActiveH = kActiveY1 - kActiveY0;
 
-			// Realistic slightly elevated static letterbox bar matte (above active-picture shadow black so
-			// unmasked bars enter litCells in FitGridFadeAligned and distort the OLS fade residual, while
-			// the bar-masked active rect excludes them and matches active-content-only fade detection).
-			constexpr uint16_t kStaticBarMatte = static_cast<uint16_t>(kBlack + 4096);
+			// Realistic slightly elevated static letterbox bar matte (3 8-bit codes above active shadow black:
+			// passes IsValidBarRect's <= p01 + 4-code uniform-bar bound while exceeding kFadeMinSpread = 1 code).
+			// With 35% of active width in dark shadow (excluded from litCells) and 65% lit fading scene,
+			// masked active cells have 100% fade coverage whereas unmasked 40% static elevated bars drop
+			// coverage to 39 / (39 + 40) < 50% (kFadeSpatialCoverage), genuinely degrading Play().
+			constexpr uint16_t kStaticBarMatte = static_cast<uint16_t>(kBlack + 768);
+			const uint32_t kShadowCols = (kW * 35u) / 100u;
 			auto makeLetterboxRecord = [&](double gain, uint32_t k, bool setBarRect) -> Record {
 				std::vector<uint16_t> half(size_t(kW) * kH, kStaticBarMatte);
 				for (uint32_t y = kActiveY0; y < kActiveY1; ++y)
 				{
 					for (uint32_t x = 0; x < kW; ++x)
 					{
-						const int64_t base = int64_t(kBlack) + (int64_t(x) * 50000) / int64_t(kW - 1);
+						if (x < kShadowCols)
+						{
+							half[size_t(y) * kW + x] = static_cast<uint16_t>(kBlack);
+							continue;
+						}
+						const int64_t base = 12288 + (int64_t(x - kShadowCols) * 44000) / int64_t(kW - 1u - kShadowCols);
 						const double v = kBlack + gain * (double(base) - kBlack) + double(Noise(x, y, k));
 						half[size_t(y) * kW + x] = static_cast<uint16_t>(
 							(std::min)(65535.0, (std::max)(0.0, std::floor(v + 0.5))));
@@ -3910,7 +3918,12 @@ namespace CutFadeJudgeFadeRunTestsNs
 				{
 					for (uint32_t x = 0; x < kW; ++x)
 					{
-						const int64_t base = int64_t(kBlack) + (int64_t(x) * 50000) / int64_t(kW - 1);
+						if (x < kShadowCols)
+						{
+							active[size_t(y) * kW + x] = static_cast<uint16_t>(kBlack);
+							continue;
+						}
+						const int64_t base = 12288 + (int64_t(x - kShadowCols) * 44000) / int64_t(kW - 1u - kShadowCols);
 						const double v = kBlack + gain * (double(base) - kBlack) + double(Noise(x, y + kActiveY0, k));
 						active[size_t(y) * kW + x] = static_cast<uint16_t>(
 							(std::min)(65535.0, (std::max)(0.0, std::floor(v + 0.5))));
