@@ -2048,11 +2048,15 @@ void RunSuiteA(TestCounters* tc) {
 
             const double untouched_pct = 100.0 * static_cast<double>(untouched) / static_cast<double>(kSoak36k);
             const bool expect_veto = (motion_px >= 150.0);
+            // Derived from 0.5-px fast-pan ceiling + Station1Clock 1e-7-frame integer singularity snap guard.
+            constexpr double kSingularitySnapFrames = 1e-7;
+            const double kMaxStepBoundPx = 0.5 + kSingularitySnapFrames * motion_px + 1e-6;
             std::ostringstream a11s;
-            a11s << std::fixed << std::setprecision(4)
+            a11s << std::fixed << std::setprecision(6)
                  << "motion_px=" << motion_px
                  << " max_err_px=" << max_err_px
-                 << " untouched=" << untouched_pct << "%"
+                 << " (bound=" << kMaxStepBoundPx << ")"
+                 << " untouched=" << std::setprecision(4) << untouched_pct << "%"
                  << " drifting=" << drifting_ticks
                  << " vetoed=" << clk.VetoedCount()
                  << " dsnap=" << double_snap_bugs
@@ -2060,7 +2064,7 @@ void RunSuiteA(TestCounters* tc) {
             tc->Check(
                 drifting_ticks > 1000
                 && double_snap_bugs == 0
-                && max_err_px <= 0.5 + 1e-6
+                && max_err_px <= kMaxStepBoundPx
                 && untouched_pct >= 15.0 && untouched_pct <= 21.0
                 && (!expect_veto || clk.VetoedCount() > 0),
                 // GENERAL-REF: AUDIT-COMMON-BASE.md:39 fast-pan 36k drifting soak label
@@ -3860,7 +3864,10 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
     //   1. matcher_trust_low_px  == 256 (1.2500%) via live Station 2 UploadStation2Cells (cellF.w < 0.5)
     //   2. odd_frame_disagree_px == 256 (1.2500%) via real 3-frame Station 5 agreement voting (0-px halo)
     //   3. undecided_order_px    == 256 (1.2500%) via 128 px half-res doubt_flags + 128 px 4K fg4_pre_pull
-    //   4. repaired_unknown_px   == 256 (1.2500%) via 128 px RepFlagsBits::kUnMark + 128 px kUnScene
+    //   4. repaired_unknown_px   == 256 (1.2500%) obeying exact `rep.un_mark ?? rep.un_scene` precedence:
+    //      - Primary run (`kHasRepUnMark` set): 256 px `kUnMark` counted while a disjoint 256 px `kUnScene`-only
+    //        decoy patch is suppressed (proving `un_mark` precedence over `un_scene`, NEVER bitwise OR!).
+    //      - Legacy v1 fallback run (`kHasRepUnMark` unset): `kUnScene` fallback counted at exact 256 px!
     {
         constexpr uint32_t kWC = kW / 4u;
         constexpr uint32_t kHC = kH / 4u;
@@ -3875,7 +3882,9 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
         auto runUnifiedDoubtCase = [&](
             MotionSourceKind mot_src,
             bool opt2_on,
-            FallbackTelemetry* out_tel) -> bool {
+            bool pack_has_un_mark,
+            FallbackTelemetry* out_tel,
+            uint32_t* out_naive_or_active_px = nullptr) -> bool {
             DjBaseSwitches sw = MakeL12Switches(false);
             sw.motion_source = mot_src;
             sw.opt2_black_bar = opt2_on;
@@ -3904,7 +3913,8 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
             SyntheticFramePackData pkA = MakeUniformPackData(kW4, kH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
             pkA.doubt_flags.assign(n_half, 0u);
             pkA.has_repaired = true;
-            pkA.flags_ext = DjPackFlagsExt::kHasRepairedA | DjPackFlagsExt::kHasRepairedB;
+            pkA.flags_ext = DjPackFlagsExt::kHasRepairedA | DjPackFlagsExt::kHasRepairedB
+                | (pack_has_un_mark ? DjPackFlagsExt::kHasRepUnMark : 0u);
             pkA.rep_a_v.assign(n_half * 2u, 0.0f);
             pkA.rep_b_v.assign(n_half * 2u, 0.0f);
             pkA.rep_flags.assign(n_half, static_cast<uint8_t>(RepFlagsBits::kOnA | RepFlagsBits::kOnB | RepFlagsBits::kThingIs0));
@@ -3928,14 +3938,43 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
             }
 
             // Patch 4 (repaired_unknown): x4 in [208..223], y4 in [48..63] (active) + y4 in [0..15] (top bar).
-            // Left half via RepFlagsBits::kUnMark (128 px); right half via RepFlagsBits::kUnScene (128 px).
-            for (uint32_t yh : { 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u }) {
-                for (uint32_t xh = 104u; xh < 108u; ++xh) {
-                    pkA.rep_flags[static_cast<size_t>(yh) * kW + xh] |= RepFlagsBits::kUnMark;
+            if (pack_has_un_mark) {
+                // Full 16x16 active + 16x16 bar carry kUnMark.
+                for (uint32_t yh : { 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u }) {
+                    for (uint32_t xh = 104u; xh < 112u; ++xh) {
+                        pkA.rep_flags[static_cast<size_t>(yh) * kW + xh] |= RepFlagsBits::kUnMark;
+                    }
                 }
-                for (uint32_t xh = 108u; xh < 112u; ++xh) {
-                    pkA.rep_flags[static_cast<size_t>(yh) * kW + xh] |= RepFlagsBits::kUnScene;
+                // Disjoint 16x16 active precedence decoy patch at xh in [104..111], yh in [36..43]
+                // (x4 in [208..223], y4 in [72..87]): kUnScene = 1, kUnMark = 0, doubt_flags = 0!
+                // Under `rep.un_mark ?? rep.un_scene`, kHasRepUnMark MUST suppress this decoy (0 extra px).
+                for (uint32_t yh = 36u; yh < 44u; ++yh) {
+                    for (uint32_t xh = 104u; xh < 112u; ++xh) {
+                        pkA.rep_flags[static_cast<size_t>(yh) * kW + xh] |= RepFlagsBits::kUnScene;
+                    }
                 }
+            } else {
+                // Legacy v1 pack without kHasRepUnMark: kUnMark = 0 everywhere, kUnScene = 1 on Patch 4 active + bar.
+                for (uint32_t yh : { 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u }) {
+                    for (uint32_t xh = 104u; xh < 112u; ++xh) {
+                        pkA.rep_flags[static_cast<size_t>(yh) * kW + xh] |= RepFlagsBits::kUnScene;
+                    }
+                }
+            }
+
+            if (out_naive_or_active_px) {
+                uint32_t or_cnt_4k = 0u;
+                const uint32_t yh_lo = static_cast<uint32_t>(kBarH4) / 2u;
+                const uint32_t yh_hi = (kH4 - static_cast<uint32_t>(kBarH4)) / 2u;
+                for (uint32_t yh = yh_lo; yh < yh_hi; ++yh) {
+                    for (uint32_t xh = 0u; xh < kW; ++xh) {
+                        if ((pkA.rep_flags[static_cast<size_t>(yh) * kW + xh]
+                                & (RepFlagsBits::kUnMark | RepFlagsBits::kUnScene)) != 0u) {
+                            or_cnt_4k += 4u;
+                        }
+                    }
+                }
+                *out_naive_or_active_px = or_cnt_4k;
             }
 
             SyntheticFramePackData pkB = MakeUniformPackData(kW4, kH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -4008,10 +4047,12 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
             return true;
         };
 
-        FallbackTelemetry tel_rep_bar{}, tel_raw_bar{}, tel_rep_unbar{};
-        if (runUnifiedDoubtCase(MotionSourceKind::Repaired, true, &tel_rep_bar)
-            && runUnifiedDoubtCase(MotionSourceKind::Raw, true, &tel_raw_bar)
-            && runUnifiedDoubtCase(MotionSourceKind::Repaired, false, &tel_rep_unbar)) {
+        FallbackTelemetry tel_rep_bar{}, tel_unscene_fallback{}, tel_raw_bar{}, tel_rep_unbar{};
+        uint32_t naive_or_active_px = 0u;
+        if (runUnifiedDoubtCase(MotionSourceKind::Repaired, true, true, &tel_rep_bar, &naive_or_active_px)
+            && runUnifiedDoubtCase(MotionSourceKind::Repaired, true, false, &tel_unscene_fallback)
+            && runUnifiedDoubtCase(MotionSourceKind::Raw, true, true, &tel_raw_bar)
+            && runUnifiedDoubtCase(MotionSourceKind::Repaired, false, true, &tel_rep_unbar)) {
             const uint32_t legacy_6bit_px = tel_rep_bar.bg_unseen_px + tel_rep_bar.bg_un_used_px
                 + tel_rep_bar.fg_unk_used_px + tel_rep_bar.opt4_unconf_px
                 + tel_rep_bar.hook_unsure_px + tel_rep_bar.opt3_water_unsure_px;
@@ -4025,6 +4066,8 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                  << " disagree=" << tel_rep_bar.odd_frame_disagree_px
                  << " undec_ord=" << tel_rep_bar.undecided_order_px
                  << " rep_unk=" << tel_rep_bar.repaired_unknown_px
+                 << " (naive_or=" << naive_or_active_px
+                 << ", v1_unscene_fb=" << tel_unscene_fallback.repaired_unknown_px << ")"
                  << " legacy6=" << legacy_6bit_px
                  << " union=" << tel_rep_bar.unsure_union_px
                  << " pct=" << tel_rep_bar.would_need_fallback_pct << "%";
@@ -4035,6 +4078,7 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                 && tel_rep_bar.odd_frame_disagree_px == 256u
                 && tel_rep_bar.undecided_order_px == 256u
                 && tel_rep_bar.repaired_unknown_px == 256u
+                && naive_or_active_px == 512u
                 && legacy_6bit_px == 0u
                 && tel_rep_bar.unsure_union_px == 1024u
                 && std::fabs(tel_rep_bar.matcher_trust_low_pct - 1.25) < 1e-4
@@ -4042,7 +4086,16 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                 && std::fabs(tel_rep_bar.undecided_order_pct - 1.25) < 1e-4
                 && std::fabs(tel_rep_bar.repaired_unknown_pct - 1.25) < 1e-4
                 && std::fabs(tel_rep_bar.would_need_fallback_pct - 5.0) < 1e-4,
-                "D2c Unified 10-source doubt telemetry: exact 256 px (1.2500%) on each of 4 new sources -> 5.0000% union",
+                "D2c Unified 10-source doubt telemetry: exact 256 px (1.2500%) on each of 4 new sources (kHasRepUnMark suppresses 256-px kUnScene decoy -> 5.0000% union)",
+                d2cs.str());
+
+            // Legacy v1 fallback proof (`kHasRepUnMark` absent -> `?? rep.un_scene` fallback counts exact 256 px):
+            tc->Check(
+                tel_unscene_fallback.active_px == 20480u
+                && tel_unscene_fallback.repaired_unknown_px == 256u
+                && tel_unscene_fallback.unsure_union_px == 1024u
+                && std::fabs(tel_unscene_fallback.would_need_fallback_pct - 5.0) < 1e-4,
+                "D2c Legacy v1 fallback (kHasRepUnMark unset): `?? rep.un_scene` fallback counts exact 256 px -> 5.0000% union",
                 d2cs.str());
 
             // Mandatory In-Test Negative Control 1: Legacy 6-bit telemetry on exact same GPU readback misses all 5.0000%!
@@ -4071,7 +4124,7 @@ void RunSuiteD(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
                 && tel_rep_unbar.undecided_order_px == 512u
                 && tel_rep_unbar.repaired_unknown_px == 512u
                 && tel_rep_unbar.unsure_union_px == 2048u,
-                "D2c NegControl unbarred run doubles all 4 new doubt counters to 512 px each (proving bar exclusion)");
+                "D2c NegControl unbarred run doubles all 4 new doubt counters to 512 px each (proving bar exclusion & kHasRepUnMark decoy suppression)");
         }
     }
 
@@ -4659,6 +4712,9 @@ std::vector<std::string> ScanForDirectAccessBypasses(const std::string& filename
         "SampleCmp", "SampleCmpLevelZero",
         "Gather", "GatherRed", "GatherGreen", "GatherBlue", "GatherAlpha"
     };
+    const std::unordered_set<std::string> control_flow_keywords = {
+        "return", "else", "do", "case", "break", "continue", "discard"
+    };
 
     auto isIdentStart = [](unsigned char c) { return std::isalpha(c) != 0 || c == '_'; };
     auto isIdentChar = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
@@ -4777,12 +4833,25 @@ std::vector<std::string> ScanForDirectAccessBypasses(const std::string& filename
             }
             if (j < n && code[j] == '(') {
                 // Check if preceded by '.' (method call, already handled above) or a type identifier (function decl).
+                // Control-flow keywords (`return`, `else`, `do`, etc.) precede call expressions, NOT declarations!
                 size_t p = start;
                 while (p > 0 && std::isspace(static_cast<unsigned char>(code[p - 1]))) {
                     --p;
                 }
-                const bool is_method_or_decl = (p > 0)
-                    && (code[p - 1] == '.' || code[p - 1] == '>' || isIdentChar(static_cast<unsigned char>(code[p - 1])));
+                bool is_method_or_decl = false;
+                if (p > 0) {
+                    const unsigned char prev_ch = static_cast<unsigned char>(code[p - 1]);
+                    if (prev_ch == '.' || prev_ch == '>') {
+                        is_method_or_decl = true;
+                    } else if (isIdentChar(prev_ch)) {
+                        size_t kw_start = p;
+                        while (kw_start > 0 && isIdentChar(static_cast<unsigned char>(code[kw_start - 1]))) {
+                            --kw_start;
+                        }
+                        const std::string prev_tok = code.substr(kw_start, p - kw_start);
+                        is_method_or_decl = (control_flow_keywords.find(prev_tok) == control_flow_keywords.end());
+                    }
+                }
                 if (!is_method_or_decl) {
                     // Extract top-level comma-separated arguments of `ident(...)`.
                     size_t k = j + 1;
@@ -4966,9 +5035,12 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
         const std::string bad_alias_index = "float BadHelper3(Texture2D<float> r) { return r[int2(0, 0)]; }\n";
         const std::string bad_fake_mask_type = "float4 BadHelper4(Texture2D<float4> fgTex) { return fgTex.Load(int3(0, 0, 0)); }\n";
         const std::string bad_call_alias = "bool x = DilateFg4Grow1(tWoFrIdx, int2(0, 0), int2(16, 16));\n";
+        const std::string bad_return_call_alias = "bool f() { return DilateFg4Grow1(tWoFrIdx, int2(0, 0), int2(16, 16)); }\n";
+        const std::string bad_else_call_alias = "void f(bool c) { if (c) {} else DilateFg4Grow1(tWoFrIdx, int2(0, 0), int2(16, 16)); }\n";
         const std::string clean_comment_and_accessor =
             "// tPreY0.Load(0)\n/* tRepV.Load(p) anchorMotionTex.Load(0) */\n"
             "bool DilateFg4Grow1(Texture2D<uint> fgTex, int2 p, int2 d) { return (fgTex.Load(int3(p, 0)) & 1u) != 0u; }\n"
+            "float WrapSanctioned(int2 xy, float2 p4, int2 dim) { return SamplePrefilterY(tSrcY0, tPreY0, sLinearClamp, xy, p4, dim, true, true); }\n"
             "float y = SamplePrefilterY(tSrcY0, tPreY0, sLinearClamp, xy, p4, dim, true, true);\n"
             "float tr = LoadMatcherCellTrust(tCellTrust0, cellXY);\n";
         tc->Check(!ScanForDirectAccessBypasses("neg_motion.hlsl", bad_motion).empty()
@@ -4989,8 +5061,10 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
             && !ScanForDirectAccessBypasses("neg_alias_index.hlsl", bad_alias_index).empty()
             && !ScanForDirectAccessBypasses("neg_fake_mask_type.hlsl", bad_fake_mask_type).empty()
             && !ScanForDirectAccessBypasses("neg_call_alias.hlsl", bad_call_alias).empty()
+            && !ScanForDirectAccessBypasses("neg_return_call_alias.hlsl", bad_return_call_alias).empty()
+            && !ScanForDirectAccessBypasses("neg_else_call_alias.hlsl", bad_else_call_alias).empty()
             && ScanForDirectAccessBypasses("pos_clean.hlsl", clean_comment_and_accessor).empty(),
-            "F1 NegControl bypass scanner catches direct/aliased/tCellTrust/DilateFg4Grow1(tWoFrIdx) bypasses with zero false positives");
+            "F1 NegControl bypass scanner catches direct/aliased/tCellTrust/return+else DilateFg4Grow1(tWoFrIdx) bypasses with zero false positives");
 
         // F1b: CPU-only REFERENCE=0 Exchangeable Backend Compile-Gate (runs even under --cpu-only!).
         const D3D_SHADER_MACRO ref0_macros[] = {
