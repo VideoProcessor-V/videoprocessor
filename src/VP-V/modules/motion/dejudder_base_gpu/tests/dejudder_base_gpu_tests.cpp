@@ -5749,6 +5749,8 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
                 worka[(1u * kMW + 8u) * 4u + 2u] = qnan;
                 worka[(2u * kMW + 8u) * 4u + 0u] = pinf;
                 worka[(2u * kMW + 8u) * 4u + 1u] = -pinf;
+                worka[(3u * kMW + 8u) * 4u + 2u] = pinf;
+                worka[(4u * kMW + 8u) * 4u + 2u] = -pinf;
                 gpu.ctx->UpdateSubresource(t_worka.tex.Get(), 0, nullptr, worka.data(), kMW * 4u * sizeof(float), 0);
 
                 ID3D11ShaderResourceView* b_srvs[5] = {};
@@ -6642,18 +6644,34 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
                 gpu.ctx->Dispatch((kOW4 + 7u) / 8u, (kOH4 + 7u) / 8u, 1u);
                 ClearCs(gpu.ctx.Get());
 
-                std::vector<uint16_t> got_uv;
-                if (ReadbackSimpleTex(gpu, u_out_uv, 2u, &got_uv)) {
+                std::vector<uint16_t> got_uv, got_y;
+                std::vector<uint32_t> got_fr;
+                const bool rb_ok = ReadbackSimpleTex(gpu, u_out_uv, 2u, &got_uv)
+                    && ReadbackSimpleTex(gpu, u_out_y, 1u, &got_y)
+                    && ReadbackSimpleTex(gpu, u_fr_idx, 1u, &got_fr);
+                if (rb_ok) {
                     const size_t i_odd = (2u * kOW + 5u) * 2u;   // quad (10,4): odd-only restore4 -> bg (200,800)
                     const size_t i_pri = (5u * kOW + 8u) * 2u;   // quad (16,10): restore4 + hold4 -> srcA (800,200)
                     const bool odd_ok = (got_uv[i_odd + 0u] == Code10ToMsb16(200u)
                         && got_uv[i_odd + 1u] == Code10ToMsb16(800u));
                     const bool pri_ok = (got_uv[i_pri + 0u] == Code10ToMsb16(800u)
                         && got_uv[i_pri + 1u] == Code10ToMsb16(200u));
-                    tc->Check(odd_ok && pri_ok,
-                        "D7i CSApplyOpt4MaskAndHold 2x2 quad OR updates odd-only restore4 and enforces holdC > restoreC",
+                    constexpr uint32_t kFrFlagOpt4UnconfD7i = 1u << 30;
+                    constexpr uint32_t kFrIdxMaskD7i = 0x007FFFFFu;
+                    const size_t y_restore = 4u * kOW4 + 11u;    // restore4 pixel (11,4) -> bgY (200), bgFr (0) + unconf
+                    const size_t y_hold = 10u * kOW4 + 16u;      // hold4 pixel (16,10) -> srcY (700), flatSelf + unconf
+                    const bool y_ok = (got_y[y_restore] == Code10ToMsb16(200u)
+                        && got_y[y_hold] == Code10ToMsb16(700u));
+                    const bool fr_ok = ((got_fr[y_restore] & kFrFlagOpt4UnconfD7i) != 0u
+                        && (got_fr[y_restore] & kFrIdxMaskD7i) == 0u
+                        && (got_fr[y_hold] & kFrFlagOpt4UnconfD7i) != 0u
+                        && (got_fr[y_hold] & kFrIdxMaskD7i) == static_cast<uint32_t>(y_hold));
+                    tc->Check(odd_ok && pri_ok && y_ok && fr_ok,
+                        "D7i CSApplyOpt4MaskAndHold 2x2 quad OR updates odd-only restore4, enforces holdC > restoreC, and matches u_out_y/u_fr_idx",
                         "odd=(" + std::to_string(got_uv[i_odd] / 64u) + "," + std::to_string(got_uv[i_odd + 1u] / 64u)
-                        + ") pri=(" + std::to_string(got_uv[i_pri] / 64u) + "," + std::to_string(got_uv[i_pri + 1u] / 64u) + ")");
+                        + ") pri=(" + std::to_string(got_uv[i_pri] / 64u) + "," + std::to_string(got_uv[i_pri + 1u] / 64u)
+                        + ") y=(" + std::to_string(got_y[y_restore] / 64u) + "," + std::to_string(got_y[y_hold] / 64u)
+                        + ") fr=(" + std::to_string(got_fr[y_restore]) + "," + std::to_string(got_fr[y_hold]) + ")");
                 } else {
                     tc->Check(false, "D7i ReadbackSimpleTex failed");
                 }
