@@ -706,18 +706,120 @@ bool InitTestGpuCtx(bool prefer_warp, TestGpuCtx* out, std::string* err) {
     return true;
 }
 
+class MultiDirD3DInclude final : public ID3DInclude {
+public:
+    MultiDirD3DInclude(
+        const std::filesystem::path& root_shader_dir,
+        const std::vector<std::string>& search_dirs)
+        : root_shader_dir_(root_shader_dir) {
+        for (const auto& dir : search_dirs) {
+            if (!dir.empty()) {
+                search_dirs_.emplace_back(dir);
+            }
+        }
+    }
+
+    ~MultiDirD3DInclude() {
+        for (const auto& kv : parent_dirs_) {
+            delete[] static_cast<const char*>(kv.first);
+        }
+    }
+
+    MultiDirD3DInclude(const MultiDirD3DInclude&) = delete;
+    MultiDirD3DInclude& operator=(const MultiDirD3DInclude&) = delete;
+
+    HRESULT STDMETHODCALLTYPE Open(
+        D3D_INCLUDE_TYPE /*IncludeType*/,
+        LPCSTR pFileName,
+        LPCVOID pParentData,
+        LPCVOID* ppData,
+        UINT* pBytes) override {
+        if (!pFileName || !ppData || !pBytes) {
+            return E_INVALIDARG;
+        }
+        *ppData = nullptr;
+        *pBytes = 0u;
+
+        std::vector<std::filesystem::path> candidates;
+        candidates.reserve(2u + search_dirs_.size());
+        if (pParentData != nullptr) {
+            const auto it = parent_dirs_.find(pParentData);
+            if (it != parent_dirs_.end()) {
+                candidates.push_back(it->second);
+            }
+        }
+        if (!root_shader_dir_.empty()) {
+            candidates.push_back(root_shader_dir_);
+        }
+        for (const auto& d : search_dirs_) {
+            candidates.push_back(d);
+        }
+
+        const std::filesystem::path inc_rel(pFileName);
+        for (const auto& base_dir : candidates) {
+            std::error_code ec;
+            const std::filesystem::path cand = (base_dir / inc_rel).lexically_normal();
+            if (!std::filesystem::is_regular_file(cand, ec) || ec) {
+                continue;
+            }
+            std::ifstream fh(cand, std::ios::binary | std::ios::ate);
+            if (!fh.is_open()) {
+                continue;
+            }
+            const std::streamoff end_pos = fh.tellg();
+            if (end_pos < 0) {
+                continue;
+            }
+            const uint64_t sz64 = static_cast<uint64_t>(end_pos);
+            if (sz64 > static_cast<uint64_t>(std::numeric_limits<UINT>::max())) {
+                return E_FAIL;
+            }
+            const size_t sz = static_cast<size_t>(sz64);
+            char* buf = new char[sz > 0u ? sz : 1u];
+            if (sz > 0u) {
+                fh.seekg(0, std::ios::beg);
+                if (!fh.read(buf, static_cast<std::streamsize>(sz))) {
+                    delete[] buf;
+                    continue;
+                }
+            }
+            parent_dirs_[buf] = cand.parent_path();
+            *ppData = buf;
+            *pBytes = static_cast<UINT>(sz);
+            return S_OK;
+        }
+
+        return E_FAIL;
+    }
+
+    HRESULT STDMETHODCALLTYPE Close(LPCVOID pData) override {
+        if (pData != nullptr) {
+            parent_dirs_.erase(pData);
+            delete[] static_cast<const char*>(pData);
+        }
+        return S_OK;
+    }
+
+private:
+    std::filesystem::path root_shader_dir_;
+    std::vector<std::filesystem::path> search_dirs_;
+    std::unordered_map<const void*, std::filesystem::path> parent_dirs_;
+};
+
 bool CompileTestCS(
     ID3D11Device* dev,
     const std::string& path,
     const char* entry,
     ComPtr<ID3D11ComputeShader>* out_cs,
-    std::string* err) {
+    std::string* err,
+    const std::vector<std::string>& include_dirs = {}) {
     std::wstring wpath(path.begin(), path.end());
+    MultiDirD3DInclude inc_handler(std::filesystem::path(path).parent_path(), include_dirs);
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> msgs;
     const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
     HRESULT hr = D3DCompileFromFile(
-        wpath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        wpath.c_str(), nullptr, &inc_handler,
         entry, "cs_5_0", flags, 0, &code, &msgs);
     if (FAILED(hr)) {
         if (err) {
@@ -1869,20 +1971,41 @@ void RunSuiteA(TestCounters* tc) {
             && td_abs_hi.abstained && td_abs_hi.passthrough && td_abs_hi.passthrough_frame_idx == 13,
             "A9 ResolveStation1Time(state='abstained') forces nearest-frame passthrough");
 
-        // Mandatory In-Test Negative Control: pre-fix clock without 0.25% abstention locks a 1/1 grid
-        // on 59.94 -> 60.0 and fabricates >300 fractional frames over 600 refreshes!
+        // Mandatory In-Test Negative Control: on 59.94 -> 60.0 (ideal = 0.999, beat period = 1,000 refreshes),
+        // the pre-fix clock without 0.25% abstention locks a 1/1 grid and enters a slew once per beat cycle,
+        // fabricating 48 fractional frames per 1,000 refreshes (480 over 10,000 refreshes = 10 full beat cycles),
+        // while the production Station1Clock abstains with 0/10,000 fabricated frames on the exact same inputs.
+        // GENERAL-REF: 10 full 1,000-refresh beat cycles on 59.94 -> 60.0 (ideal = 0.999)
+        constexpr int64_t kRefreshes10k = 10000;
+        // GENERAL-REF: Added 11:10 production 59.94 on 60 matched 10,000-refresh baseline
+        Station1Clock prod_5994(59.94, 60.0, 0.01, 0.5, 12, 2.5e-3, 4.0);
         // GENERAL-REF: Added 11:10 negative control pre-fix 59.94 on 60
         LegacyAdded1055Clock pre_fix_5994(59.94, 60.0, 0.01, 0.5, 12, 2.5e-3, 4.0);
+        int32_t prod_fabricated_5994 = 0;
+        int32_t prod_non_abstained_5994 = 0;
         int32_t fabricated_frames = 0;
-        for (int64_t n = 0; n < kRefreshes600; ++n) {
+        for (int64_t n = 0; n < kRefreshes10k; ++n) {
+            const auto tk_prod = prod_5994.Show(n);
+            if (tk_prod.shift_s > 1e-7) {
+                ++prod_fabricated_5994;
+            }
+            if (tk_prod.state != "abstained" || tk_prod.shift_s != 0.0) {
+                ++prod_non_abstained_5994;
+            }
             const auto tk = pre_fix_5994.Show(n);
             if (tk.second > 1e-7) {
                 ++fabricated_frames;
             }
         }
         tc->Check(
+            prod_5994.IsAbstained() && !prod_5994.HasGrid()
+            && prod_fabricated_5994 == 0 && prod_non_abstained_5994 == 0,
+            "A9 Production clock abstains with 0/10000 fabricated frames on 59.94->60 (10 full beat cycles)",
+            "fabricated=" + std::to_string(prod_fabricated_5994)
+            + ", non_abstained=" + std::to_string(prod_non_abstained_5994));
+        tc->Check(
             pre_fix_5994.has_grid && pre_fix_5994.grid_num == 1 && fabricated_frames > 300,
-            "A9 NegControl pre-fix clock without 0.25% abstention locks 1/1 and fabricates >300/600 frames on 59.94->60",
+            "A9 NegControl pre-fix clock without 0.25% abstention locks 1/1 and fabricates >300/10000 frames on 59.94->60 (10 full beat cycles)",
             "fabricated=" + std::to_string(fabricated_frames));
     }
 
@@ -2475,9 +2598,10 @@ void RunSuiteB(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
         std::string err;
         const std::string st2_path = cli.shader_dir + "\\Station2_MotionIn.hlsl";
         const std::string test_path = cli.test_shader_dir + "\\test_adversarial_kernels.hlsl";
-        if (!CompileTestCS(gpu.device.Get(), st2_path, "CSUpsampleCameraHalf", &cs_prod_upsample, &err)
-            || !CompileTestCS(gpu.device.Get(), test_path, "CSNegControlProdCrossGridBias", &cs_neg_crossgrid, &err)
-            || !CompileTestCS(gpu.device.Get(), test_path, "CSTestCoordTruncationNegControl", &cs_trunc, &err)) {
+        const std::vector<std::string> inc_dirs = { cli.shader_dir, cli.test_shader_dir };
+        if (!CompileTestCS(gpu.device.Get(), st2_path, "CSUpsampleCameraHalf", &cs_prod_upsample, &err, inc_dirs)
+            || !CompileTestCS(gpu.device.Get(), test_path, "CSNegControlProdCrossGridBias", &cs_neg_crossgrid, &err, inc_dirs)
+            || !CompileTestCS(gpu.device.Get(), test_path, "CSTestCoordTruncationNegControl", &cs_trunc, &err, inc_dirs)) {
             tc->Check(false, "B4 Compile Station2 + NegControl shaders", err);
             return;
         }
@@ -2910,16 +3034,17 @@ void RunSuiteC(const TestCli& cli, const TestGpuCtx& gpu, TestCounters* tc) {
     std::string err;
     const std::string pre_path = cli.shader_dir + "\\Station6_Prefilter.hlsl";
     const std::string test_path = cli.test_shader_dir + "\\test_adversarial_kernels.hlsl";
+    const std::vector<std::string> inc_dirs = { cli.shader_dir, cli.test_shader_dir };
 
-    if (!CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaH", &cs_pre_yh, &err)
-        || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaV", &cs_pre_yv, &err)
-        || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaH", &cs_pre_ch, &err)
-        || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaV", &cs_pre_cv, &err)
-        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineSampleY", &cs_samp_y, &err)
-        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineSampleUV", &cs_samp_uv, &err)
-        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineLatticeDirect", &cs_lattice, &err)
-        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineLatticeDirectUV", &cs_lattice_uv, &err)
-        || !CompileTestCS(gpu.device.Get(), test_path, "CSNegControlPrefilterHalfScaleV", &cs_neg_half_v, &err)) {
+    if (!CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaH", &cs_pre_yh, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaV", &cs_pre_yv, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaH", &cs_pre_ch, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaV", &cs_pre_cv, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineSampleY", &cs_samp_y, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineSampleUV", &cs_samp_uv, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineLatticeDirect", &cs_lattice, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), test_path, "CSTestBSplineLatticeDirectUV", &cs_lattice_uv, &err, inc_dirs)
+        || !CompileTestCS(gpu.device.Get(), test_path, "CSNegControlPrefilterHalfScaleV", &cs_neg_half_v, &err, inc_dirs)) {
         tc->Check(false, "C Compile prefilter & test shaders", err);
         return;
     }
@@ -5089,13 +5214,14 @@ void RunSuiteF(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
             { "Station6_Draw.hlsl",    "CSApplyOpt3Water" },
         }};
         const UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+        MultiDirD3DInclude inc_handler(std::filesystem::path(cli.shader_dir), { cli.shader_dir });
         for (const auto& item : ref0_entries) {
             const std::string full_path = cli.shader_dir + "\\" + item.first;
             const std::wstring wpath(full_path.begin(), full_path.end());
             ComPtr<ID3DBlob> code_blob;
             ComPtr<ID3DBlob> msg_blob;
             const HRESULT hr = D3DCompileFromFile(
-                wpath.c_str(), ref0_macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                wpath.c_str(), ref0_macros, &inc_handler,
                 item.second, "cs_5_0", compile_flags, 0, &code_blob, &msg_blob);
             std::string comp_err;
             if (FAILED(hr) && msg_blob && msg_blob->GetBufferPointer()) {
@@ -5377,11 +5503,12 @@ void RunSuiteG(const TestCli& cli, const TestGpuCtx* gpu_opt, TestCounters* tc) 
         std::string err;
         const std::string pre_path = cli.shader_dir + "\\Station6_Prefilter.hlsl";
         const std::string test_path = cli.test_shader_dir + "\\test_adversarial_kernels.hlsl";
-        if (!CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaH", &cs_pre_yh, &err)
-            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaV", &cs_pre_yv, &err)
-            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaH", &cs_pre_ch, &err)
-            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaV", &cs_pre_cv, &err)
-            || !CompileTestCS(gpu.device.Get(), test_path, "CSTestFetchFramePlace", &cs_fetch, &err)) {
+        const std::vector<std::string> inc_dirs = { cli.shader_dir, cli.test_shader_dir };
+        if (!CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaH", &cs_pre_yh, &err, inc_dirs)
+            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterLumaV", &cs_pre_yv, &err, inc_dirs)
+            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaH", &cs_pre_ch, &err, inc_dirs)
+            || !CompileTestCS(gpu.device.Get(), pre_path, "CSPrefilterChromaV", &cs_pre_cv, &err, inc_dirs)
+            || !CompileTestCS(gpu.device.Get(), test_path, "CSTestFetchFramePlace", &cs_fetch, &err, inc_dirs)) {
             tc->Check(false, "G2 Compile Station6_Prefilter + CSTestFetchFramePlace", err);
             return;
         }
