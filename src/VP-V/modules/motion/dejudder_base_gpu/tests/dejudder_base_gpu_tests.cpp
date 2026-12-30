@@ -6659,12 +6659,16 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
                     constexpr uint32_t kFrFlagOpt4UnconfD7i = 1u << 30;
                     constexpr uint32_t kFrIdxMaskD7i = 0x007FFFFFu;
                     const size_t y_restore = 4u * kOW4 + 11u;    // restore4 pixel (11,4) -> bgY (200), bgFr (0) + unconf
-                    const size_t y_hold = 10u * kOW4 + 16u;      // hold4 pixel (16,10) -> srcY (700), flatSelf + unconf
+                    const size_t y_pri_restore = 10u * kOW4 + 16u; // quad (16,10) TL restore4 -> bgY (200), bgFr (0) + unconf
+                    const size_t y_hold = 10u * kOW4 + 17u;      // quad (16,10) TR hold4 (footA via (21,10), markP=0) -> srcY (700), flatSelf
                     const bool y_ok = (got_y[y_restore] == Code10ToMsb16(200u)
+                        && got_y[y_pri_restore] == Code10ToMsb16(200u)
                         && got_y[y_hold] == Code10ToMsb16(700u));
                     const bool fr_ok = ((got_fr[y_restore] & kFrFlagOpt4UnconfD7i) != 0u
                         && (got_fr[y_restore] & kFrIdxMaskD7i) == 0u
-                        && (got_fr[y_hold] & kFrFlagOpt4UnconfD7i) != 0u
+                        && (got_fr[y_pri_restore] & kFrFlagOpt4UnconfD7i) != 0u
+                        && (got_fr[y_pri_restore] & kFrIdxMaskD7i) == 0u
+                        && (got_fr[y_hold] & kFrFlagOpt4UnconfD7i) == 0u
                         && (got_fr[y_hold] & kFrIdxMaskD7i) == static_cast<uint32_t>(y_hold));
                     tc->Check(odd_ok && pri_ok && y_ok && fr_ok,
                         "D7i CSApplyOpt4MaskAndHold 2x2 quad OR updates odd-only restore4, enforces holdC > restoreC, and matches u_out_y/u_fr_idx",
