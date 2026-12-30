@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "description": "Authoritative contract registry for the 13 shared input products consumed by Temporal Detail (TD). HARD RULE (SHARED-PRODUCTS.md / Owner 2026-12-23 & Changes #18/#20/#37/#38): TD NEVER recalculates any shared product privately; every input arrives as a read-only file/tensor from its product owner. Missing inputs required by a switched-on slot raise MissingSharedProductError visibly.",
+  "vpv_multiframe_separator": {
+    "name": "VP-V multi-frame grain separator (GrainLevel.h + kP10GrainSplit kSplitLawMulti, 8 back / 4 ahead)",
+    "product_commit": "985feb71c",
+    "window_back": 8,
+    "window_ahead": 4,
+    "split_law_tag": "multi_frame_8back_4ahead",
+    "luma_only_in_product": true,
+    "luma_only_citation": "GrainSplitVariantOwner.h:147, 372-385, 906 (chroma kP10cGrainSplitChroma stays single-frame by design and is NEVER silently single-frame split for TD)",
+    "single_frame_forbidden": true,
+    "single_frame_policy": "Single-frame grain split is NEVER used anywhere in TD, not even as a fallback (Owner Change #18)."
+  },
+  "slot_order": [
+    "chooser",
+    "carry",
+    "band_max",
+    "motion_dial",
+    "protect",
+    "chroma",
+    "pulse",
+    "after"
+  ],
+  "shared_inputs": [
+    {
+      "key": "face_mask",
+      "product_name": "kFaceMask (id 37, face.mask)",
+      "product_id": 37,
+      "product_token": "face.mask",
+      "form": "CPU record (16 B header + 32x20 B boxes = 656 B) + per-16px-cell uint8/float32 confidence [0,1] + quarter-res soft mask; .npy + _meta.json",
+      "dtype": "uint8 / float32 [0.0, 1.0]",
+      "size": "cell map ceil(W/16) x ceil(H/16) (1 B/cell); soft mask ceil(W/4) x ceil(H/4) (1 B/texel) + 656 B fixed header",
+      "owner": "input/source_analysis/face (FaceMaskFill.h, YuNet ONNX DirectML)",
+      "test_producer": "VP-V FaceMask owner-fill test host on local real clips; analytic face-region mask on Part 2a synthetic clips",
+      "notes": "Default OFF in product; never recomputed inside TD."
+    },
+    {
+      "key": "blur_width",
+      "product_name": "blur_width per-16px-cell optical defocus grid (Entry #35 / #36, stations/blur_width.py::CellBlurGrid)",
+      "product_id": null,
+      "product_token": "blur_width",
+      "form": "Per-16px-cell (typical_width_px, confidence) float32 grid (CH, CW, 2) or CellBlurGrid(cell_px=16, width_px, confidence, valid); unmeasured cells stay strictly unknown (width_px=NaN, confidence=0.0, valid=False) and NEVER masquerade as sharp; .npy + _meta.json",
+      "dtype": "float32 (typical_width_px >= 0 or NaN, confidence in [0.0, 1.0])",
+      "size": "ceil(W/16) x ceil(H/16) canonical 16-px TD cells x 2 float32 (8 B/cell)",
+      "owner": "stations/blur_width.py (compute_blur_width -> CellBlurGrid.for_td_protect_focus; shared optical blur-width measure)",
+      "test_producer": "stations.blur_width.compute_blur_width(...).for_td_protect_focus() on local real clips & Part 2a synthetic clips (never a sharpness ratio)",
+      "notes": "Entry #36: replaces legacy product kFocusMap for TD protect_focus. Legacy product TD kFocusMap v2 saturation fault is explicitly left untouched in VP-V (TdHostLifecycle.cpp:624, TdHostProductReaders.cpp:1007, TdHostProductReaders.cpp:1414, TdHostConnection.h:145). Unknown cells default strictly to (width_px=NaN, confidence=0.0)."
+    },
+    {
+      "key": "edge_map",
+      "product_name": "kEdgeMap (id 31, edge_map)",
+      "product_id": 31,
+      "product_token": "edge_map",
+      "form": "Full-res 3x3 Sobel gradient magnitude of source luma in 10-bit code units (R32F float32 (H, W)); .npy + _meta.json",
+      "dtype": "float32 (R32F, 10-bit code units)",
+      "size": "Full source luma W x H (4 B/px R32F; 8 B/px declared upper bound in Products.h)",
+      "owner": "input/source_analysis/regions (EdgeMapFill.h)",
+      "test_producer": "VP-V EdgeMap owner-fill test host on local real clips; analytic Sobel gradient on Part 2a",
+      "notes": "Shared per-frame memo read by focus_map, busy-edge, debander, and TD protect/after slots."
+    },
+    {
+      "key": "coding_evidence",
+      "product_name": "kCodingEvidence (id 21, coding_evidence, P16) + kQualityPattern / kQualityPatternCausal (ids 22-23, quality_pattern, P15/P15c)",
+      "product_id": 21,
+      "product_token": "coding_evidence / quality_pattern",
+      "form": "Per-8x8-block coding evidence (8 B/block: hash32, blockiness u16, copy u8, phase u8) + 256 B summary + 64 B QualityPattern::Record (role, score [0,1], rank, stepMean/P90/Max, gridPeriod, exactCopyFlags) + optional per-16px-cell per-band expected coding error (CH, CW, 3) float32; .npy + .json",
+      "dtype": "struct / uint8 / float32 (64 B POD per frame + 8 B per 8x8 block)",
+      "size": "ceil(W/8) x ceil(H/8) x 8 B + 256 B summary + 64 B QualityPattern::Record per frame",
+      "owner": "input/source_analysis/regions (CodingEvidence.cpp, P16) and input/source_analysis/identity/quality_pattern (QualityPatternProducer.h, P15/P15c)",
+      "test_producer": "VP-V CodingEvidence + QualityPatternProducer test host (or vp-td-engine FrameRoleDetector over coding evidence on test clips)",
+      "notes": "Picture-only frame quality and coding-step evidence; zero encoder bitstream side data."
+    },
+    {
+      "key": "brightness_change",
+      "product_name": "Motion global model fadeGain / fadeOffset (CameraMotion.h / GlobalModelMeasurement.h, kP7CameraFit id 8) + pair_lighting extension",
+      "product_id": 8,
+      "product_token": "p7_camera_fit / pair_lighting",
+      "form": "Per-frame-pair (cur_idx, donor_idx) brightness-change record {gain: float32, offset: float32, valid: bool} + optional regional (RH, RW, 2) float32 grid; .json + optional .npy",
+      "dtype": "float32 + bool",
+      "size": "64 B global pair record + optional regional grid ceil(CH/4) x ceil(CW/4) x 8 B",
+      "owner": "motion/estimation/global_model (CameraMotion.h / GlobalModelMeasurement.h, kP7CameraFit)",
+      "test_producer": "VP-V global-model measurement test host on local real clips; exact analytic pair lighting record on Part 2a",
+      "notes": "SHARED-PRODUCTS.md: TD does no private lighting fit; extends shared fadeGain/fadeOffset."
+    },
+    {
+      "key": "cuts",
+      "product_name": "Shared cut / fade / active-rect events (CutFadeJudge::ClassifyEvents over kP4SourceStats id 5, p4_source_stats)",
+      "product_id": 5,
+      "product_token": "p4_source_stats / cut_fade_events",
+      "form": "Per-sequence event table {cuts: int[], fades: int[], flashes: int[], active_rect: [x0, y0, x1, y1]}; .json",
+      "dtype": "int64[] / JSON metadata",
+      "size": "Per-sequence JSON (< 4 KiB) backed by 8192 B kP4SourceStats System RAM record per frame",
+      "owner": "input/source_analysis/lane (SourceStatsProducer, P4) + CutFadeJudge (U7)",
+      "test_producer": "VP-V SourceStatsProducer / CutFadeJudge test host on local real clips; explicit cut indices on Part 2a",
+      "notes": "Hard boundary respected by T1 chooser and T1/T3 carry reset."
+    },
+    {
+      "key": "grain_split_multiframe",
+      "product_name": "kP10GrainSplit (id 11, grain.split, kSplitLawMulti 8 back / 4 ahead via GrainLevel.h) + kP10gGrainLevel (id 35, grain.level) + kP10dSingleSplitD (id 39)",
+      "product_id": 11,
+      "product_token": "grain.split (multi-frame 8+4)",
+      "form": "Pre-separated clean_y (2H, 2W) float32 + grain_y (2H, 2W) float32 + film_y (2H, 2W) float32 + film_uv (2, H, W) float32 (where full luma W_full=2W, H_full=2H and half-res chroma is W x H) + optional grain_var_luma (CH, CW) & grain_var_band (CH, CW, 3) float32; .npy + _meta.json stamped with split_law='multi_frame_8back_4ahead' and commit '985feb71c'. LUMA-ONLY in product (GrainSplitVariantOwner.h:147, 372-385, 906); chroma is NEVER silently single-frame split. Any single_frame split is REJECTED loudly.",
+      "dtype": "float32 (10/12-bit code values)",
+      "size": "Full luma W x H (4 B/px per plane on disk; compact GPU 8 B/px) + ceil(W/16) x ceil(H/16) RGBA32F grain level (16 B/block)",
+      "owner": "repair/grain_split (GrainSplitVariantOwner.h, GrainLevel.h, GrainLevelGpu.h @ commit 985feb71c)",
+      "test_producer": "VP-V multi-frame grain separator test host running unchanged GrainLevel.h (8 back, 4 ahead) / kP10GrainSplit kSplitLawMulti on test clips (MAIN column); side column ONLY uses known_paired_* on Part 2a",
+      "notes": "Owner Changes #12 & #18: zero runtime separation in TD, zero single-frame fallback, grain ALWAYS re-attached before any de-judder warp."
+    },
+    {
+      "key": "thing_numbers",
+      "product_name": "kP8CameraLabels (id 9, p8_camera_labels) / dj-base Station 4 owner_map thing IDs",
+      "product_id": 9,
+      "product_token": "p8_camera_labels / thing_numbers",
+      "form": "Per-half-res-pixel integer thing-ID map int64/uint8 (H/2, W/2) (0 = background, >0 = distinct moving thing) or VP-V 16x16 RGBA32F camera/object labels; .npy + _meta.json",
+      "dtype": "int64 / uint8 (dj-base) or RGBA32F (VP-V kP8CameraLabels)",
+      "size": "Half-res (W/2) x (H/2) in dj-base; ceil(W/16) x ceil(H/16) x 16 B in VP-V kP8CameraLabels",
+      "owner": "motion/estimation/global_model (kP8CameraLabels) and dj-base Station 4 (stations/station4_owners.py)",
+      "test_producer": "dj-base Station 4 owner-map generator (maps/ or soft/owner/maps) on local real clips; analytic object masks on Part 2a",
+      "notes": "Consumed by T2 same-thing-only alignment through shared fetch_frame_place."
+    },
+    {
+      "key": "motion_trust",
+      "product_name": "Motion products: kP2VectorPair (id 2), kP3AnalysisField (id 4), kRefinedField (id 24), kComposedVectors (id 34) (IPathProvider uncertainty, FB error, flow smoothness, trust)",
+      "product_id": 34,
+      "product_token": "composed_vectors / refined_field / motion_trust",
+      "form": "Per-16x16-cell float32 (CH, CW) positional uncertainty_px, chained fb_error_px, flow_smoothness_px, plus optional full-res (H, W) float32 trust [0,1]; .npy + _meta.json",
+      "dtype": "float32 (4K source px for errors, [0.0, 1.0] for trust)",
+      "size": "ceil(W/16) x ceil(H/16) x 4 B per scalar cell field (+ optional W x H x 4 B full-res trust)",
+      "owner": "motion/estimation (kP2VectorPair, kP3AnalysisField, kRefinedField, kComposedVectors) and dj-base Station 2/3/frame_fetch",
+      "test_producer": "dj-base matcher / NVOF .nvf + frame_fetch trust on local real clips; analytic 0-uncertainty ground truth on Part 2a",
+      "notes": "Never recomputed privately inside TD; drives T3 weights and T5 motion_dial slot."
+    },
+    {
+      "key": "layer_behind",
+      "product_name": "Engine-owned layer_behind sparse address layer (Changes #14 & #15, 2026-12-29_gemini-layer-behind-design.md)",
+      "product_id": null,
+      "product_token": "engine.station5.layer_behind",
+      "form": "Sparse 16x16 tile ADDRESS layer (stores source frame delta + exact sub-pixel address offset, NEVER pixels!): tile_index uint16 (0xFFFF=empty), per-px R16_UINT meta (src_frame_delta [-8..+4], trust, seen_nowhere), half-res sub-pixel offset (dx, dy) (8x8 R16G16_SNORM or float32); .npz + _meta.json",
+      "dtype": "uint16 + float32/int16 address offsets (zero pixel storage)",
+      "size": "Sparse ceil(W/16) x ceil(H/16) tile grid, pool <= 25% active tiles (768-1280 B/tile; 12.0-19.9 MiB at 4K for 2 slots)",
+      "owner": "De-judder engine Station 5 (dj-base / dejudder_base_gpu — Changes #14/#15; explicitly NOT owned by TD)",
+      "test_producer": "De-judder engine Station 5 Stage A address-tile builder (queued after Clip 1; synthetic address-tile fixture in unit tests)",
+      "notes": "Changes #14/#15: belongs to the engine, stores addresses only so every pixel is resampled once."
+    },
+    {
+      "key": "keyframe_distance",
+      "product_name": "Picture-only keyframe distance (frames since previous / to next keyframe from kCodingEvidence / kQualityPattern)",
+      "product_id": 22,
+      "product_token": "keyframe_distance",
+      "form": "Per-frame record {frames_since_prev_keyframe: int, frames_to_next_keyframe: int} derived from shared coding evidence / quality pattern (zero bitstream side-data in runtime); .json",
+      "dtype": "int32 / JSON record",
+      "size": "32 B per frame",
+      "owner": "input/source_analysis/identity/quality_pattern (QualityPatternProducer.h / FrameRoleDetector)",
+      "test_producer": "VP-V QualityPattern / FrameRoleDetector on local streams; GOP keyframe positions on Part 2a",
+      "notes": "Entry #37 / #38: consumed by chroma and pulse slots; never computed privately inside TD."
+    },
+    {
+      "key": "grain_split_chroma_multiframe",
+      "product_name": "Multi-frame chroma grain separation (prepared future product — NOT yet present in VP-V)",
+      "product_id": null,
+      "product_token": "grain.split.chroma.multiframe",
+      "form": "Pre-separated multi-frame clean_uv (2, H_c, W_c) + grain_uv (2, H_c, W_c) on coded chroma grid (neighbours_used > 0; single-frame strictly forbidden); .npy + _meta.json",
+      "dtype": "float32 (10/12-bit code values)",
+      "size": "Coded chroma grid (e.g. 4:2:0 W/2 x H/2 x 2 planes x 4 B)",
+      "owner": "repair/grain_split (future multi-frame chroma extension; today GrainSplitVariantOwner.h:147 and 372-385 keep kP10cGrainSplitChroma single-frame ONLY)",
+      "test_producer": "Not yet produced in VP-V (GrainSplitVariantOwner.h:147, 372 keep chroma single-frame); Entry #37 chroma slot fails closed until multi-frame chroma separation exists.",
+      "notes": "Entry #37: VP-V product multi-frame grain separator is strictly luma-only (GrainSplitVariantOwner.h:147, 372-385, 906); single-frame chroma split is rejected loudly."
+    },
+    {
+      "key": "chroma_grid",
+      "product_name": "Coded chroma grid subsampling & siting descriptor (Entry #37, ChromaGridSpec)",
+      "product_id": null,
+      "product_token": "chroma.grid",
+      "form": "ChromaGridSpec(subsampling in {'4:2:0','4:2:2','4:4:4'}, siting in {'left','center','top_left'}, optional positive width/height); .json",
+      "dtype": "metadata struct (str + optional int)",
+      "size": "Scalar metadata record per stream / frame (< 128 B)",
+      "owner": "input/source_decode (stream format descriptor; Entry #37 coded colour grid contract)",
+      "test_producer": "Explicit ChromaGridSpec on synthetic/real test sources (unknown or non-allowlisted grid leaves chroma 0.0 ULP untouched with visible diagnostic)",
+      "notes": "Entry #37 / L9: chroma slot operates strictly on the coded colour grid BEFORE enlargement (undo -> TD colour -> enlarge once -> rest), independent of luma grain re-attachment."
+    }
+  ],
+  "slot_required_inputs": {
+    "chooser": {
+      "nearest": ["cuts"],
+      "engine": ["cuts", "coding_evidence"],
+      "best": ["cuts", "coding_evidence"]
+    },
+    "carry": {
+      "none": [],
+      "picture": ["cuts", "grain_split_multiframe"],
+      "address": ["cuts", "layer_behind", "motion_trust"]
+    },
+    "band_max": {
+      "default": []
+    },
+    "motion_dial": {
+      "none": [],
+      "certainty": ["motion_trust"],
+      "object_speed": ["motion_trust", "thing_numbers"],
+      "certainty+object_speed": ["motion_trust", "thing_numbers"],
+      "engine_speed": ["motion_trust"]
+    },
+    "protect": {
+      "protect_face": ["face_mask"],
+      "protect_darkness": ["brightness_change"],
+      "protect_focus": ["blur_width"],
+      "protect_flat": ["edge_map"],
+      "protect_edge": ["edge_map"]
+    },
+    "chroma": {
+      "none": [],
+      "with_luma": ["grain_split_chroma_multiframe", "keyframe_distance", "coding_evidence"],
+      "own": ["grain_split_chroma_multiframe", "keyframe_distance", "coding_evidence"],
+      "keyframe": ["grain_split_chroma_multiframe", "keyframe_distance", "coding_evidence"]
+    },
+    "pulse": {
+      "none": [],
+      "product": ["grain_split_multiframe", "coding_evidence", "keyframe_distance"],
+      "product_after_deband": ["grain_split_multiframe", "coding_evidence", "keyframe_distance"]
+    },
+    "after": {
+      "none": [],
+      "deband": ["grain_split_multiframe", "edge_map"]
+    }
+  }
+}

@@ -1,0 +1,842 @@
+{
+  "schema_version": 2,
+  "description": "TD Test Material Manifest (Part 2a exact motion + real 35mm grain plates, Part 2b real motion races + 6 ordinary film places, Part 2c local-only multi-frame really soft films, Part 2d Entry #19 banding made 10/12-bit->8-bit poor + real local streams). Strictly separates BUILD vs FRESH (held-out) across IDs, paths, clips, AND source_film with ZERO overlap against both build AND dj-base/manifests/test_sets.json, and ZERO downloads.",
+  "local_tools": {
+    "ffmpeg": "D:\\tools\\ffmpeg\\bin\\ffmpeg.exe",
+    "hfr_dir": "D:\\hfr",
+    "nvf_dir": "D:\\codex\\reviews-scratch\\soft\\n\\nv",
+    "owner_faces_dir": "D:\\codex\\reviews-scratch\\soft\\owner-set-faces",
+    "stock_src_dir": "D:\\codex\\reviews-scratch\\soft\\stock\\src",
+    "dj_base_test_sets": "D:\\codex\\reviews-scratch\\dj-base\\manifests\\test_sets.json"
+  },
+  "spoiling_profiles": {
+    "soften_sigma_px": 1.25,
+    "codecs": ["libx264", "libx265"],
+    "bitrates_4k_kbps": {
+      "ordinary": 15000,
+      "poor": 3500
+    },
+    "gop_keyframes_4k": 24,
+    "gop_keyframes_test": 4,
+    "grain_sigma_10bit": 8.0,
+    "grain_modes": ["grain_before_spoil", "grain_after_spoil"]
+  },
+  "real_grain_plates": {
+    "description": "Real local 35mm film grain source files on disk (ZERO downloads). Offline Part 2a test-material prep ONLY (strictly separate from TD runtime T1..T5).",
+    "build": {
+      "id": "grain_plate_bury_1962_35mm",
+      "source_film": "bury",
+      "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B11.yuv",
+      "width": 3840,
+      "height": 2160,
+      "bits": 8,
+      "n_frames": 9,
+      "tile_xywh": [2944, 1792, 128, 128],
+      "note": "1962 35mm film scan (We'll Bury You, build-split film) calm flat region with authentic 35mm emulsion grain."
+    },
+    "fresh_held_out": {
+      "id": "grain_plate_dragon_1975_35mm",
+      "source_film": "dragon",
+      "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B19.yuv",
+      "width": 3840,
+      "height": 2160,
+      "bits": 8,
+      "n_frames": 9,
+      "tile_xywh": [1920, 512, 128, 128],
+      "note": "1975 35mm film scan (The Dragon Dies Hard, fresh-split film) flat bright sky/wall region with authentic 35mm emulsion grain."
+    }
+  },
+  "part_2a_exact_motion": {
+    "default_4k_size": [3840, 2160],
+    "default_frames": 15,
+    "build": [
+      {
+        "id": "exact_pan_build",
+        "motion_kind": "slow_part_pixel_pan",
+        "seed": 1000,
+        "params": {"dx_4k": 0.35, "dy_4k": 0.20},
+        "note": "Build: slow fractional-pixel pan (+0.35, +0.20) 4K px/frame over sharp textured 4K scene."
+      },
+      {
+        "id": "exact_turn_build",
+        "motion_kind": "turn",
+        "seed": 1001,
+        "params": {"angle_rad_per_frame": 0.0025},
+        "note": "Build: smooth small in-plane rotation around frame center."
+      },
+      {
+        "id": "exact_zoom_build",
+        "motion_kind": "zoom",
+        "seed": 1002,
+        "params": {"scale_step_per_frame": 0.0025},
+        "note": "Build: smooth isotropic push-in zoom."
+      },
+      {
+        "id": "exact_crossing_build",
+        "motion_kind": "two_things_crossing",
+        "seed": 1003,
+        "params": {"bg_dx_4k": 0.4, "bg_dy_4k": 0.0, "obj1_dx_4k": 3.5, "obj1_dy_4k": 0.5, "obj2_dx_4k": -3.0, "obj2_dy_4k": -0.5},
+        "note": "Build: two foreground objects with distinct velocities crossing over a textured panning background (exact occlusion & thing masks)."
+      },
+      {
+        "id": "exact_cloth_build",
+        "motion_kind": "bending_cloth",
+        "seed": 1004,
+        "params": {"amp_x_4k": 2.4, "amp_y_4k": 1.6, "phase_step": 0.25},
+        "note": "Build: non-rigid smoothly bending woven cloth wave field."
+      }
+    ],
+    "fresh_held_out": [
+      {
+        "id": "exact_pan_fresh",
+        "motion_kind": "slow_part_pixel_pan",
+        "seed": 2000,
+        "params": {"dx_4k": -0.42, "dy_4k": 0.28},
+        "note": "Fresh held-out: reverse diagonal fractional pan with unseen texture seed and unseen 35mm grain plate."
+      },
+      {
+        "id": "exact_turn_fresh",
+        "motion_kind": "turn",
+        "seed": 2001,
+        "params": {"angle_rad_per_frame": -0.0032},
+        "note": "Fresh held-out: opposite-direction rotation with unseen texture seed."
+      },
+      {
+        "id": "exact_zoom_fresh",
+        "motion_kind": "zoom",
+        "seed": 2002,
+        "params": {"scale_step_per_frame": -0.0022},
+        "note": "Fresh held-out: pull-out zoom with unseen texture seed."
+      },
+      {
+        "id": "exact_crossing_fresh",
+        "motion_kind": "two_things_crossing",
+        "seed": 2003,
+        "params": {"bg_dx_4k": -0.3, "bg_dy_4k": 0.2, "obj1_dx_4k": 4.2, "obj1_dy_4k": -0.6, "obj2_dx_4k": -3.8, "obj2_dy_4k": 0.8},
+        "note": "Fresh held-out: unseen crossing trajectories and textures."
+      },
+      {
+        "id": "exact_cloth_fresh",
+        "motion_kind": "bending_cloth",
+        "seed": 2004,
+        "params": {"amp_x_4k": 3.0, "amp_y_4k": 2.0, "phase_step": 0.31},
+        "note": "Fresh held-out: higher-amplitude bending cloth with unseen weave seed."
+      }
+    ]
+  },
+  "part_2b_real_motion": {
+    "races": {
+      "split_note": "All 6 dj-base races (Jockey_247, ReadySetGo_362, YachtRide_247, Jockey_593, crowd_run_203, park_joy_300) sit strictly in build; Bosphorus and ShakeNDry are the two completely unseen local HFR race clips in D:\\hfr (zero overlap with build or dj-base).",
+      "build": [
+        {
+          "id": "Jockey_247",
+          "clip": "Jockey",
+          "source_film": "jockey",
+          "path": "D:\\hfr\\Jockey_3840x2160_120fps_420_10bit_YUV.yuv",
+          "nvf_path": "D:\\codex\\reviews-scratch\\soft\\n\\nv\\Jockey_247.nvf",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "start_frame": 247,
+          "spacing": 5,
+          "lo": -1,
+          "hi": 4,
+          "crop": [1184, 224, 1920, 1088]
+        },
+        {
+          "id": "ReadySetGo_362",
+          "clip": "ReadySetGo",
+          "source_film": "readysetgo",
+          "path": "D:\\hfr\\ReadySetGo_3840x2160_120fps_420_10bit_YUV.yuv",
+          "nvf_path": "D:\\codex\\reviews-scratch\\soft\\n\\nv\\ReadySetGo_362.nvf",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "start_frame": 362,
+          "spacing": 5,
+          "lo": -1,
+          "hi": 4,
+          "crop": [0, 400, 1920, 1088]
+        },
+        {
+          "id": "YachtRide_247",
+          "clip": "YachtRide",
+          "source_film": "yachtride",
+          "path": "D:\\hfr\\YachtRide_3840x2160_120fps_420_10bit_YUV.yuv",
+          "nvf_path": "D:\\codex\\reviews-scratch\\soft\\n\\nv\\YachtRide_247.nvf",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "start_frame": 247,
+          "spacing": 5,
+          "lo": -1,
+          "hi": 4,
+          "crop": [576, 784, 1920, 1088]
+        },
+        {
+          "id": "Jockey_593",
+          "clip": "Jockey",
+          "source_film": "jockey",
+          "path": "D:\\hfr\\Jockey_3840x2160_120fps_420_10bit_YUV.yuv",
+          "nvf_path": "D:\\codex\\reviews-scratch\\soft\\n\\nv\\Jockey_593.nvf",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "start_frame": 593,
+          "spacing": 5,
+          "lo": -3,
+          "hi": 1,
+          "crop": [0, 16, 1920, 1088]
+        },
+        {
+          "id": "crowd_run_203",
+          "clip": "crowd_run",
+          "source_film": "crowd_run",
+          "path": "D:\\hfr\\crowd_run_2160p50.y4m",
+          "nvf_path": "D:\\codex\\reviews-scratch\\soft\\n\\nv\\crowd_run_203.nvf",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "start_frame": 203,
+          "spacing": 2,
+          "lo": -1,
+          "hi": 4,
+          "crop": [784, 0, 1920, 1088]
+        },
+        {
+          "id": "park_joy_300",
+          "clip": "park_joy",
+          "source_film": "park_joy",
+          "path": "D:\\hfr\\park_joy_2160p50.y4m",
+          "nvf_path": "D:\\codex\\reviews-scratch\\soft\\n\\nv\\park_joy_300.nvf",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "start_frame": 300,
+          "spacing": 2,
+          "lo": -1,
+          "hi": 4,
+          "crop": [368, 32, 1920, 1088]
+        }
+      ],
+      "fresh_held_out": [
+        {
+          "id": "Bosphorus_0",
+          "clip": "Bosphorus",
+          "source_film": "bosphorus",
+          "path": "D:\\hfr\\Bosphorus_3840x2160_120fps_420_10bit_YUV.yuv",
+          "nvf_path": null,
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "start_frame": 0,
+          "spacing": 5,
+          "lo": 0,
+          "hi": 14,
+          "crop": [960, 512, 1920, 1088]
+        },
+        {
+          "id": "ShakeNDry_0",
+          "clip": "ShakeNDry",
+          "source_film": "shakendry",
+          "path": "D:\\hfr\\ShakeNDry_3840x2160_120fps_420_10bit_YUV.yuv",
+          "nvf_path": null,
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "start_frame": 0,
+          "spacing": 5,
+          "lo": 0,
+          "hi": 14,
+          "crop": [960, 512, 1920, 1088]
+        }
+      ]
+    },
+    "ordinary_film_places": {
+      "split_note": "100% source_film disjoint between build ({tos, dancer-in-the-d, meridian} + dj-base films) and fresh_held_out ({chimera, elfuente, kodak, dragon, kinburn}).",
+      "build": [
+        {
+          "id": "O16",
+          "category": "faces",
+          "path": "D:\\codex\\reviews-scratch\\soft\\owner-set-faces\\O16.yuv",
+          "width": 1920,
+          "height": 800,
+          "bits": 10,
+          "hdr": false,
+          "source_film": "tos",
+          "note": "Build (faces): Tears of Steel — three faces close together, speaking mouth and hand motion."
+        },
+        {
+          "id": "B21",
+          "category": "cloth",
+          "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B21.yuv",
+          "width": 1920,
+          "height": 1080,
+          "bits": 8,
+          "hdr": false,
+          "source_film": "dancer-in-the-d",
+          "note": "Build (cloth): dancer-in-the-d — fast turning white cloth folds."
+        },
+        {
+          "id": "B26",
+          "category": "lettering",
+          "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B26.yuv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "hdr": true,
+          "source_film": "meridian",
+          "note": "Build (lettering): Meridian — 4K film titles / fine lettering."
+        },
+        {
+          "id": "O04",
+          "category": "hair",
+          "path": "D:\\codex\\reviews-scratch\\soft\\owner-set-faces\\O04.yuv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "hdr": true,
+          "source_film": "meridian",
+          "note": "Build (hair): Meridian — older man slow head turn, fine hair strands against blinds and wall."
+        },
+        {
+          "id": "B18",
+          "category": "dark_scene",
+          "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B18.yuv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "hdr": true,
+          "source_film": "meridian",
+          "note": "Build (dark scene): Meridian — low-key 4K dark film passage."
+        },
+        {
+          "id": "O14",
+          "category": "calm_scene",
+          "path": "D:\\codex\\reviews-scratch\\soft\\owner-set-faces\\O14.yuv",
+          "width": 1920,
+          "height": 800,
+          "bits": 10,
+          "hdr": false,
+          "source_film": "tos",
+          "note": "Build (calm scene): Tears of Steel — bearded man in detailed room, calm faces."
+        }
+      ],
+      "fresh_held_out": [
+        {
+          "id": "r3_dinner",
+          "category": "faces",
+          "path": "D:\\testclips\\round3\\masters\\r3_dinner.mkv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "hdr": false,
+          "source_film": "chimera",
+          "note": "Fresh held-out (faces): Netflix Chimera DinnerScene 4K — unseen film, speaking faces around dinner table."
+        },
+        {
+          "id": "elf_tango",
+          "category": "cloth",
+          "path": "D:\\testclips\\td-step0\\masters\\elf_tango.mkv",
+          "width": 1920,
+          "height": 1080,
+          "bits": 10,
+          "hdr": false,
+          "source_film": "elfuente",
+          "note": "Fresh held-out (cloth): El Fuente Tango — unseen film, moving dresses and patterned cloth folds."
+        },
+        {
+          "id": "elf_food",
+          "category": "lettering",
+          "path": "D:\\testclips\\td-oracle2\\masters\\elf_food.mkv",
+          "width": 1920,
+          "height": 1080,
+          "bits": 10,
+          "hdr": false,
+          "source_film": "elfuente",
+          "note": "Fresh held-out (lettering): El Fuente FoodMarket2 — unseen film, market stall signs and fine lettering."
+        },
+        {
+          "id": "B06",
+          "category": "hair",
+          "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B06.yuv",
+          "width": 2890,
+          "height": 2100,
+          "bits": 8,
+          "hdr": false,
+          "source_film": "kodak",
+          "note": "Fresh held-out (hair): Vintage Kodak film scan — unseen film, fine hair/outdoor detail in slow pan."
+        },
+        {
+          "id": "B17",
+          "category": "dark_scene",
+          "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B17.yuv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "hdr": false,
+          "source_film": "dragon",
+          "note": "Fresh held-out (dark scene): The Dragon Dies Hard (1975 35mm) — unseen film, dark grainy 35mm scene."
+        },
+        {
+          "id": "B05",
+          "category": "calm_scene",
+          "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B05.yuv",
+          "width": 1920,
+          "height": 1080,
+          "bits": 8,
+          "hdr": false,
+          "source_film": "kinburn",
+          "note": "Fresh held-out (calm scene): Kinburn — unseen film, calm slow drift passage."
+        }
+      ]
+    }
+  },
+  "part_2c_really_soft_films": {
+    "policy": "Local existing multi-frame files on this machine ONLY. ZERO downloads. 100% source_film disjoint from build and dj-base.",
+    "build": [
+      {
+        "id": "soft_bury_4k_2500k",
+        "source_film": "bury",
+        "path": "D:\\testclips\\sourceid\\rungs\\film_bury.full.n4k_x264_8b_2500k.mkv",
+        "reason": "1962 35mm grainy film (We'll Bury You) starved at 2500 kbps 4K H.264 — severe codec softening and detail wipe."
+      },
+      {
+        "id": "soft_tos_r1of4_crf20",
+        "source_film": "tos",
+        "path": "D:\\testclips\\sourceid\\rungs\\film24_tos.r1of4_x265_10b_crf20.mkv",
+        "reason": "Tears of Steel 24p coded at 1/4-scale rung (960px width band-limited) — strongly soft film source."
+      },
+      {
+        "id": "soft_merdark_r1of2_crf36",
+        "source_film": "meridian",
+        "path": "D:\\testclips\\sourceid\\rungs\\dark60_meridian.r1of2_x265_10b_crf36.mkv",
+        "reason": "Meridian dark low-key scenes half-res x265 CRF 36 — extreme compression blur and shadow washout."
+      },
+      {
+        "id": "soft_tos_longrun_lowbr",
+        "source_film": "tos",
+        "path": "D:\\testclips\\timing\\longrun\\drift_10min_23976p_lowbitrate.mp4",
+        "reason": "10-minute 23.976p Tears of Steel low-bitrate stream (CRF 31, maxrate 2.5 Mbps)."
+      },
+      {
+        "id": "soft_married_r1of2_crf28",
+        "source_film": "married",
+        "path": "D:\\testclips\\sourceid\\rungs\\film_married.r1of2_x265_10b_crf28.mkv",
+        "reason": "1964 35mm film (A Married Woman) soft optical scan + half-res x265 CRF 28."
+      },
+      {
+        "id": "soft_b08_cosmos_blur",
+        "source_film": "cosmos",
+        "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B08.yuv",
+        "reason": "Cosmos Laundromat blurred passage (STOCK-01 explicitly noted as heavily blurred)."
+      }
+    ],
+    "fresh_held_out": [
+      {
+        "id": "soft_dragon_r1of2_crf28",
+        "source_film": "dragon",
+        "path": "D:\\testclips\\sourceid\\rungs\\film_dragon.r1of2_x265_10b_crf28.mkv",
+        "reason": "Fresh held-out: 1975 35mm film trailer (The Dragon Dies Hard) already optically soft, further half-res coded at x265 CRF 28."
+      },
+      {
+        "id": "soft_steeple_r1of4_crf20",
+        "source_film": "steeple",
+        "path": "D:\\testclips\\sourceid\\rungs\\nat24_steeple.r1of4_x265_10b_crf20.mkv",
+        "reason": "Fresh held-out: multi-frame 24p architectural/foliage film coded at 1/4-scale (960px) band-limited rung — severe resolution softening."
+      },
+      {
+        "id": "soft_nocturne_r1of2_crf20",
+        "source_film": "nocturne",
+        "path": "D:\\testclips\\sourceid\\rungs\\grain60_nocturne.r1of2_x265_10b_crf20.mkv",
+        "reason": "Fresh held-out: multi-frame grainy dark film (Nocturne) coded at half-scale x265 10-bit — combines heavy natural grain with optical/scale softness."
+      },
+      {
+        "id": "soft_r3_dinner_7mbps_open",
+        "source_film": "chimera",
+        "path": "D:\\testclips\\round3\\enc\\r3_dinner__x265_10bit_open.mp4",
+        "reason": "Fresh held-out: 4K Netflix Chimera DinnerScene at 7 Mbps 10-bit HEVC open-GOP (lossless master in round3\\masters)."
+      },
+      {
+        "id": "soft_tdstep0_elf_tango_x265_low",
+        "source_film": "elfuente",
+        "path": "D:\\testclips\\td-step0\\enc\\elf_tango__x265_low.mp4",
+        "reason": "Fresh held-out: low-bitrate x265 cloth/dance film clip (El Fuente Tango, master in td-step0\\masters)."
+      },
+      {
+        "id": "soft_tdstep0_spk_sparks_x265_low",
+        "source_film": "sparks",
+        "path": "D:\\testclips\\td-step0\\enc\\spk_sparks__x265_low.mp4",
+        "reason": "Fresh held-out: low-bitrate x265 dark/sparks film clip (Sparks, master in td-step0\\masters)."
+      },
+      {
+        "id": "soft_roman_r1of4_crf20",
+        "source_film": "roman",
+        "path": "D:\\testclips\\sourceid\\rungs\\docu30_roman.r1of4_x265_10b_crf20.mkv",
+        "reason": "Fresh held-out: 30p documentary film coded at 1/4-scale (960px) band-limited rung — strong optical/scale softness."
+      }
+    ]
+  },
+  "part_2d_banding": {
+    "description": "Entry #19 Banding Test Material: (1) made 10/12-bit clean smooth gradients poorly coded to 8-bit so true contour steps appear with exact original beside them, and (2) 10 verified existing local multi-frame real streams (ZERO downloads, 100% build/fresh disjoint across IDs, seeds, paths, and source_film including dj-base).",
+    "categories": ["sky", "dark_wall", "fog", "slow_fade", "lamp_glow"],
+    "default_4k_size": [3840, 2160],
+    "default_frames": 10,
+    "made_10_12bit_to_8bit_poor": {
+      "build": [
+        {
+          "id": "banding_sky_build",
+          "category": "sky",
+          "seed": 3000,
+          "source_bits": 10,
+          "codec": "libx264",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": 0.35, "dy_4k": 0.20},
+          "note": "Build (sky): 10-bit clean smooth sky gradient poorly coded to 8-bit libx264 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_dark_wall_build",
+          "category": "dark_wall",
+          "seed": 3001,
+          "source_bits": 12,
+          "codec": "libx264",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": 0.30, "dy_4k": 0.15},
+          "note": "Build (dark_wall): 12-bit clean shadow-range wall gradient poorly coded to 8-bit libx264 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_fog_build",
+          "category": "fog",
+          "seed": 3002,
+          "source_bits": 10,
+          "codec": "libx264",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": 0.25, "dy_4k": 0.25},
+          "note": "Build (fog): 10-bit clean rolling atmospheric fog gradient poorly coded to 8-bit libx264 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_slow_fade_build",
+          "category": "slow_fade",
+          "seed": 3003,
+          "source_bits": 12,
+          "codec": "libx264",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": 0.20, "dy_4k": 0.10, "fade_rate": 0.025},
+          "note": "Build (slow_fade): 12-bit clean smooth scene undergoing slow temporal fade poorly coded to 8-bit libx264 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_lamp_glow_build",
+          "category": "lamp_glow",
+          "seed": 3004,
+          "source_bits": 10,
+          "codec": "libx264",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": 0.35, "dy_4k": -0.20},
+          "note": "Build (lamp_glow): 10-bit clean radial warm lamp glow falloff poorly coded to 8-bit libx264 (2500 kbps 4K)."
+        }
+      ],
+      "fresh_held_out": [
+        {
+          "id": "banding_sky_fresh",
+          "category": "sky",
+          "seed": 4000,
+          "source_bits": 12,
+          "codec": "libx265",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": -0.35, "dy_4k": 0.22},
+          "note": "Fresh held-out (sky): 12-bit clean smooth sky gradient poorly coded to 8-bit libx265 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_dark_wall_fresh",
+          "category": "dark_wall",
+          "seed": 4001,
+          "source_bits": 10,
+          "codec": "libx265",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": -0.28, "dy_4k": -0.18},
+          "note": "Fresh held-out (dark_wall): 10-bit clean dark plaster wall gradient poorly coded to 8-bit libx265 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_fog_fresh",
+          "category": "fog",
+          "seed": 4002,
+          "source_bits": 12,
+          "codec": "libx265",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": -0.22, "dy_4k": 0.30},
+          "note": "Fresh held-out (fog): 12-bit clean misty haze gradient poorly coded to 8-bit libx265 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_slow_fade_fresh",
+          "category": "slow_fade",
+          "seed": 4003,
+          "source_bits": 10,
+          "codec": "libx265",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": -0.18, "dy_4k": 0.14, "fade_rate": 0.03},
+          "note": "Fresh held-out (slow_fade): 10-bit clean smooth scene undergoing slow temporal fade poorly coded to 8-bit libx265 (2500 kbps 4K)."
+        },
+        {
+          "id": "banding_lamp_glow_fresh",
+          "category": "lamp_glow",
+          "seed": 4004,
+          "source_bits": 12,
+          "codec": "libx265",
+          "bitrate_4k_kbps": 2500,
+          "params": {"dx_4k": -0.32, "dy_4k": -0.24},
+          "note": "Fresh held-out (lamp_glow): 12-bit clean radial lamp glow falloff poorly coded to 8-bit libx265 (2500 kbps 4K)."
+        }
+      ]
+    },
+    "real_local_streams": {
+      "build": [
+        {
+          "id": "band_real_sky_build",
+          "category": "sky",
+          "source_film": "eclipse_flight",
+          "path": "D:\\testclips\\sourceid\\rungs\\docu25_eclipse_flight.full.n4k_x264_8b_2500k.mkv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "hdr": false
+        },
+        {
+          "id": "band_real_dark_wall_build",
+          "category": "dark_wall",
+          "source_film": "meridian",
+          "path": "D:\\testclips\\sourceid\\rungs\\dark60_meridian.full.n4k_x264_8b_2500k.mkv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "hdr": false
+        },
+        {
+          "id": "band_real_fog_build",
+          "category": "fog",
+          "source_film": "mixkit_fog_mountains",
+          "path": "D:\\testclips\\eval-2026-10-31\\nature_30p\\mixkit_fog-on-the-heights-of-the-snowy-mountains-4396\\mixkit_fog-on-the-heights-of-the-snowy-mountains-4396.mp4",
+          "width": 1920,
+          "height": 1080,
+          "bits": 8,
+          "hdr": false
+        },
+        {
+          "id": "band_real_slow_fade_build",
+          "category": "slow_fade",
+          "source_film": "nikon",
+          "path": "D:\\testclips\\sourceid\\rungs\\nat30_nikon.fades.n4k_x265_10b_12000k.mkv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "hdr": false
+        },
+        {
+          "id": "band_real_lamp_glow_build",
+          "category": "lamp_glow",
+          "source_film": "mixkit_candles_dark",
+          "path": "D:\\testclips\\eval-2026-10-31\\dark_24p\\mixkit_lighting-candles-in-the-dark-3461\\mixkit_lighting-candles-in-the-dark-3461.mp4",
+          "width": 1920,
+          "height": 1080,
+          "bits": 8,
+          "hdr": false
+        }
+      ],
+      "fresh_held_out": [
+        {
+          "id": "band_real_sky_fresh",
+          "category": "sky",
+          "source_film": "mixkit_milky_way",
+          "path": "D:\\testclips\\eval-2026-10-31\\dark_30p\\mixkit_milky-way-seen-at-night-4148\\mixkit_milky-way-seen-at-night-4148.mp4",
+          "width": 1920,
+          "height": 1080,
+          "bits": 8,
+          "hdr": false
+        },
+        {
+          "id": "band_real_dark_wall_fresh",
+          "category": "dark_wall",
+          "source_film": "mixkit_old_building_night",
+          "path": "D:\\testclips\\eval-2026-10-31\\dark_24p\\mixkit_mysterious-people-in-robes-in-an-old-building-at-night-33866\\mixkit_mysterious-people-in-robes-in-an-old-building-at-night-33866.mp4",
+          "width": 1920,
+          "height": 1080,
+          "bits": 8,
+          "hdr": false
+        },
+        {
+          "id": "band_real_fog_fresh",
+          "category": "fog",
+          "source_film": "halona",
+          "path": "D:\\testclips\\sourceid\\rungs\\nat30_halona.full.n4k_x264_8b_2500k.mkv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 8,
+          "hdr": false
+        },
+        {
+          "id": "band_real_slow_fade_fresh",
+          "category": "slow_fade",
+          "source_film": "sol_levante",
+          "path": "D:\\testclips\\sourceid\\rungs\\flat_sol.n4k_x265_10b_12000k.mkv",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "hdr": false
+        },
+        {
+          "id": "band_real_lamp_glow_fresh",
+          "category": "lamp_glow",
+          "source_film": "nightclub113",
+          "path": "D:\\testclips\\sourceid\\native10\\netflix_aom_rd\\other\\Nightclub113_3840x2160_24p__3840_2160__qp39__vmaf94.23__psnr42.35__kbps6099.63__fps23.97.mp4",
+          "width": 3840,
+          "height": 2160,
+          "bits": 10,
+          "hdr": false
+        }
+      ]
+    }
+  },
+  "part_2e_chroma_prepared": {
+    "status": "prepared — not run yet",
+    "description": "Entry #37 Prepared Colour Test Material (slot chroma=none by default — NOT run yet). Covers all 4 required colour stress categories (saturated_edges, red_on_dark, skin, equal_brightness_edge) using verified local multi-frame files strictly disjoint across build and fresh_held_out (zero overlap with build or dj-base).",
+    "categories": ["saturated_edges", "red_on_dark", "skin", "equal_brightness_edge"],
+    "build": [
+      {
+        "id": "chroma_sat_edges_build",
+        "category": "saturated_edges",
+        "source_film": "cosmos",
+        "path": "D:\\testclips\\td-oracle2\\masters\\cos_slow.mkv",
+        "keyframe_indices": null,
+        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "expected_frames_around_kf": 8,
+        "note": "Build (saturated_edges): Cosmos Laundromat slow passage — saturated colour edges against contrasting backdrop."
+      },
+      {
+        "id": "chroma_red_on_dark_build",
+        "category": "red_on_dark",
+        "source_film": "meridian",
+        "path": "D:\\testclips\\td-oracle2\\masters\\mer_dark.mkv",
+        "keyframe_indices": null,
+        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "expected_frames_around_kf": 8,
+        "note": "Build (red_on_dark): Meridian dark low-key passage — warm/red accents against deep dark shadows."
+      },
+      {
+        "id": "chroma_skin_build",
+        "category": "skin",
+        "source_film": "tos",
+        "path": "D:\\codex\\reviews-scratch\\soft\\owner-set-faces\\O15.yuv",
+        "width": 1920,
+        "height": 800,
+        "bits": 10,
+        "keyframe_indices": null,
+        "gop_note": "raw uncompressed planar YUV (intra-only, every frame independent; no inter-frame GOP)",
+        "expected_frames_around_kf": 8,
+        "note": "Build (skin): Tears of Steel close faces — natural skin tone gradation and chroma outline fidelity."
+      },
+      {
+        "id": "chroma_isolum_edge_build",
+        "category": "equal_brightness_edge",
+        "source_film": "married",
+        "path": "D:\\codex\\reviews-scratch\\soft\\stock\\src\\B10.yuv",
+        "width": 3840,
+        "height": 2160,
+        "bits": 8,
+        "keyframe_indices": null,
+        "gop_note": "raw uncompressed planar YUV (intra-only, every frame independent; no inter-frame GOP)",
+        "expected_frames_around_kf": 8,
+        "note": "Build (equal_brightness_edge): A Married Woman 35mm — low-luma-contrast chroma transitions."
+      }
+    ],
+    "fresh_held_out": [
+      {
+        "id": "chroma_sat_edges_fresh",
+        "category": "saturated_edges",
+        "source_film": "sol_levante",
+        "path": "D:\\testclips\\td-oracle2\\masters\\sol40.mkv",
+        "keyframe_indices": null,
+        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "expected_frames_around_kf": 8,
+        "note": "Fresh held-out (saturated_edges): Sol Levante — vivid saturated animated/painted edges."
+      },
+      {
+        "id": "chroma_red_on_dark_fresh",
+        "category": "red_on_dark",
+        "source_film": "sparks",
+        "path": "D:\\testclips\\td-oracle2\\masters\\spk_still.mkv",
+        "keyframe_indices": null,
+        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "expected_frames_around_kf": 8,
+        "note": "Fresh held-out (red_on_dark): Sparks — bright orange/red glow against dark background."
+      },
+      {
+        "id": "chroma_skin_fresh",
+        "category": "skin",
+        "source_film": "nocturne",
+        "path": "D:\\testclips\\td-oracle2\\masters\\noct120.mkv",
+        "keyframe_indices": null,
+        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "expected_frames_around_kf": 8,
+        "note": "Fresh held-out (skin): Nocturne — unseen film skin tones under low-key lighting."
+      },
+      {
+        "id": "chroma_isolum_edge_fresh",
+        "category": "equal_brightness_edge",
+        "source_film": "elfuente",
+        "path": "D:\\testclips\\td-step0\\masters\\elf_tango_444truth.mkv",
+        "keyframe_indices": null,
+        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "expected_frames_around_kf": 8,
+        "note": "Fresh held-out (equal_brightness_edge): El Fuente Tango 4:4:4 truth — saturated dresses and isoluminant colour boundaries."
+      }
+    ]
+  },
+  "part_2f_pulse_breathing_prepared": {
+    "status": "prepared — not run yet",
+    "description": "Entry #38 Prepared Keyframe Pulsing / Breathing Test Material (slot pulse=none by default — NOT run yet). References local breathing benchmark under D:\\hfr\\breathing plus >=60-frame ordinary/poor coded streams with on-disk CSV frame-type tables strictly disjoint across build and fresh_held_out.",
+    "breathing_benchmark": {
+      "dir": "D:\\hfr\\breathing",
+      "orig_yuv": "D:\\hfr\\breathing\\orig.yuv",
+      "dec24_yuv": "D:\\hfr\\breathing\\dec24.yuv",
+      "dec32_yuv": "D:\\hfr\\breathing\\dec32.yuv",
+      "enc24_mkv": "D:\\hfr\\breathing\\enc24.mkv",
+      "enc32_mkv": "D:\\hfr\\breathing\\enc32.mkv",
+      "types24_txt": "D:\\hfr\\breathing\\types24.txt",
+      "types32_txt": "D:\\hfr\\breathing\\types32.txt",
+      "width": 1536,
+      "height": 768,
+      "pix_fmt": "yuv420p10le",
+      "fps": 24,
+      "n_frames": 48,
+      "keyframe_indices": [0, 24],
+      "frame_count_note": "D:\\hfr\\breathing provides 48 frames (2 keyframes at [0, 24]) for the reference breathing benchmark; the >= 60 consecutive-frame requirement is satisfied by the real local build (mer_smoke, 300 frames) and fresh_held_out (elf_tango, 294 frames) streams with full per-frame I/P/B CSVs."
+    },
+    "build": [
+      {
+        "id": "pulse_mer_smoke_build",
+        "clip": "mer_smoke",
+        "source_film": "meridian",
+        "n_frames": 300,
+        "master_path": "D:\\testclips\\td-step0\\masters\\mer_smoke.mkv",
+        "ordinary_path": "D:\\testclips\\td-step0\\enc\\mer_smoke__x265_high.mp4",
+        "ordinary_types_csv": "D:\\testclips\\td-step0\\enc\\mer_smoke__x265_high.csv",
+        "poor_path": "D:\\testclips\\td-step0\\enc\\mer_smoke__x265_low.mp4",
+        "poor_types_csv": "D:\\testclips\\td-step0\\enc\\mer_smoke__x265_low.csv",
+        "note": "Build (>=60 frames, 300f): Meridian smoke ordinary + poor x265 streams with on-disk CSV frame-type tables."
+      }
+    ],
+    "fresh_held_out": [
+      {
+        "id": "pulse_elf_tango_fresh",
+        "clip": "elf_tango",
+        "source_film": "elfuente",
+        "n_frames": 294,
+        "master_path": "D:\\testclips\\td-step0\\masters\\elf_tango.mkv",
+        "ordinary_path": "D:\\testclips\\td-step0\\enc\\elf_tango__x265_high.mp4",
+        "ordinary_types_csv": "D:\\testclips\\td-step0\\enc\\elf_tango__x265_high.csv",
+        "poor_path": "D:\\testclips\\td-step0\\enc\\elf_tango__x265_low.mp4",
+        "poor_types_csv": "D:\\testclips\\td-step0\\enc\\elf_tango__x265_low.csv",
+        "note": "Fresh held-out (>=60 frames, 294f): El Fuente Tango ordinary + poor x265 streams with on-disk CSV frame-type tables."
+      }
+    ]
+  }
+}
