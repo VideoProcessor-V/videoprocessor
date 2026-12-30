@@ -11,7 +11,10 @@
   },
   "spoiling_profiles": {
     "soften_sigma_px": 1.25,
-    "codecs": ["libx264", "libx265"],
+    "codecs": [
+      "libx264",
+      "libx265"
+    ],
     "bitrates_4k_kbps": {
       "ordinary": 15000,
       "poor": 3500
@@ -19,7 +22,10 @@
     "gop_keyframes_4k": 24,
     "gop_keyframes_test": 4,
     "grain_sigma_10bit": 8.0,
-    "grain_modes": ["grain_before_spoil", "grain_after_spoil"]
+    "grain_modes": [
+      "grain_before_spoil",
+      "grain_after_spoil"
+    ]
   },
   "real_grain_plates": {
     "description": "Real local 35mm film grain source files on disk (ZERO downloads). Offline Part 2a test-material prep ONLY (strictly separate from TD runtime T1..T5).",
@@ -31,8 +37,13 @@
       "height": 2160,
       "bits": 8,
       "n_frames": 9,
-      "tile_xywh": [2944, 1792, 128, 128],
-      "note": "1962 35mm film scan (We'll Bury You, build-split film) calm flat region with authentic 35mm emulsion grain."
+      "tile_xywh": [
+        1344,
+        1664,
+        128,
+        128
+      ],
+      "note": "1962 35mm film scan (We'll Bury You, build-split film) verified stationary grain region across all 9 frames (max std/MAD=1.28) with authentic 35mm emulsion grain."
     },
     "fresh_held_out": {
       "id": "grain_plate_dragon_1975_35mm",
@@ -42,47 +53,73 @@
       "height": 2160,
       "bits": 8,
       "n_frames": 9,
-      "tile_xywh": [1920, 512, 128, 128],
-      "note": "1975 35mm film scan (The Dragon Dies Hard, fresh-split film) flat bright sky/wall region with authentic 35mm emulsion grain."
+      "tile_xywh": [
+        1536,
+        1536,
+        128,
+        128
+      ],
+      "note": "1975 35mm film scan (The Dragon Dies Hard, fresh-split film) verified stationary calm region across all 9 frames (max std/MAD=1.23) with authentic 35mm emulsion grain."
     }
   },
   "part_2a_exact_motion": {
-    "default_4k_size": [3840, 2160],
+    "default_4k_size": [
+      3840,
+      2160
+    ],
     "default_frames": 15,
     "build": [
       {
         "id": "exact_pan_build",
         "motion_kind": "slow_part_pixel_pan",
         "seed": 1000,
-        "params": {"dx_4k": 0.35, "dy_4k": 0.20},
+        "params": {
+          "dx_4k": 0.35,
+          "dy_4k": 0.2
+        },
         "note": "Build: slow fractional-pixel pan (+0.35, +0.20) 4K px/frame over sharp textured 4K scene."
       },
       {
         "id": "exact_turn_build",
         "motion_kind": "turn",
         "seed": 1001,
-        "params": {"angle_rad_per_frame": 0.0025},
+        "params": {
+          "angle_rad_per_frame": 0.0025
+        },
         "note": "Build: smooth small in-plane rotation around frame center."
       },
       {
         "id": "exact_zoom_build",
         "motion_kind": "zoom",
         "seed": 1002,
-        "params": {"scale_step_per_frame": 0.0025},
+        "params": {
+          "scale_step_per_frame": 0.0025
+        },
         "note": "Build: smooth isotropic push-in zoom."
       },
       {
         "id": "exact_crossing_build",
         "motion_kind": "two_things_crossing",
         "seed": 1003,
-        "params": {"bg_dx_4k": 0.4, "bg_dy_4k": 0.0, "obj1_dx_4k": 3.5, "obj1_dy_4k": 0.5, "obj2_dx_4k": -3.0, "obj2_dy_4k": -0.5},
+        "params": {
+          "bg_dx_4k": 0.4,
+          "bg_dy_4k": 0.0,
+          "obj1_dx_4k": 3.5,
+          "obj1_dy_4k": 0.5,
+          "obj2_dx_4k": -3.0,
+          "obj2_dy_4k": -0.5
+        },
         "note": "Build: two foreground objects with distinct velocities crossing over a textured panning background (exact occlusion & thing masks)."
       },
       {
         "id": "exact_cloth_build",
         "motion_kind": "bending_cloth",
         "seed": 1004,
-        "params": {"amp_x_4k": 2.4, "amp_y_4k": 1.6, "phase_step": 0.25},
+        "params": {
+          "amp_x_4k": 2.4,
+          "amp_y_4k": 1.6,
+          "phase_step": 0.25
+        },
         "note": "Build: non-rigid smoothly bending woven cloth wave field."
       }
     ],
@@ -91,35 +128,53 @@
         "id": "exact_pan_fresh",
         "motion_kind": "slow_part_pixel_pan",
         "seed": 2000,
-        "params": {"dx_4k": -0.42, "dy_4k": 0.28},
+        "params": {
+          "dx_4k": -0.42,
+          "dy_4k": 0.28
+        },
         "note": "Fresh held-out: reverse diagonal fractional pan with unseen texture seed and unseen 35mm grain plate."
       },
       {
         "id": "exact_turn_fresh",
         "motion_kind": "turn",
         "seed": 2001,
-        "params": {"angle_rad_per_frame": -0.0032},
+        "params": {
+          "angle_rad_per_frame": -0.0032
+        },
         "note": "Fresh held-out: opposite-direction rotation with unseen texture seed."
       },
       {
         "id": "exact_zoom_fresh",
         "motion_kind": "zoom",
         "seed": 2002,
-        "params": {"scale_step_per_frame": -0.0022},
+        "params": {
+          "scale_step_per_frame": -0.0022
+        },
         "note": "Fresh held-out: pull-out zoom with unseen texture seed."
       },
       {
         "id": "exact_crossing_fresh",
         "motion_kind": "two_things_crossing",
         "seed": 2003,
-        "params": {"bg_dx_4k": -0.3, "bg_dy_4k": 0.2, "obj1_dx_4k": 4.2, "obj1_dy_4k": -0.6, "obj2_dx_4k": -3.8, "obj2_dy_4k": 0.8},
+        "params": {
+          "bg_dx_4k": -0.3,
+          "bg_dy_4k": 0.2,
+          "obj1_dx_4k": 4.2,
+          "obj1_dy_4k": -0.6,
+          "obj2_dx_4k": -3.8,
+          "obj2_dy_4k": 0.8
+        },
         "note": "Fresh held-out: unseen crossing trajectories and textures."
       },
       {
         "id": "exact_cloth_fresh",
         "motion_kind": "bending_cloth",
         "seed": 2004,
-        "params": {"amp_x_4k": 3.0, "amp_y_4k": 2.0, "phase_step": 0.31},
+        "params": {
+          "amp_x_4k": 3.0,
+          "amp_y_4k": 2.0,
+          "phase_step": 0.31
+        },
         "note": "Fresh held-out: higher-amplitude bending cloth with unseen weave seed."
       }
     ]
@@ -141,7 +196,12 @@
           "spacing": 5,
           "lo": -1,
           "hi": 4,
-          "crop": [1184, 224, 1920, 1088]
+          "crop": [
+            1184,
+            224,
+            1920,
+            1088
+          ]
         },
         {
           "id": "ReadySetGo_362",
@@ -156,7 +216,12 @@
           "spacing": 5,
           "lo": -1,
           "hi": 4,
-          "crop": [0, 400, 1920, 1088]
+          "crop": [
+            0,
+            400,
+            1920,
+            1088
+          ]
         },
         {
           "id": "YachtRide_247",
@@ -171,7 +236,12 @@
           "spacing": 5,
           "lo": -1,
           "hi": 4,
-          "crop": [576, 784, 1920, 1088]
+          "crop": [
+            576,
+            784,
+            1920,
+            1088
+          ]
         },
         {
           "id": "Jockey_593",
@@ -186,7 +256,12 @@
           "spacing": 5,
           "lo": -3,
           "hi": 1,
-          "crop": [0, 16, 1920, 1088]
+          "crop": [
+            0,
+            16,
+            1920,
+            1088
+          ]
         },
         {
           "id": "crowd_run_203",
@@ -201,7 +276,12 @@
           "spacing": 2,
           "lo": -1,
           "hi": 4,
-          "crop": [784, 0, 1920, 1088]
+          "crop": [
+            784,
+            0,
+            1920,
+            1088
+          ]
         },
         {
           "id": "park_joy_300",
@@ -216,7 +296,12 @@
           "spacing": 2,
           "lo": -1,
           "hi": 4,
-          "crop": [368, 32, 1920, 1088]
+          "crop": [
+            368,
+            32,
+            1920,
+            1088
+          ]
         }
       ],
       "fresh_held_out": [
@@ -233,7 +318,12 @@
           "spacing": 5,
           "lo": 0,
           "hi": 14,
-          "crop": [960, 512, 1920, 1088]
+          "crop": [
+            960,
+            512,
+            1920,
+            1088
+          ]
         },
         {
           "id": "ShakeNDry_0",
@@ -248,7 +338,12 @@
           "spacing": 5,
           "lo": 0,
           "hi": 14,
-          "crop": [960, 512, 1920, 1088]
+          "crop": [
+            960,
+            512,
+            1920,
+            1088
+          ]
         }
       ]
     },
@@ -264,7 +359,7 @@
           "bits": 10,
           "hdr": false,
           "source_film": "tos",
-          "note": "Build (faces): Tears of Steel — three faces close together, speaking mouth and hand motion."
+          "note": "Build (faces): Tears of Steel \u2014 three faces close together, speaking mouth and hand motion."
         },
         {
           "id": "B21",
@@ -275,7 +370,7 @@
           "bits": 8,
           "hdr": false,
           "source_film": "dancer-in-the-d",
-          "note": "Build (cloth): dancer-in-the-d — fast turning white cloth folds."
+          "note": "Build (cloth): dancer-in-the-d \u2014 fast turning white cloth folds."
         },
         {
           "id": "B26",
@@ -286,7 +381,7 @@
           "bits": 8,
           "hdr": true,
           "source_film": "meridian",
-          "note": "Build (lettering): Meridian — 4K film titles / fine lettering."
+          "note": "Build (lettering): Meridian \u2014 4K film titles / fine lettering."
         },
         {
           "id": "O04",
@@ -297,7 +392,7 @@
           "bits": 10,
           "hdr": true,
           "source_film": "meridian",
-          "note": "Build (hair): Meridian — older man slow head turn, fine hair strands against blinds and wall."
+          "note": "Build (hair): Meridian \u2014 older man slow head turn, fine hair strands against blinds and wall."
         },
         {
           "id": "B18",
@@ -308,7 +403,7 @@
           "bits": 8,
           "hdr": true,
           "source_film": "meridian",
-          "note": "Build (dark scene): Meridian — low-key 4K dark film passage."
+          "note": "Build (dark scene): Meridian \u2014 low-key 4K dark film passage."
         },
         {
           "id": "O14",
@@ -319,7 +414,7 @@
           "bits": 10,
           "hdr": false,
           "source_film": "tos",
-          "note": "Build (calm scene): Tears of Steel — bearded man in detailed room, calm faces."
+          "note": "Build (calm scene): Tears of Steel \u2014 bearded man in detailed room, calm faces."
         }
       ],
       "fresh_held_out": [
@@ -332,7 +427,7 @@
           "bits": 10,
           "hdr": false,
           "source_film": "chimera",
-          "note": "Fresh held-out (faces): Netflix Chimera DinnerScene 4K — unseen film, speaking faces around dinner table."
+          "note": "Fresh held-out (faces): Netflix Chimera DinnerScene 4K \u2014 unseen film, speaking faces around dinner table."
         },
         {
           "id": "elf_tango",
@@ -343,7 +438,7 @@
           "bits": 10,
           "hdr": false,
           "source_film": "elfuente",
-          "note": "Fresh held-out (cloth): El Fuente Tango — unseen film, moving dresses and patterned cloth folds."
+          "note": "Fresh held-out (cloth): El Fuente Tango \u2014 unseen film, moving dresses and patterned cloth folds."
         },
         {
           "id": "elf_food",
@@ -354,7 +449,7 @@
           "bits": 10,
           "hdr": false,
           "source_film": "elfuente",
-          "note": "Fresh held-out (lettering): El Fuente FoodMarket2 — unseen film, market stall signs and fine lettering."
+          "note": "Fresh held-out (lettering): El Fuente FoodMarket2 \u2014 unseen film, market stall signs and fine lettering."
         },
         {
           "id": "B06",
@@ -365,7 +460,7 @@
           "bits": 8,
           "hdr": false,
           "source_film": "kodak",
-          "note": "Fresh held-out (hair): Vintage Kodak film scan — unseen film, fine hair/outdoor detail in slow pan."
+          "note": "Fresh held-out (hair): Vintage Kodak film scan \u2014 unseen film, fine hair/outdoor detail in slow pan."
         },
         {
           "id": "B17",
@@ -376,7 +471,7 @@
           "bits": 8,
           "hdr": false,
           "source_film": "dragon",
-          "note": "Fresh held-out (dark scene): The Dragon Dies Hard (1975 35mm) — unseen film, dark grainy 35mm scene."
+          "note": "Fresh held-out (dark scene): The Dragon Dies Hard (1975 35mm) \u2014 unseen film, dark grainy 35mm scene."
         },
         {
           "id": "B05",
@@ -387,7 +482,7 @@
           "bits": 8,
           "hdr": false,
           "source_film": "kinburn",
-          "note": "Fresh held-out (calm scene): Kinburn — unseen film, calm slow drift passage."
+          "note": "Fresh held-out (calm scene): Kinburn \u2014 unseen film, calm slow drift passage."
         }
       ]
     }
@@ -399,19 +494,19 @@
         "id": "soft_bury_4k_2500k",
         "source_film": "bury",
         "path": "D:\\testclips\\sourceid\\rungs\\film_bury.full.n4k_x264_8b_2500k.mkv",
-        "reason": "1962 35mm grainy film (We'll Bury You) starved at 2500 kbps 4K H.264 — severe codec softening and detail wipe."
+        "reason": "1962 35mm grainy film (We'll Bury You) starved at 2500 kbps 4K H.264 \u2014 severe codec softening and detail wipe."
       },
       {
         "id": "soft_tos_r1of4_crf20",
         "source_film": "tos",
         "path": "D:\\testclips\\sourceid\\rungs\\film24_tos.r1of4_x265_10b_crf20.mkv",
-        "reason": "Tears of Steel 24p coded at 1/4-scale rung (960px width band-limited) — strongly soft film source."
+        "reason": "Tears of Steel 24p coded at 1/4-scale rung (960px width band-limited) \u2014 strongly soft film source."
       },
       {
         "id": "soft_merdark_r1of2_crf36",
         "source_film": "meridian",
         "path": "D:\\testclips\\sourceid\\rungs\\dark60_meridian.r1of2_x265_10b_crf36.mkv",
-        "reason": "Meridian dark low-key scenes half-res x265 CRF 36 — extreme compression blur and shadow washout."
+        "reason": "Meridian dark low-key scenes half-res x265 CRF 36 \u2014 extreme compression blur and shadow washout."
       },
       {
         "id": "soft_tos_longrun_lowbr",
@@ -443,13 +538,13 @@
         "id": "soft_steeple_r1of4_crf20",
         "source_film": "steeple",
         "path": "D:\\testclips\\sourceid\\rungs\\nat24_steeple.r1of4_x265_10b_crf20.mkv",
-        "reason": "Fresh held-out: multi-frame 24p architectural/foliage film coded at 1/4-scale (960px) band-limited rung — severe resolution softening."
+        "reason": "Fresh held-out: multi-frame 24p architectural/foliage film coded at 1/4-scale (960px) band-limited rung \u2014 severe resolution softening."
       },
       {
         "id": "soft_nocturne_r1of2_crf20",
         "source_film": "nocturne",
         "path": "D:\\testclips\\sourceid\\rungs\\grain60_nocturne.r1of2_x265_10b_crf20.mkv",
-        "reason": "Fresh held-out: multi-frame grainy dark film (Nocturne) coded at half-scale x265 10-bit — combines heavy natural grain with optical/scale softness."
+        "reason": "Fresh held-out: multi-frame grainy dark film (Nocturne) coded at half-scale x265 10-bit \u2014 combines heavy natural grain with optical/scale softness."
       },
       {
         "id": "soft_r3_dinner_7mbps_open",
@@ -473,14 +568,23 @@
         "id": "soft_roman_r1of4_crf20",
         "source_film": "roman",
         "path": "D:\\testclips\\sourceid\\rungs\\docu30_roman.r1of4_x265_10b_crf20.mkv",
-        "reason": "Fresh held-out: 30p documentary film coded at 1/4-scale (960px) band-limited rung — strong optical/scale softness."
+        "reason": "Fresh held-out: 30p documentary film coded at 1/4-scale (960px) band-limited rung \u2014 strong optical/scale softness."
       }
     ]
   },
   "part_2d_banding": {
     "description": "Entry #19 Banding Test Material: (1) made 10/12-bit clean smooth gradients poorly coded to 8-bit so true contour steps appear with exact original beside them, and (2) 10 verified existing local multi-frame real streams (ZERO downloads, 100% build/fresh disjoint across IDs, seeds, paths, and source_film including dj-base).",
-    "categories": ["sky", "dark_wall", "fog", "slow_fade", "lamp_glow"],
-    "default_4k_size": [3840, 2160],
+    "categories": [
+      "sky",
+      "dark_wall",
+      "fog",
+      "slow_fade",
+      "lamp_glow"
+    ],
+    "default_4k_size": [
+      3840,
+      2160
+    ],
     "default_frames": 10,
     "made_10_12bit_to_8bit_poor": {
       "build": [
@@ -491,7 +595,10 @@
           "source_bits": 10,
           "codec": "libx264",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": 0.35, "dy_4k": 0.20},
+          "params": {
+            "dx_4k": 0.35,
+            "dy_4k": 0.2
+          },
           "note": "Build (sky): 10-bit clean smooth sky gradient poorly coded to 8-bit libx264 (2500 kbps 4K)."
         },
         {
@@ -501,7 +608,10 @@
           "source_bits": 12,
           "codec": "libx264",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": 0.30, "dy_4k": 0.15},
+          "params": {
+            "dx_4k": 0.3,
+            "dy_4k": 0.15
+          },
           "note": "Build (dark_wall): 12-bit clean shadow-range wall gradient poorly coded to 8-bit libx264 (2500 kbps 4K)."
         },
         {
@@ -511,7 +621,10 @@
           "source_bits": 10,
           "codec": "libx264",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": 0.25, "dy_4k": 0.25},
+          "params": {
+            "dx_4k": 0.25,
+            "dy_4k": 0.25
+          },
           "note": "Build (fog): 10-bit clean rolling atmospheric fog gradient poorly coded to 8-bit libx264 (2500 kbps 4K)."
         },
         {
@@ -521,7 +634,11 @@
           "source_bits": 12,
           "codec": "libx264",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": 0.20, "dy_4k": 0.10, "fade_rate": 0.025},
+          "params": {
+            "dx_4k": 0.2,
+            "dy_4k": 0.1,
+            "fade_rate": 0.025
+          },
           "note": "Build (slow_fade): 12-bit clean smooth scene undergoing slow temporal fade poorly coded to 8-bit libx264 (2500 kbps 4K)."
         },
         {
@@ -531,7 +648,10 @@
           "source_bits": 10,
           "codec": "libx264",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": 0.35, "dy_4k": -0.20},
+          "params": {
+            "dx_4k": 0.35,
+            "dy_4k": -0.2
+          },
           "note": "Build (lamp_glow): 10-bit clean radial warm lamp glow falloff poorly coded to 8-bit libx264 (2500 kbps 4K)."
         }
       ],
@@ -543,7 +663,10 @@
           "source_bits": 12,
           "codec": "libx265",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": -0.35, "dy_4k": 0.22},
+          "params": {
+            "dx_4k": -0.35,
+            "dy_4k": 0.22
+          },
           "note": "Fresh held-out (sky): 12-bit clean smooth sky gradient poorly coded to 8-bit libx265 (2500 kbps 4K)."
         },
         {
@@ -553,7 +676,10 @@
           "source_bits": 10,
           "codec": "libx265",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": -0.28, "dy_4k": -0.18},
+          "params": {
+            "dx_4k": -0.28,
+            "dy_4k": -0.18
+          },
           "note": "Fresh held-out (dark_wall): 10-bit clean dark plaster wall gradient poorly coded to 8-bit libx265 (2500 kbps 4K)."
         },
         {
@@ -563,7 +689,10 @@
           "source_bits": 12,
           "codec": "libx265",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": -0.22, "dy_4k": 0.30},
+          "params": {
+            "dx_4k": -0.22,
+            "dy_4k": 0.3
+          },
           "note": "Fresh held-out (fog): 12-bit clean misty haze gradient poorly coded to 8-bit libx265 (2500 kbps 4K)."
         },
         {
@@ -573,7 +702,11 @@
           "source_bits": 10,
           "codec": "libx265",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": -0.18, "dy_4k": 0.14, "fade_rate": 0.03},
+          "params": {
+            "dx_4k": -0.18,
+            "dy_4k": 0.14,
+            "fade_rate": 0.03
+          },
           "note": "Fresh held-out (slow_fade): 10-bit clean smooth scene undergoing slow temporal fade poorly coded to 8-bit libx265 (2500 kbps 4K)."
         },
         {
@@ -583,7 +716,10 @@
           "source_bits": 12,
           "codec": "libx265",
           "bitrate_4k_kbps": 2500,
-          "params": {"dx_4k": -0.32, "dy_4k": -0.24},
+          "params": {
+            "dx_4k": -0.32,
+            "dy_4k": -0.24
+          },
           "note": "Fresh held-out (lamp_glow): 12-bit clean radial lamp glow falloff poorly coded to 8-bit libx265 (2500 kbps 4K)."
         }
       ]
@@ -696,9 +832,14 @@
     }
   },
   "part_2e_chroma_prepared": {
-    "status": "prepared — not run yet",
-    "description": "Entry #37 Prepared Colour Test Material (slot chroma=none by default — NOT run yet). Covers all 4 required colour stress categories (saturated_edges, red_on_dark, skin, equal_brightness_edge) using verified local multi-frame files strictly disjoint across build and fresh_held_out (zero overlap with build or dj-base).",
-    "categories": ["saturated_edges", "red_on_dark", "skin", "equal_brightness_edge"],
+    "status": "prepared \u2014 not run yet",
+    "description": "Entry #37 Prepared Colour Test Material (slot chroma=none by default \u2014 NOT run yet). Covers all 4 required colour stress categories (saturated_edges, red_on_dark, skin, equal_brightness_edge) using verified local multi-frame files strictly disjoint across build and fresh_held_out (zero overlap with build or dj-base).",
+    "categories": [
+      "saturated_edges",
+      "red_on_dark",
+      "skin",
+      "equal_brightness_edge"
+    ],
     "build": [
       {
         "id": "chroma_sat_edges_build",
@@ -706,9 +847,9 @@
         "source_film": "cosmos",
         "path": "D:\\testclips\\td-oracle2\\masters\\cos_slow.mkv",
         "keyframe_indices": null,
-        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "gop_note": "prepared \u2014 keyframe positions to be probed via ffprobe when Part 2e is enabled",
         "expected_frames_around_kf": 8,
-        "note": "Build (saturated_edges): Cosmos Laundromat slow passage — saturated colour edges against contrasting backdrop."
+        "note": "Build (saturated_edges): Cosmos Laundromat slow passage \u2014 saturated colour edges against contrasting backdrop."
       },
       {
         "id": "chroma_red_on_dark_build",
@@ -716,9 +857,9 @@
         "source_film": "meridian",
         "path": "D:\\testclips\\td-oracle2\\masters\\mer_dark.mkv",
         "keyframe_indices": null,
-        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "gop_note": "prepared \u2014 keyframe positions to be probed via ffprobe when Part 2e is enabled",
         "expected_frames_around_kf": 8,
-        "note": "Build (red_on_dark): Meridian dark low-key passage — warm/red accents against deep dark shadows."
+        "note": "Build (red_on_dark): Meridian dark low-key passage \u2014 warm/red accents against deep dark shadows."
       },
       {
         "id": "chroma_skin_build",
@@ -731,7 +872,7 @@
         "keyframe_indices": null,
         "gop_note": "raw uncompressed planar YUV (intra-only, every frame independent; no inter-frame GOP)",
         "expected_frames_around_kf": 8,
-        "note": "Build (skin): Tears of Steel close faces — natural skin tone gradation and chroma outline fidelity."
+        "note": "Build (skin): Tears of Steel close faces \u2014 natural skin tone gradation and chroma outline fidelity."
       },
       {
         "id": "chroma_isolum_edge_build",
@@ -744,7 +885,7 @@
         "keyframe_indices": null,
         "gop_note": "raw uncompressed planar YUV (intra-only, every frame independent; no inter-frame GOP)",
         "expected_frames_around_kf": 8,
-        "note": "Build (equal_brightness_edge): A Married Woman 35mm — low-luma-contrast chroma transitions."
+        "note": "Build (equal_brightness_edge): A Married Woman 35mm \u2014 low-luma-contrast chroma transitions."
       }
     ],
     "fresh_held_out": [
@@ -754,9 +895,9 @@
         "source_film": "sol_levante",
         "path": "D:\\testclips\\td-oracle2\\masters\\sol40.mkv",
         "keyframe_indices": null,
-        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "gop_note": "prepared \u2014 keyframe positions to be probed via ffprobe when Part 2e is enabled",
         "expected_frames_around_kf": 8,
-        "note": "Fresh held-out (saturated_edges): Sol Levante — vivid saturated animated/painted edges."
+        "note": "Fresh held-out (saturated_edges): Sol Levante \u2014 vivid saturated animated/painted edges."
       },
       {
         "id": "chroma_red_on_dark_fresh",
@@ -764,9 +905,9 @@
         "source_film": "sparks",
         "path": "D:\\testclips\\td-oracle2\\masters\\spk_still.mkv",
         "keyframe_indices": null,
-        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "gop_note": "prepared \u2014 keyframe positions to be probed via ffprobe when Part 2e is enabled",
         "expected_frames_around_kf": 8,
-        "note": "Fresh held-out (red_on_dark): Sparks — bright orange/red glow against dark background."
+        "note": "Fresh held-out (red_on_dark): Sparks \u2014 bright orange/red glow against dark background."
       },
       {
         "id": "chroma_skin_fresh",
@@ -774,9 +915,9 @@
         "source_film": "nocturne",
         "path": "D:\\testclips\\td-oracle2\\masters\\noct120.mkv",
         "keyframe_indices": null,
-        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "gop_note": "prepared \u2014 keyframe positions to be probed via ffprobe when Part 2e is enabled",
         "expected_frames_around_kf": 8,
-        "note": "Fresh held-out (skin): Nocturne — unseen film skin tones under low-key lighting."
+        "note": "Fresh held-out (skin): Nocturne \u2014 unseen film skin tones under low-key lighting."
       },
       {
         "id": "chroma_isolum_edge_fresh",
@@ -784,15 +925,15 @@
         "source_film": "elfuente",
         "path": "D:\\testclips\\td-step0\\masters\\elf_tango_444truth.mkv",
         "keyframe_indices": null,
-        "gop_note": "prepared — keyframe positions to be probed via ffprobe when Part 2e is enabled",
+        "gop_note": "prepared \u2014 keyframe positions to be probed via ffprobe when Part 2e is enabled",
         "expected_frames_around_kf": 8,
-        "note": "Fresh held-out (equal_brightness_edge): El Fuente Tango 4:4:4 truth — saturated dresses and isoluminant colour boundaries."
+        "note": "Fresh held-out (equal_brightness_edge): El Fuente Tango 4:4:4 truth \u2014 saturated dresses and isoluminant colour boundaries."
       }
     ]
   },
   "part_2f_pulse_breathing_prepared": {
-    "status": "prepared — not run yet",
-    "description": "Entry #38 Prepared Keyframe Pulsing / Breathing Test Material (slot pulse=none by default — NOT run yet). References local breathing benchmark under D:\\hfr\\breathing plus >=60-frame ordinary/poor coded streams with on-disk CSV frame-type tables strictly disjoint across build and fresh_held_out.",
+    "status": "prepared \u2014 not run yet",
+    "description": "Entry #38 Prepared Keyframe Pulsing / Breathing Test Material (slot pulse=none by default \u2014 NOT run yet). References local breathing benchmark under D:\\hfr\\breathing plus >=60-frame ordinary/poor coded streams with on-disk CSV frame-type tables strictly disjoint across build and fresh_held_out.",
     "breathing_benchmark": {
       "dir": "D:\\hfr\\breathing",
       "orig_yuv": "D:\\hfr\\breathing\\orig.yuv",
@@ -807,7 +948,10 @@
       "pix_fmt": "yuv420p10le",
       "fps": 24,
       "n_frames": 48,
-      "keyframe_indices": [0, 24],
+      "keyframe_indices": [
+        0,
+        24
+      ],
       "frame_count_note": "D:\\hfr\\breathing provides 48 frames (2 keyframes at [0, 24]) for the reference breathing benchmark; the >= 60 consecutive-frame requirement is satisfied by the real local build (mer_smoke, 300 frames) and fresh_held_out (elf_tango, 294 frames) streams with full per-frame I/P/B CSVs."
     },
     "build": [

@@ -42,10 +42,15 @@ K_ROLE_DETECTOR_MAX_LEAD: int = 2
 K_FULL_FRAME_COPY_FRAC: float = 15.0 / 16.0  # QualityPattern::kFullFrameCopyFrac
 DONOR_PLAN_TO_INT: Dict[str, int] = {
     "neighbours": 0,
+    "neighboursonly": 0,
     "best": 1,
+    "bestonly": 1,
     "best+neighbours": 2,
+    "bestandneighbours": 2,
     "carried": 3,
+    "carriedonly": 3,
     "best+carried+neighbours": 4,
+    "bestcarriedneighbours": 4,
 }
 VCVARS64_CANDIDATES = (
     r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat",

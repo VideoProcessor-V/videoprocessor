@@ -2,8 +2,8 @@
 
 ZERO clip names, ZERO place IDs, ZERO hardcoded image resolutions, and ZERO global CUDA state.
 Every coordinate grid is derived strictly from input tensor shapes `(H, W)` and tensor `.device`.
-At 4K (`H=1080, W=1920`, `2H=2160, 2W=3840`, `HC=270, WC=480`) every arithmetic expression,
-rounding mode, and FP16 cast matches `frozen_L12/setL/` bit-for-bit (0.0 ULP).
+At UHD half-grid (`2H x 2W` full frame, `H x W` half-grid, `H/4 x W/4` quarter-grid) every arithmetic
+expression, rounding mode, and FP16 cast matches `frozen_L12/setL/` bit-for-bit (0.0 ULP).
 """
 from __future__ import annotations
 
@@ -600,7 +600,7 @@ def stiff_models(
     )
     g = torch.Generator().manual_seed(1)
     half_w = W / 2.0
-    ref_span = (W * 5) / 24.0  # equals 400.0 when W = 1920, bit-exact at 4K
+    ref_span = (W * 5) / 24.0  # scales linearly with half-grid width W (bit-exact at UHD half-grid)
     min_pair_sep = min(24.0, max(4.0, W / 80.0))
     for _ in range(most):
         if len(k) < 30 or W_.sum() < max(least * n0, 20):
