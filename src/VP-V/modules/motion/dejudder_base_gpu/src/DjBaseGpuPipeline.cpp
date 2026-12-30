@@ -2926,8 +2926,12 @@ bool DjBaseGpuPipeline::UploadCanonicalBarRef(const HostSourceFrame16& bar_ref, 
         if (out_error) *out_error = "Invalid bar_ref or unconfigured pipeline in UploadCanonicalBarRef";
         return false;
     }
-    if (!impl_->sw.opt2_black_bar || !impl_->barRefY.tex || !impl_->barRefUV.tex) {
-        if (out_error) *out_error = "opt2_black_bar is disabled; bar_ref textures are not allocated";
+    if (!impl_->sw.opt2_black_bar) {
+        impl_->hasBarRef = false;
+        return true;
+    }
+    if (!impl_->barRefY.tex || !impl_->barRefUV.tex) {
+        if (out_error) *out_error = "opt2_black_bar is enabled, but bar_ref textures are not allocated";
         return false;
     }
     if ((bar_ref.y_row_stride_u16 != 0u && bar_ref.y_row_stride_u16 < impl_->W4)
