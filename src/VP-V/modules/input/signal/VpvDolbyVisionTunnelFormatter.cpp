@@ -1738,8 +1738,13 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 			m_alignment == ByteAlignment::LEFT ? 1 :
 			m_alignment == ByteAlignment::RIGHT ? 2 : 0;
 	// The renderer may use SDR only before DV lock or after explicit EOS.
-	// Invalid metadata after DV lock must not expose the packed RGB pixels.
-	const FrameResult result = m_alignment == ByteAlignment::UNKNOWN || !m_metadata.valid ?
+	// Invalid metadata or a missing/CRC-invalid header after DV lock must not
+	// expose packed RGB pixels (aligns CPU FormatVideoFrame and GPU AnalyzeFrame
+	// with GetVpvDolbyVisionMetadata().requiresBlackFrame).
+	const bool requiresBlack = m_tunnelConfirmed &&
+		(!m_currentPictureHasValidHeader || !m_metadata.valid);
+	const FrameResult result =
+		(m_alignment == ByteAlignment::UNKNOWN || !m_metadata.valid || requiresBlack) ?
 		FrameResult::BLACK : FrameResult::PICTURE;
 	// DV input fixes 2026-10-18 (dv_tunnel_fixes): a picture whose metadata
 	// area arrived intact but whose tail was never written (a truncated

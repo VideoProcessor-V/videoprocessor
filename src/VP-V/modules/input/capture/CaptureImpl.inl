@@ -400,7 +400,8 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 				}
 				else
 				{
-					// No lock / no valid DM: zero planes (render presents black or SDR RGB).
+					// No lock, no valid DM, or header-less locked frame (requiresBlackFrame):
+					// zero planes (render presents black or pre-lock/post-EOS SDR RGB).
 					converted = host->AcquireConversionPayload();
 					converted->extension.reset();
 					converted->pixels.assign(static_cast<size_t>(out.byteCount), 0);
@@ -408,6 +409,9 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 					cap->captureEncoding = state->videoFrameEncoding;
 					cap->hasDvMetadata = true;
 					cap->dvMetadata = out.dolby;
+					cap->hasDvFidelity = hasFidelity;
+					if (hasFidelity)
+						cap->dvFidelity = out.dolbyFidelity;
 					converted->extension = std::move(cap);
 				}
 				converted->contract = out.contract;
