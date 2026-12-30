@@ -5503,5 +5503,551 @@ namespace VideoProcessorTest
 					L"M-12: TryLoad(cache, dev) must restore shader readiness cleanly");
 			}
 		}
+
+		// BH3-1 (GpuWarp): ReuseSamePair must NEVER bypass cut/fade/unknown/size/rate/split/flow guards
+		// OR reuse stale FieldOutTex() when correctionMode, trustOption, or active crop changes.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BH3_1_ReuseSamePairRespectsAllGuardsModesAndCropChanges)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BH3_1_ReuseSamePairRespectsAllGuardsModesAndCropChanges)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(4); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < 4; ++i)
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows(3);
+			for (int i = 0; i < 3; ++i)
+				flows[static_cast<size_t>(i)] = Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]);
+
+			std::vector<float> matcher120x68(120u * 68u * 4u, 0.0f);
+			for (int b = 0; b < VpSceneCamera::kBlockCount; ++b)
+			{
+				matcher120x68[static_cast<size_t>(b) * 4u + 0u] = 6.25f;
+				matcher120x68[static_cast<size_t>(b) * 4u + 1u] = -2.25f;
+				matcher120x68[static_cast<size_t>(b) * 4u + 2u] = 1.0f;
+			}
+
+			auto makeFullFrameIn = [&](uint64_t fromSeq, uint64_t toSeq, const MotionAhead::Flow* fl) -> VpSceneCamera::PairInput {
+				VpSceneCamera::PairInput in = Step5GpuMakePairInput(dev.Gpu(), fromSeq, toSeq, 1u, fl);
+				in.pictureRect[0] = 0;
+				in.pictureRect[1] = 0;
+				in.pictureRect[2] = 1920;
+				in.pictureRect[3] = 1080;
+				in.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
+				return in;
+			};
+
+			VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+			auto prime34 = [&]() {
+				eng.ForgetHistory("waiting");
+				eng.SetCorrectionMode(VpSceneCamera::CorrectionMode::CameraRule);
+				eng.SetTrustOption(VpSceneCamera::TrustOption::A_KeepMatcher);
+				VpSceneCamera::PairOutput out{};
+				for (int p = 0; p < 3; ++p)
+				{
+					const VpSceneCamera::PairInput in = makeFullFrameIn(
+						static_cast<uint64_t>(p + 1), static_cast<uint64_t>(p + 2), flows[static_cast<size_t>(p)].get());
+					Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::RunGpu,
+						L"BH3-1 prime precondition: PrepareForPair must return RunGpu");
+					Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+					pl_gpu_flush(dev.Gpu());
+					Assert::IsTrue(eng.ExecutePreparedPair(in, out),
+						L"BH3-1 prime precondition: ExecutePreparedPair must succeed");
+				}
+				Assert::IsTrue(out.fieldModified, L"BH3-1 prime precondition: pair 3->4 must be active");
+				Assert::IsTrue(eng.LastPairActive(), L"BH3-1 prime precondition: LastPairActive() must be true");
+			};
+
+			const VpSceneCamera::PairInput base34 = makeFullFrameIn(3u, 4u, flows[2].get());
+
+			// Positive control: identical (3, 4, era=1) MUST return ReuseSamePair and increment samePairReused.
+			prime34();
+			const uint64_t reused0 = eng.GetSilentReasonCounts().samePairReused;
+			Assert::IsTrue(eng.PrepareForPair(base34) == VpSceneCamera::PrepareResult::ReuseSamePair,
+				L"BH3-1 positive control: identical (3,4,era=1) must return ReuseSamePair");
+			Assert::AreEqual(reused0 + 1u, eng.GetSilentReasonCounts().samePairReused,
+				L"BH3-1 positive control: samePairReused must increment by 1");
+			Assert::IsTrue(eng.LastPairActive(), L"BH3-1 positive control: ReuseSamePair keeps LastPairActive() true");
+
+			// Case 1: u7Known = false on exact same (3, 4, era=1) -> Silent, NOT ReuseSamePair.
+			{
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t unknownBefore = eng.GetSilentReasonCounts().unknownSceneVerdict;
+				VpSceneCamera::PairInput in = base34;
+				in.u7Known = false;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: u7Known=false on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: scene verdict unknown"), eng.StatusText());
+				Assert::IsFalse(eng.LastPairActive());
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(unknownBefore + 1u, eng.GetSilentReasonCounts().unknownSceneVerdict);
+			}
+
+			// Case 2: u7Cut = true on exact same (3, 4, era=1) -> Silent + WithdrawFromCut, NOT ReuseSamePair.
+			{
+				prime34();
+				eng.FlushReadbacksForTest();
+				VpSceneCamera::SceneCameraRecord rec4{};
+				Assert::IsTrue(eng.RecordOf(4u, 1u, rec4) && rec4.valid,
+					L"BH3-1 Case 2 precondition: valid record for seq 4 before cut");
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t cutBefore = eng.GetSilentReasonCounts().cut;
+				VpSceneCamera::PairInput in = base34;
+				in.u7Cut = true;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: u7Cut=true on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: waiting after a cut"), eng.StatusText());
+				Assert::IsFalse(eng.RecordOf(4u, 1u, rec4),
+					L"BH3-1: u7Cut=true on same pair (3,4) must withdraw record 4 via WithdrawFromCut");
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(cutBefore + 1u, eng.GetSilentReasonCounts().cut);
+			}
+
+			// Case 3: u7Fade = true on exact same (3, 4, era=1) -> Silent, NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t fadeBefore = eng.GetSilentReasonCounts().fade;
+				VpSceneCamera::PairInput in = base34;
+				in.u7Fade = true;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: u7Fade=true on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: off during a fade"), eng.StatusText());
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(fadeBefore + 1u, eng.GetSilentReasonCounts().fade);
+			}
+
+			// Case 4a: filmRateHz = 60.0 on exact same (3, 4, era=1) -> Silent, NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t rateBefore = eng.GetSilentReasonCounts().unsupportedRate;
+				VpSceneCamera::PairInput in = base34;
+				in.filmRateHz = 60.0;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: 60 Hz rate on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: not used at this frame rate"), eng.StatusText());
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(rateBefore + 1u, eng.GetSilentReasonCounts().unsupportedRate);
+			}
+
+			// Case 4b: estSplit = true on exact same (3, 4, era=1) -> Silent, NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t splitBefore = eng.GetSilentReasonCounts().estSplit;
+				VpSceneCamera::PairInput in = base34;
+				in.estSplit = true;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: estSplit=true on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: not used with split blocks"), eng.StatusText());
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(splitBefore + 1u, eng.GetSilentReasonCounts().estSplit);
+			}
+
+			// Case 4c: flow = nullptr on exact same (3, 4, era=1) -> Silent, NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t lateBefore = eng.GetSilentReasonCounts().motionLate;
+				VpSceneCamera::PairInput in = base34;
+				in.flow = nullptr;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: flow=nullptr on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: motion late"), eng.StatusText());
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(lateBefore + 1u, eng.GetSilentReasonCounts().motionLate);
+			}
+
+			// Case 4d: unsupported size (1280x720) on exact same (3, 4, era=1) -> Silent, NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t sizeBefore = eng.GetSilentReasonCounts().unsupportedSize;
+				VpSceneCamera::PairInput in = base34;
+				in.outerWidth = 1280;
+				in.outerHeight = 720;
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: unsupported 1280x720 size on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(std::string("none: not used at this size"), eng.StatusText());
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(sizeBefore + 1u, eng.GetSilentReasonCounts().unsupportedSize);
+			}
+
+			// Case 5a: Changing correctionMode (CameraRule -> None) on exact same (3, 4, era=1) MUST NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				eng.SetCorrectionMode(VpSceneCamera::CorrectionMode::None);
+				Assert::IsTrue(eng.PrepareForPair(base34) == VpSceneCamera::PrepareResult::RunGpu,
+					L"BH3-1: changing correctionMode on same pair (3,4) must return RunGpu, never ReuseSamePair");
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				VpSceneCamera::PairOutput out{};
+				Assert::IsTrue(eng.ExecutePreparedPair(base34, out));
+				Assert::IsFalse(out.fieldModified,
+					L"BH3-1: CorrectionMode::None re-run must not report fieldModified");
+				Assert::IsFalse(eng.LastPairActive());
+			}
+
+			// Case 5b: Changing trustOption (A_KeepMatcher -> B_ErrorAtMost02) on exact same (3, 4, era=1) MUST NOT ReuseSamePair.
+			{
+				prime34();
+				const uint64_t reusedBefore = eng.GetSilentReasonCounts().samePairReused;
+				eng.SetTrustOption(VpSceneCamera::TrustOption::B_ErrorAtMost02);
+				Assert::IsTrue(eng.PrepareForPair(base34) == VpSceneCamera::PrepareResult::RunGpu,
+					L"BH3-1: changing trustOption on same pair (3,4) must return RunGpu, never ReuseSamePair");
+				Assert::AreEqual(reusedBefore, eng.GetSilentReasonCounts().samePairReused);
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				VpSceneCamera::PairOutput out{};
+				Assert::IsTrue(eng.ExecutePreparedPair(base34, out));
+			}
+
+			// Case 6: Crop hysteresis check on exact same (3, 4, era=1):
+			//   - <= 8 px jitter ({0, 4, 1920, 1080}) keeps activeRect unchanged -> ReuseSamePair.
+			//   - > 8 px shift (letterbox {0, 140, 1920, 940}) changes activeRect -> RunGpu (NEVER ReuseSamePair).
+			//   - EmptyDisjoint ({0, 0, 0, 0}) -> Silent (NEVER ReuseSamePair).
+			{
+				prime34();
+				const uint64_t reusedBeforeJitter = eng.GetSilentReasonCounts().samePairReused;
+				VpSceneCamera::PairInput jitterIn = base34;
+				jitterIn.pictureRect[1] = 4; // within ±8 px dead-band -> activeRect unchanged
+				Assert::IsTrue(eng.PrepareForPair(jitterIn) == VpSceneCamera::PrepareResult::ReuseSamePair,
+					L"BH3-1 control: <= 8 px crop jitter leaves activeRect identical and reuses pair");
+				Assert::AreEqual(reusedBeforeJitter + 1u, eng.GetSilentReasonCounts().samePairReused);
+
+				const uint64_t reusedBeforeShift = eng.GetSilentReasonCounts().samePairReused;
+				VpSceneCamera::PairInput cropShiftedIn = base34;
+				cropShiftedIn.pictureRect[0] = 0;
+				cropShiftedIn.pictureRect[1] = 140;
+				cropShiftedIn.pictureRect[2] = 1920;
+				cropShiftedIn.pictureRect[3] = 940;
+				cropShiftedIn.pictureStatus = VpSceneCamera::PairPictureStatus::Known;
+				Assert::IsTrue(eng.PrepareForPair(cropShiftedIn) == VpSceneCamera::PrepareResult::RunGpu,
+					L"BH3-1: > 8 px crop shift on same pair (3,4) must return RunGpu, never ReuseSamePair");
+				Assert::AreEqual(reusedBeforeShift, eng.GetSilentReasonCounts().samePairReused);
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				VpSceneCamera::PairOutput out{};
+				Assert::IsTrue(eng.ExecutePreparedPair(cropShiftedIn, out));
+				Assert::IsFalse(out.fieldModified,
+					L"BH3-1: > 8 px crop shift must reset temporal history instead of reusing stale FieldOutTex()");
+
+				prime34();
+				const uint64_t reusedBeforeDisjoint = eng.GetSilentReasonCounts().samePairReused;
+				const uint64_t emptyBefore = eng.GetSilentReasonCounts().emptyPictureArea;
+				VpSceneCamera::PairInput disjointIn = base34;
+				disjointIn.pictureRect[0] = 0;
+				disjointIn.pictureRect[1] = 0;
+				disjointIn.pictureRect[2] = 0;
+				disjointIn.pictureRect[3] = 0;
+				disjointIn.pictureStatus = VpSceneCamera::PairPictureStatus::EmptyDisjoint;
+				Assert::IsTrue(eng.PrepareForPair(disjointIn) == VpSceneCamera::PrepareResult::Silent,
+					L"BH3-1: EmptyDisjoint crop on same pair (3,4) must return Silent, never ReuseSamePair");
+				Assert::AreEqual(reusedBeforeDisjoint, eng.GetSilentReasonCounts().samePairReused);
+				Assert::AreEqual(emptyBefore + 1u, eng.GetSilentReasonCounts().emptyPictureArea);
+			}
+		}
+
+		// BH3-2 (GpuWarp): Prebuild completing during StepSpreadInit OR after SceneCameraEngine is already
+		// ready must immediately drop the orphaned ~27 MB staged bundle so VRAM is never doubled (~54 MB).
+		BEGIN_TEST_METHOD_ATTRIBUTE(BH3_2_PrebuildCompletingDuringOrAfterSpreadInitNeverLeaksVram)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BH3_2_PrebuildCompletingDuringOrAfterSpreadInitNeverLeaksVram)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuScopedPrebuildCleanup prebuildCleanup(dev.D3dDevice());
+			Step5GpuEnsureShadersWarmedUp();
+
+			VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(dev.D3dDevice());
+			Assert::IsFalse(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()));
+			Assert::AreEqual(uint64_t(0), Step5GpuCameraModelVramBytes());
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			const auto h0 = Step5GpuMakeHalfLuma960x540(fieldGen, opt, 0);
+			const auto h1 = Step5GpuMakeHalfLuma960x540(fieldGen, opt, 1);
+			const auto h2 = Step5GpuMakeHalfLuma960x540(fieldGen, opt, 2);
+			const auto flow01 = Step5GpuMakeFlow(opt, 0, h0, h1);
+			const auto flow12 = Step5GpuMakeFlow(opt, 1, h1, h2);
+			const std::vector<float> matcher120x68(120u * 68u * 4u, 0.0f);
+
+			{
+				VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+				eng.SetPreferAsyncOrSpreadInit(true);
+				const VpSceneCamera::PairInput in12 = Step5GpuMakePairInput(dev.Gpu(), 1u, 2u, 1u, flow01.get());
+				const VpSceneCamera::PairInput in23 = Step5GpuMakePairInput(dev.Gpu(), 2u, 3u, 1u, flow12.get());
+
+				// Part A: Drive partial StepSpreadInit (5 steps -> spreadActive == true, ready == false).
+				for (int step = 0; step < 5; ++step)
+				{
+					Assert::IsTrue(eng.PrepareForPair(in12) == VpSceneCamera::PrepareResult::Silent,
+						L"BH3-2 precondition: partial StepSpreadInit must remain Silent");
+					Assert::AreEqual(std::string("none: warming up"), eng.StatusText());
+				}
+				Assert::AreEqual(uint64_t(5), eng.GetTimingTelemetry().spreadInitSteps,
+					L"BH3-2 precondition: exactly 5 spread-init steps must have run");
+
+				// Background prebuild finishes WHILE StepSpreadInit is still in progress!
+				std::string preErr;
+				Assert::IsTrue(VpSceneCamera::PrebuildSceneCameraDeviceResources(dev.D3dDevice(), &preErr),
+					Step5GpuToWide("BH3-2 Part A Prebuild failed: " + preErr).c_str());
+				Assert::IsTrue(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+					L"BH3-2 Part A precondition: staged bundle must exist mid-StepSpreadInit");
+				Assert::IsTrue(Step5GpuCameraModelVramBytes() > 0u,
+					L"BH3-2 Part A precondition: staged bundle must declare kUserCameraModel VRAM");
+
+				// Complete remaining StepSpreadInit steps.
+				bool becameReady = false;
+				for (int step = 0; step < 64; ++step)
+				{
+					const VpSceneCamera::PrepareResult res = eng.PrepareForPair(in12);
+					if (res == VpSceneCamera::PrepareResult::RunGpu)
+					{
+						becameReady = true;
+						break;
+					}
+					Assert::IsTrue(res == VpSceneCamera::PrepareResult::Silent);
+				}
+				Assert::IsTrue(becameReady, L"BH3-2 Part A: StepSpreadInit must finish within 64 steps");
+				Assert::AreEqual(uint64_t(0), eng.GetTimingTelemetry().prebuiltAdoptions,
+					L"BH3-2 Part A: engine must finish its active StepSpreadInit (not Path 1 adopt)");
+				Assert::IsFalse(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+					L"BH3-2 Part A: completing StepSpreadInit must immediately drop the orphaned prebuilt bundle");
+				Assert::IsTrue(eng.AllocatedVramBytes() > 0u);
+				Assert::AreEqual(eng.AllocatedVramBytes(), Step5GpuCameraModelVramBytes(),
+					L"BH3-2 Part A: kUserCameraModel VRAM must equal single ~27 MB engine footprint (never ~54 MB)");
+
+				// Execute pair 1->2 so engine is running and ready == true.
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				VpSceneCamera::PairOutput out{};
+				Assert::IsTrue(eng.ExecutePreparedPair(in12, out));
+
+				// Part B: Background prebuild completes AFTER engine is already ready == true!
+				Assert::IsTrue(VpSceneCamera::PrebuildSceneCameraDeviceResources(dev.D3dDevice(), &preErr),
+					Step5GpuToWide("BH3-2 Part B Prebuild failed: " + preErr).c_str());
+				Assert::IsTrue(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+					L"BH3-2 Part B precondition: post-ready staged bundle must exist before next PrepareForPair");
+				Assert::IsTrue(Step5GpuCameraModelVramBytes() > eng.AllocatedVramBytes(),
+					L"BH3-2 Part B negative proof: staged bundle temporarily raises VRAM above single engine allocation");
+
+				// Next PrepareForPair hits EnsureInitialized fast path (ready && gpu == activeGpu) -> drops orphan!
+				Assert::IsTrue(eng.PrepareForPair(in23) == VpSceneCamera::PrepareResult::RunGpu,
+					L"BH3-2 Part B: EnsureInitialized fast path must return RunGpu");
+				Assert::IsFalse(VpSceneCamera::HasPrebuiltSceneCameraDeviceResources(dev.D3dDevice()),
+					L"BH3-2 Part B: EnsureInitialized fast path must immediately drop the orphaned prebuilt bundle");
+				Assert::AreEqual(eng.AllocatedVramBytes(), Step5GpuCameraModelVramBytes(),
+					L"BH3-2 Part B: kUserCameraModel VRAM must drop back to exact single ~27 MB engine footprint");
+			}
+
+			Assert::AreEqual(uint64_t(0), Step5GpuCameraModelVramBytes(),
+				L"BH3-2: destroying SceneCameraEngine must leave kUserCameraModel VRAM at exact 0 bytes");
+		}
+
+		// BH3-4 (GpuWarp): A delayed async readback from an earlier pair must NEVER overwrite a newer
+		// silent status ("none: scene verdict unknown" / "none: warming up") set after EnqueueReadback,
+		// while subsequent active/warmup pairs with matching statusSeq DO update StatusText() normally.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BH3_4_DelayedAsyncReadbackNeverClobbersNewerSilentStatus)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BH3_4_DelayedAsyncReadbackNeverClobbersNewerSilentStatus)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			constexpr int kFrames = 7; // Pairs 1->2 .. 6->7
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(kFrames); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < kFrames; ++i)
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows;
+			for (int i = 0; i < kFrames - 1; ++i)
+				flows.push_back(Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]));
+
+			std::vector<float> matcher120x68(120u * 68u * 4u, 0.0f);
+			for (int b = 0; b < VpSceneCamera::kBlockCount; ++b)
+			{
+				matcher120x68[static_cast<size_t>(b) * 4u + 0u] = 6.25f;
+				matcher120x68[static_cast<size_t>(b) * 4u + 1u] = -2.25f;
+				matcher120x68[static_cast<size_t>(b) * 4u + 2u] = 1.0f;
+			}
+
+			VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+			auto runPairNoFlush = [&](uint64_t fromSeq, uint64_t toSeq, const MotionAhead::Flow* fl, VpSceneCamera::PairOutput& out) {
+				const VpSceneCamera::PairInput in = Step5GpuMakePairInput(dev.Gpu(), fromSeq, toSeq, 1u, fl);
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::RunGpu);
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				Assert::IsTrue(eng.ExecutePreparedPair(in, out));
+			};
+
+			// Part A: Warmup pair (1->2, expectedActive == false) readback pending -> pair (2->3) u7Known == false
+			// sets "none: scene verdict unknown" -> FlushReadbacksForTest() must NOT clobber back to "none: waiting"!
+			VpSceneCamera::PairOutput out12{};
+			runPairNoFlush(1u, 2u, flows[0].get(), out12);
+			Assert::IsFalse(out12.fieldModified, L"BH3-4 Part A precondition: pair 1->2 is warmup (expectedActive == false)");
+
+			VpSceneCamera::PairInput unknown23 = Step5GpuMakePairInput(dev.Gpu(), 2u, 3u, 1u, flows[1].get());
+			unknown23.u7Known = false;
+			Assert::IsTrue(eng.PrepareForPair(unknown23) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: scene verdict unknown"), eng.StatusText());
+
+			eng.FlushReadbacksForTest();
+			Assert::AreEqual(std::string("none: scene verdict unknown"), eng.StatusText(),
+				L"BH3-4 Part A: delayed warmup readback from (1->2) must NEVER clobber 'none: scene verdict unknown'");
+
+			// Part B (Negative control): retrying (2->3) and advancing (3->4) with u7Known == true DOES update StatusText!
+			VpSceneCamera::PairOutput out23{};
+			runPairNoFlush(2u, 3u, flows[1].get(), out23);
+			Assert::IsFalse(out23.fieldModified, L"BH3-4 Part B: pair 2->3 is warmup pair 2");
+			eng.FlushReadbacksForTest();
+			Assert::AreEqual(std::string("none: waiting"), eng.StatusText(),
+				L"BH3-4 negative control: current-statusSeq warmup readback must update status to 'none: waiting'");
+
+			VpSceneCamera::PairOutput out34{};
+			runPairNoFlush(3u, 4u, flows[2].get(), out34);
+			Assert::IsTrue(out34.fieldModified, L"BH3-4 Part B: pair 3->4 must be active");
+			eng.FlushReadbacksForTest();
+			Assert::IsTrue(eng.StatusText().rfind("on, solid ", 0) == 0,
+				Step5GpuToWide("BH3-4 negative control: active pair 3->4 flush must report 'on, solid ...', got: " + eng.StatusText()).c_str());
+			Assert::AreEqual(uint64_t(1), eng.GetSilentReasonCounts().activePairs);
+
+			// Part C: Active pair (4->5, expectedActive == true) readback pending -> pair (5->6) u7Known == false
+			// -> FlushReadbacksForTest() completes record 5 (activePairs == 2) yet preserves "none: scene verdict unknown"!
+			VpSceneCamera::PairOutput out45{};
+			runPairNoFlush(4u, 5u, flows[3].get(), out45);
+			Assert::IsTrue(out45.fieldModified, L"BH3-4 Part C precondition: pair 4->5 is active");
+
+			VpSceneCamera::PairInput unknown56 = Step5GpuMakePairInput(dev.Gpu(), 5u, 6u, 1u, flows[4].get());
+			unknown56.u7Known = false;
+			Assert::IsTrue(eng.PrepareForPair(unknown56) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: scene verdict unknown"), eng.StatusText());
+
+			eng.FlushReadbacksForTest();
+			VpSceneCamera::SceneCameraRecord rec5{};
+			Assert::IsTrue(eng.RecordOf(5u, 1u, rec5) && rec5.valid,
+				L"BH3-4 Part C: FlushReadbacksForTest must still commit pair 4->5 record");
+			Assert::AreEqual(uint64_t(2), eng.GetSilentReasonCounts().activePairs);
+			Assert::AreEqual(std::string("none: scene verdict unknown"), eng.StatusText(),
+				L"BH3-4 Part C: delayed active readback from (4->5) must NEVER clobber 'none: scene verdict unknown'");
+
+			// Part D: Active pair (5->6) readback pending -> newer "none: warming up" status -> FlushReadbacksForTest()
+			// must NOT clobber "none: warming up" back to "on, solid ...".
+			{
+				VpSceneCamera::PairOutput out56{};
+				runPairNoFlush(5u, 6u, flows[4].get(), out56);
+				Assert::IsTrue(out56.fieldModified, L"BH3-4 Part D precondition: retried pair 5->6 is active");
+
+				struct ScopedShaderRestore
+				{
+					~ScopedShaderRestore() { Step5GpuEnsureShadersWarmedUp(); }
+				} shaderRestore;
+				VpSceneCamera::ResetSceneCameraShaderCacheForTest();
+				const VpSceneCamera::PairInput in67 = Step5GpuMakePairInput(dev.Gpu(), 6u, 7u, 1u, flows[5].get());
+				Assert::IsTrue(eng.PrepareForPair(in67) == VpSceneCamera::PrepareResult::Silent);
+				Assert::AreEqual(std::string("none: warming up"), eng.StatusText());
+
+				eng.FlushReadbacksForTest();
+				VpSceneCamera::SceneCameraRecord rec6{};
+				Assert::IsTrue(eng.RecordOf(6u, 1u, rec6) && rec6.valid,
+					L"BH3-4 Part D: FlushReadbacksForTest must still commit pair 5->6 record");
+				Assert::AreEqual(uint64_t(3), eng.GetSilentReasonCounts().activePairs);
+				Assert::AreEqual(std::string("none: warming up"), eng.StatusText(),
+					L"BH3-4 Part D: delayed active readback from (5->6) must NEVER clobber 'none: warming up'");
+			}
+		}
+
+		// BH3-5 (GpuWarp): On a primed active GPU SceneCameraEngine, receiving a Flow with valid NVOF
+		// forward/backward vectors but missing lumaFrom/lumaTo reports "none: camera luma pending"
+		// (cameraLumaPending == 1, motionLate == 0) and clears active temporal history, whereas flow == nullptr
+		// reports "none: motion late" (motionLate == 1).
+		BEGIN_TEST_METHOD_ATTRIBUTE(BH3_5_MissingCameraLumaOnLiveGpuEngineReportsPendingAndClearsHistory)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BH3_5_MissingCameraLumaOnLiveGpuEngineReportsPendingAndClearsHistory)
+		{
+			Step5GpuVramResetGuard vramGuard;
+			Step5GpuDevice dev;
+			Assert::IsTrue(dev.Create(false), Step5GpuToWide("Failed creating D3D11_1 device: " + dev.adapterName).c_str());
+			Step5GpuEnsureShadersWarmedUp();
+
+			const Step5GpuProceduralField fieldGen;
+			const Step5GpuSyntheticOptions opt{};
+			constexpr int kFrames = 7;
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> halfs(kFrames); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			for (int i = 0; i < kFrames; ++i)
+				halfs[static_cast<size_t>(i)] = Step5GpuMakeHalfLuma960x540(fieldGen, opt, i);
+			std::vector<std::shared_ptr<MotionAhead::Flow>> flows;
+			for (int i = 0; i < kFrames - 1; ++i)
+				flows.push_back(Step5GpuMakeFlow(opt, i, halfs[static_cast<size_t>(i)], halfs[static_cast<size_t>(i + 1)]));
+
+			std::vector<float> matcher120x68(120u * 68u * 4u, 0.0f);
+			for (int b = 0; b < VpSceneCamera::kBlockCount; ++b)
+			{
+				matcher120x68[static_cast<size_t>(b) * 4u + 0u] = 6.25f;
+				matcher120x68[static_cast<size_t>(b) * 4u + 1u] = -2.25f;
+				matcher120x68[static_cast<size_t>(b) * 4u + 2u] = 1.0f;
+			}
+
+			VpSceneCamera::SceneCameraEngine eng(dev.Gpu());
+			VpSceneCamera::PairOutput out{};
+			for (int p = 0; p < 3; ++p)
+			{
+				const VpSceneCamera::PairInput in = Step5GpuMakePairInput(
+					dev.Gpu(), static_cast<uint64_t>(p + 1), static_cast<uint64_t>(p + 2), 1u, flows[static_cast<size_t>(p)].get());
+				Assert::IsTrue(eng.PrepareForPair(in) == VpSceneCamera::PrepareResult::RunGpu);
+				Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+				pl_gpu_flush(dev.Gpu());
+				Assert::IsTrue(eng.ExecutePreparedPair(in, out));
+			}
+			Assert::IsTrue(out.fieldModified && eng.LastPairActive(), L"BH3-5 GPU precondition: pair 3->4 active");
+			eng.FlushReadbacksForTest();
+			Assert::IsTrue(eng.StatusText().rfind("on, solid ", 0) == 0);
+
+			// Pair 4->5: valid forward/backward NVOF vectors but missing shared lumaFrom/lumaTo.
+			MotionAhead::Flow noLumaFlow = *flows[3];
+			noLumaFlow.lumaFrom.reset();
+			noLumaFlow.lumaTo.reset();
+			const VpSceneCamera::PairInput pendingIn = Step5GpuMakePairInput(dev.Gpu(), 4u, 5u, 1u, &noLumaFlow);
+			Assert::IsTrue(eng.PrepareForPair(pendingIn) == VpSceneCamera::PrepareResult::Silent,
+				L"BH3-5 GPU: missing shared luma must return Silent");
+			Assert::AreEqual(std::string("none: camera luma pending"), eng.StatusText(),
+				L"BH3-5 GPU: status must be 'none: camera luma pending', not 'none: motion late'");
+			Assert::AreEqual(uint64_t(1), eng.GetSilentReasonCounts().cameraLumaPending);
+			Assert::AreEqual(uint64_t(0), eng.GetSilentReasonCounts().motionLate);
+			Assert::IsFalse(eng.LastPairActive());
+
+			// Next complete pair 5->6 starts fresh warmup pair 1 because camera luma pending clears temporal history.
+			const VpSceneCamera::PairInput recoverIn = Step5GpuMakePairInput(dev.Gpu(), 5u, 6u, 1u, flows[4].get());
+			Assert::IsTrue(eng.PrepareForPair(recoverIn) == VpSceneCamera::PrepareResult::RunGpu);
+			Step5GpuUploadRgba32f(dev.Gpu(), eng.FieldInTex(), matcher120x68);
+			pl_gpu_flush(dev.Gpu());
+			Assert::IsTrue(eng.ExecutePreparedPair(recoverIn, out));
+			Assert::IsFalse(out.fieldModified,
+				L"BH3-5 GPU: pair after camera luma pending must start fresh warmup (history cleared)");
+
+			// Negative control: flow == nullptr with opticalFlowEnabled == true reports "none: motion late" (motionLate == 1).
+			const VpSceneCamera::PairInput lateIn = Step5GpuMakePairInput(dev.Gpu(), 6u, 7u, 1u, nullptr);
+			Assert::IsTrue(eng.PrepareForPair(lateIn) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: motion late"), eng.StatusText(),
+				L"BH3-5 GPU negative control: null flow must report 'none: motion late'");
+			Assert::AreEqual(uint64_t(1), eng.GetSilentReasonCounts().motionLate);
+			Assert::AreEqual(uint64_t(1), eng.GetSilentReasonCounts().cameraLumaPending);
+		}
 	};
 }

@@ -2295,7 +2295,9 @@ namespace VideoProcessorTest
 			Assert::IsFalse(VpSceneCamera::HalvePictureRectInward(even4k, nullptr));
 		}
 
-		// 15. M-10: Per-job prebuild in-flight tokens prevent a cancelled older job from clearing a newer job's state.
+		// 15. M-10 + BH3-3: Per-job prebuild in-flight tokens prevent a cancelled older job from clearing a
+		//     newer job's state, AND ReleasePrebuiltSceneCameraDeviceResources must NOT clear active RAII
+		//     in-flight tokens prematurely while Job 1 is still unwinding (only each job's token release does).
 		BEGIN_TEST_METHOD_ATTRIBUTE(M10_PerJobPrebuildInFlightTokensPreventStaleCancelClear)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2306,8 +2308,15 @@ namespace VideoProcessorTest
 			struct ScopedTokenCleanup
 			{
 				ID3D11Device* d = nullptr;
-				~ScopedTokenCleanup() { VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(d); }
-			} cleanup{ fakeDev };
+				std::vector<uint64_t> tokens;
+				explicit ScopedTokenCleanup(ID3D11Device* dev) : d(dev) {}
+				~ScopedTokenCleanup()
+				{
+					for (uint64_t tok : tokens)
+						VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(d, tok);
+					VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(d);
+				}
+			} cleanup(fakeDev);
 
 			// Null device negative control.
 			Assert::AreEqual<uint64_t>(0u, VpSceneCamera::AcquireSceneCameraPrebuildInFlightToken(nullptr));
@@ -2315,14 +2324,24 @@ namespace VideoProcessorTest
 
 			Assert::IsFalse(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev));
 			const uint64_t t1 = VpSceneCamera::AcquireSceneCameraPrebuildInFlightToken(fakeDev);
+			cleanup.tokens.push_back(t1);
 			Assert::AreNotEqual<uint64_t>(0u, t1, L"M-10: Job 1 token must be non-zero");
 			Assert::IsTrue(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev),
 				L"M-10: device must report in-flight after Job 1 acquires t1");
 
-			// Simulate camera off -> on: cancel clears map, Job 2 acquires t2 while Job 1 is still unwinding.
+			// BH3-3: camera off -> on calls ReleasePrebuiltSceneCameraDeviceResources(device) (or nullptr on global
+			// teardown) to drop any staged bundle, but MUST NOT erase active RAII externalInFlightTokens while Job 1
+			// is still unwinding!
 			VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(fakeDev);
-			Assert::IsFalse(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev));
+			Assert::IsTrue(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev),
+				L"BH3-3: ReleasePrebuiltSceneCameraDeviceResources(dev) must keep active RAII token t1 in-flight");
+			VpSceneCamera::ReleasePrebuiltSceneCameraDeviceResources(nullptr);
+			Assert::IsTrue(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev),
+				L"BH3-3: ReleasePrebuiltSceneCameraDeviceResources(nullptr) must keep active RAII token t1 in-flight");
+
+			// Job 2 acquires t2 while Job 1 is still unwinding.
 			const uint64_t t2 = VpSceneCamera::AcquireSceneCameraPrebuildInFlightToken(fakeDev);
+			cleanup.tokens.push_back(t2);
 			Assert::AreNotEqual<uint64_t>(0u, t2);
 			Assert::AreNotEqual<uint64_t>(t1, t2, L"M-10: Job 2 must receive a distinct token");
 			Assert::IsTrue(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev));
@@ -2334,14 +2353,20 @@ namespace VideoProcessorTest
 
 			// Overlapping concurrent Job 3 token t3: releasing t2 keeps t3 alive; releasing t3 clears in-flight.
 			const uint64_t t3 = VpSceneCamera::AcquireSceneCameraPrebuildInFlightToken(fakeDev);
+			cleanup.tokens.push_back(t3);
 			Assert::AreNotEqual<uint64_t>(0u, t3);
 			Assert::AreNotEqual<uint64_t>(t2, t3);
+			Assert::AreNotEqual<uint64_t>(t1, t3);
 			VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(fakeDev, t2);
 			Assert::IsTrue(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev),
 				L"M-10: releasing t2 while t3 is active must keep in-flight true");
 			VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(fakeDev, t3);
 			Assert::IsFalse(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev),
 				L"M-10: releasing final token t3 must clear in-flight to false");
+
+			// Re-releasing stale token t1 is a safe no-op.
+			VpSceneCamera::ReleaseSceneCameraPrebuildInFlightToken(fakeDev, t1);
+			Assert::IsFalse(VpSceneCamera::IsSceneCameraPrebuildInFlight(fakeDev));
 		}
 
 		// 16. M-14 + M-22: Real FrameAnalysis::Store host-seam ResolveHostPairPictureArea & pictureFromFallback filtering.
@@ -2479,6 +2504,166 @@ namespace VideoProcessorTest
 				L"M-25 negative control: AdoptWorkerCache must count a real non-marker shader object as 1 compile");
 			Assert::AreEqual<uint64_t>(1u, static_cast<uint64_t>(counter.Snapshot().workerCompiles),
 				L"M-25 negative control: workerCompiles must increment to 1 for real shader object");
+		}
+
+		// 18. BH3-5: Flow carrying valid NVOF vectors without shared half-luma reports "none: camera luma pending"
+		//     (cameraLumaPending == 1, motionLate == 0), NOT "none: motion late", while flow == nullptr still
+		//     reports "none: motion late" (negative control); plus mid-chain SetSceneCameraLumaWanted(false -> true)
+		//     transition on real MotionAhead::Producer::StartForTest.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BH3_5_MissingCameraLumaReportsCameraLumaPendingNotMotionLate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BH3_5_MissingCameraLumaReportsCameraLumaPendingNotMotionLate)
+		{
+			Assert::IsTrue(VpSceneCamera::PrecompileAllSceneCameraShaders(),
+				L"precondition: compile 37 scene camera shaders before PrepareForPair");
+
+			VpSceneCamera::SceneCameraEngine eng(nullptr);
+			auto makeIn = [](const MotionAhead::Flow* fl, bool opticalFlowOn) -> VpSceneCamera::PairInput {
+				VpSceneCamera::PairInput in{};
+				in.fromSeq = 1u;
+				in.toSeq = 2u;
+				in.streamEra = 1u;
+				in.outerWidth = 1920;
+				in.outerHeight = 1080;
+				in.outerLowResAll = false;
+				in.searchWidth = 1920;
+				in.searchHeight = 1080;
+				in.filmRateHz = 24000.0 / 1001.0;
+				in.opticalFlowEnabled = opticalFlowOn;
+				in.estSplit = false;
+				in.u7Known = true;
+				in.u7Cut = false;
+				in.u7Fade = false;
+				in.isRepeat = false;
+				in.flow = fl;
+				return in;
+			};
+
+			// Part A1: Valid non-empty forward/backward NVOF vectors (240x135 grid) with empty lumaFrom/lumaTo.
+			MotionAhead::Flow flowNoLuma;
+			flowNoLuma.halfW = 960;
+			flowNoLuma.halfH = 540;
+			flowNoLuma.gridW = 240;
+			flowNoLuma.gridH = 135;
+			flowNoLuma.forward.assign(static_cast<size_t>(240u * 135u * 2u), int16_t(32));
+			flowNoLuma.backward.assign(static_cast<size_t>(240u * 135u * 2u), int16_t(-32));
+			Assert::IsFalse(VpSceneCamera::FlowHasSceneCameraInputs(&flowNoLuma),
+				L"precondition: flow without lumaFrom/lumaTo must fail FlowHasSceneCameraInputs");
+
+			Assert::IsTrue(eng.PrepareForPair(makeIn(&flowNoLuma, true)) == VpSceneCamera::PrepareResult::Silent,
+				L"BH3-5: missing luma planes must return Silent");
+			Assert::AreEqual(std::string("none: camera luma pending"), eng.StatusText(),
+				L"BH3-5: flow with valid vectors but missing luma must report 'none: camera luma pending' (not 'motion late')");
+			{
+				const VpSceneCamera::SilentReasonCounts c = eng.GetSilentReasonCounts();
+				Assert::AreEqual<uint64_t>(1u, c.cameraLumaPending, L"BH3-5: cameraLumaPending must increment to 1");
+				Assert::AreEqual<uint64_t>(0u, c.motionLate, L"BH3-5: motionLate must remain 0 when vectors arrived");
+				Assert::AreEqual<uint64_t>(0u, c.noOpticalFlow);
+			}
+
+			// Part A2: Partial luma (lumaTo present, lumaFrom missing — walk transition frame) also reports cameraLumaPending.
+			MotionAhead::Flow flowPartialLuma = flowNoLuma;
+			flowPartialLuma.lumaTo = std::make_shared<const std::vector<uint8_t>>(960u * 540u, uint8_t(128u)); // PRECISION-OK NVOF-8BIT: 960x540 half-luma
+			Assert::IsTrue(eng.PrepareForPair(makeIn(&flowPartialLuma, true)) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: camera luma pending"), eng.StatusText(),
+				L"BH3-5: flow missing lumaFrom with valid vectors must report 'none: camera luma pending'");
+			Assert::AreEqual<uint64_t>(2u, eng.GetSilentReasonCounts().cameraLumaPending);
+			Assert::AreEqual<uint64_t>(0u, eng.GetSilentReasonCounts().motionLate);
+
+			// Negative control 1: flow == nullptr with opticalFlowEnabled == true -> "none: motion late" (motionLate == 1).
+			Assert::IsTrue(eng.PrepareForPair(makeIn(nullptr, true)) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: motion late"), eng.StatusText(),
+				L"BH3-5 negative control: flow == nullptr with opticalFlowEnabled == true must report 'none: motion late'");
+			Assert::AreEqual<uint64_t>(1u, eng.GetSilentReasonCounts().motionLate,
+				L"BH3-5 negative control: motionLate must increment to 1 for null flow");
+			Assert::AreEqual<uint64_t>(2u, eng.GetSilentReasonCounts().cameraLumaPending,
+				L"BH3-5 negative control: null flow must NOT increment cameraLumaPending");
+
+			// Negative control 2: non-null flow with empty forward/backward vectors -> "none: motion late" (motionLate == 2).
+			MotionAhead::Flow emptyFlow;
+			Assert::IsTrue(eng.PrepareForPair(makeIn(&emptyFlow, true)) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: motion late"), eng.StatusText(),
+				L"BH3-5 negative control: flow with empty vectors must report 'none: motion late'");
+			Assert::AreEqual<uint64_t>(2u, eng.GetSilentReasonCounts().motionLate);
+			Assert::AreEqual<uint64_t>(2u, eng.GetSilentReasonCounts().cameraLumaPending);
+
+			// Negative control 3: opticalFlowEnabled == false -> "none: needs NVIDIA motion" even when vectors exist.
+			Assert::IsTrue(eng.PrepareForPair(makeIn(&flowNoLuma, false)) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: needs NVIDIA motion"), eng.StatusText());
+			Assert::AreEqual<uint64_t>(1u, eng.GetSilentReasonCounts().noOpticalFlow);
+			Assert::AreEqual<uint64_t>(2u, eng.GetSilentReasonCounts().cameraLumaPending);
+
+			// Part B: Real MotionAhead::Producer::StartForTest mid-chain SetSceneCameraLumaWanted(false -> true) transition.
+			// Note: Producer::ProcessRequest's Mode::Chain requestLumaBuffer re-read branch (MotionAheadProducer.cpp:2687-2698)
+			// runs past the CPU testEngine early return on the live NVOF hardware path; here we exercise the real CPU
+			// Producer walk chain toggling false -> true mid-stream and handing its pre-toggle Flow into SceneCameraEngine.
+			{
+				MotionAhead::Producer producer;
+				struct ProducerStopGuard
+				{
+					MotionAhead::Producer& p;
+					~ProducerStopGuard() { p.Stop(); }
+				} stopGuard{ producer };
+
+				producer.SetSceneCameraLumaWanted(false);
+				auto testEngine = std::make_shared<MotionAhead::Producer::TestEngine>();
+				testEngine->job = [](uint64_t, uint64_t) { return true; };
+				Assert::IsTrue(producer.StartForTest(testEngine), L"Producer::StartForTest failed");
+
+				auto waitTake = [&](uint64_t a, uint64_t b) -> MotionAhead::FlowPtr {
+					MotionAhead::FlowPtr fl;
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (std::chrono::steady_clock::now() < deadline)
+					{
+						fl = producer.Take(a, b);
+						if (fl)
+							break;
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+					return fl;
+				};
+
+				const VpvAnalysisLumaSource f1 = Step5CpuMakeP010Frame(1920, 1080, 200);
+				const VpvAnalysisLumaSource f2 = Step5CpuMakeP010Frame(1920, 1080, 500);
+				producer.Submit(1, 1, f1, false);
+				producer.Submit(2, 1, f2, false);
+
+				const MotionAhead::FlowPtr flow12 = waitTake(1, 2);
+				Assert::IsNotNull(flow12.get(), L"pre-toggle pair 1->2 must publish");
+				Assert::IsTrue(!flow12->forward.empty() && !flow12->backward.empty());
+				Assert::IsNull(flow12->lumaFrom.get());
+				Assert::IsNull(flow12->lumaTo.get());
+
+				// Feeding pre-toggle Flow into SceneCameraEngine reports cameraLumaPending (never motionLate).
+				Assert::IsTrue(eng.PrepareForPair(makeIn(flow12.get(), true)) == VpSceneCamera::PrepareResult::Silent);
+				Assert::AreEqual(std::string("none: camera luma pending"), eng.StatusText(),
+					L"BH3-5: pre-toggle Producer Flow must report 'none: camera luma pending'");
+				Assert::AreEqual<uint64_t>(3u, eng.GetSilentReasonCounts().cameraLumaPending);
+				Assert::AreEqual<uint64_t>(2u, eng.GetSilentReasonCounts().motionLate);
+
+				// Toggle SetSceneCameraLumaWanted(false -> true) mid-chain and submit frame 3.
+				producer.SetSceneCameraLumaWanted(true);
+				const VpvAnalysisLumaSource f3 = Step5CpuMakeP010Frame(1920, 1080, 820);
+				producer.Submit(3, 1, f3, false);
+
+				const MotionAhead::FlowPtr flow23 = waitTake(2, 3);
+				Assert::IsNotNull(flow23.get(), L"post-toggle pair 2->3 must publish");
+				Assert::IsTrue(VpSceneCamera::FlowHasSceneCameraInputs(flow23.get()),
+					L"BH3-5: toggling SetSceneCameraLumaWanted(false -> true) mid-chain must attach lumaFrom & lumaTo");
+				Assert::IsTrue((*flow23->lumaFrom)[0] != (*flow23->lumaTo)[0],
+					L"BH3-5: post-toggle pair 2->3 must carry distinct frame-2 and frame-3 luma values");
+
+				// Generation break clears prior luma cleanly (no cross-generation pair 3->10, fresh gen-2 pair 10->11).
+				const VpvAnalysisLumaSource f10 = Step5CpuMakeP010Frame(1920, 1080, 320);
+				const VpvAnalysisLumaSource f11 = Step5CpuMakeP010Frame(1920, 1080, 740);
+				producer.Submit(10, 2, f10, false);
+				producer.Submit(11, 2, f11, false);
+				const MotionAhead::FlowPtr flow1011 = waitTake(10, 11);
+				Assert::IsNotNull(flow1011.get(), L"gen-2 pair 10->11 must publish after generation break");
+				Assert::IsTrue(VpSceneCamera::FlowHasSceneCameraInputs(flow1011.get()));
+				Assert::IsNull(producer.Take(3, 10).get(), L"no cross-generation pair 3->10 may be published");
+			}
 		}
 	};
 }
