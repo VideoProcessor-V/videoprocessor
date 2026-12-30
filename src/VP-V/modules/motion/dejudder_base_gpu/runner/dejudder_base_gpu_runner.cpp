@@ -47,6 +47,7 @@ struct CliOptions {
     std::string pack_dir;
     std::string clip_tag;
     std::string input_yuv;
+    std::string bar_ref_yuv;
     std::string out_dir;
     std::string out_mp4;
     std::string ffmpeg_exe;
@@ -87,6 +88,7 @@ void PrintUsage() {
         << "  --part-pixel-luma <0|1>            0=whole-px L12 parity, 1=2-copy B-spline part-px\n"
         << "  --pack-dir <dir> --clip-tag <tag>  Directory and prefix for .djpack / .djpair files\n"
         << "  --input-yuv <file.yuv>             Raw 10-bit yuv420p10le source clip (or 8-bit/--msb16)\n"
+        << "  --bar-ref-yuv <file.yuv>           Optional MSB-16 canonical bar reference frame (opt2_black_bar)\n"
         << "  --8bit                             Read 8-bit yuv420p source and promote to 10-bit MSB on upload\n"
         << "  --msb16                            Read planar 4:2:0 MSB-16 uint16 (code10 * 64) source directly\n"
         << "  --start-idx <n> --source-step <s>  First source picture index and step between film frames\n"
@@ -125,6 +127,7 @@ bool ParseCli(int argc, char** argv, CliOptions* o) {
         else if (a == "--pack-dir") { if (!needVal(&o->pack_dir)) return false; }
         else if (a == "--clip-tag") { if (!needVal(&o->clip_tag)) return false; }
         else if (a == "--input-yuv") { if (!needVal(&o->input_yuv)) return false; }
+        else if (a == "--bar-ref-yuv") { if (!needVal(&o->bar_ref_yuv)) return false; }
         else if (a == "--out-dir") { if (!needVal(&o->out_dir)) return false; }
         else if (a == "--out-mp4") { if (!needVal(&o->out_mp4)) return false; }
         else if (a == "--ffmpeg") { if (!needVal(&o->ffmpeg_exe)) return false; }
@@ -630,6 +633,31 @@ int main(int argc, char** argv) {
     if (!pipe.Configure(opt.dim_x, opt.dim_y, sw, &err)) {
         std::cerr << "Pipeline Configure failed: " << err << "\n";
         return 3;
+    }
+    if (sw.opt2_black_bar) {
+        std::string barRefPath = opt.bar_ref_yuv;
+        if (barRefPath.empty() && !opt.pack_dir.empty() && !opt.clip_tag.empty()) {
+            std::string cand = opt.pack_dir;
+            if (cand.back() != '\\' && cand.back() != '/') cand += '\\';
+            cand += opt.clip_tag + "_bar_ref.yuv";
+            std::ifstream probe(cand, std::ios::binary);
+            if (probe.good()) {
+                barRefPath = std::move(cand);
+            }
+        }
+        if (!barRefPath.empty()) {
+            std::vector<uint16_t> brY, brUV;
+            if (!ReadYuv420p16MsbFrame(barRefPath, 0, opt.dim_x, opt.dim_y, &brY, &brUV, &err)) {
+                std::cerr << "Failed to read canonical bar ref (" << barRefPath << "): " << err << "\n";
+                return 3;
+            }
+            HostSourceFrame16 brFrame{ brY.data(), opt.dim_x, brUV.data(), opt.dim_x };
+            if (!pipe.UploadCanonicalBarRef(brFrame, &err)) {
+                std::cerr << "UploadCanonicalBarRef failed: " << err << "\n";
+                return 3;
+            }
+            std::cout << "[Config] Loaded canonical bar ref: " << barRefPath << "\n";
+        }
     }
     PrintVramSummary(pipe.GetVramBudgetBreakdown());
 

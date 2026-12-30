@@ -26,6 +26,8 @@ RWTexture2D<float4> uPackedG : register(u1);
 RWTexture2D<float4> uPackedCam : register(u2);
 RWTexture2D<float4> uHalfWaWb : register(u0);
 
+// Standalone helper (not dispatched by DjBaseGpuPipeline; UploadStation2Cells expects pre-swapped
+// mirrored-time inputs matching direction-specific .djpack exports).
 [numthreads(8, 8, 1)]
 void CSPackMotionCells(uint3 id : SV_DispatchThreadID) {
     if (id.x >= gWC || id.y >= gHC) {

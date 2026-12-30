@@ -137,7 +137,8 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
         bool inBar = IsBar4Pixel(xy4);
         if (inBar) {
             uOutY[id.xy] = tBarRefY.Load(int3(xy4, 0));
-            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf | kFrFlagIdxInvalid));
+            // Locked bar pixels clear kFrFlagOpt4Unconf (opt4_unsure.py:1286-1287).
+            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagIdxInvalid));
             if (gWriteP4 != 0u) {
                 uP4Out[id.xy] = float2(xy4) + 0.5f;
             }
@@ -168,7 +169,8 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
     } else if (gHasL12Bar != 0u) {
         if ((tMask0.Load(int3(xy4 >> 1, 0)) & kBitBar) != 0u) {
             uOutY[id.xy] = tSrcY0.Load(int3(xy4, 0));
-            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf | kFrFlagIdxInvalid));
+            // Locked bar pixels clear kFrFlagOpt4Unconf (opt4_unsure.py:1286-1287).
+            uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagIdxInvalid));
             if (gWriteP4 != 0u) {
                 uP4Out[id.xy] = float2(xy4) + 0.5f;
             }
@@ -243,6 +245,18 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
 
                 uvCur = saturate(SampleSrcUVClamped(
                     slot, hxy, cl4 - xy4, int2(cxLo, cyLo), int2(cxHi, cyHi)));
+                didRefetch = true;
+            }
+        } else {
+            // Unassigned/invalid index (e.g. >256-px unfillable hole): clamp to nearest active chroma
+            // texel matching opt2_bar.py:739-744.
+            int cxLo = clamp((gBarBox4.x + 1) >> 1, 0, int(gW) - 1);
+            int cxHi = max(clamp((gBarBox4.z >> 1) - 1, 0, int(gW) - 1), cxLo);
+            int cyLo = clamp((gBarBox4.y + 1) >> 1, 0, int(gH) - 1);
+            int cyHi = max(clamp((gBarBox4.w >> 1) - 1, 0, int(gH) - 1), cyLo);
+            int2 clH = int2(clamp(hxy.x, cxLo, cxHi), clamp(hxy.y, cyLo, cyHi));
+            if (clH.x != hxy.x || clH.y != hxy.y) {
+                uvCur = tSnapUV.Load(int3(clH, 0)).xy;
                 didRefetch = true;
             }
         }

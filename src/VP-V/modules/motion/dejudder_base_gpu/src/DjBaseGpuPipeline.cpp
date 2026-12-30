@@ -438,7 +438,6 @@ struct DjBaseGpuPipeline::Impl {
     // Compiled compute shaders (all 56 entry points).
     ComPtr<ID3D11ComputeShader> csBuildHalfFrame;
     ComPtr<ID3D11ComputeShader> csPassthroughCopy;
-    ComPtr<ID3D11ComputeShader> csPackMotionCells;
     ComPtr<ID3D11ComputeShader> csUpsampleCameraHalf;
     ComPtr<ID3D11ComputeShader> csBgInitResidual;
     ComPtr<ID3D11ComputeShader> csWeightedBlurH;
@@ -2049,7 +2048,6 @@ void DjBaseGpuPipeline::Reset() {
     impl_->ReleaseConfiguredResources();
     impl_->csBuildHalfFrame.Reset();
     impl_->csPassthroughCopy.Reset();
-    impl_->csPackMotionCells.Reset();
     impl_->csUpsampleCameraHalf.Reset();
     impl_->csBgInitResidual.Reset();
     impl_->csWeightedBlurH.Reset();
@@ -2267,7 +2265,6 @@ bool DjBaseGpuPipeline::Initialize(
     };
     if (!c("Station1_Time.hlsl", "CSBuildHalfFrame", &impl_->csBuildHalfFrame)
         || !c("Station1_Time.hlsl", "CSPassthroughCopy", &impl_->csPassthroughCopy)
-        || !c("Station2_MotionIn.hlsl", "CSPackMotionCells", &impl_->csPackMotionCells)
         || !c("Station2_MotionIn.hlsl", "CSUpsampleCameraHalf", &impl_->csUpsampleCameraHalf)
         || !c("Station5_BgMotion.hlsl", "CSBgInitResidual", &impl_->csBgInitResidual)
         || !c("Station5_BgMotion.hlsl", "CSWeightedBlurH", &impl_->csWeightedBlurH)
@@ -3279,6 +3276,13 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     cb7.writeP4 = impl_->p4OutAllocated ? 1u : 0u;
 
     if (cb7.useOpt2 != 0u || cb7.hasL12Bar != 0u) {
+        if (cb7.useOpt2 != 0u && !impl_->hasBarRef) {
+            if (out_error) {
+                *out_error = "opt2_black_bar is active with bar_box4, but UploadCanonicalBarRef() was never called "
+                             "(refusing silent live-frame-A bar substitution)";
+            }
+            return false;
+        }
         impl_->MarkPassStart(GpuPassId::B4_BarClampLock);
         impl_->UpdateCb(cb7);
         {

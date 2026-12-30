@@ -434,76 +434,102 @@ void CSPasteAChroma(uint3 id : SV_DispatchThreadID) {
 // -----------------------------------------------------------------------------
 // 3. CSApplyOpt4MaskAndHold (4K): marks opt4_unconf in fr_idx (bit30) using
 //    pre-projected fg4_pre_pull bit3 (opt4_unconf_fg4) and optional opt4_hold.
+//    2x2 half-res chroma updates use groupshared OR reduction matching
+//    opt4_unsure.py:1330,1335-1338,1345 (hold_c takes priority over restore_c).
 // -----------------------------------------------------------------------------
+groupshared uint sOpt4Hold4[8][8];
+groupshared uint sOpt4Restore4[8][8];
+
 [numthreads(8, 8, 1)]
-void CSApplyOpt4MaskAndHold(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= gW4 || id.y >= gH4) {
-        return;
-    }
-    int2 halfDim = int2(int(gW), int(gH));
-    int2 fullDim = int2(int(gW4), int(gH4));
-    float2 xyh = PixelCenterHalfFrom4K(int2(id.xy));
+void CSApplyOpt4MaskAndHold(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    bool inBounds = (id.x < gW4 && id.y < gH4);
+    uint localHold = 0u;
+    uint localRestore = 0u;
 
-    uint curPack = uFrIdx[id.xy];
-    uint curSlot = UnpackSlot(curPack);
+    if (inBounds) {
+        int2 halfDim = int2(int(gW), int(gH));
+        int2 fullDim = int2(int(gW4), int(gH4));
+        float2 xyh = PixelCenterHalfFrom4K(int2(id.xy));
 
-    float2 pp = BackLookbackThing5(tMaMbP, false, xyh, gSEff, halfDim);
-    int2 ixp = int2(floor(2.0f * pp));
-    bool markP = !AnyNonFiniteF32(pp)
-        && (ixp.x >= 0 && ixp.x < fullDim.x && ixp.y >= 0 && ixp.y < fullDim.y)
-        && ((tFg4P.Load(int3(ixp, 0)) & kBitOpt4Unconf4) != 0u);
+        uint curPack = uFrIdx[id.xy];
+        uint curSlot = UnpackSlot(curPack);
 
-    float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, 1.0f - gSEff, halfDim);
-    int2 ixq = int2(floor(2.0f * pq));
-    bool markQ = (curSlot == 1u)
-        && !AnyNonFiniteF32(pq)
-        && (ixq.x >= 0 && ixq.x < fullDim.x && ixq.y >= 0 && ixq.y < fullDim.y)
-        && ((tFg4Q.Load(int3(ixq, 0)) & kBitOpt4Unconf4) != 0u);
+        float2 pp = BackLookbackThing5(tMaMbP, false, xyh, gSEff, halfDim);
+        int2 ixp = int2(floor(2.0f * pp));
+        bool markP = !AnyNonFiniteF32(pp)
+            && (ixp.x >= 0 && ixp.x < fullDim.x && ixp.y >= 0 && ixp.y < fullDim.y)
+            && ((tFg4P.Load(int3(ixp, 0)) & kBitOpt4Unconf4) != 0u);
 
-    bool markOpt4 = markP || markQ;
-    if (markOpt4) {
-        curPack |= kFrFlagOpt4Unconf;
-    }
+        float2 pq = BackLookbackThing5(tMaMbQ, true, xyh, 1.0f - gSEff, halfDim);
+        int2 ixq = int2(floor(2.0f * pq));
+        bool markQ = (curSlot == 1u)
+            && !AnyNonFiniteF32(pq)
+            && (ixq.x >= 0 && ixq.x < fullDim.x && ixq.y >= 0 && ixq.y < fullDim.y)
+            && ((tFg4Q.Load(int3(ixq, 0)) & kBitOpt4Unconf4) != 0u);
 
-    if (gOpt4Hold != 0u) {
-        // Dilate unconf_P4 by r=4 full-res px for foot_A (opt4_unsure.py HOLD_RIM_DILATE_FULL_PX = 4).
-        bool footA = false;
-        for (int dy = -4; dy <= 4 && !footA; ++dy) {
-            for (int dx = -4; dx <= 4 && !footA; ++dx) {
-                int2 q = int2(id.xy) + int2(dx, dy);
-                if (q.x >= 0 && q.x < fullDim.x && q.y >= 0 && q.y < fullDim.y) {
-                    if ((tFg4P.Load(int3(q, 0)) & kBitOpt4Unconf4) != 0u) {
-                        footA = true;
+        bool markOpt4 = markP || markQ;
+        if (markOpt4) {
+            curPack |= kFrFlagOpt4Unconf;
+        }
+
+        if (gOpt4Hold != 0u) {
+            // Dilate unconf_P4 by r=4 full-res px for foot_A (opt4_unsure.py HOLD_RIM_DILATE_FULL_PX = 4).
+            bool footA = false;
+            for (int dy = -4; dy <= 4 && !footA; ++dy) {
+                for (int dx = -4; dx <= 4 && !footA; ++dx) {
+                    int2 q = int2(id.xy) + int2(dx, dy);
+                    if (q.x >= 0 && q.x < fullDim.x && q.y >= 0 && q.y < fullDim.y) {
+                        if ((tFg4P.Load(int3(q, 0)) & kBitOpt4Unconf4) != 0u) {
+                            footA = true;
+                        }
                     }
                 }
             }
-        }
-        bool hold4 = footA || (markQ && !markP);
-        bool restore4 = markP && !hold4;
-        if (hold4) {
-            uOutY[id.xy] = tSrcYA.Load(int3(int2(id.xy), 0));
-            uint flatSelf = id.y * gW4 + id.x;
-            curPack = PackFrIdx(flatSelf, 0u, (curPack & (kFrFlagSeen | kFrFlagOpt4Unconf)));
-            if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
-                uOutUV[id.xy / 2u] = tSrcUVA.Load(int3(int2(id.xy / 2u), 0)).xy;
-            }
-            if (gWriteP4 != 0u) {
-                uP4Out[id.xy] = float2(id.xy) + 0.5f;
-            }
-        } else if (restore4) {
-            uOutY[id.xy] = tBgYIn.Load(int3(int2(id.xy), 0));
-            uint bgPack = tBgFrIdx.Load(int3(int2(id.xy), 0));
-            curPack = (bgPack & ~kFrFlagOpt4Unconf) | (markOpt4 ? kFrFlagOpt4Unconf : 0u);
-            if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
-                uOutUV[id.xy / 2u] = tBgUVIn.Load(int3(int2(id.xy / 2u), 0)).xy;
-            }
-            if (gWriteP4 != 0u) {
-                uP4Out[id.xy] = float2(-1.0f, -1.0f);
+            bool hold4 = footA || (markQ && !markP);
+            bool restore4 = markP && !hold4;
+            localHold = hold4 ? 1u : 0u;
+            localRestore = restore4 ? 1u : 0u;
+            if (hold4) {
+                uOutY[id.xy] = tSrcYA.Load(int3(int2(id.xy), 0));
+                uint flatSelf = id.y * gW4 + id.x;
+                curPack = PackFrIdx(flatSelf, 0u, (curPack & (kFrFlagSeen | kFrFlagOpt4Unconf)));
+                if (gWriteP4 != 0u) {
+                    uP4Out[id.xy] = float2(id.xy) + 0.5f;
+                }
+            } else if (restore4) {
+                uOutY[id.xy] = tBgYIn.Load(int3(int2(id.xy), 0));
+                uint bgPack = tBgFrIdx.Load(int3(int2(id.xy), 0));
+                curPack = (bgPack & ~kFrFlagOpt4Unconf) | (markOpt4 ? kFrFlagOpt4Unconf : 0u);
+                if (gWriteP4 != 0u) {
+                    uP4Out[id.xy] = float2(-1.0f, -1.0f);
+                }
             }
         }
+
+        uFrIdx[id.xy] = curPack;
     }
 
-    uFrIdx[id.xy] = curPack;
+    sOpt4Hold4[gtid.y][gtid.x] = localHold;
+    sOpt4Restore4[gtid.y][gtid.x] = localRestore;
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2x2 quads are strictly aligned inside 8x8 threadgroups (gW4, gH4 are multiples of 8).
+    if (inBounds && gOpt4Hold != 0u && (gtid.x & 1u) == 0u && (gtid.y & 1u) == 0u) {
+        uint holdC = sOpt4Hold4[gtid.y][gtid.x]
+            | sOpt4Hold4[gtid.y][gtid.x + 1u]
+            | sOpt4Hold4[gtid.y + 1u][gtid.x]
+            | sOpt4Hold4[gtid.y + 1u][gtid.x + 1u];
+        uint restoreC = sOpt4Restore4[gtid.y][gtid.x]
+            | sOpt4Restore4[gtid.y][gtid.x + 1u]
+            | sOpt4Restore4[gtid.y + 1u][gtid.x]
+            | sOpt4Restore4[gtid.y + 1u][gtid.x + 1u];
+        uint2 hxy = id.xy / 2u;
+        if (holdC != 0u) {
+            uOutUV[hxy] = tSrcUVA.Load(int3(int2(hxy), 0)).xy;
+        } else if (restoreC != 0u) {
+            uOutUV[hxy] = tBgUVIn.Load(int3(int2(hxy), 0)).xy;
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------

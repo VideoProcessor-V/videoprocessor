@@ -551,9 +551,10 @@ def _export_pair_from_dj_base_impl(
         else None
     )
 
-    # Honest scene-wide active box for opt2_black_bar (exact match to station7_limits_checks.py:168).
+    # Honest scene-wide active box + canonical bar strips for opt2_black_bar (station7_limits_checks.py:168).
     opt2_bar_box4: Optional[Tuple[int, int, int, int]] = None
     opt2_bar_pct: Optional[float] = None
+    opt2_bar_ref_path: Optional[str] = None
     if bool(sw.get("opt2_black_bar", False)):
         import ext_modules
 
@@ -563,6 +564,22 @@ def _export_pair_from_dj_base_impl(
             eff_src, (A_fr[0], A_fr[1]), {"opt2": 1, "opt2_scale": float(sw.get("opt2_scale", 1.0))}
         )
         opt2_bar_pct = 100.0 * float(bar4_opt2.float().mean())
+        x0_b, y0_b, x1_b, y1_b = (int(v) for v in opt2_bar_box4)
+        H4_b, W4_b = A_fr[0].shape[-2:]
+        if x0_b > 0 or y0_b > 0 or x1_b < W4_b or y1_b < H4_b:
+            ref_Y_b, ref_U_b = opt2_mod.get_bar_ref(bar4_opt2)
+            if ref_Y_b is None or ref_U_b is None:
+                raise RuntimeError("opt2_black_bar detected a bar box but opt2.get_bar_ref() returned None")
+            ref_y16 = _to_msb16_from_f32_10bit(ref_Y_b.detach().cpu().float().numpy()).astype("<u2")
+            ref_u_raw = ref_U_b.detach().cpu().float().numpy()
+            ref_u16 = _to_msb16_from_f32_10bit(ref_u_raw[0]).astype("<u2")
+            ref_v16 = _to_msb16_from_f32_10bit(ref_u_raw[1]).astype("<u2")
+            opt2_bar_ref_path = os.path.join(out_dir, f"{clip_tag}_bar_ref.yuv")
+            with open(opt2_bar_ref_path, "wb") as bf:
+                bf.write(ref_y16.tobytes())
+                bf.write(ref_u16.tobytes())
+                bf.write(ref_v16.tobytes())
+            stats_all["bar_ref_yuv"] = opt2_bar_ref_path
 
     def _export_cut(cut_obj: Any, stage_int: int, stage_tag: str, tm_obj: Optional[Any]) -> None:
         H, W = cut_obj.fg.shape[-2:]
@@ -800,10 +817,22 @@ def _export_pair_from_dj_base_impl(
         O_F, C_F, info_F = ext_modules.run_frozen_plain(src, pair_k, s_req, device)
         H4, W4 = O_F.shape[-2:]
         H, W = H4 // 2, W4 // 2
-        src_h = info_F.get("src", torch.zeros((H, W), dtype=torch.bool, device=device)).to(device).bool()
-        pl_h = info_F.get("plate", torch.zeros((H, W), device=device)).to(device) > 0.5
-        fr_F_h = torch.where(pl_h, torch.full((H, W), 2, dtype=torch.uint8, device=device), src_h.to(torch.uint8))
-        fr_F4 = ops.u2(fr_F_h).detach().cpu().numpy().astype(np.uint8)
+        fr_raw = info_F.get("fr")
+        idx_raw = info_F.get("idx")
+        fr_invalid4 = np.zeros((H4, W4), dtype=bool)
+        if torch.is_tensor(fr_raw):
+            fr_np = fr_raw.detach().cpu().long().numpy()
+            if fr_np.shape == (H, W):
+                fr_np4 = np.repeat(np.repeat(fr_np, 2, axis=0), 2, axis=1)
+            elif fr_np.shape == (H4, W4):
+                fr_np4 = fr_np
+            else:
+                raise RuntimeError(f"Unexpected info_F['fr'] shape {fr_np.shape} (expected {(H, W)} or {(H4, W4)})")
+            fr_invalid4 = (fr_np4 < 0) | (fr_np4 > 3)
+            fr_F4 = np.where(fr_invalid4, 0, fr_np4).astype(np.uint8)
+        else:
+            src_h = info_F.get("src", torch.zeros((H, W), dtype=torch.bool, device=device)).to(device).bool()
+            fr_F4 = ops.u2(src_h.long()).detach().cpu().numpy().astype(np.uint8)
 
         f_unsure_h = torch.zeros((H, W), dtype=torch.bool, device=device)
         if torch.is_tensor(info_F.get("kind")) and not bool(info_F.get("passthrough", False)):
@@ -828,10 +857,14 @@ def _export_pair_from_dj_base_impl(
             ("fr_F", DXGI_R8_UINT, W4, H4, W4, fr_packed.tobytes()),
         ]
         pair_flags = 1  # has_water_unsure
-        idx_raw = info_F.get("idx")
         if torch.is_tensor(idx_raw):
             idx_np = idx_raw.detach().cpu().long().numpy()
-            idx_u32 = np.where((idx_np >= 0) & (idx_np < H4 * W4), idx_np, 0xFFFFFFFF).astype(np.uint32)
+            valid_idx = (idx_np >= 0) & (idx_np < H4 * W4) & (~fr_invalid4)
+            idx_u32 = np.where(valid_idx, idx_np, 0xFFFFFFFF).astype(np.uint32)
+            pair_tensors.append(("idx_F", DXGI_R32_UINT, W4, H4, W4 * 4, idx_u32.tobytes()))
+            pair_flags |= 2
+        elif bool(fr_invalid4.any()):
+            idx_u32 = np.full((H4, W4), 0xFFFFFFFF, dtype=np.uint32)
             pair_tensors.append(("idx_F", DXGI_R32_UINT, W4, H4, W4 * 4, idx_u32.tobytes()))
             pair_flags |= 2
 

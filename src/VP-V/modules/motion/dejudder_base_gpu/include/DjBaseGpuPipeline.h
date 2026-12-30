@@ -224,6 +224,7 @@ public:
         std::string* out_error);
 
     // Upload Station 2 cell motion/trust/camera into 4-slot cell ring [0..3].
+    // NOTE: inputs must be pre-swapped for mirrored time (matching direction-specific .djpack exports).
     bool UploadStation2Cells(
         int32_t ring_slot,
         const HostMotionCellInput& cells,
