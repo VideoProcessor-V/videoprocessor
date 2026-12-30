@@ -675,7 +675,7 @@ std::string CanonicalSwitchJsonS1ToS4(const DjBaseSwitches& sw) {
 
     for (const auto& kv : sw.future_s1_s4_switches) {
         if (!kv.second.empty()) {
-            fields[kv.first] = EscapeJsonString(kv.second);
+            fields[ToLowerTrim(kv.first)] = EscapeJsonString(kv.second);
         }
     }
 

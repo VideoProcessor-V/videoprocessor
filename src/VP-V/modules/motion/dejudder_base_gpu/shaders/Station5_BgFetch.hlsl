@@ -80,6 +80,7 @@ Texture2D<float4> tPreUV3 : register(t29);
 SamplerState sLinearClamp : register(s0);
 
 // UAVs (<= 8 per CS pass; distinct passes bind only their active subset).
+// uSoftOut and uFracOut are internal intermediate UNORM buffers (not final 10-bit quantized output).
 RWTexture2D<unorm float4> uSoftOut : register(u0);
 
 RWTexture2D<float4> uCandSample0 : register(u0);
@@ -132,8 +133,12 @@ float4 EvalAgreeCand(
         FramePlaceLocation loc = LocateFramePlaceAt(
             frameDelta, 0, true, ptHalf, maskTex, kFrameFetchThingBg, fullDim);
         bool ok = (loc.visibility == kFrameFetchVisible) && (loc.trust >= 1.0f);
-        float3 col = SampleBilinearFP32_Float4(softTex, ptHalf, halfDim).xyz * kUnormToCode10;
-        res = float4(col, ok ? 1.0f : 0.0f);
+        if (ok) {
+            float3 col = SampleBilinearFP32_Float4(softTex, ptHalf, halfDim).xyz * kUnormToCode10;
+            if (!AnyNonFiniteF32(col.xy) && !IsNonFiniteF32(col.z)) {
+                res = float4(col, 1.0f);
+            }
+        }
     }
     return res;
 }
@@ -198,9 +203,13 @@ bool PairNear5x5(uint c1, uint c2, int2 center, int2 halfDim, float thr) {
             if (x < 0 || x >= halfDim.x) {
                 continue;
             }
-            float3 a = LoadAgreeSample(c1, int2(x, y)).xyz;
-            float3 b = LoadAgreeSample(c2, int2(x, y)).xyz;
-            sumD += dot(abs(a - b), kPhotoWT);
+            float4 sa = LoadAgreeSample(c1, int2(x, y));
+            float4 sb = LoadAgreeSample(c2, int2(x, y));
+            if (sa.w > 0.5f && sb.w > 0.5f
+                && !AnyNonFiniteF32(sa.xy) && !IsNonFiniteF32(sa.z)
+                && !AnyNonFiniteF32(sb.xy) && !IsNonFiniteF32(sb.z)) {
+                sumD += dot(abs(sa.xyz - sb.xyz), kPhotoWT);
+            }
         }
     }
     return (sumD * (1.0f / 25.0f)) < thr;
@@ -372,6 +381,9 @@ void CSBgHoleFill(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
     int2 fullDim = int2(int(gW4), int(gH4));
     float2 xyh = PixelCenterHalfFrom4K(int2(id.xy));
     float2 w = SampleBgMotion(tBaBbA, false, xyh, halfDim);
+    if (AnyNonFiniteF32(w)) {
+        w = float2(0.0f, 0.0f);
+    }
     float2 u = w / max(length(w), 1.0f);
 
     static const int kRings[6] = { 8, 16, 32, 64, 128, 256 };
@@ -406,7 +418,7 @@ void CSBgHoleFill(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
                 continue;
             }
             float cost = float(r) * (2.0f - abs(u.x * float(kN8[di].x) + u.y * float(kN8[di].y)) * kInvLenN8[di]);
-            if (cost < bestCost) {
+            if (!IsNonFiniteF32(cost) && cost < bestCost) {
                 bestCost = cost;
                 bestSlot = cSlot;
                 bestIdx = UnpackFlatIdx(cand);

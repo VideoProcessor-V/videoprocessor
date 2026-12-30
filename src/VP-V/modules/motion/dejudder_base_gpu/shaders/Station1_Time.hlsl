@@ -18,6 +18,7 @@ cbuffer Station1Params : register(b0) {
 Texture2D<float> tSrcY : register(t0);
 Texture2D<float2> tSrcUV : register(t1);
 
+// Internal intermediate UNORM buffer (not final 10-bit quantized output).
 RWTexture2D<unorm float4> uHalfYuv : register(u0);
 RWTexture2D<unorm float> uOutY : register(u1);
 RWTexture2D<unorm float2> uOutUV : register(u2);

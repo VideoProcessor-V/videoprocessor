@@ -44,11 +44,19 @@ float2 EncodeUnormToUnorm16Exact(float2 u) {
 // Exact IEEE-754 round-to-nearest-even SNORM16 pre-rounding encoders.
 // Neutralizes hardware SUST SNORM16 packer bias (matching EncodeCode10ToUnorm16Exact).
 float2 EncodeSnorm16Exact(float2 s) {
-    return round(clamp(s, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f);
+    float2 safe = float2(
+        IsNonFiniteF32(s.x) ? 0.0f : s.x,
+        IsNonFiniteF32(s.y) ? 0.0f : s.y);
+    return round(clamp(safe, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f);
 }
 
 float4 EncodeSnorm16Exact(float4 s) {
-    return round(clamp(s, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f);
+    float4 safe = float4(
+        IsNonFiniteF32(s.x) ? 0.0f : s.x,
+        IsNonFiniteF32(s.y) ? 0.0f : s.y,
+        IsNonFiniteF32(s.z) ? 0.0f : s.z,
+        IsNonFiniteF32(s.w) ? 0.0f : s.w);
+    return round(clamp(safe, -1.0f, 1.0f) * 32767.0f) * (1.0f / 32767.0f);
 }
 
 // 2-copy B-spline SNORM storage law: store (val - 0.5) / 10.0, decode 0.5 + 10.0 * s.
@@ -223,13 +231,23 @@ float4 SampleBilinearFP32_Float4(Texture2D<float4> tex, float2 coord, int2 dim) 
 // 5-iteration FP32 fixed-point lookback matching ops.py:back(m, t, grid, n=5).
 float2 BackLookback5(Texture2D<float4> motionTex, bool useZW, float2 xyh, float t, int2 halfDim) {
     float2 p = xyh;
+    bool ok = !AnyNonFiniteF32(p);
     [unroll]
     for (int iter = 0; iter < 5; ++iter) {
-        float2 v = SampleBilinearFP32_Float2(motionTex, p, halfDim, useZW);
-        p = p * 0.3f + 0.7f * (xyh - t * v);
+        if (ok) {
+            float2 v = SampleBilinearFP32_Float2(motionTex, p, halfDim, useZW);
+            if (AnyNonFiniteF32(v)) {
+                ok = false;
+            } else {
+                p = p * 0.3f + 0.7f * (xyh - t * v);
+            }
+        }
+    }
+    if (!ok) {
+        return p;
     }
     float2 vFinal = SampleBilinearFP32_Float2(motionTex, p, halfDim, useZW);
-    return xyh - t * vFinal;
+    return AnyNonFiniteF32(vFinal) ? p : (xyh - t * vFinal);
 }
 
 // Exact (-1, 9, 9, -1)/16 cubic chroma sampler matching ops.py:cub() and opt2_bar.py:cub_clamped().
@@ -325,6 +343,9 @@ float SamplePartPixelBSplineYUnorm(
             r += row * wy[j];
         }
 
+        // 2-copy B-spline sharpness blend (Design C Sec. 3): h = (4*f*(1-f))^(3/2) peaks at 1.0
+        // at mid-pixel f = 0.5 and vanishes at integer taps f in {0,1}; weight 0.45 keeps k <= 0.90
+        // at the 2D center (0.5, 0.5) to blend base copy r.x toward lifted copy r.y without overshoot.
         float2 h = 4.0f * f * g;
         h *= sqrt(max(h, 0.0f));
         float k = 0.45f * (h.x + h.y);
@@ -392,6 +413,7 @@ float2 SamplePartPixelBSplineUVUnorm(
             r += row * wy[j];
         }
 
+        // 2-copy B-spline sharpness blend (Design C Sec. 3): matches luma kernel above (k <= 0.90 at 2D midpoint).
         float2 h = 4.0f * f * g;
         h *= sqrt(max(h, 0.0f));
         float k = 0.45f * (h.x + h.y);

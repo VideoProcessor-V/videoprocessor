@@ -121,24 +121,44 @@ float LoadMatcherCellTrust(Texture2D<float4> cellTex, int2 cellXY) {
 // 5-iteration fixed-point lookback routed strictly through SampleBgMotion / SampleThingMotion.
 float2 BackLookbackBg5(Texture2D<float4> baBbTex, bool useBwd, float2 xyh, float t, int2 halfDim) {
     float2 p = xyh;
+    bool ok = !AnyNonFiniteF32(p);
     [unroll]
     for (int iter = 0; iter < 5; ++iter) {
-        float2 v = SampleBgMotion(baBbTex, useBwd, p, halfDim);
-        p = p * 0.3f + 0.7f * (xyh - t * v);
+        if (ok) {
+            float2 v = SampleBgMotion(baBbTex, useBwd, p, halfDim);
+            if (AnyNonFiniteF32(v)) {
+                ok = false;
+            } else {
+                p = p * 0.3f + 0.7f * (xyh - t * v);
+            }
+        }
+    }
+    if (!ok) {
+        return p;
     }
     float2 vFinal = SampleBgMotion(baBbTex, useBwd, p, halfDim);
-    return xyh - t * vFinal;
+    return AnyNonFiniteF32(vFinal) ? p : (xyh - t * vFinal);
 }
 
 float2 BackLookbackThing5(Texture2D<float4> maMbTex, bool useBwd, float2 xyh, float t, int2 halfDim) {
     float2 p = xyh;
+    bool ok = !AnyNonFiniteF32(p);
     [unroll]
     for (int iter = 0; iter < 5; ++iter) {
-        float2 v = SampleThingMotion(maMbTex, useBwd, p, halfDim);
-        p = p * 0.3f + 0.7f * (xyh - t * v);
+        if (ok) {
+            float2 v = SampleThingMotion(maMbTex, useBwd, p, halfDim);
+            if (AnyNonFiniteF32(v)) {
+                ok = false;
+            } else {
+                p = p * 0.3f + 0.7f * (xyh - t * v);
+            }
+        }
+    }
+    if (!ok) {
+        return p;
     }
     float2 vFinal = SampleThingMotion(maMbTex, useBwd, p, halfDim);
-    return xyh - t * vFinal;
+    return AnyNonFiniteF32(vFinal) ? p : (xyh - t * vFinal);
 }
 
 // =============================================================================

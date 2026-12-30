@@ -257,12 +257,14 @@ void CSPasteALuma(uint3 id : SV_DispatchThreadID) {
             }
             float loY = validT4 ? min(lwT4, bLo) : bLo;
             float hiY = validT4 ? max(hiT4, bHi) : bHi;
+            float fLoY = validT4 ? lwT4 : loY;
+            float fHiY = validT4 ? hiT4 : hiY;
             float gQ = LoadRimG(tGMap, ixy);
 
             if (knQ && aa < 1.0f) {
                 float aaSafe = max(aa, 0.03f);
                 float fDec = (yCode - (1.0f - aa) * woQ) / aaSafe;
-                fDec = clamp(fDec, loY, hiY);
+                fDec = clamp(fDec, fLoY, fHiY);
                 float yMix = aa * fDec + (1.0f - aa) * oBgCode;
                 yCode = clamp(yMix, loY, hiY);
             } else if (gQ < 0.999f || aa < 1.0f) {
@@ -378,6 +380,12 @@ void CSPasteAChroma(uint3 id : SV_DispatchThreadID) {
             float2 hiC = float2(
                 (hiTc.x > -5e4f) ? max(hiTc.x, bHi.x) : bHi.x,
                 (hiTc.y > -5e4f) ? max(hiTc.y, bHi.y) : bHi.y);
+            float2 fLoC = float2(
+                (hiTc.x > -5e4f) ? lwTc.x : loC.x,
+                (hiTc.y > -5e4f) ? lwTc.y : loC.y);
+            float2 fHiC = float2(
+                (hiTc.x > -5e4f) ? hiTc.x : hiC.x,
+                (hiTc.y > -5e4f) ? hiTc.y : hiC.y);
 
             // Shown 2x2 average of aa via SRV + exchangeable rim accessor (exact opt5_rim.py line 164).
             float al2 = LoadRimShownAlpha2x2Mean(tShownAlphaA, xy4, fullDim);
@@ -405,7 +413,7 @@ void CSPasteAChroma(uint3 id : SV_DispatchThreadID) {
 
             if (knC && alSrc >= 0.03f && al2 < 1.0f) {
                 float2 fDecC = (cCode - (1.0f - alSrc) * wcQ) / max(alSrc, 0.03f);
-                fDecC = clamp(fDecC, loC, hiC);
+                fDecC = clamp(fDecC, fLoC, fHiC);
                 cCode = clamp(al2 * fDecC + (1.0f - al2) * cBgCode, loC, hiC);
             } else if (!deepC || al2 < 1.0f) {
                 cCode = clamp(cCode, loC, hiC);
@@ -479,12 +487,18 @@ void CSApplyOpt4MaskAndHold(uint3 id : SV_DispatchThreadID) {
             if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
                 uOutUV[id.xy / 2u] = tSrcUVA.Load(int3(int2(id.xy / 2u), 0)).xy;
             }
+            if (gWriteP4 != 0u) {
+                uP4Out[id.xy] = float2(id.xy) + 0.5f;
+            }
         } else if (restore4) {
             uOutY[id.xy] = tBgYIn.Load(int3(int2(id.xy), 0));
             uint bgPack = tBgFrIdx.Load(int3(int2(id.xy), 0));
             curPack = (bgPack & ~kFrFlagOpt4Unconf) | (markOpt4 ? kFrFlagOpt4Unconf : 0u);
             if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
                 uOutUV[id.xy / 2u] = tBgUVIn.Load(int3(int2(id.xy / 2u), 0)).xy;
+            }
+            if (gWriteP4 != 0u) {
+                uP4Out[id.xy] = float2(-1.0f, -1.0f);
             }
         }
     }
@@ -517,6 +531,9 @@ void CSApplyOpt3Water(uint3 id : SV_DispatchThreadID) {
         if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
             uOutUV[hxy] = tSrcUVA.Load(int3(hxy, 0)).xy;
         }
+        if (gWriteP4 != 0u) {
+            uP4Out[id.xy] = float2(id.xy) + 0.5f;
+        }
         uint flatSelf = id.y * gW4 + id.x;
         uFrIdx[id.xy] = PackFrIdx(flatSelf, 0u, seenBit | opt4Bit | kFrFlagWaterReplaced);
     } else {
@@ -524,6 +541,9 @@ void CSApplyOpt3Water(uint3 id : SV_DispatchThreadID) {
         uOutY[id.xy] = tSidecarOF.Load(int3(int2(id.xy), 0));
         if ((id.x & 1u) == 0u && (id.y & 1u) == 0u) {
             uOutUV[hxy] = tSidecarCF.Load(int3(hxy, 0)).xy;
+        }
+        if (gWriteP4 != 0u) {
+            uP4Out[id.xy] = float2(-1.0f, -1.0f);
         }
         uint frMeta = tSidecarFrF.Load(int3(int2(id.xy), 0));
         uint fSlot = frMeta & 0x3u;

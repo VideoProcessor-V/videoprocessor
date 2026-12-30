@@ -143,6 +143,9 @@ FramePlaceLocation LocateFramePlaceAt(
                 loc.visibility = kFrameFetchHidden;
                 loc.trust = 0.0f;
             } else if ((m & kBitUnk) != 0u) {
+                // Fail closed to Unknown(3), trust=0.0 per AUDIT-COMMON-BASE.md:31 and Suite G2d.
+                // Note: read-only dj-base\stations\frame_fetch.py:483-489 currently returns VISIBLE/0.5
+                // and should be reconciled in the post-Entry-#41 core dj-base pass.
                 loc.visibility = kFrameFetchUnknown;
                 loc.trust = 0.0f;
             } else if ((m & kBitUnconfFg) != 0u) {

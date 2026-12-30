@@ -49,6 +49,10 @@ void CSBgInitResidual(uint3 id : SV_DispatchThreadID) {
     bool useBwd = (gSide != 0u);
     float2 wVec = LoadCameraMotionHalf(tWaWb, useBwd, p2);
     float2 vVec = LoadOwnerMotionHalf(tVaVb, useBwd, p2);
+    if (AnyNonFiniteF32(wVec) || AnyNonFiniteF32(vVec) || IsNonFiniteF32(tVal)) {
+        uOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
     float2 r = vVec - wVec;
     float bg = ((m & kBitZone) == 0u) ? 1.0f : 0.0f;
     float ok = (length(r) < tVal * 1.5f) ? 1.0f : 0.0f;
@@ -76,6 +80,9 @@ void CSWeightedBlurH(uint3 id : SV_DispatchThreadID) {
         kSum += k;
         int sx = clamp(int(id.x) + d, 0, maxX);
         float4 s = tWorkA.Load(int3(sx, y, 0));
+        if (IsNonFiniteF32(s.x) || IsNonFiniteF32(s.y) || IsNonFiniteF32(s.z)) {
+            continue;
+        }
         if (gBlurWeightOnly != 0u) {
             accV.x += k * s.z;
             accW += k;
@@ -87,6 +94,9 @@ void CSWeightedBlurH(uint3 id : SV_DispatchThreadID) {
     }
     float invK = 1.0f / max(kSum, 1e-6f);
     float origW = tWorkA.Load(int3(int2(id.xy), 0)).z;
+    if (IsNonFiniteF32(origW)) {
+        origW = 0.0f;
+    }
     uOut[id.xy] = float4(accV * invK, accW * invK, origW);
 }
 
@@ -111,6 +121,9 @@ void CSWeightedBlurV(uint3 id : SV_DispatchThreadID) {
         kSum += k;
         int sy = clamp(int(id.y) + d, 0, maxY);
         float4 s = tWorkA.Load(int3(x, sy, 0));
+        if (IsNonFiniteF32(s.x) || IsNonFiniteF32(s.y) || IsNonFiniteF32(s.z)) {
+            continue;
+        }
         accV += k * s.xy;
         accW += k * s.z;
     }
@@ -118,6 +131,9 @@ void CSWeightedBlurV(uint3 id : SV_DispatchThreadID) {
     float denom = max(accW * invK, 1e-3f);
     float2 res = (accV * invK) / denom;
     float origW = tWorkA.Load(int3(int2(id.xy), 0)).w;
+    if (IsNonFiniteF32(origW)) {
+        origW = 0.0f;
+    }
     if (gBlurWeightOnly != 0u) {
         float wSmooth = (res.x > 0.05f) ? 1.0f : 0.0f;
         // Preserve already-blurred residual in tWorkB.xy and attach thresholded weight.
@@ -138,6 +154,10 @@ void CSCalmOutlierUpdate(uint3 id : SV_DispatchThreadID) {
     int3 p = int3(int2(id.xy), 0);
     float4 rw = tWorkA.Load(p);
     float2 n = tWorkB.Load(p).xy;
+    if (IsNonFiniteF32(rw.x) || IsNonFiniteF32(rw.y) || IsNonFiniteF32(rw.z) || AnyNonFiniteF32(n)) {
+        uOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
     float keep = (length(rw.xy - n) < gApart) ? 1.0f : 0.0f;
     uOut[id.xy] = float4(rw.x, rw.y, rw.z * keep, 0.0f);
 }
@@ -156,15 +176,20 @@ void CSPyramidInit(uint3 id : SV_DispatchThreadID) {
         uint rf = tRepFlags.Load(p);
         uint m = tFgZoneUn.Load(p);
         uint onBit = (gSide == 0u) ? kBitRepOnA : kBitRepOnB;
-        bool valid = ((rf & onBit) != 0u) && ((rf & kBitRepThingIs0) != 0u)
+        bool nonFin = AnyNonFiniteF32(wVec) || AnyNonFiniteF32(repV);
+        bool valid = !nonFin && ((rf & onBit) != 0u) && ((rf & kBitRepThingIs0) != 0u)
             && ((rf & kBitRepUnScene) == 0u) && ((m & kBitZone) == 0u);
         float wt = valid ? 1.0f : 0.0f;
-        float2 diff = repV - wVec;
-        uOut[id.xy] = float4(diff.x * wt, diff.y * wt, 0.0f, wt);
+        float2 diff = valid ? (repV - wVec) : float2(0.0f, 0.0f);
+        uOut[id.xy] = float4(diff.x, diff.y, 0.0f, wt);
     } else {
         float4 rw = tWorkA.Load(p);
-        float wt = rw.z;
-        uOut[id.xy] = float4(rw.x * wt, rw.y * wt, 0.0f, wt);
+        if (IsNonFiniteF32(rw.x) || IsNonFiniteF32(rw.y) || IsNonFiniteF32(rw.z)) {
+            uOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            float wt = rw.z;
+            uOut[id.xy] = float4(rw.x * wt, rw.y * wt, 0.0f, wt);
+        }
     }
 }
 
@@ -225,18 +250,30 @@ void CSBgComposeFinal(uint3 id : SV_DispatchThreadID) {
     int3 p = int3(p2, 0);
     float2 fillA = tWorkA.Load(p).xy;
     float2 fillB = tWorkB.Load(p).xy;
-    float2 ba = LoadCameraMotionHalf(tWaWb, false, p2) + fillA;
-    float2 bb = LoadCameraMotionHalf(tWaWb, true, p2) + fillB;
+    if (AnyNonFiniteF32(fillA)) fillA = float2(0.0f, 0.0f);
+    if (AnyNonFiniteF32(fillB)) fillB = float2(0.0f, 0.0f);
+    float2 wa = LoadCameraMotionHalf(tWaWb, false, p2);
+    float2 wb = LoadCameraMotionHalf(tWaWb, true, p2);
+    if (AnyNonFiniteF32(wa)) wa = float2(0.0f, 0.0f);
+    if (AnyNonFiniteF32(wb)) wb = float2(0.0f, 0.0f);
+    float2 ba = wa + fillA;
+    float2 bb = wb + fillB;
 
     if (gHasRepaired != 0u) {
         uint rf = tRepFlags.Load(p);
         uint m = tFgZoneUn.Load(p);
         bool baseOk = ((rf & kBitRepThingIs0) != 0u) && ((rf & kBitRepUnScene) == 0u) && ((m & kBitZone) == 0u);
         if (((gHasRepaired & 1u) != 0u) && baseOk && ((rf & kBitRepOnA) != 0u)) {
-            ba = LoadRepairedMotionHalf(tRepV, p2);
+            float2 repVecA = LoadRepairedMotionHalf(tRepV, p2);
+            if (!AnyNonFiniteF32(repVecA)) {
+                ba = repVecA;
+            }
         }
         if (((gHasRepaired & 2u) != 0u) && baseOk && ((rf & kBitRepOnB) != 0u)) {
-            bb = LoadRepairedMotionHalf(tRepVB, p2);
+            float2 repVecB = LoadRepairedMotionHalf(tRepVB, p2);
+            if (!AnyNonFiniteF32(repVecB)) {
+                bb = repVecB;
+            }
         }
     }
     uOutFinal[id.xy] = float4(ba, bb);

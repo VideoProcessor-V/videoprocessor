@@ -42,9 +42,11 @@ Texture2D<float4> tWork1 : register(t8);       // secondary working buffer
 Texture2D<float> tScalar0 : register(t9);      // scalar buffer (est / G / a)
 Texture2D<float> tScalar1 : register(t10);     // secondary scalar (G / h)
 Texture2D<uint> tWoFrIdx : register(t11);      // Wo fr_idx (bit26 = Wo_seen)
+StructuredBuffer<uint> tWTcAny : register(t12); // opt5 non-empty w_tc indicator
 
 RWTexture2D<float4> uOutF4 : register(u0);
 RWTexture2D<float4> uOutF4B : register(u1);
+RWStructuredBuffer<uint> uWTcAny : register(u2);
 RWTexture2D<float> uOutF1 : register(u0);
 RWTexture2D<uint> uOutU8 : register(u0);
 
@@ -307,7 +309,8 @@ void CSRimInitFgAndSpeed(uint3 id : SV_DispatchThreadID) {
     }
     float g4 = ((tFg4Pre.Load(int3(int2(id.xy), 0)) & kBitFg4Pre) != 0u) ? 1.0f : 0.0f;
     float2 ma = LoadThingMotionHalf(tMaMb, false, int2(id.xy / 2u));
-    float h = min(1.5f + length(ma) * 0.5f, 16.0f);
+    float mag = AnyNonFiniteF32(ma) ? 0.0f : length(ma);
+    float h = min(1.5f + mag * 0.5f, 16.0f);
     // gSelectStage == 0 -> write g4; gSelectStage == 1 -> write h.
     uOutF1[id.xy] = (gSelectStage == 0u) ? g4 : h;
 }
@@ -329,10 +332,30 @@ void CSRimSelectG(uint3 id : SV_DispatchThreadID) {
             uOutF1[id.xy] = boxR;
         }
     } else {
-        // opt5 thin_zone4 boost: G_eff = thin_zone4 ? max(G, G_thin) : G.
-        float thinZone = tWork0.Load(int3(int2(id.xy / 2u), 0)).z;
+        // opt5 thin_zone4 boost: G_eff = thin_zone4 ? max(G, G_thin) : G, gated on not_old_bg_4 (opt5_rim.py:164).
+        int2 xy4 = int2(id.xy);
+        int2 hxy = xy4 >> 1;
+        float thinZone = tWork0.Load(int3(hxy, 0)).z;
         if (thinZone > 0.5f) {
-            uOutF1[id.xy] = max(uOutF1[id.xy], boxR);
+            bool notOldBg4 = true;
+            if (gUseOpt5 != 0u) {
+                bool kn = LoadRimSeen(tWoFrIdx, xy4);
+                if (kn) {
+                    float scScale = max(gOpt5Scale, 1e-3f);
+                    float thrLo = (3.0f / scScale) * gSc;
+                    float yCode = tSrcY.Load(int3(xy4, 0)) * kUnormToCode10;
+                    float2 pUV = tSrcUV.Load(int3(hxy, 0)).xy * kUnormToCode10;
+                    float3 p3 = float3(yCode, pUV.x, pUV.y);
+                    float2 wUV = LoadRimWoCHalfCode10(tFixC0, hxy);
+                    float3 w3 = float3(LoadRimWoYCode10(tFixY0, xy4), wUV.x, wUV.y);
+                    float3 d4 = p3 - w3;
+                    float bgDiff4 = sqrt(max(dot(d4 * d4, kPhotoWT), 0.0f));
+                    notOldBg4 = (bgDiff4 > thrLo);
+                }
+            }
+            if (notOldBg4) {
+                uOutF1[id.xy] = max(uOutF1[id.xy], boxR);
+            }
         }
     }
 }
@@ -369,12 +392,34 @@ void CSRimHalfMasksAndTcInit(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    // Half-res I3_P = (2x2 mean Y_P, UV_P) in 10-bit code units.
+    int2 c4 = c * 2;
+    int2 max4 = int2(int(gW4) - 1, int(gH4) - 1);
+    float yMean = (
+        tSrcY.Load(int3(clamp(c4, int2(0, 0), max4), 0)) +
+        tSrcY.Load(int3(clamp(c4 + int2(1, 0), int2(0, 0), max4), 0)) +
+        tSrcY.Load(int3(clamp(c4 + int2(0, 1), int2(0, 0), max4), 0)) +
+        tSrcY.Load(int3(clamp(c4 + int2(1, 1), int2(0, 0), max4), 0))) * (0.25f * kUnormToCode10);
+    float2 uvCode = tSrcUV.Load(int3(c, 0)).xy * kUnormToCode10;
+    float3 i3 = float3(yMean, uvCode.x, uvCode.y);
+
     float wTc = ins2 ? 1.0f : 0.0f;
     float fgRef = fgC ? 1.0f : 0.0f;
     float thinZone = 0.0f;
 
     if (gUseOpt5 != 0u) {
-        // cov2_h = dilate(ins2, r=3), cov1_h = dilate(ins1, r=2) — exact opt5_rim.py lines 99-104.
+        int2 fullDim = int2(int(gW4), int(gH4));
+        float scScale = max(gOpt5Scale, 1e-3f);
+        float thrLo = (3.0f / scScale) * gSc;
+        bool knHSrc = LoadRimSeen2x2All(tWoFrIdx, c);
+        float3 wh = float3(
+            LoadRimWoYHalfMeanCode10(tFixY0, c, fullDim),
+            LoadRimWoCHalfCode10(tFixC0, c));
+        float3 dH = i3 - wh;
+        float bgDiffH = sqrt(max(dot(dH * dH, kPhotoWT), 0.0f));
+        bool notOldBgH = (!knHSrc) || (bgDiffH > thrLo);
+
+        // cov2_h = dilate(ins2, r=3), cov1_h = dilate(ins1, r=2) — exact opt5_rim.py lines 141-151.
         bool cov2 = false;
         bool cov1 = false;
         for (int dy = -3; dy <= 3; ++dy) {
@@ -400,15 +445,33 @@ void CSRimHalfMasksAndTcInit(uint3 id : SV_DispatchThreadID) {
                 if (qIns1 && abs(dx) <= 2 && abs(dy) <= 2) cov1 = true;
             }
         }
-        wTc = cov2 ? (ins2 ? 1.0f : 0.0f) : (cov1 ? (ins1 ? 1.0f : 0.0f) : (fgC ? 1.0f : 0.0f));
-        fgRef = cov1 ? (ins1 ? 1.0f : 0.0f) : (fgC ? 1.0f : 0.0f);
+        wTc = cov2 ? (ins2 ? 1.0f : 0.0f) : (cov1 ? (ins1 ? 1.0f : 0.0f) : ((fgC && notOldBgH) ? 1.0f : 0.0f));
+        fgRef = cov1 ? (ins1 ? 1.0f : 0.0f) : ((fgC && notOldBgH) ? 1.0f : 0.0f);
         bool thinC = fgC && !cov2;
-        // 3x3 dilate of thin_h for thin_zone4 (approximate single-pass exact when checked on 3x3):
-        // Store thinC in .z and dilate in a dedicated 3x3 check inside CSRimThinDilate!
-        thinZone = thinC ? 1.0f : 0.0f;
+        bool thinRealH = thinC && notOldBgH;
+        // Store thinRealH in .z and dilate in CSRimThinDilate!
+        thinZone = thinRealH ? 1.0f : 0.0f;
+        if (wTc > 0.0f) {
+            InterlockedOr(uWTcAny[0], 1u);
+        }
     }
 
-    // Half-res I3_P = (2x2 mean Y_P, UV_P) in 10-bit code units.
+    uOutF4[id.xy] = float4(i3 * wTc, wTc);
+    uOutF4B[id.xy] = float4(ins2 ? 1.0f : 0.0f, fgRef, thinZone, fgC ? 1.0f : 0.0f);
+}
+
+// Empty w_tc fallback (opt5_rim.py:149-150): when opt5 leaves no non-zero w_tc anywhere, fall back to fg_hf.
+[numthreads(8, 8, 1)]
+void CSRimTcFallback(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= gW || id.y >= gH || gUseOpt5 == 0u) {
+        return;
+    }
+    if (tWTcAny[0] != 0u) {
+        return;
+    }
+    int2 c = int2(id.xy);
+    bool fgC = (tWork0.Load(int3(c, 0)).w > 0.5f);
+    float w = fgC ? 1.0f : 0.0f;
     int2 c4 = c * 2;
     int2 max4 = int2(int(gW4) - 1, int(gH4) - 1);
     float yMean = (
@@ -418,9 +481,7 @@ void CSRimHalfMasksAndTcInit(uint3 id : SV_DispatchThreadID) {
         tSrcY.Load(int3(clamp(c4 + int2(1, 1), int2(0, 0), max4), 0))) * (0.25f * kUnormToCode10);
     float2 uvCode = tSrcUV.Load(int3(c, 0)).xy * kUnormToCode10;
     float3 i3 = float3(yMean, uvCode.x, uvCode.y);
-
-    uOutF4[id.xy] = float4(i3 * wTc, wTc);
-    uOutF4B[id.xy] = float4(ins2 ? 1.0f : 0.0f, fgRef, thinZone, fgC ? 1.0f : 0.0f);
+    uOutF4[id.xy] = float4(i3 * w, w);
 }
 
 // 3x3 dilate of thin_h in .z channel (exact match to max_pool2d(thin_h, 3, 1, 1)).
@@ -539,16 +600,32 @@ void CSInitFgBounds4K(uint3 id : SV_DispatchThreadID) {
         return;
     }
     int2 fullDim = int2(int(gW4), int(gH4));
-    bool fgC = ((tFg4Pre.Load(int3(int2(id.xy), 0)) & kBitFg4Pre) != 0u);
+    int2 xy4 = int2(id.xy);
+    bool fgC = ((tFg4Pre.Load(int3(xy4, 0)) & kBitFg4Pre) != 0u);
     bool usePx = fgC;
+    float yCode = tSrcY.Load(int3(xy4, 0)) * kUnormToCode10;
     if (gUseOpt5 != 0u) {
-        // opt5 fg_ref_4 = cov1_4 ? ins1_4 : fg4 (erode 3x3, cov = dilate 5x5 of ins1_4).
+        bool notOldBg4 = true;
+        bool kn = LoadRimSeen(tWoFrIdx, xy4);
+        if (kn) {
+            float scScale = max(gOpt5Scale, 1e-3f);
+            float thrLo = (3.0f / scScale) * gSc;
+            int2 hxy = xy4 >> 1;
+            float2 pUV = tSrcUV.Load(int3(hxy, 0)).xy * kUnormToCode10;
+            float3 p3 = float3(yCode, pUV.x, pUV.y);
+            float2 wUV = LoadRimWoCHalfCode10(tFixC0, hxy);
+            float3 w3 = float3(LoadRimWoYCode10(tFixY0, xy4), wUV.x, wUV.y);
+            float3 d4 = p3 - w3;
+            float bgDiff4 = sqrt(max(dot(d4 * d4, kPhotoWT), 0.0f));
+            notOldBg4 = (bgDiff4 > thrLo);
+        }
+        // opt5 fg_ref_4 = cov1_4 ? ins1_4 : (fg4 & not_old_bg_4) (erode 3x3, cov = dilate 5x5 of ins1_4).
         bool ins1 = true;
         [unroll]
         for (int dy = -1; dy <= 1; ++dy) {
             [unroll]
             for (int dx = -1; dx <= 1; ++dx) {
-                int2 p = int2(id.xy) + int2(dx, dy);
+                int2 p = xy4 + int2(dx, dy);
                 if (p.x >= 0 && p.x < fullDim.x && p.y >= 0 && p.y < fullDim.y) {
                     if ((tFg4Pre.Load(int3(p, 0)) & kBitFg4Pre) == 0u) ins1 = false;
                 }
@@ -558,7 +635,7 @@ void CSInitFgBounds4K(uint3 id : SV_DispatchThreadID) {
         if (!cov1 && fgC) {
             for (int dy = -2; dy <= 2 && !cov1; ++dy) {
                 for (int dx = -2; dx <= 2 && !cov1; ++dx) {
-                    int2 q = int2(id.xy) + int2(dx, dy);
+                    int2 q = xy4 + int2(dx, dy);
                     if (q.x < 0 || q.x >= fullDim.x || q.y < 0 || q.y >= fullDim.y) continue;
                     bool qIns = true;
                     [unroll]
@@ -575,9 +652,8 @@ void CSInitFgBounds4K(uint3 id : SV_DispatchThreadID) {
                 }
             }
         }
-        usePx = cov1 ? ins1 : fgC;
+        usePx = cov1 ? ins1 : (fgC && notOldBg4);
     }
-    float yCode = tSrcY.Load(int3(int2(id.xy), 0)) * kUnormToCode10;
     // Pack (-lo, hi, 0, 0) so max-pooling both channels gives (-min, max)!
     uOutF4[id.xy] = usePx ? float4(-yCode, yCode, 0.0f, 0.0f)
                          : float4(kBoundNegInf, kBoundNegInf, kBoundNegInf, kBoundNegInf);

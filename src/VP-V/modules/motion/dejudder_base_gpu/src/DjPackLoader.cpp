@@ -418,6 +418,12 @@ bool LoadDjPairFile(
         }
         return false;
     }
+    if (hdr.reserved0 != 0u) {
+        if (out_error) {
+            *out_error = "Non-zero reserved0 field in .djpair header";
+        }
+        return false;
+    }
 
     if (verify_switch_hash && hdr.switch_hash_s1_s4 != expected_switch_hash_s1_s4) {
         if (out_error) {
@@ -451,6 +457,20 @@ bool LoadDjPairFile(
             || !fr_f || fr_f->dxgi_format != DjDxgiFormat::kR8_UINT || fr_f->width != hdr.W4 || fr_f->height != hdr.H4) {
             if (out_error) {
                 *out_error = "Missing or malformed O_F / C_F / fr_F tensors in .djpair sidecar";
+            }
+            return false;
+        }
+        const DjPackTensorView* idx_f = out_pair->FindTensor("idx_F");
+        const bool flag_has_idx = (hdr.flags & DjPairFlags::kHasIdxF) != 0u;
+        if (flag_has_idx != (idx_f != nullptr)) {
+            if (out_error) {
+                *out_error = "Inconsistent DjPairFlags::kHasIdxF and idx_F tensor presence in .djpair sidecar";
+            }
+            return false;
+        }
+        if (idx_f && (idx_f->dxgi_format != DjDxgiFormat::kR32_UINT || idx_f->width != hdr.W4 || idx_f->height != hdr.H4)) {
+            if (out_error) {
+                *out_error = "Malformed idx_F tensor format/dims in .djpair sidecar";
             }
             return false;
         }

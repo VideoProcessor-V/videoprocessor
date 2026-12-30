@@ -298,6 +298,12 @@ public:
     // Active D3D11 adapter description (e.g. discrete GPU name or WARP driver).
     std::string GetAdapterName() const;
 
+    // Non-empty when hardware device creation succeeded only after skipping/failing earlier adapter(s).
+    std::string GetAdapterFallbackWarnings() const;
+
+    // Bitmask (bits 0..3 = A, B, K, N) of slots that carried valid doubt_flags on the last Stage B run.
+    uint32_t GetDoubtFlagsValidMask() const;
+
     // Current configured geometry & switches.
     uint32_t FullW() const;
     uint32_t FullH() const;

@@ -28,6 +28,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -190,19 +191,33 @@ bool ReadYuv420p10Frame(
         if (err) *err = "Negative frame index (" + std::to_string(raw_index) + ") reading " + path;
         return false;
     }
+    if (dim_x == 0u || dim_y == 0u || (dim_x & 1u) != 0u || (dim_y & 1u) != 0u) {
+        if (err) *err = "Invalid zero or odd dimensions reading " + path;
+        return false;
+    }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
     const uint64_t frameWords = nY + 2u * nC;
-    const uint64_t byteOffset = static_cast<uint64_t>(raw_index) * frameWords * sizeof(uint16_t);
+    const uint64_t frameBytes = frameWords * sizeof(uint16_t);
+    const uint64_t uIdx = static_cast<uint64_t>(raw_index);
+    const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+    if (frameBytes == 0u || uIdx > maxOff / frameBytes) {
+        if (err) *err = "Stream offset overflow reading " + path + " at index " + std::to_string(raw_index);
+        return false;
+    }
+    const uint64_t byteOffset = uIdx * frameBytes;
 
     std::ifstream fh(path, std::ios::binary);
     if (!fh) {
         if (err) *err = "Unable to open raw YUV file: " + path;
         return false;
     }
-    fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg);
+    if (!fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg)) {
+        if (err) *err = "Seek failed on raw YUV file at index " + std::to_string(raw_index);
+        return false;
+    }
     std::vector<uint16_t> rawBuf(static_cast<size_t>(frameWords));
-    if (!fh.read(reinterpret_cast<char*>(rawBuf.data()), static_cast<std::streamsize>(frameWords * sizeof(uint16_t)))) {
+    if (!fh.read(reinterpret_cast<char*>(rawBuf.data()), static_cast<std::streamsize>(frameBytes))) {
         if (err) *err = "Short read on raw YUV file at index " + std::to_string(raw_index);
         return false;
     }
@@ -240,19 +255,33 @@ bool ReadYuv420p16MsbFrame(
         if (err) *err = "Negative frame index (" + std::to_string(raw_index) + ") reading " + path;
         return false;
     }
+    if (dim_x == 0u || dim_y == 0u || (dim_x & 1u) != 0u || (dim_y & 1u) != 0u) {
+        if (err) *err = "Invalid zero or odd dimensions reading " + path;
+        return false;
+    }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
     const uint64_t frameWords = nY + 2u * nC;
-    const uint64_t byteOffset = static_cast<uint64_t>(raw_index) * frameWords * sizeof(uint16_t);
+    const uint64_t frameBytes = frameWords * sizeof(uint16_t);
+    const uint64_t uIdx = static_cast<uint64_t>(raw_index);
+    const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+    if (frameBytes == 0u || uIdx > maxOff / frameBytes) {
+        if (err) *err = "Stream offset overflow reading " + path + " at index " + std::to_string(raw_index);
+        return false;
+    }
+    const uint64_t byteOffset = uIdx * frameBytes;
 
     std::ifstream fh(path, std::ios::binary);
     if (!fh) {
         if (err) *err = "Unable to open raw MSB-16 YUV file: " + path;
         return false;
     }
-    fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg);
+    if (!fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg)) {
+        if (err) *err = "Seek failed on raw MSB-16 YUV file at index " + std::to_string(raw_index);
+        return false;
+    }
     std::vector<uint16_t> rawBuf(static_cast<size_t>(frameWords));
-    if (!fh.read(reinterpret_cast<char*>(rawBuf.data()), static_cast<std::streamsize>(frameWords * sizeof(uint16_t)))) {
+    if (!fh.read(reinterpret_cast<char*>(rawBuf.data()), static_cast<std::streamsize>(frameBytes))) {
         if (err) *err = "Short read on raw MSB-16 YUV file at index " + std::to_string(raw_index);
         return false;
     }
@@ -284,17 +313,30 @@ bool ReadYuv420p8Frame(
         if (err) *err = "Negative frame index (" + std::to_string(raw_index) + ") reading " + path;
         return false;
     }
+    if (dim_x == 0u || dim_y == 0u || (dim_x & 1u) != 0u || (dim_y & 1u) != 0u) {
+        if (err) *err = "Invalid zero or odd dimensions reading " + path;
+        return false;
+    }
     const uint64_t nY = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
     const uint64_t nC = (static_cast<uint64_t>(dim_x) / 2u) * (static_cast<uint64_t>(dim_y) / 2u);
     const uint64_t frameBytes = nY + 2u * nC;
-    const uint64_t byteOffset = static_cast<uint64_t>(raw_index) * frameBytes;
+    const uint64_t uIdx = static_cast<uint64_t>(raw_index);
+    const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+    if (frameBytes == 0u || uIdx > maxOff / frameBytes) {
+        if (err) *err = "Stream offset overflow reading " + path + " at index " + std::to_string(raw_index);
+        return false;
+    }
+    const uint64_t byteOffset = uIdx * frameBytes;
 
     std::ifstream fh(path, std::ios::binary);
     if (!fh) {
         if (err) *err = "Unable to open raw 8-bit YUV file: " + path;
         return false;
     }
-    fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg);
+    if (!fh.seekg(static_cast<std::streamoff>(byteOffset), std::ios::beg)) {
+        if (err) *err = "Seek failed on raw 8-bit YUV file at index " + std::to_string(raw_index);
+        return false;
+    }
     std::vector<uint8_t> raw_bytes(static_cast<size_t>(frameBytes));
     if (!fh.read(reinterpret_cast<char*>(raw_bytes.data()), static_cast<std::streamsize>(frameBytes))) {
         if (err) *err = "Short read on raw 8-bit YUV file at index " + std::to_string(raw_index);
@@ -353,10 +395,15 @@ std::string MakeDjPairPath(const std::string& dir, const std::string& tag, int32
 }
 
 bool WriteBinaryFile(const std::string& path, const void* data, size_t bytes) {
+    if (bytes > 0u && !data) return false;
     std::ofstream fh(path, std::ios::binary);
     if (!fh) return false;
-    fh.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(bytes));
-    return static_cast<bool>(fh);
+    if (bytes > 0u) {
+        fh.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+    }
+    fh.flush();
+    fh.close();
+    return !fh.fail() && !fh.bad();
 }
 
 void PrintVramSummary(const VramBudgetBreakdown& v) {

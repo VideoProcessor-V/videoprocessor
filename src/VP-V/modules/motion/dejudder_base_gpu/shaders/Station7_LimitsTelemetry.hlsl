@@ -33,6 +33,10 @@ cbuffer Station7Params : register(b0) {
     uint gHC;              // cell grid height (H / 4)
     uint gRepHasUnMarkMask; // bit0..3 set when slot rep_flags carries explicit rep.un_mark (suppress kBitRepUnScene fallback)
     uint gDoubtValidMask;   // bit0..3 set when slot has valid doubt_flags uploaded
+    uint gWriteP4;          // 1 when parity p4 dump UAV (u2) is bound during CSBarClampLockLuma
+    uint gPad7_0;
+    uint gPad7_1;
+    uint gPad7_2;
 };
 
 // Source 4-slot raw planes for active-box clamped re-fetch (non-overlapping t0..t29!).
@@ -74,6 +78,7 @@ Texture2D<float4> tCellTrust3 : register(t29); // N cellG (slot 3: pair k+1 tg i
 RWTexture2D<unorm float> uOutY : register(u0);
 RWTexture2D<unorm float2> uOutUV : register(u0);
 RWTexture2D<uint> uFrIdx : register(u1);
+RWTexture2D<float2> uP4Out : register(u2);       // optional parity p4 dump (bound only when gWriteP4!=0)
 
 // 12 uint32 counters:
 //   [0]  active_px
@@ -133,13 +138,16 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
         if (inBar) {
             uOutY[id.xy] = tBarRefY.Load(int3(xy4, 0));
             uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf | kFrFlagIdxInvalid));
+            if (gWriteP4 != 0u) {
+                uP4Out[id.xy] = float2(xy4) + 0.5f;
+            }
             return;
         }
         // Active pixel: if source index touched the bar, re-fetch strictly clamped inside bar_box4.
         uint slot = UnpackSlot(packed);
-        bool validIdx = !HasFlag(packed, kFrFlagIdxInvalid) && (slot <= 3u);
+        uint flatIdx = UnpackFlatIdx(packed);
+        bool validIdx = !HasFlag(packed, kFrFlagIdxInvalid) && (slot <= 3u) && (flatIdx < gW4 * gH4);
         if (validIdx) {
-            uint flatIdx = UnpackFlatIdx(packed);
             int2 srcXY = int2(int(flatIdx % gW4), int(flatIdx / gW4));
             bool fromBar = (srcXY.x < gBarBox4.x) || (srcXY.x >= gBarBox4.z)
                 || (srcXY.y < gBarBox4.y) || (srcXY.y >= gBarBox4.w);
@@ -150,12 +158,18 @@ void CSBarClampLockLuma(uint3 id : SV_DispatchThreadID) {
                 int lyHi = max(clamp(gBarBox4.w - 1, 0, int(gH4) - 1), lyLo);
                 int2 cl = int2(clamp(srcXY.x, lxLo, lxHi), clamp(srcXY.y, lyLo, lyHi));
                 uOutY[id.xy] = LoadSrcYClamped(slot, cl);
+                if (gWriteP4 != 0u) {
+                    uP4Out[id.xy] = float2(cl) + 0.5f;
+                }
             }
         }
     } else if (gHasL12Bar != 0u) {
         if ((tMask0.Load(int3(xy4 >> 1, 0)) & kBitBar) != 0u) {
             uOutY[id.xy] = tSrcY0.Load(int3(xy4, 0));
             uFrIdx[id.xy] = PackFrIdx(UnpackFlatIdx(packed), 0u, packed & (kFrFlagSeen | kFrFlagOpt4Unconf | kFrFlagIdxInvalid));
+            if (gWriteP4 != 0u) {
+                uP4Out[id.xy] = float2(xy4) + 0.5f;
+            }
         }
     }
 }
@@ -200,11 +214,12 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
 
         // Re-fetch active chroma if source touched bar or sits within 4 full-res px of an actual bar border.
         float2 uvCur = tSnapUV.Load(int3(hxy, 0)).xy;
+        bool didRefetch = false;
         uint packed = tFrIdxIn.Load(int3(xy4, 0));
         uint slot = UnpackSlot(packed);
-        bool validIdx = !HasFlag(packed, kFrFlagIdxInvalid) && (slot <= 3u);
+        uint flatIdx = UnpackFlatIdx(packed);
+        bool validIdx = !HasFlag(packed, kFrFlagIdxInvalid) && (slot <= 3u) && (flatIdx < gW4 * gH4);
         if (validIdx) {
-            uint flatIdx = UnpackFlatIdx(packed);
             int2 srcXY = int2(int(flatIdx % gW4), int(flatIdx / gW4));
             bool fromBar = (srcXY.x < gBarBox4.x) || (srcXY.x >= gBarBox4.z)
                 || (srcXY.y < gBarBox4.y) || (srcXY.y >= gBarBox4.w);
@@ -226,6 +241,7 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
 
                 uvCur = saturate(SampleSrcUVClamped(
                     slot, hxy, cl4 - xy4, int2(cxLo, cyLo), int2(cxHi, cyHi)));
+                didRefetch = true;
             }
         }
 
@@ -234,7 +250,7 @@ void CSBarClampLockChroma(uint3 id : SV_DispatchThreadID) {
             float2 cCode = uvCur * kUnormToCode10;
             float2 straddle = (1.0f - barFrac) * cCode + barFrac * float2(kStudioUvNeutral, kStudioUvNeutral);
             uOutUV[id.xy] = EncodeCode10ToUnorm16Exact(straddle);
-        } else {
+        } else if (didRefetch) {
             uOutUV[id.xy] = EncodeUnormToUnorm16Exact(uvCur);
         }
     } else if (gHasL12Bar != 0u) {
