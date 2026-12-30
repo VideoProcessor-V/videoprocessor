@@ -124,6 +124,7 @@ class ModeParityReport:
     gpu_fallback_pct: float = 0.0
     ref_fallback_pct: float = 0.0
     fallback_diff_pp: float = 0.0
+    nonrim_c_checked: bool = True
     eval_input_note: str = ""
     runner_timing_lines: List[str] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
@@ -1532,6 +1533,7 @@ def evaluate_parity(
                 rep.out_o_nonrim_matched_pass_pct = 100.0 * float((nonrim_o_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
                 nonrim_match_c = nonrim_matched[0::2, 0::2]
                 if np.any(nonrim_match_c):
+                    rep.nonrim_c_checked = True
                     nonrim_c_abs = diff_c_abs[:, nonrim_match_c]
                     rep.out_c_matched_max_abs = float(nonrim_c_abs.max())
                     rep.out_c_nonrim_matched_pass_pct = 100.0 * float((nonrim_c_abs <= TOL_WHOLE_MATCHED_MAX_CODE).mean())
@@ -1541,6 +1543,7 @@ def evaluate_parity(
                             f"{mode} fr/idx-matched non-rim chroma max abs {rep.out_c_matched_max_abs:.4f} codes > {TOL_WHOLE_MATCHED_MAX_CODE:.2f} codes"
                         )
                 else:
+                    rep.nonrim_c_checked = False
                     rep.out_c_matched_max_abs = 0.0
                     rep.out_c_nonrim_matched_pass_pct = 100.0
                 if rep.out_o_matched_max_abs > TOL_WHOLE_MATCHED_MAX_CODE:
@@ -1707,15 +1710,31 @@ def evaluate_parity(
                 else:
                     evidence = np.zeros((h4, w4), dtype=bool)
                     if max_jac_norm4 is not None:
-                        evidence |= np.asarray(max_jac_norm4, dtype=np.float64).reshape(h4, w4) >= 1.0
+                        jac_arr = np.asarray(max_jac_norm4, dtype=np.float64).reshape(h4, w4)
+                        jac_fin = np.isfinite(jac_arr)
+                        if not np.all(jac_fin[nc_bool]):
+                            rep.passed = False
+                            rep.reasons.append(
+                                f"L12_partpx noncontractive_mask4 has {int((nc_bool & (~jac_fin)).sum())} "
+                                "non-finite max_jac_norm4 value(s); fail-closed"
+                            )
+                        evidence |= jac_fin & (jac_arr >= 1.0)
                     if fp_res4 is not None:
-                        evidence |= np.asarray(fp_res4, dtype=np.float64).reshape(h4, w4) > 0.5
+                        res_arr = np.asarray(fp_res4, dtype=np.float64).reshape(h4, w4)
+                        res_fin = np.isfinite(res_arr)
+                        if not np.all(res_fin[nc_bool]):
+                            rep.passed = False
+                            rep.reasons.append(
+                                f"L12_partpx noncontractive_mask4 has {int((nc_bool & (~res_fin)).sum())} "
+                                "non-finite fp_res4 value(s); fail-closed"
+                            )
+                        evidence |= res_fin & (res_arr > 0.5)
                     unjustified = nc_bool & (~evidence)
                     if np.any(unjustified):
                         rep.passed = False
                         rep.reasons.append(
                             f"L12_partpx noncontractive_mask4 has {int(unjustified.sum())} unjustified pixel(s) "
-                            "(must satisfy max_jac_norm4 >= 1.0 or fp_res4 > 0.5); fail-closed"
+                            "(must satisfy finite max_jac_norm4 >= 1.0 or finite fp_res4 > 0.5); fail-closed"
                         )
 
             def _check_cliff_at_gpu_p4(
@@ -1801,10 +1820,12 @@ def evaluate_parity(
                     rep.out_o_nonrim_matched_pass_pct = 100.0 * float((nonrim_o_abs <= TOL_PARTPX_MAX_CODE).mean())
                     nonrim_match_c = nonrim_matched[0::2, 0::2]
                     if np.any(nonrim_match_c):
+                        rep.nonrim_c_checked = True
                         nonrim_c_abs = diff_c[:, nonrim_match_c]
                         rep.out_c_matched_max_abs = float(nonrim_c_abs.max())
                         rep.out_c_nonrim_matched_pass_pct = 100.0 * float((nonrim_c_abs <= TOL_PARTPX_MAX_CODE).mean())
                     else:
+                        rep.nonrim_c_checked = False
                         rep.out_c_matched_max_abs = 0.0
                         rep.out_c_nonrim_matched_pass_pct = 100.0
 
@@ -2558,6 +2579,60 @@ def run_self_check() -> int:
     )
     assert r_nc_jac_ok.passed, f"Expected M10 max_jac_norm4>=1.0-only cliff PASS, got {r_nc_jac_ok.reasons}"
 
+    # Non-finite (+Inf / -Inf / NaN) evidence in noncontractive_mask4 MUST fail closed!
+    for ev_tag, bad_jac_val, bad_res_val in (
+        ("jac_pos_inf", float("inf"), 0.0),
+        ("jac_neg_inf", float("-inf"), 1.0),
+        ("jac_nan", float("nan"), 1.0),
+        ("res_pos_inf", 1.2, float("inf")),
+        ("res_nan", 1.2, float("nan")),
+    ):
+        bad_jac_arr = np.where(cliff_mask, bad_jac_val, 0.0)
+        bad_res_arr = np.where(cliff_mask, bad_res_val, 0.0)
+        r_nc_nonfin = evaluate_parity(
+            case_id=f"self_neg_nc_{ev_tag}", mode="L12_partpx",
+            gpu_o_u16=cliff_gpu_o_u16, gpu_c_u16=cliff_gpu_c_u16,
+            ref_o_f32=cliff_raw_y.astype(np.float32), ref_c_f32=cliff_raw_uv.astype(np.float32),
+            gpu_bg_o_u16=cliff_bg_o_u16, gpu_bg_c_u16=cliff_bg_c_u16,
+            ref_bg_o_f32=cliff_raw_y.astype(np.float32), ref_bg_c_f32=cliff_raw_uv.astype(np.float32),
+            ref_partpx_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_c_f32=cliff_raw_uv.astype(np.float32),
+            ref_partpx_bg_o_f32=cliff_raw_y.astype(np.float32), ref_partpx_bg_c_f32=cliff_raw_uv.astype(np.float32),
+            gpu_fallback_pct=0.0, ref_fallback_pct=0.0,
+            gpu_fr_idx_u32=cliff_fr_idx, ref_fr_i64=cliff_fr, ref_idx_i64=cliff_idx,
+            gpu_p4_f32=cliff_p4.reshape(-1), noncontractive_mask4=cliff_mask,
+            max_jac_norm4=bad_jac_arr, fp_res4=bad_res_arr, partpx_eval_bundle=cliff_bundle,
+        )
+        assert not r_nc_nonfin.passed, (
+            f"NegControl non-finite noncontractive_mask4 evidence ({ev_tag}) MUST fail closed"
+        )
+
+    # Empty nonrim_match_c (odd-only matched pixel outside rim) MUST set nonrim_c_checked=False!
+    odd_only_rim = np.ones((h4, w4), dtype=bool)
+    odd_only_rim[1, 1] = False
+    r_odd_only_whole = evaluate_parity(
+        case_id="self_odd_only_nonrim_c_whole", mode="L12_whole",
+        gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=odd_only_rim,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+    )
+    assert r_ok.nonrim_c_checked is True and r_odd_only_whole.nonrim_c_checked is False, (
+        "Expected nonrim_c_checked=False when nonrim_matched has only odd pixel (1,1) in L12_whole"
+    )
+    r_odd_only_part = evaluate_parity(
+        case_id="self_odd_only_nonrim_c_partpx", mode="L12_partpx",
+        gpu_o_u16=gpu_o, gpu_c_u16=gpu_c, ref_o_f32=ref_o, ref_c_f32=ref_c,
+        gpu_bg_o_u16=gpu_o, gpu_bg_c_u16=gpu_c, ref_bg_o_f32=ref_o, ref_bg_c_f32=ref_c,
+        gpu_fallback_pct=1.25, ref_fallback_pct=1.25, soft_rim_mask4=odd_only_rim,
+        ref_partpx_o_f32=ref_o, ref_partpx_c_f32=ref_c,
+        ref_partpx_bg_o_f32=ref_o, ref_partpx_bg_c_f32=ref_c,
+        gpu_fr_idx_u32=gpu_fr_idx, ref_fr_i64=ref_fr, ref_idx_i64=ref_idx,
+        gpu_p4_f32=valid_p4,
+    )
+    assert r_part_ok.nonrim_c_checked is True and r_odd_only_part.nonrim_c_checked is False, (
+        "Expected nonrim_c_checked=False when nonrim_matched has only odd pixel (1,1) in L12_partpx"
+    )
+
     # Unwritten sentinel (-1.0, -1.0) in p4_out.f32 on a cliff pixel MUST fail closed!
     cliff_p4_sent = cliff_p4.copy()
     cliff_p4_sent[122, 122] = (-1.0, -1.0)
@@ -2989,6 +3064,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"    [cliff] count={r.noncontractive_px_count} max_do={r.noncontractive_max_do:.4f} "
                     f"max_fp_res={r.noncontractive_max_fp_res:.4f} max_gpu_p4_err={r.noncontractive_max_gpu_p4_err:.4f}"
                 )
+            if not r.nonrim_c_checked:
+                print("    [note] nonrim_c_checked=False (no even-aligned non-rim matched chroma pixels)")
             for reason in r.reasons:
                 print(f"    -> {reason}")
 
