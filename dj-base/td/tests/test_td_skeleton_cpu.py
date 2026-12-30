@@ -2011,6 +2011,8 @@ class TestTdSkeletonCpu(unittest.TestCase):
             separator_commit=VPV_MULTIFRAME_SEPARATOR_COMMIT,
             separator_mode="Temporal",
             neighbours_used=12,
+            back_frames=8,
+            ahead_frames=4,
             law_version=5,
         )
 
@@ -2085,6 +2087,8 @@ class TestTdSkeletonCpu(unittest.TestCase):
                 separator_commit=VPV_MULTIFRAME_SEPARATOR_COMMIT,
                 separator_mode="Temporal",
                 neighbours_used=12,
+                back_frames=8,
+                ahead_frames=4,
                 law_version=5,
             )
             loaded_ok = load_grain_split_files(sdir, 3, device=CPU)
@@ -2113,6 +2117,8 @@ class TestTdSkeletonCpu(unittest.TestCase):
             for attr_name, bad_val in (
                 ("separator_mode", "SingleFrame"),
                 ("neighbours_used", 0),
+                ("back_frames", 0),
+                ("ahead_frames", 0),
                 ("separator_commit", "deadbeef9"),
                 ("clean_uv", sf3.film_uv.clone()),
             ):

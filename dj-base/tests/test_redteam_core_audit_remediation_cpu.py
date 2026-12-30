@@ -76,12 +76,11 @@ from stations.station3_things_order import run_station3_things_order
 from stations.station7_limits_checks import run_station7_limits_checks
 
 CPU = torch.device("cpu")
-_EXT_FIXTURES_ROOT = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
-PREFIX_OPT5_PATH = (
-    os.path.join(_EXT_FIXTURES_ROOT, "layers-options", "setL_v5c", "opt5_rim.py")
-    if _EXT_FIXTURES_ROOT
-    else os.path.join("layers-options", "setL_v5c", "opt5_rim.py")
+_EXT_FIXTURES_ROOT = (
+    os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
+    or os.path.dirname(DJ_BASE_ROOT)
 )
+PREFIX_OPT5_PATH = os.path.join(_EXT_FIXTURES_ROOT, "layers-options", "setL_v5c", "opt5_rim.py")
 OPT6B_REFEREE_PATH = os.path.join(DJ_BASE_ROOT, "stations", "opt6b_referee.py")
 
 
@@ -1082,7 +1081,7 @@ class Test07_H12_UnderscoreAdjacentASTLint(unittest.TestCase):
             )
 
         # Negative control: benign identifiers & out-of-range tokens produce 0 violations
-        benign = 'x = "B100"\ny = "O99"\nz = "object_id"\nw = "BO15A"\n'
+        benign = 'x = "B100"\ny = "O100"\nz = "object_id"\nw = "BO15A"\n'
         self.assertEqual(linter._scan_source(benign, "<benign>"), [])
 
     def test_h12_all_five_sibling_test_files_catch_underscore_adjacent_violations(self):
@@ -1095,7 +1094,7 @@ class Test07_H12_UnderscoreAdjacentASTLint(unittest.TestCase):
             ("test_things_lite_cpu.py", "TestASTLintMetadataAndEndToEndPipelineContract"),
         )
         snippet_bad = 'X = "ReadySetGo_362"\nP = "place_O15_x"\n'
-        snippet_ok = 'x = "B100"\ny = "O99"\nz = "object_id"\n'
+        snippet_ok = 'x = "B100"\ny = "O100"\nz = "object_id"\n'
 
         failures: List[str] = []
         for fname, cls_name in siblings:

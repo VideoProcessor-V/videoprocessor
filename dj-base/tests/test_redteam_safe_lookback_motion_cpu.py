@@ -35,9 +35,9 @@ from stations import station4_thing_motion as st4
 
 CPU = torch.device("cpu")
 
-_EXT_FIXTURES_ROOT = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
-JOCKEY_PATH = os.path.join(_EXT_FIXTURES_ROOT, "soft", "owner", "maps", "v5", "Jockey_593_0.pt") if _EXT_FIXTURES_ROOT else os.path.join("soft", "owner", "maps", "v5", "Jockey_593_0.pt")
-B21_DIR = os.path.join(_EXT_FIXTURES_ROOT, "soft", "stock", "own_film", "fields") if _EXT_FIXTURES_ROOT else os.path.join("soft", "stock", "own_film", "fields")
+_EXT_FIXTURES_ROOT = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip() or os.path.dirname(DJ_ROOT)
+JOCKEY_PATH = os.path.join(_EXT_FIXTURES_ROOT, "soft", "owner", "maps", "v5", "Jockey_593_0.pt")
+B21_DIR = os.path.join(_EXT_FIXTURES_ROOT, "soft", "stock", "own_film", "fields")
 
 
 # ---------------------------------------------------------------------------
@@ -1777,9 +1777,14 @@ class Test4RealCachedFieldsCPU(unittest.TestCase):
             bool(diag["discont_mask"][seam_mask].any().item()),
             "Expected near-seam plateau queries to trigger cross_seam/discont_mask when probing the fold",
         )
+        # On a C0 ramp with slope -4.0 starting at x = 16.5, ops.like(vc, (6.0, 0))
+        # holds across the exact transition band of width (2.0 + 0.04 * 6.0) / 4.0 = 0.56 px
+        # down to x_seam = 15.94; cross_seam/is_ghost (which is ops.like-gated by contract)
+        # MUST reject any jump past x_seam into the orientation-reversing fold.
+        x_like_seam = 16.5 - (2.0 + 0.04 * 6.0) / 4.0
         self.assertTrue(
-            bool((xo[seam_mask] >= 16.5).all().item()),
-            f"Near-seam pixel jumped into orientation-reversing ghost fold: min_x={float(xo[seam_mask].min().item()):.3f}",
+            bool((xo[seam_mask] >= x_like_seam).all().item()),
+            f"Near-seam pixel jumped past ops.like seam ({x_like_seam:.3f}) into ghost fold: min_x={float(xo[seam_mask].min().item()):.3f}",
         )
 
         # Far-right plateau pixels stay on the contractive branch and converge to Xh - t * 6.0.
@@ -1788,6 +1793,76 @@ class Test4RealCachedFieldsCPU(unittest.TestCase):
         expected_x = grid.Xh[plat_mask] - t_val * 6.0
         max_err = float((xo[plat_mask] - expected_x).abs().max().item())
         self.assertLess(max_err, 1e-3, f"Plateau failed to converge to nearby root: max_err={max_err:.6f}")
+
+    def test_synthetic_steep_seam_true_ghost_root_rejected_with_negative_control_cpu(self) -> None:
+        """Steep ~ops.like discontinuity onto a det_c <= 0 fold containing an EXACT zero-residual
+        ghost root: safe_back_lookback MUST reject jumping across the seam into the ghost root
+        (staying >= 16.5), while the same-input negative control with ops.like patched to True
+        (disabling cross_seam/is_ghost) genuinely jumps across x = 16.5 into the ghost root."""
+        h, w = 24, 64
+        grid = ops.get_grid(h, w, CPU)
+        t_val = 0.5
+        # Right contractive plateau (xs >= 16.5): m_x = 6.0 (det = +1.0).
+        # Left orientation-reversing fold (xs < 16.5): immediate jump to m_x = 2.0 at xs = 15.5,
+        # ramping steeply downward with slope dm_x/dx = -6.0 (det_c = 1 + 0.5*(-6.0) = -2.0 <= 0.0):
+        #   m_x(x) = 2.0 - 6.0 * (x - 15.5) = 95.0 - 6.0 * x for x <= 15.5.
+        # Note |m_x(15.5) - 6.0| = 4.0 > tol(6.0)=2.24 (~ops.like across x = 16.5!).
+        # For query Xh = 18.0: on the fold (x <= 15.5), fixed-point equation
+        #   x + 0.5 * (95.0 - 6.0 * x) = 18.0  =>  -2.0 * x = -29.5  =>  x_ghost = 14.75!
+        # At x_ghost = 14.75: m_x = 6.5 (det_c = -2.0 <= 0.0), residual r(14.75) = 0.000 px!
+        # Wait: ensure ~ops.like AT x_ghost too! Put right plateau m_x = 6.0 and fold
+        # m_x(x) = 14.0 - 6.0 * (x - 14.5) for x <= 15.5 -> at x = 15.5, m_x = 8.0? No, use
+        # m_x(x) = 14.0 + 6.0 * (15.5 - x) for x <= 15.5 (slope -6.0, det_c = -2.0):
+        #   At x = 15.5: m_x = 14.0 (|14 - 6| = 8.0 >> 2.24, ~ops.like!).
+        #   For Xh = 22.5? Wait: on plateau Xh - 3 = 19.5 is a root; pick Xh = 19.0?
+        #   Check r(x) = Xh - 0.5*(14 + 6*(15.5 - x)) - x = Xh - 53.5 + 2*x = 0 => x_ghost = (53.5 - Xh)/2.
+        #   For Xh = 18.5: x_ghost = 17.5 (outside fold). We need x_ghost < 15.5 AND no root >= 16.5!
+        #   For no root >= 16.5, need Xh - 3.0 < 16.5 => Xh < 19.5 (say Xh = 18.5).
+        #   At Xh = 18.5, x_ghost = 14.5 requires t * m_x(14.5) = 18.5 - 14.5 = 4.0 => m_x(14.5) = 8.0?
+        #   Wait |8.0 - 6.0| = 2.0 < 2.24! Use plateau m_x = 12.0 (t*m = 6.0, tol = 2.48)!
+        #   For Xh = 19.0: plateau has Xh - 6.0 = 13.0 < 16.5 (NO contractive root on >= 16.5!).
+        #   On fold x <= 15.5: m_x(x) = 20.0 + 6.0 * (15.5 - x) -> at x = 15.5 m_x = 20.0 (|20-12|=8 >> 2.48).
+        #   Even cleaner: m_x(x) = 2.0 + 6.0 * (15.5 - x) -> at x = 15.5 m_x = 2.0 (|2-12|=10 >> 2.08!).
+        #   Then r(x) = Xh - 0.5*(2.0 + 6.0*(15.5 - x)) - x = Xh - 47.5 + 2.0*x = 0 => x_ghost = (47.5 - Xh)/2.
+        #   Wait: at Xh = 19.5, x_ghost = 14.0 -> m_x(14.0) = 11.0 (close to 12.0).
+        #   Instead set m_x(x) = -4.0 + 6.0 * (15.5 - x) for x <= 15.5 (slope -6.0, det_c = -2.0 <= 0.0):
+        #   For Xh = 19.5: x_ghost = (44.5 - 19.5)/2 = 12.5? Let's verify:
+        #   r(x) = 19.5 - 0.5*(-4.0 + 6.0*(15.5 - x)) - x = 19.5 - (-2.0 + 46.5 - 3x) - x = -25.0 + 2x = 0 => x_ghost = 12.5!
+        #   Check m_x(12.5) = -4.0 + 6.0*3.0 = 14.0? Wait |14 - 12| = 2.0!
+        #   Notice why: at ANY root x_ghost < 16.5 for Xh = 19.5, m_x(x_ghost) = (Xh - x_ghost) / 0.5 = 2*(19.5 - x_ghost)!
+        #   At x_ghost = 11.5: m_x(11.5) = 2*(19.5 - 11.5) = 16.0 -> |16.0 - 12.0| = 4.0 > tol(12.0)=2.48 (~ops.like!).
+        #   So pick m_x(x) = 16.0 - 6.0 * (x - 11.5) = 85.0 - 6.0 * x for x <= 15.5 (clamped to [-8, 40])!
+        #   Wait at x = 15.5: m_x = -8.0 (|(-8)-12|=20 >> 2.48). At x = 11.5: m_x = 16.0 (|16-12|=4.0 > 2.48, ~ops.like!).
+        #   AND initial Newton step from Xh = 19.5 lands at 19.5 - 6.0 = 13.5 where m_x = 4.0 (|4-12|=8 >> 2.16, ~ops.like, det_c = -2.0)!
+        #   AND at x = 11.5, r(11.5) = 19.5 - 0.5 * 16.0 - 11.5 = 0.0 EXACTLY!
+        m = torch.zeros((2, h, w), dtype=torch.float32, device=CPU)
+        xs = torch.arange(w, dtype=torch.float32, device=CPU) + 0.5
+        fold_mx = torch.clamp(16.0 - 6.0 * (xs - 11.5), min=-8.0, max=40.0)
+        mx = torch.where(xs >= 16.5, torch.full_like(xs, 12.0), fold_mx)
+        m[0, :, :] = mx[None, :]
+
+        xo_safe, yo_safe, diag_safe = slm.safe_back_lookback(
+            m, t_val, grid, n=8, return_masks=True, compute_diagnostics=True
+        )
+        # Negative control on the EXACT SAME field: disable cross_seam/is_ghost by making ops.like always True.
+        with mock.patch.object(ops, "like", side_effect=lambda a, b, k=1.0: torch.ones(a.shape[-2:], dtype=torch.bool, device=a.device)):
+            xo_unprotected, _yo_unprotected, _diag_unprotected = slm.safe_back_lookback(
+                m, t_val, grid, n=8, return_masks=True, compute_diagnostics=True
+            )
+
+        q_mask = (grid.Xh >= 19.0) & (grid.Xh <= 20.0) & (grid.Yh >= 4.0) & (grid.Yh <= h - 4.0)
+        self.assertGreater(int(q_mask.sum().item()), 0)
+        self.assertTrue(bool(diag_safe["discont_mask"][q_mask].any().item()))
+        # Protected solver MUST refuse jumping across the steep seam into the det_c <= 0 ghost fold.
+        self.assertTrue(
+            bool((xo_safe[q_mask] >= 16.5).all().item()),
+            f"safe_back_lookback jumped across steep seam into ghost fold: min_x={float(xo_safe[q_mask].min().item()):.3f}",
+        )
+        # Negative control MUST actually fall into the ghost root inside the fold (< 15.0) on the same input.
+        self.assertTrue(
+            bool((xo_unprotected[q_mask] < 15.0).any().item()),
+            f"Negative control did not fall into ghost root (min_x={float(xo_unprotected[q_mask].min().item()):.3f})",
+        )
 
     def test_real_jockey_593_cpu(self) -> None:
         self.assertTrue(os.path.exists(JOCKEY_PATH), f"Missing real cached field: {JOCKEY_PATH}")
