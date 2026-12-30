@@ -26,6 +26,7 @@
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/MotionMapDispatch.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
+#include <VP-V/modules/scaling/output/HybridScalerTestArm.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 
 #include <algorithm>
@@ -630,6 +631,390 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 )GLSL";
 		const char* const PLAIN_DEFINE = "#define STABILISE_AND_STORE imageStore(dst, q, o);\n";
 
+		// -------------------------------------------------------------------------
+		// Test-build-only hybrid scaler arms (Claude Order B, Entry #43).
+		// Active ONLY when AdaptiveDownscale::Module::SetTestArmForTestBuild != Off.
+		// -------------------------------------------------------------------------
+		const char* const TA_SPLIT_FIXED_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(lin_out);
+if (q.x < sz.x && q.y < sz.y) {
+    ivec2 lim = textureSize(src, 0) - ivec2(1);
+    vec3 v = texelFetch(src, clamp(u_origin + q, ivec2(0), lim), 0).rgb;
+    v.r = ad_nonfinite(v.r) ? 0.0 : v.r;
+    v.g = ad_nonfinite(v.g) ? 0.0 : v.g;
+    v.b = ad_nonfinite(v.b) ? 0.0 : v.b;
+    vec3 c_lin;
+    vec3 x_carry;
+    if (u_flags.x != 0) {
+        vec3 y_norm = u_flags.y != 0 ? (v * u_pq_scale) : v;
+        c_lin = clamp(y_norm, vec3(0.0), vec3(1.0));
+        x_carry = y_norm - c_lin;
+    } else {
+        vec3 c_rgb = clamp(v, vec3(0.0), vec3(1.0));
+        x_carry = v - c_rgb;
+        c_lin = hs_lin_rgb(c_rgb, u_flags.y);
+    }
+    float p_luma = dot(c_lin, AD_KW);
+    float c_luma = hs_enc_val(p_luma, u_flags.y);
+    imageStore(lin_out, q, vec4(c_lin, p_luma));
+    imageStore(code_out, q, vec4(c_luma, 0.0, 0.0, 1.0));
+    imageStore(carry_out, q, vec4(x_carry, dot(x_carry, AD_KW)));
+}
+)GLSL";
+
+		const char* const TA_SPLIT_ENLARGE_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(code_out);
+if (q.x < sz.x && q.y < sz.y) {
+    ivec2 lim = textureSize(src, 0) - ivec2(1);
+    vec3 v = texelFetch(src, clamp(u_origin + q, ivec2(0), lim), 0).rgb;
+    v.r = ad_nonfinite(v.r) ? 0.0 : v.r;
+    v.g = ad_nonfinite(v.g) ? 0.0 : v.g;
+    v.b = ad_nonfinite(v.b) ? 0.0 : v.b;
+    vec3 y_norm = u_flags.y != 0 ? (v * u_pq_scale) : v;
+    vec3 c_lin = clamp(y_norm, vec3(0.0), vec3(1.0));
+    vec3 x_carry = y_norm - c_lin;
+    vec3 c_code = hs_enc_rgb(c_lin, u_flags.y);
+    float c_luma = hs_enc_val(dot(c_lin, AD_KW), u_flags.y);
+    imageStore(code_out, q, vec4(c_code, c_luma));
+    imageStore(carry_out, q, vec4(x_carry, dot(x_carry, AD_KW)));
+}
+)GLSL";
+
+		const char* const TA_ORTHO_1D_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(dst);
+if (p.x < sz.x && p.y < sz.y) {
+    int along_x = u_cfg0.x;
+    int kind = u_cfg0.y;
+    int taps = u_cfg0.z;
+    int axis_lo = u_bounds.x;
+    int axis_hi = u_bounds.y;
+    int other_coord = clamp(u_bounds.z + (along_x != 0 ? p.y : p.x), u_bounds.z, u_bounds.w);
+    int out_coord = along_x != 0 ? p.x : p.y;
+    float a0 = u_geom.x;
+    float scale = u_geom.y;
+    float b_scale = u_geom.z;
+    float radius = u_geom.w;
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    if (kind == 3) {
+        float a = a0 + float(out_coord) * scale;
+        float b_end = a + scale;
+        int k0 = int(floor(a));
+        int k1 = int(floor(b_end));
+        for (int t = 0; t < 64; ++t) {
+            int k = k0 + t;
+            if (k > k1)
+                break;
+            float ov = max(0.0, min(float(k + 1), b_end) - max(float(k), a));
+            if (ov > 0.0) {
+                int kc = clamp(k, axis_lo, axis_hi);
+                ivec2 sp = along_x != 0 ? ivec2(kc, other_coord) : ivec2(other_coord, kc);
+                acc += ov * texelFetch(src, sp, 0);
+                wsum += ov;
+            }
+        }
+        if (abs(wsum) > 1e-12)
+            acc /= wsum;
+    } else {
+        float c = a0 + (float(out_coord) + 0.5) * scale - 0.5;
+        int i0 = int(floor(c)) - (taps / 2) + 1;
+        for (int t = 0; t < 64; ++t) {
+            if (t >= taps)
+                break;
+            int k = i0 + t;
+            float w = hs_weight(kind, radius, u_filt.x, u_filt.y, (float(k) - c) / b_scale);
+            int kc = clamp(k, axis_lo, axis_hi);
+            ivec2 sp = along_x != 0 ? ivec2(kc, other_coord) : ivec2(other_coord, kc);
+            acc += w * texelFetch(src, sp, 0);
+            wsum += w;
+        }
+        if (abs(wsum) > 1e-12)
+            acc /= wsum;
+        float ar = u_filt.z;
+        if (ar > 0.0) {
+            int k0 = clamp(int(floor(c)), axis_lo, axis_hi);
+            int k1 = clamp(int(floor(c)) + 1, axis_lo, axis_hi);
+            ivec2 sp0 = along_x != 0 ? ivec2(k0, other_coord) : ivec2(other_coord, k0);
+            ivec2 sp1 = along_x != 0 ? ivec2(k1, other_coord) : ivec2(other_coord, k1);
+            vec4 vp = texelFetch(src, sp0, 0);
+            vec4 vq = texelFetch(src, sp1, 0);
+            vec4 lo = min(vp, vq);
+            vec4 hi = max(vp, vq);
+            acc = acc + ar * (clamp(acc, lo, hi) - acc);
+        }
+    }
+    acc.r = ad_nonfinite(acc.r) ? 0.0 : acc.r;
+    acc.g = ad_nonfinite(acc.g) ? 0.0 : acc.g;
+    acc.b = ad_nonfinite(acc.b) ? 0.0 : acc.b;
+    acc.a = ad_nonfinite(acc.a) ? 0.0 : acc.a;
+    imageStore(dst, p, acc);
+}
+)GLSL";
+
+		const char* const TA_RANGE_1D_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(dst);
+if (p.x < sz.x && p.y < sz.y) {
+    int along_x = u_cfg.x;
+    int first_pass = u_cfg.y;
+    int axis_lo = u_bounds.x;
+    int axis_hi = u_bounds.y;
+    int other_coord = clamp(u_bounds.z + (along_x != 0 ? p.y : p.x), u_bounds.z, u_bounds.w);
+    int out_coord = along_x != 0 ? p.x : p.y;
+    float c = u_geom.x + (float(out_coord) + 0.5) * u_geom.y - 0.5;
+    float r = u_geom.z;
+    int i0 = int(ceil(c - r + 1e-6));
+    int i1 = int(floor(c + r - 1e-6));
+    if (i1 < i0) {
+        int mid = int(floor(c + 0.5));
+        i0 = mid;
+        i1 = mid;
+    }
+    float lo = 1e30;
+    float hi = -1e30;
+    for (int t = 0; t < 64; ++t) {
+        int k = i0 + t;
+        if (k > i1)
+            break;
+        int kc = clamp(k, axis_lo, axis_hi);
+        ivec2 sp = along_x != 0 ? ivec2(kc, other_coord) : ivec2(other_coord, kc);
+        vec4 sv = texelFetch(src, sp, 0);
+        if (first_pass != 0) {
+            float v = ad_nonfinite(sv.a) ? 0.0 : sv.a;
+            lo = min(lo, v);
+            hi = max(hi, v);
+        } else {
+            float vl = ad_nonfinite(sv.r) ? 0.0 : sv.r;
+            float vh = ad_nonfinite(sv.g) ? 0.0 : sv.g;
+            lo = min(lo, vl);
+            hi = max(hi, vh);
+        }
+    }
+    if (!(lo <= hi)) {
+        lo = 0.0;
+        hi = 0.0;
+    }
+    imageStore(dst, p, vec4(lo, hi, 0.0, 1.0));
+}
+)GLSL";
+
+		const char* const TA_FIXED_PREGB_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(pre_gb_out);
+if (q.x < size.x && q.y < size.y) {
+    vec4 fl = texelFetch(fixed_lin, q, 0);
+    vec4 fc = texelFetch(fixed_code, q, 0);
+    vec2 rng_lh = texelFetch(fixed_range, q, 0).rg;
+    vec4 ss = texelFetch(hooked, q, 0);
+    vec2 s = src_origin + (vec2(q) + vec2(0.5)) * src_per_dst;
+    float e = texture(edge, (s - edge_origin) / vec2(textureSize(edge, 0))).r;
+#ifdef AD_GRAIN_PUBLISHED
+    float g;
+    {
+        vec2 gu = (s - src_origin) / max(src_size, vec2(1e-6));
+#ifdef AD_HAS_NLS
+        if (grain_nls_active > 0.5)
+            gu = clamp(vec2(nls_coordinate(gu.x, nls_scale.x, nls_protect.x),
+                            nls_coordinate(gu.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
+#endif
+        float y_slope = (is_linear != 0)
+            ? (is_hdr_pq != 0 ? (fl.a / max(pq_scale, 1e-6)) : fl.a)
+            : hs_enc_val(fl.a, is_hdr_pq);
+        float gslope = hb_grain_slope(y_slope);
+        float gscale = grain_level_scale * gslope;
+        vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
+        ivec2 lsize = textureSize(grain_level, 0);
+#ifndef AD_GRAIN_ORG
+#define AD_GRAIN_ORG vec2(0.0)
+#endif
+        float gblk = max(grain_block_px, 1.0);
+        ivec2 l_lo = clamp(ivec2(floor((grain_crop.xy - AD_GRAIN_ORG) / gblk + vec2(1e-6))), ivec2(0), lsize - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((grain_crop.xy + grain_crop.zw - AD_GRAIN_ORG) / gblk - vec2(1e-6))) - ivec2(1), l_lo, lsize - ivec2(1));
+        vec2 lpos = clamp((gsp - AD_GRAIN_ORG) / gblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+        ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
+        vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
+        float g00 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float g10 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(1, 0), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float g01 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(0, 1), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float g11 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(1, 1), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float gx0 = g00 + lt.x * (g10 - g00);
+        float gx1 = g01 + lt.x * (g11 - g01);
+        g = gx0 + lt.y * (gx1 - gx0);
+    }
+#else
+    float g = grain_floor;
+#endif
+#ifdef AD_USE_MAP
+    {
+        vec2 u = (s - src_origin) / max(src_size, vec2(1e-6));
+#ifdef AD_HAS_NLS
+        if (nls_active > 0.5)
+            u = clamp(vec2(nls_coordinate(u.x, nls_scale.x, nls_protect.x),
+                           nls_coordinate(u.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
+#endif
+        vec2 sp = crop.xy + u * crop.zw;
+        ivec2 msize = textureSize(grain_map, 0);
+        float mblk = max(map_block_px, 1.0);
+        ivec2 g_lo = clamp(ivec2(floor(crop.xy / mblk + vec2(1e-6))), ivec2(0), msize - ivec2(1));
+        ivec2 g_hi = clamp(ivec2(ceil((crop.xy + crop.zw) / mblk - vec2(1e-6))) - ivec2(1), g_lo, msize - ivec2(1));
+        vec2 gpos = clamp(sp / mblk - vec2(0.5), vec2(g_lo), vec2(g_hi));
+        ivec2 g0 = clamp(ivec2(floor(gpos)), g_lo, g_hi);
+        vec2 mt = clamp(gpos - vec2(g0), vec2(0.0), vec2(1.0));
+        float acc = 0.0;
+        for (int yy = 0; yy <= 1; ++yy)
+            for (int xx = 0; xx <= 1; ++xx) {
+                vec4 mm = texelFetch(grain_map, clamp(g0 + ivec2(xx, yy), g_lo, g_hi), 0);
+                float mw = (xx == 1 ? mt.x : 1.0 - mt.x) * (yy == 1 ? mt.y : 1.0 - mt.y);
+                acc += mw * (mm.g > 0.5 ? mm.r : g);
+            }
+        g = acc;
+    }
+#endif
+    float t = clamp((1.0 - e) * g, 0.0, 1.0);
+    float wt = 0.2 * t;
+    float L_lin = ad_nonfinite(fl.a) ? 0.0 : fl.a;
+    float G_code = ad_nonfinite(fc.r) ? 0.0 : fc.r;
+    float G_lin = hs_lin_val(G_code, is_hdr_pq);
+    float ss_lin;
+    if (is_linear != 0) {
+        vec3 ssn = is_hdr_pq != 0 ? (ss.rgb * pq_scale) : ss.rgb;
+        ss_lin = dot(ssn, AD_KW);
+    } else {
+        ss_lin = dot(hs_lin_rgb(max(ss.rgb, vec3(0.0)), is_hdr_pq), AD_KW);
+    }
+    if (ad_nonfinite(ss_lin)) ss_lin = L_lin;
+    float b_unclipped = L_lin + wt * (ss_lin - L_lin);
+    float G_blend = G_lin + wt * (ss_lin - G_lin);
+    float G_clip = clamp(G_blend, rng_lh.x, rng_lh.y);
+    float H = max(G_clip - rng_lh.x, 0.0);
+    imageStore(pre_gb_out, q, vec4(G_clip, b_unclipped - G_clip, H, L_lin));
+}
+)GLSL";
+
+		const char* const TA_FIXED_GIVEBACK_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (q.x < size.x && q.y < size.y) {
+    float k[3] = float[3](0.25, 0.5, 0.25);
+    float e_blur = 0.0;
+    float s_blur = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int yy = clamp(q.y + dy, 0, size.y - 1);
+        float wy = k[dy + 1];
+        for (int dx = -1; dx <= 1; ++dx) {
+            int xx = clamp(q.x + dx, 0, size.x - 1);
+            float wxy = wy * k[dx + 1];
+            vec4 pg = texelFetch(pre_gb, ivec2(xx, yy), 0);
+            e_blur += wxy * pg.g;
+            s_blur += wxy * pg.b;
+        }
+    }
+    vec4 pg0 = texelFetch(pre_gb, q, 0);
+    vec2 rng_lh = texelFetch(fixed_range, q, 0).rg;
+    float ratio = clamp(e_blur / max(s_blur, 1e-5), -0.5, 3.0);
+    float out_lin = clamp(pg0.r + pg0.b * ratio, rng_lh.x, rng_lh.y);
+    float L_lin = pg0.a;
+    vec3 fa_rgb = texelFetch(fixed_lin, q, 0).rgb;
+    vec3 x_down = texelFetch(carry_out, q, 0).rgb;
+    vec3 out_rgb;
+    if (u_flags.x != 0) {
+        vec3 out_norm = fa_rgb + vec3(out_lin - L_lin) + x_down;
+        out_rgb = u_flags.y != 0 ? (out_norm * u_inv_pq_scale) : out_norm;
+    } else {
+        out_rgb = hs_enc_rgb(fa_rgb, u_flags.y) + vec3(hs_enc_val(out_lin, u_flags.y) - hs_enc_val(L_lin, u_flags.y)) + x_down;
+    }
+    out_rgb.r = ad_nonfinite(out_rgb.r) ? 0.0 : out_rgb.r;
+    out_rgb.g = ad_nonfinite(out_rgb.g) ? 0.0 : out_rgb.g;
+    out_rgb.b = ad_nonfinite(out_rgb.b) ? 0.0 : out_rgb.b;
+    imageStore(dst, q, vec4(out_rgb, texelFetch(hooked, q, 0).a));
+}
+)GLSL";
+
+		const char* const TA_ENLARGE_BLEND_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (q.x < size.x && q.y < size.y) {
+    vec4 ss = texelFetch(hooked, q, 0);
+    vec4 sh = texelFetch(enlarge_sharp, q, 0);
+#ifdef TA_ENLARGE_PURE
+    float w = 1.0;
+#else
+    vec4 sf = texelFetch(enlarge_safe, q, 0);
+    vec2 s = src_origin + (vec2(q) + vec2(0.5)) * src_per_dst;
+    float e = texture(edge, (s - edge_origin) / vec2(textureSize(edge, 0))).r;
+#ifdef AD_GRAIN_PUBLISHED
+    float g;
+    {
+        vec2 gu = (s - src_origin) / max(src_size, vec2(1e-6));
+#ifdef AD_HAS_NLS
+        if (grain_nls_active > 0.5)
+            gu = clamp(vec2(nls_coordinate(gu.x, nls_scale.x, nls_protect.x),
+                            nls_coordinate(gu.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
+#endif
+        float y_slope = dot(sf.rgb, AD_KW);
+#ifdef TA_IS_LINEAR
+        y_slope = hs_lin_val(sf.a, is_hdr_pq);
+        if (is_hdr_pq != 0)
+            y_slope *= inv_pq_scale;
+#endif
+        float gslope = hb_grain_slope(y_slope);
+        float gscale = grain_level_scale * gslope;
+        vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
+        ivec2 lsize = textureSize(grain_level, 0);
+#ifndef AD_GRAIN_ORG
+#define AD_GRAIN_ORG vec2(0.0)
+#endif
+        float gblk = max(grain_block_px, 1.0);
+        ivec2 l_lo = clamp(ivec2(floor((grain_crop.xy - AD_GRAIN_ORG) / gblk + vec2(1e-6))), ivec2(0), lsize - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((grain_crop.xy + grain_crop.zw - AD_GRAIN_ORG) / gblk - vec2(1e-6))) - ivec2(1), l_lo, lsize - ivec2(1));
+        vec2 lpos = clamp((gsp - AD_GRAIN_ORG) / gblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+        ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
+        vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
+        float g00 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float g10 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(1, 0), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float g01 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(0, 1), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float g11 = hb_grain_block(texelFetch(grain_level, clamp(l0 + ivec2(1, 1), l_lo, l_hi), 0).x, grain_lo, grain_hi, grain_floor, gscale);
+        float gx0 = g00 + lt.x * (g10 - g00);
+        float gx1 = g01 + lt.x * (g11 - g01);
+        g = gx0 + lt.y * (gx1 - gx0);
+    }
+#else
+    float g = grain_floor;
+#endif
+    float w = clamp(1.0 - (1.0 - e) * (1.0 - g), 0.0, 1.0);
+#endif
+    float y_target;
+#ifdef TA_IS_LINEAR
+    vec3 carry = texelFetch(enlarge_carry, q, 0).rgb;
+#ifdef TA_ENLARGE_PURE
+    float y_code = sh.a;
+#else
+    float y_code = sf.a + w * (sh.a - sf.a);
+#endif
+    float y_norm = hs_lin_val(y_code, is_hdr_pq) + dot(carry, AD_KW);
+    y_target = is_hdr_pq != 0 ? (y_norm * inv_pq_scale) : y_norm;
+#else
+#ifdef TA_ENLARGE_PURE
+    y_target = dot(sh.rgb, AD_KW);
+#else
+    float y_safe = dot(sf.rgb, AD_KW);
+    float y_sharp = dot(sh.rgb, AD_KW);
+    y_target = y_safe + w * (y_sharp - y_safe);
+#endif
+#endif
+    float y_hook = dot(ss.rgb, AD_KW);
+    vec4 o = ss;
+    o.rgb = ss.rgb + vec3(y_target - y_hook);
+    o.r = ad_nonfinite(o.r) ? 0.0 : o.r;
+    o.g = ad_nonfinite(o.g) ? 0.0 : o.g;
+    o.b = ad_nonfinite(o.b) ? 0.0 : o.b;
+    imageStore(dst, q, o);
+}
+)GLSL";
+
 		using VpvGpu::Sampled;
 		using VpvGpu::Storage;
 
@@ -712,6 +1097,9 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
 		residual[0] = residual[1] = nullptr;
 		edgeLocal = focusLocal = nullptr;
+		taTmp = taSrcLin = taSrcNorm = taSrcCarry = taCarryOut = nullptr;
+		taFixedLin = taFixedCode = taFixedRange = taFixedPreGb = nullptr;
+		taEnlargeSafe = taEnlargeSharp = nullptr;
 		paramSsboPool.Forget();
 		gpu = nullptr;
 	}
@@ -742,6 +1130,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
 		residual[0] = residual[1] = nullptr;
 		edgeLocal = focusLocal = nullptr;
+		taTmp = taSrcLin = taSrcNorm = taSrcCarry = taCarryOut = nullptr;
+		taFixedLin = taFixedCode = taFixedRange = taFixedPreGb = nullptr;
+		taEnlargeSafe = taEnlargeSharp = nullptr;
+		taActive = taFixedMode = taLinearHook = taHdrPq = taEnlargePure = taEnlargeHasCarry = false;
 		paramSsboPool.Forget();
 		motionPhysicsPhase = false;
 		edgeOrdinal.Reset();
@@ -799,7 +1191,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			// The residual pair too (found 2026-10-31: it outlived Release and a new GPU recreated
 			// it through the old one's texture).
 			for (pl_tex* tex : { &lowres, &edge, &state, &map[0], &map[1], &motionMap[0], &motionMap[1],
-				&residual[0], &residual[1], &edgeLocal, &focusLocal })
+				&residual[0], &residual[1], &edgeLocal, &focusLocal,
+				&taTmp, &taSrcLin, &taSrcNorm, &taSrcCarry, &taCarryOut,
+				&taFixedLin, &taFixedCode, &taFixedRange, &taFixedPreGb,
+				&taEnlargeSafe, &taEnlargeSharp })
 				if (*tex)
 					pl_tex_destroy(gpu, tex);
 			paramSsboPool.Destroy(gpu);
@@ -885,6 +1280,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		if (p && p->gpu && gpu && gpu != p->gpu) ForgetGpuHandles(true);
 		if (p && p->gpu) gpu = p->gpu;
 		active = false;
+		taActive = false;
 		upscaleRatio = 0;
 		motionState = MotionState::Off;   // set again by UpdateMotionMap when the measure runs
 		motionFloorUsed = false;           // FIX1: set again by the blend (a frame it skips leaves no stale floor)
@@ -963,15 +1359,29 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			return unchanged;
 		}
 
-		// 1. The faithful branch: libplacebo's polar ewa_lanczossharp, or
-		// (adaptive_faithful ortho) two separable Lanczos passes; auto: separable when the
-		// axes' ratios differ by more than 10 %.
+		// 1. The faithful branch (or test-build-only hybrid scaler arm when opted in via SetTestArmForTestBuild).
+		const pl_color_system lumaSystem = p->orig_repr ? p->orig_repr->sys : p->repr.sys;
+		const pl_color_primaries lumaPrimaries = p->orig_color ? p->orig_color->primaries : p->color.primaries;
+		domain = MeasureDomainFor(p->color, lumaSystem, lumaPrimaries);
+		const bool taFixedArm = (testArm == AdaptiveDownscale::TestArm::FixedShrink) && !upscale.on;
+		const bool taEnlargeArm = (testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid ||
+			testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure) && upscale.on;
+		const bool useTestArm = taFixedArm || taEnlargeArm;
 		const double ratioX = (sx1 - sx0) / (std::max)(1, dw), ratioY = (sy1 - sy0) / (std::max)(1, dh);
 		const bool unequal = (std::max)(ratioX, ratioY) > 1.1 * (std::max)(1e-6, (std::min)(ratioX, ratioY));
-		// ScalerPass (refs/123 N1): ortho = Lanczos r3 down-first (vertical over whole source columns, then across),
-		// polar = ewa_lanczossharp; the call sequence is the one this branch always made. 32-bit float unless
-		// float32Picture is off (an explicit setting, announced by the unit's Note).
+		if (useTestArm)
 		{
+			if (!MeasureTestArm(p, base, ox, oy, w, h, sx0, sy0, sx1, sy1, dw, dh))
+			{
+				++failures;
+				return unchanged;
+			}
+		}
+		else
+		{
+			// ScalerPass (refs/123 N1): ortho = Lanczos r3 down-first (vertical over whole source columns, then across),
+			// polar = ewa_lanczossharp; the call sequence is the one this branch always made. 32-bit float unless
+			// float32Picture is off (an explicit setting, announced by the unit's Note).
 			ScalerPass::Settings fs;
 			fs.axis = ScalerPass::Axis::Both;
 			fs.order = ScalerPass::Order::DownFirst;
@@ -1015,12 +1425,14 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		// weights; HDR decoded to relative linear, then the 2.2 reference as a linear picture).
 		// The domain stays here: the blend's weights use it, and it is the domain the edge map is made in (the same colour
 		// facts are offered with the stage picture below).
-		const pl_color_system lumaSystem = p->orig_repr ? p->orig_repr->sys : p->repr.sys;
-		const pl_color_primaries lumaPrimaries = p->orig_color ? p->orig_color->primaries : p->color.primaries;
-		domain = MeasureDomainFor(p->color, lumaSystem, lumaPrimaries);
 		const float origin[2] = { static_cast<float>(ox), static_cast<float>(oy) };
 		const float region[2] = { static_cast<float>(w), static_cast<float>(h) };
-		if (oneAxisUpscale)
+		if (useTestArm && taEnlargePure)
+		{
+			// Kaiser8EnlargePure ("k4ar"): w = 1 unconditionally, no edge/grain/motion needed.
+			motionState = MotionState::Off;
+		}
+		else if (oneAxisUpscale)
 		{
 			// GEM-077: skip AcquireMeasureEdgeMap, MEASURE_EDGE_ONLY_BODY, and UpdateMotionMap on one-axis upscale
 			// (AD_FAITHFUL_ONLY: w = 0, ga = 0). When residual hold is active, keep only the 1-thread cut-flag state update.
@@ -1121,7 +1533,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				if (!upscale.on && !UpdateMap(p->dispatch, doAdvance))
 					++failures;
 				// The motion-adapted factor map (reads state.a > 1.5 cut flag).
-				if (!UpdateMotionMap(p->dispatch, doAdvance))
+				// Test-build-only hybrid scaler arms strictly force motion strength to 0 (no vectors).
+				if (!useTestArm && !UpdateMotionMap(p->dispatch, doAdvance))
 					++failures;
 			}
 		}
@@ -1459,6 +1872,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		}
 		blendHalfFloatPicture = (out->params.format && out->params.format->component_depth[0] < 32) ||
 			(p->tex->params.format && p->tex->params.format->component_depth[0] < 32);
+		if (taActive)
+			return BlendTestArm(p, out, w, h);
 		const float dw = static_cast<float>(std::abs(dstRect.x1 - dstRect.x0));
 		const float dh = static_cast<float>(std::abs(dstRect.y1 - dstRect.y0));
 		const float srcOrigin[2] = { srcRect.x0, srcRect.y0 };
@@ -1996,5 +2411,478 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		const bool upscales = nativeH + 0.5f < static_cast<float>(dh) ||
 			(hasW && nativeW + 0.5f < static_cast<float>(dw));
 		return upscales ? ratio : 0;
+	}
+
+	namespace
+	{
+		bool TaOrtho1DPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, bool alongX,
+			int axisLo, int axisHi, int otherLo, int otherHi,
+			double a0, double srcSpan, int outDim,
+			int kind, double baseRadius, double blur, double cut, double beta, double ar)
+		{
+			if (!dispatch || !src || !dst || outDim <= 0 || !(srcSpan > 1e-6))
+				return false;
+			const double scale = srcSpan / static_cast<double>(outDim);
+			const double b = (std::max)(scale, 1.0) * (blur > 0.0 ? blur : 1.0);
+			int taps = 0;
+			if (kind == 3)
+			{
+				if (static_cast<int>(std::ceil(scale)) + 2 > HybridScalerArm::kMaxOrthoTaps)
+					return false;
+			}
+			else
+			{
+				taps = static_cast<int>(std::ceil(baseRadius * b)) * 2;
+				if (taps < 2 || taps > HybridScalerArm::kMaxOrthoTaps)
+					return false;
+			}
+			const float arAxis = (ar > 0.0 && static_cast<double>(outDim) > srcSpan + 1e-4)
+				? static_cast<float>(ar) : 0.0f;
+			const int cfg0[4] = { alongX ? 1 : 0, kind, taps, 0 };
+			const int bounds[4] = { axisLo, axisHi, otherLo, otherHi };
+			const float geom[4] = { static_cast<float>(a0), static_cast<float>(scale),
+				static_cast<float>(b), static_cast<float>(baseRadius) };
+			const float filt[4] = { static_cast<float>(cut), static_cast<float>(beta), arAxis, 0.0f };
+			const pl_shader_desc d[2] = { Sampled("src", src, false), Storage("dst", dst) };
+			const pl_shader_var v[4] = {
+				{ pl_var_ivec4("u_cfg0"), cfg0, true },
+				{ pl_var_ivec4("u_bounds"), bounds, true },
+				{ pl_var_vec4("u_geom"), geom, true },
+				{ pl_var_vec4("u_filt"), filt, true },
+			};
+			static const std::string hdr = std::string(NONFINITE_GLSL) + HybridScalerArm::OrthoKernelGlsl();
+			return Compute(dispatch, "VideoProcessor hybrid scaler test arm: ortho 1D", hdr.c_str(), TA_ORTHO_1D_BODY,
+				d, 2, v, 4, (dst->params.w + 15) / 16, (dst->params.h + 15) / 16);
+		}
+
+		bool TaOrtho2DPass(pl_gpu gpu, pl_dispatch dispatch, pl_tex src, pl_tex& tmp, pl_tex dst,
+			int srcX0, int srcY0, int srcW, int srcH,
+			double sx0, double sy0, double sx1, double sy1, int dw, int dh,
+			int kind, double baseRadius, double blur, double cut, double beta, double ar)
+		{
+			if (!gpu || !dispatch || !src || !dst || srcW <= 0 || srcH <= 0 || dw <= 0 || dh <= 0)
+				return false;
+			if (!Ensure(gpu, tmp, srcW, dh, 4, 32, false, false))
+				return false;
+			const int yLo = (std::max)(0, srcY0);
+			const int yHi = (std::min)(src->params.h - 1, srcY0 + srcH - 1);
+			const int xLo = (std::max)(0, srcX0);
+			const int xHi = (std::min)(src->params.w - 1, srcX0 + srcW - 1);
+			if (yHi < yLo || xHi < xLo)
+				return false;
+			// Exact model.py::ortho order: Y pass first (down), then X pass (across).
+			if (!TaOrtho1DPass(dispatch, src, tmp, false, yLo, yHi, xLo, xHi,
+				sy0, sy1 - sy0, dh, kind, baseRadius, blur, cut, beta, ar))
+				return false;
+			return TaOrtho1DPass(dispatch, tmp, dst, true, 0, srcW - 1, 0, dh - 1,
+				sx0 - static_cast<double>(srcX0), sx1 - sx0, dw, kind, baseRadius, blur, cut, beta, ar);
+		}
+
+		bool TaRange1DPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, bool alongX, bool firstPass,
+			int axisLo, int axisHi, int otherLo, int otherHi,
+			double a0, double srcSpan, int outDim, double rad)
+		{
+			if (!dispatch || !src || !dst || outDim <= 0 || !(srcSpan > 1e-6))
+				return false;
+			const double scale = srcSpan / static_cast<double>(outDim);
+			const double b = (std::max)(scale, 1.0);
+			const double r = (static_cast<double>(outDim) < srcSpan - 1e-4) ? (rad * b / 1.5) : 1.0;
+			if (static_cast<int>(std::ceil(2.0 * r)) + 2 > HybridScalerArm::kMaxOrthoTaps)
+				return false;
+			const int cfg[4] = { alongX ? 1 : 0, firstPass ? 1 : 0, 0, 0 };
+			const int bounds[4] = { axisLo, axisHi, otherLo, otherHi };
+			const float geom[4] = { static_cast<float>(a0), static_cast<float>(scale), static_cast<float>(r), 0.0f };
+			const pl_shader_desc d[2] = { Sampled("src", src, false), Storage("dst", dst) };
+			const pl_shader_var v[3] = {
+				{ pl_var_ivec4("u_cfg"), cfg, true },
+				{ pl_var_ivec4("u_bounds"), bounds, true },
+				{ pl_var_vec4("u_geom"), geom, true },
+			};
+			return Compute(dispatch, "VideoProcessor hybrid scaler test arm: local range 1D", NONFINITE_GLSL, TA_RANGE_1D_BODY,
+				d, 2, v, 3, (dst->params.w + 15) / 16, (dst->params.h + 15) / 16);
+		}
+	}
+
+	bool Module::MeasureTestArm(const pl_hook_params* p, pl_tex base, int ox, int oy, int w, int h,
+		float sx0, float sy0, float sx1, float sy1, int dw, int dh)
+	{
+		if (!gpu || !p || !p->dispatch || !base || w <= 0 || h <= 0 || dw <= 0 || dh <= 0)
+			return false;
+		const bool isLinear = (p->color.transfer == PL_COLOR_TRC_LINEAR);
+		const enum pl_color_transfer origTrc = p->orig_color ? p->orig_color->transfer : p->color.transfer;
+		const bool isHdrPq = (origTrc == PL_COLOR_TRC_PQ);
+		const float pqScale = static_cast<float>(HybridScalerArm::kPqRefWhiteScale);
+		const int originI[2] = { ox, oy };
+		const int flags[4] = { isLinear ? 1 : 0, isHdrPq ? 1 : 0, 0, 0 };
+		const std::string splitHdr = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
+			std::string(NONFINITE_GLSL) + HybridScalerArm::TransferGlsl();
+
+		if (testArm == AdaptiveDownscale::TestArm::FixedShrink)
+		{
+			if (!Ensure(gpu, taSrcLin, w, h, 4, 32, false, false) ||
+				!Ensure(gpu, taSrcNorm, w, h, 4, 32, false, false) ||
+				!Ensure(gpu, taSrcCarry, w, h, 4, 32, false, false) ||
+				!Ensure(gpu, taFixedLin, dw, dh, 4, 32, false, false) ||
+				!Ensure(gpu, taFixedCode, dw, dh, 4, 32, false, false) ||
+				!Ensure(gpu, taFixedRange, dw, dh, 4, 32, false, false) ||
+				!Ensure(gpu, taCarryOut, dw, dh, 4, 32, false, false))
+				return false;
+			const pl_shader_desc sd[4] = {
+				Sampled("src", base, false),
+				Storage("lin_out", taSrcLin),
+				Storage("code_out", taSrcNorm),
+				Storage("carry_out", taSrcCarry),
+			};
+			const pl_shader_var sv[3] = {
+				{ pl_var_ivec2("u_origin"), originI, true },
+				{ pl_var_ivec4("u_flags"), flags, true },
+				{ pl_var_float("u_pq_scale"), &pqScale, true },
+			};
+			if (!Compute(p->dispatch, "VideoProcessor hybrid scaler test arm: FixedShrink split",
+				splitHdr.c_str(), TA_SPLIT_FIXED_BODY, sd, 4, sv, 3, (w + 15) / 16, (h + 15) / 16))
+				return false;
+			// S1.15 stretched Lanczos3 (radius 3, blur 1.15 -> r = 3.45).
+			const double s115R = static_cast<double>(HybridScalerArm::kFixedShrinkLanczosRadius);
+			const double s115B = HybridScalerArm::kFixedShrinkLanczosStretch;
+			const double rsx0 = static_cast<double>(sx0) - static_cast<double>(ox);
+			const double rsy0 = static_cast<double>(sy0) - static_cast<double>(oy);
+			const double rsx1 = static_cast<double>(sx1) - static_cast<double>(ox);
+			const double rsy1 = static_cast<double>(sy1) - static_cast<double>(oy);
+			if (!TaOrtho2DPass(gpu, p->dispatch, taSrcLin, taTmp, taFixedLin, 0, 0, w, h,
+				rsx0, rsy0, rsx1, rsy1, dw, dh, 0, s115R, s115B, 1.0, 0.0, 0.0))
+				return false;
+			if (!TaOrtho2DPass(gpu, p->dispatch, taSrcNorm, taTmp, taFixedCode, 0, 0, w, h,
+				rsx0, rsy0, rsx1, rsy1, dw, dh, 0, s115R, s115B, 1.0, 0.0, 0.0))
+				return false;
+			// Area box average for BTB/WTW carry (model.py:25-26).
+			if (!TaOrtho2DPass(gpu, p->dispatch, taSrcCarry, taTmp, taCarryOut, 0, 0, w, h,
+				rsx0, rsy0, rsx1, rsy1, dw, dh, 3, 0.5, 1.0, 1.0, 0.0, 0.0))
+				return false;
+			// Local source linear range rng(p, h, w, rad=1.5) (model.py:41-50).
+			if (!Ensure(gpu, taTmp, w, dh, 4, 32, false, false))
+				return false;
+			if (!TaRange1DPass(p->dispatch, taSrcLin, taTmp, false, true, 0, h - 1, 0, w - 1,
+				rsy0, rsy1 - rsy0, dh, HybridScalerArm::kFixedShrinkRangeRadius))
+				return false;
+			if (!TaRange1DPass(p->dispatch, taTmp, taFixedRange, true, false, 0, w - 1, 0, dh - 1,
+				rsx0, rsx1 - rsx0, dw, HybridScalerArm::kFixedShrinkRangeRadius))
+				return false;
+			faithful = taFixedLin;
+			halfFloatPicture = false;
+			taActive = true;
+			taFixedMode = true;
+			taLinearHook = isLinear;
+			taHdrPq = isHdrPq;
+			taEnlargePure = false;
+			taEnlargeHasCarry = false;
+			return true;
+		}
+
+		// Kaiser8EnlargeHybrid ("stN") or Kaiser8EnlargePure ("k4ar").
+		const bool pure = (testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure);
+		if (!Ensure(gpu, taEnlargeSharp, dw, dh, 4, 32, false, false))
+			return false;
+		if (!pure && !Ensure(gpu, taEnlargeSafe, dw, dh, 4, 32, false, false))
+			return false;
+		if (isLinear)
+		{
+			if (!Ensure(gpu, taSrcNorm, w, h, 4, 32, false, false) ||
+				!Ensure(gpu, taSrcCarry, w, h, 4, 32, false, false) ||
+				!Ensure(gpu, taCarryOut, dw, dh, 4, 32, false, false))
+				return false;
+			const pl_shader_desc sd[3] = {
+				Sampled("src", base, false),
+				Storage("code_out", taSrcNorm),
+				Storage("carry_out", taSrcCarry),
+			};
+			const pl_shader_var sv[3] = {
+				{ pl_var_ivec2("u_origin"), originI, true },
+				{ pl_var_ivec4("u_flags"), flags, true },
+				{ pl_var_float("u_pq_scale"), &pqScale, true },
+			};
+			if (!Compute(p->dispatch, "VideoProcessor hybrid scaler test arm: Enlarge split",
+				splitHdr.c_str(), TA_SPLIT_ENLARGE_BODY, sd, 3, sv, 3, (w + 15) / 16, (h + 15) / 16))
+				return false;
+			const double rsx0 = static_cast<double>(sx0) - static_cast<double>(ox);
+			const double rsy0 = static_cast<double>(sy0) - static_cast<double>(oy);
+			const double rsx1 = static_cast<double>(sx1) - static_cast<double>(ox);
+			const double rsy1 = static_cast<double>(sy1) - static_cast<double>(oy);
+			if (!TaOrtho2DPass(gpu, p->dispatch, taSrcNorm, taTmp, taEnlargeSharp, 0, 0, w, h,
+				rsx0, rsy0, rsx1, rsy1, dw, dh, 2,
+				static_cast<double>(HybridScalerArm::kKaiser8Radius), 1.0,
+				HybridScalerArm::kKaiser8Cut, HybridScalerArm::kKaiser8Beta,
+				HybridScalerArm::kEnlargeAntiring))
+				return false;
+			if (!pure && !TaOrtho2DPass(gpu, p->dispatch, taSrcNorm, taTmp, taEnlargeSafe, 0, 0, w, h,
+				rsx0, rsy0, rsx1, rsy1, dw, dh, 1, 2.0, 1.0, 1.0, 0.0,
+				HybridScalerArm::kEnlargeAntiring))
+				return false;
+			if (!TaOrtho2DPass(gpu, p->dispatch, taSrcCarry, taTmp, taCarryOut, 0, 0, w, h,
+				rsx0, rsy0, rsx1, rsy1, dw, dh, pure ? 2 : 1,
+				pure ? static_cast<double>(HybridScalerArm::kKaiser8Radius) : 2.0, 1.0,
+				pure ? HybridScalerArm::kKaiser8Cut : 1.0,
+				pure ? HybridScalerArm::kKaiser8Beta : 0.0,
+				HybridScalerArm::kEnlargeAntiring))
+				return false;
+		}
+		else
+		{
+			if (!TaOrtho2DPass(gpu, p->dispatch, base, taTmp, taEnlargeSharp, ox, oy, w, h,
+				sx0, sy0, sx1, sy1, dw, dh, 2,
+				static_cast<double>(HybridScalerArm::kKaiser8Radius), 1.0,
+				HybridScalerArm::kKaiser8Cut, HybridScalerArm::kKaiser8Beta,
+				HybridScalerArm::kEnlargeAntiring))
+				return false;
+			if (!pure && !TaOrtho2DPass(gpu, p->dispatch, base, taTmp, taEnlargeSafe, ox, oy, w, h,
+				sx0, sy0, sx1, sy1, dw, dh, 1, 2.0, 1.0, 1.0, 0.0,
+				HybridScalerArm::kEnlargeAntiring))
+				return false;
+		}
+		faithful = taEnlargeSharp;
+		halfFloatPicture = false;
+		taActive = true;
+		taFixedMode = false;
+		taLinearHook = isLinear;
+		taHdrPq = isHdrPq;
+		taEnlargePure = pure;
+		taEnlargeHasCarry = isLinear;
+		return true;
+	}
+
+	pl_hook_res Module::BlendTestArm(const pl_hook_params* p, pl_tex out, int w, int h)
+	{
+		const pl_hook_res unchanged = Unchanged(p);
+		const float dw = static_cast<float>(std::abs(dstRect.x1 - dstRect.x0));
+		const float dh = static_cast<float>(std::abs(dstRect.y1 - dstRect.y0));
+		const float srcOrigin[2] = { srcRect.x0, srcRect.y0 };
+		const float srcPerDst[2] = { dw > 0.0f ? (srcRect.x1 - srcRect.x0) / dw : 1.0f,
+			dh > 0.0f ? (srcRect.y1 - srcRect.y0) / dh : 1.0f };
+		const float srcSize[2] = { srcRect.x1 - srcRect.x0, srcRect.y1 - srcRect.y0 };
+		const int isLinearI = taLinearHook ? 1 : 0;
+		const int isHdrPqI = taHdrPq ? 1 : 0;
+		const float pqScale = static_cast<float>(HybridScalerArm::kPqRefWhiteScale);
+		const float invPqScale = static_cast<float>(1.0 / HybridScalerArm::kPqRefWhiteScale);
+		const GuardTransferParams rsTransfer = GuardTransfer(p->orig_color ? *p->orig_color : p->color);
+		const float gdMode = (p->color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f : (domain.mode >= 0.5f ? 2.0f : 0.0f);
+		const bool grainPublished = !taEnlargePure && grainLevel.level != nullptr;
+		const bool grainHasOrigin = grainPublished && (grainLevel.originPx[0] != 0 || grainLevel.originPx[1] != 0);
+		const bool useMap = taFixedMode && mapState == MapState::Used && mapReady && mapSequence == sequence;
+		const bool useMapNls = useMap && mapNls.valid;
+		const bool useGrainLevelNls = grainPublished && grainLevel.nls.valid;
+		const bool anyNlsHelper = useMapNls || useGrainLevelNls;
+		const NlsMaskMapping::Mapping& activeNls = useMapNls ? mapNls : grainLevel.nls;
+		const float nlsActive = useMapNls ? 1.0f : 0.0f;
+		const float grainNlsActive = useGrainLevelNls ? 1.0f : 0.0f;
+		const float nlsCurve = static_cast<float>(activeNls.curve);
+		const float nlsGeometry = static_cast<float>(activeNls.geometry);
+		const float nlsScale[2] = { static_cast<float>(activeNls.xScale), static_cast<float>(activeNls.yScale) };
+		const float nlsProtect[2] = { static_cast<float>(activeNls.xProtect), static_cast<float>(activeNls.yProtect) };
+		const pl_rect2df& sc = mapSourceCrop;
+		const float crop[4] = { sc.x0, sc.y0, sc.x1 - sc.x0, sc.y1 - sc.y0 };
+		const float mapBlockPxVal = mapBlockPx > 0.0f ? mapBlockPx : 16.0f;
+		const pl_rect2df& gc = grainLevel.sourceCrop;
+		const float grainCrop[4] = { gc.x0, gc.y0, gc.x1 - gc.x0, gc.y1 - gc.y0 };
+		const float grainLevelScale = GrainLevelEnergyScale(grainLevel.codeToEightBit);
+		const float grainBlockPx = static_cast<float>(grainLevel.blockPx > 0 ? grainLevel.blockPx : 16);
+		const float grainOrigin[2] = { static_cast<float>(grainLevel.originPx[0]), static_cast<float>(grainLevel.originPx[1]) };
+		static const std::string nlsHeader = std::string("#define AD_HAS_NLS 1\n") + OcclusionMask::NlsMapGlsl();
+
+		motionFloorUsed = false;
+		motionFloorCause.clear();
+		publishedGrainUsed = grainPublished;
+		publishedGrainDomainRefused = false;
+		stats.valid = true;
+		stats.grainBound = grainPublished;
+		stats.grainFromShared = grainPublished;
+		stats.grainScale = grainPublished ? 1.0f : settings.grainFloor;
+		stats.meanW = taFixedMode ? (static_cast<float>(HybridScalerArm::kFixedShrinkSsimWeight) * stats.grainScale)
+			: (taEnlargePure ? 1.0f : stats.grainScale);
+		stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
+
+		{
+			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+			if (cf.Valid() && cf.serial != 0u)
+				paramSsboPool.BeginRenderFrame(cf.serial);
+			else
+				paramSsboPool.BeginFrame();
+		}
+
+		if (taFixedMode)
+		{
+			if (!Ensure(gpu, taFixedPreGb, w, h, 4, 32, false, false))
+			{
+				++failures;
+				return unchanged;
+			}
+			std::vector<pl_shader_desc> d = {
+				Sampled("hooked", p->tex, false),
+				Sampled("fixed_lin", taFixedLin, false),
+				Sampled("fixed_code", taFixedCode, false),
+				Sampled("fixed_range", taFixedRange, false),
+				Sampled("edge", edge, true),
+				Storage("pre_gb_out", taFixedPreGb),
+			};
+			if (grainPublished) d.push_back(Sampled("grain_level", grainLevel.level, false));
+			if (useMap) d.push_back(Sampled("grain_map", map[mapIndex], false));
+
+			std::vector<pl_shader_var> v = {
+				{ pl_var_vec2("src_origin"), srcOrigin, true },
+				{ pl_var_vec2("src_per_dst"), srcPerDst, true },
+				{ pl_var_vec2("edge_origin"), edgeOrigin, true },
+				{ pl_var_int("is_linear"), &isLinearI, true },
+				{ pl_var_int("is_hdr_pq"), &isHdrPqI, true },
+				{ pl_var_float("pq_scale"), &pqScale, true },
+				{ pl_var_float("grain_floor"), &settings.grainFloor, true },
+			};
+			if (useMap || grainPublished)
+				v.push_back({ pl_var_vec2("src_size"), srcSize, true });
+			if (useMap)
+			{
+				v.push_back({ pl_var_vec4("crop"), crop, true });
+				v.push_back({ pl_var_float("map_block_px"), &mapBlockPxVal, true });
+				v.push_back({ pl_var_float("nls_active"), &nlsActive, true });
+			}
+			if (useMap || anyNlsHelper)
+			{
+				v.push_back({ pl_var_float("nls_curve"), &nlsCurve, true });
+				v.push_back({ pl_var_float("nls_geometry"), &nlsGeometry, true });
+				v.push_back({ pl_var_vec2("nls_scale"), nlsScale, true });
+				v.push_back({ pl_var_vec2("nls_protect"), nlsProtect, true });
+			}
+			if (grainPublished)
+			{
+				v.push_back({ pl_var_vec4("grain_crop"), grainCrop, true });
+				v.push_back({ pl_var_float("grain_lo"), &settings.grainLo, true });
+				v.push_back({ pl_var_float("grain_hi"), &settings.grainHi, true });
+				v.push_back({ pl_var_float("grain_level_scale"), &grainLevelScale, true });
+				v.push_back({ pl_var_float("grain_block_px"), &grainBlockPx, true });
+				if (grainHasOrigin)
+					v.push_back({ pl_var_vec2("grain_origin"), grainOrigin, true });
+				v.push_back({ pl_var_float("grain_nls_active"), &grainNlsActive, true });
+				v.push_back({ pl_var_float("gd_mode"), &gdMode, true });
+				v.push_back({ pl_var_float("gd_trc"), &rsTransfer.mode, true });
+				v.push_back({ pl_var_float("gd_a"), &rsTransfer.a, true });
+				v.push_back({ pl_var_float("gd_b"), &rsTransfer.b, true });
+				v.push_back({ pl_var_float("gd_g"), &rsTransfer.g, true });
+			}
+			const std::string hdr = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
+				std::string(NONFINITE_GLSL) + HybridScalerArm::TransferGlsl() +
+				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") +
+					(grainHasOrigin ? "#define AD_GRAIN_ORG grain_origin\n" : "") +
+					HybridBlend::EdgeRampGlsl() + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
+				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
+				(anyNlsHelper ? nlsHeader : std::string());
+			if (!VpvGpu::PassWithParamSsboOverflow(gpu, p->dispatch, paramSsboPool,
+				"VideoProcessor hybrid scaler test arm: FixedShrink pre-giveback",
+				hdr, TA_FIXED_PREGB_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
+				(w + 15) / 16, (h + 15) / 16))
+			{
+				++failures;
+				return unchanged;
+			}
+			const int gbFlags[4] = { isLinearI, isHdrPqI, 0, 0 };
+			const pl_shader_desc gbd[6] = {
+				Sampled("pre_gb", taFixedPreGb, false),
+				Sampled("fixed_lin", taFixedLin, false),
+				Sampled("fixed_range", taFixedRange, false),
+				Sampled("carry_out", taCarryOut, false),
+				Sampled("hooked", p->tex, false),
+				Storage("dst", out),
+			};
+			const pl_shader_var gbv[2] = {
+				{ pl_var_ivec4("u_flags"), gbFlags, true },
+				{ pl_var_float("u_inv_pq_scale"), &invPqScale, true },
+			};
+			const std::string gbHdr = std::string(NONFINITE_GLSL) + HybridScalerArm::TransferGlsl();
+			if (!Compute(p->dispatch, "VideoProcessor hybrid scaler test arm: FixedShrink giveback",
+				gbHdr.c_str(), TA_FIXED_GIVEBACK_BODY, gbd, 6, gbv, 2, (w + 15) / 16, (h + 15) / 16))
+			{
+				++failures;
+				return unchanged;
+			}
+		}
+		else
+		{
+			std::vector<pl_shader_desc> d = {
+				Sampled("hooked", p->tex, false),
+				Sampled("enlarge_sharp", taEnlargeSharp, false),
+				Storage("dst", out),
+			};
+			if (!taEnlargePure)
+			{
+				d.push_back(Sampled("enlarge_safe", taEnlargeSafe, false));
+				d.push_back(Sampled("edge", edge, true));
+				if (grainPublished)
+					d.push_back(Sampled("grain_level", grainLevel.level, false));
+			}
+			if (taEnlargeHasCarry)
+				d.push_back(Sampled("enlarge_carry", taCarryOut, false));
+
+			std::vector<pl_shader_var> v;
+			if (!taEnlargePure)
+			{
+				v.push_back({ pl_var_vec2("src_origin"), srcOrigin, true });
+				v.push_back({ pl_var_vec2("src_per_dst"), srcPerDst, true });
+				v.push_back({ pl_var_vec2("edge_origin"), edgeOrigin, true });
+				v.push_back({ pl_var_float("grain_floor"), &settings.grainFloor, true });
+				if (grainPublished)
+				{
+					v.push_back({ pl_var_vec2("src_size"), srcSize, true });
+					v.push_back({ pl_var_vec4("grain_crop"), grainCrop, true });
+					v.push_back({ pl_var_float("grain_lo"), &settings.grainLo, true });
+					v.push_back({ pl_var_float("grain_hi"), &settings.grainHi, true });
+					v.push_back({ pl_var_float("grain_level_scale"), &grainLevelScale, true });
+					v.push_back({ pl_var_float("grain_block_px"), &grainBlockPx, true });
+					if (grainHasOrigin)
+						v.push_back({ pl_var_vec2("grain_origin"), grainOrigin, true });
+					v.push_back({ pl_var_float("grain_nls_active"), &grainNlsActive, true });
+					v.push_back({ pl_var_float("gd_mode"), &gdMode, true });
+					v.push_back({ pl_var_float("gd_trc"), &rsTransfer.mode, true });
+					v.push_back({ pl_var_float("gd_a"), &rsTransfer.a, true });
+					v.push_back({ pl_var_float("gd_b"), &rsTransfer.b, true });
+					v.push_back({ pl_var_float("gd_g"), &rsTransfer.g, true });
+				}
+				if (useGrainLevelNls)
+				{
+					v.push_back({ pl_var_float("nls_curve"), &nlsCurve, true });
+					v.push_back({ pl_var_float("nls_geometry"), &nlsGeometry, true });
+					v.push_back({ pl_var_vec2("nls_scale"), nlsScale, true });
+					v.push_back({ pl_var_vec2("nls_protect"), nlsProtect, true });
+				}
+			}
+			if (taEnlargeHasCarry)
+			{
+				v.push_back({ pl_var_int("is_hdr_pq"), &isHdrPqI, true });
+				v.push_back({ pl_var_float("inv_pq_scale"), &invPqScale, true });
+			}
+			const std::string hdr = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
+				std::string(NONFINITE_GLSL) +
+				(taEnlargeHasCarry ? (std::string("#define TA_IS_LINEAR 1\n") + HybridScalerArm::TransferGlsl()) : std::string()) +
+				(taEnlargePure ? std::string("#define TA_ENLARGE_PURE 1\n") : std::string()) +
+				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") +
+					(grainHasOrigin ? "#define AD_GRAIN_ORG grain_origin\n" : "") +
+					HybridBlend::EdgeRampGlsl() + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
+				(useGrainLevelNls ? nlsHeader : std::string());
+			if (!VpvGpu::PassWithParamSsboOverflow(gpu, p->dispatch, paramSsboPool,
+				taEnlargePure ? "VideoProcessor hybrid scaler test arm: Kaiser8 pure" : "VideoProcessor hybrid scaler test arm: Kaiser8 hybrid",
+				hdr, TA_ENLARGE_BLEND_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
+				(w + 15) / 16, (h + 15) / 16))
+			{
+				++failures;
+				return unchanged;
+			}
+		}
+
+		grainFieldFreshForFrame = false;
+		grainLevelFreshForFrame = false;
+		motionFreshForFrame = false;
+		pl_hook_res res{};
+		res.output = PL_HOOK_SIG_TEX;
+		res.tex = out;
+		res.repr = p->repr;
+		res.color = p->color;
+		res.components = p->components;
+		res.rect = p->rect;
+		return res;
 	}
 }

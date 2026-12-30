@@ -37,6 +37,11 @@ namespace ScalerKernels
 			out = DilatedLanczos3AliasSafe();
 			return true;
 		}
+		if (v == "ks4_95_5" || v == "kaiser4_95_5")
+		{
+			out = Kaiser8Enlarge95Beta5();
+			return true;
+		}
 		const char* tableName = nullptr;
 		if (v == "lanczos2") tableName = "lanczos2";
 		else if (v == "lanczos3") tableName = "lanczos3";
@@ -95,6 +100,19 @@ namespace ScalerKernels
 		s.blur = kDilatedLanczos3Blur;
 		return s;
 	}
+
+	Spec Kaiser8Enlarge95Beta5()
+	{
+		Spec s;
+		s.kind = Kind::KaiserSinc;
+		s.radius = 4;
+		s.B = 0.0;
+		s.C = 0.0;
+		s.blur = 1.0;
+		s.cut = 0.95;
+		s.beta = 5.0;
+		return s;
+	}
 }
 
 namespace ScalerPass
@@ -108,6 +126,7 @@ namespace ScalerPass
 			switch (k)
 			{
 			case ScalerKernels::Kind::Lanczos: return "lanczos";
+			case ScalerKernels::Kind::KaiserSinc: return "kaiser_sinc";
 			case ScalerKernels::Kind::CatmullRom: return "catmull_rom";
 			case ScalerKernels::Kind::Bicubic: return "bicubic";
 			case ScalerKernels::Kind::Hermite: return "hermite";
@@ -538,6 +557,23 @@ color = vec4(
 		}
 		const pl_filter_function kBilinearExact = { "bilinear_exact", 2.0f, false, {}, {}, BilinearExactWeight };
 
+		double KaiserSincWeight(const pl_filter_ctx* f, double x)
+		{
+			const double r = (f && f->radius > 0.0f) ? static_cast<double>(f->radius) : 4.0;
+			const double cut = f ? static_cast<double>(f->params[0]) : 1.0;
+			const double beta = f ? static_cast<double>(f->params[1]) : 0.0;
+			const double ax = x < 0.0 ? -x : x;
+			if (!(ax < r))
+				return 0.0;
+			const double u = ax / r;
+			const double arg = 1.0 - u * u;
+			const double rad = arg > 0.0 ? std::sqrt(arg) : 0.0;
+			const double i0b = ScalerKernels::BesselI0(beta);
+			const double win = (i0b > 0.0 && std::isfinite(i0b)) ? (ScalerKernels::BesselI0(beta * rad) / i0b) : 0.0;
+			return ScalerKernels::Sinc(ax * cut) * win;
+		}
+		const pl_filter_function kKaiserSinc = { "kaiser_sinc", 4.0f, true, { true, true }, { 0.95f, 5.0f }, KaiserSincWeight };
+
 		// True when libplacebo's ortho sampler will NOT use the half-fetch hardware-bilinear
 		// path for this filter (it does so exactly when radius == radius_zero).
 		bool ExactTapsTaken(const pl_filter_config& cfg)
@@ -597,6 +633,16 @@ color = vec4(
 		case ScalerKernels::Kind::Lanczos:
 			c = pl_filter_lanczos;
 			c.radius = static_cast<float>(spec.radius);
+			break;
+		case ScalerKernels::Kind::KaiserSinc:
+			c.name = "kaiser_sinc";
+			c.description = "Kaiser-windowed sinc";
+			c.allowed = PL_FILTER_SCALING;
+			c.recommended = PL_FILTER_UPSCALING;
+			c.kernel = &kKaiserSinc;
+			c.radius = static_cast<float>(spec.radius);
+			c.params[0] = static_cast<float>(spec.cut);
+			c.params[1] = static_cast<float>(spec.beta);
 			break;
 		case ScalerKernels::Kind::CatmullRom: c = pl_filter_catmull_rom; break;
 		case ScalerKernels::Kind::Bicubic:

@@ -16,9 +16,10 @@
 
 namespace ScalerKernels
 {
-	enum class Kind { Lanczos, CatmullRom, Bicubic, Hermite, Bilinear, EwaLanczosSharp };
+	enum class Kind { Lanczos, CatmullRom, Bicubic, Hermite, Bilinear, EwaLanczosSharp, KaiserSinc };
 
-	// radius is used by Lanczos only (the others are fixed); B and C by Bicubic only.
+	// radius is used by Lanczos and KaiserSinc (the others are fixed); B and C by Bicubic only;
+	// cut and beta by KaiserSinc only (cut = fraction of Nyquist, beta = Kaiser window shape).
 	struct Spec
 	{
 		Kind kind = Kind::Lanczos;
@@ -26,6 +27,8 @@ namespace ScalerKernels
 		double B = 0.0;
 		double C = 0.5;
 		double blur = 1.0;   // Wave-2 support dilation (1.0 = cardinal; 8.0 / 7.0 = alias-safe dilated Lanczos3)
+		double cut = 1.0;    // KaiserSinc sinc cutoff fraction of Nyquist (0.95 for ks4@.95,5)
+		double beta = 0.0;   // KaiserSinc Kaiser window beta (5.0 for ks4@.95,5)
 	};
 
 	inline double EffectiveBlur(const Spec& s)
@@ -42,6 +45,7 @@ namespace ScalerKernels
 		switch (s.kind)
 		{
 		case Kind::Lanczos: return s.radius * b;
+		case Kind::KaiserSinc: return s.radius * b;
 		case Kind::Bilinear: return 1.0 * b;
 		case Kind::EwaLanczosSharp: return 3.2383154841662362 * b;
 		default: return 2.0 * b;
@@ -52,6 +56,27 @@ namespace ScalerKernels
 	{
 		const double pi = 3.14159265358979323846;
 		return std::fabs(x) < 1e-12 ? 1.0 : std::sin(pi * x) / (pi * x);
+	}
+
+	// Modified Bessel function of the first kind, order 0: I0(x) = sum_{k>=0} ((x^2/4)^k / (k!)^2).
+	// Converges to machine epsilon (~1e-16) for |x| <= 20 in < 40 iterations.
+	inline double BesselI0(double x)
+	{
+		if (!std::isfinite(x))
+			return 0.0;
+		const double ax = std::fabs(x);
+		const double t = 0.25 * ax * ax;
+		double sum = 1.0;
+		double term = 1.0;
+		for (int k = 1; k <= 200; ++k)
+		{
+			const double kd = static_cast<double>(k);
+			term *= t / (kd * kd);
+			sum += term;
+			if (term <= 1e-16 * sum || !std::isfinite(sum))
+				break;
+		}
+		return sum;
 	}
 
 	// Mitchell-Netravali family; the same expression as KernelInverse's Bicubic().
@@ -73,6 +98,18 @@ namespace ScalerKernels
 		switch (s.kind)
 		{
 		case Kind::Lanczos: return std::fabs(x) < s.radius ? Sinc(x) * Sinc(x / s.radius) : 0.0;
+		case Kind::KaiserSinc:
+		{
+			const double r = static_cast<double>(s.radius);
+			if (!(r > 0.0) || !(std::fabs(x) < r))
+				return 0.0;
+			const double u = x / r;
+			const double arg = 1.0 - u * u;
+			const double rad = arg > 0.0 ? std::sqrt(arg) : 0.0;
+			const double i0b = BesselI0(s.beta);
+			const double win = (i0b > 0.0 && std::isfinite(i0b)) ? (BesselI0(s.beta * rad) / i0b) : 0.0;
+			return Sinc(x * s.cut) * win;
+		}
 		case Kind::CatmullRom: return Cubic(0.0, 0.5, x);
 		case Kind::Bicubic: return Cubic(s.B, s.C, x);
 		case Kind::Hermite: return Cubic(0.0, 0.0, x);   // 2x^3 - 3x^2 + 1
@@ -146,6 +183,7 @@ namespace ScalerKernels
 	Spec DefaultAliasSafe();
 	Spec MitchellAliasSafe();
 	Spec DilatedLanczos3AliasSafe();
+	Spec Kaiser8Enlarge95Beta5();
 
 	// The 2x upscale phase filter at source offset `s` (-0.25 / +0.25: KernelInverse's two phases): taps
 	// 2 * radius + 3 starting at first = -radius - 1, normalised, as KernelInverse::Make().
@@ -156,7 +194,8 @@ namespace ScalerKernels
 	};
 	inline PhaseTaps Phase(const Spec& spec, double s)
 	{
-		const int baseR = spec.kind == Kind::Bilinear ? 1 : spec.kind == Kind::Lanczos ? spec.radius : 2;
+		const int baseR = spec.kind == Kind::Bilinear ? 1 :
+			(spec.kind == Kind::Lanczos || spec.kind == Kind::KaiserSinc) ? spec.radius : 2;
 		const double b = EffectiveBlur(spec);
 		const int radius = (std::fabs(b - 1.0) > 1e-12)
 			? (std::max)(1, static_cast<int>(std::ceil(static_cast<double>(baseR) * b - 1e-12)))

@@ -10,6 +10,7 @@
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleCut.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleSettings.h>
+#include <VP-V/modules/scaling/output/HybridScalerTestArm.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/modules/input/source_analysis/regions/MeasureDomain.h>
 #include <VP-V/modules/scaling/output/EdgeMapStageOrdinal.h>
@@ -470,10 +471,16 @@ namespace AdaptiveDownscale
 			mixFloat(motion.scaleToSourcePx);
 			mix(static_cast<uint64_t>(motion.focusW));
 			mix(static_cast<uint64_t>(motion.focusH));
+			if (testArm != AdaptiveDownscale::TestArm::Off)
+				mix(static_cast<uint64_t>(testArm));
 			return h ? h : 1ull;
 		}
 		// True when the last measured frame downscaled (the blend ran on it).
 		bool Active() const { return active; }
+		// Test-build-only hybrid scaler arms (Claude Order B, Entry #43).
+		// Default is Off (100% behaviorally and numerically identical to base 985feb71c).
+		void SetTestArmForTestBuild(AdaptiveDownscale::TestArm arm) { testArm = arm; }
+		AdaptiveDownscale::TestArm TestArm() const { return testArm; }
 		// F121: callers running non-main passes (e.g. Path::Extra) pass false so residualSequence / rs_prev are never advanced.
 		void SetAllowResidualStore(bool allow) { allowResidualStore = allow; }
 		bool AllowResidualStore() const { return allowResidualStore; }
@@ -498,6 +505,9 @@ namespace AdaptiveDownscale
 		bool ResolveCut();
 		bool UpdateMap(pl_dispatch dispatch, bool advance);
 		bool UpdateMotionMap(pl_dispatch dispatch, bool advance);
+		bool MeasureTestArm(const pl_hook_params* p, pl_tex base, int ox, int oy, int w, int h,
+			float sx0, float sy0, float sx1, float sy1, int dw, int dh);
+		pl_hook_res BlendTestArm(const pl_hook_params* p, pl_tex out, int w, int h);
 
 		pl_hook measure{};
 		pl_hook blend{};
@@ -585,5 +595,24 @@ namespace AdaptiveDownscale
 		float motionShutterDuty = 0.5f;
 		float motionSigmaGradFloor = 0.0f;
 		std::string edgeMapStatus;           // the status line of the edge map's source (empty: served by the memo)
+		// Test-build-only hybrid scaler arm state (zero allocations when testArm == Off).
+		AdaptiveDownscale::TestArm testArm = AdaptiveDownscale::TestArm::Off;
+		pl_tex taTmp = nullptr;
+		pl_tex taSrcLin = nullptr;
+		pl_tex taSrcNorm = nullptr;
+		pl_tex taSrcCarry = nullptr;
+		pl_tex taCarryOut = nullptr;
+		pl_tex taFixedLin = nullptr;
+		pl_tex taFixedCode = nullptr;
+		pl_tex taFixedRange = nullptr;
+		pl_tex taFixedPreGb = nullptr;
+		pl_tex taEnlargeSafe = nullptr;
+		pl_tex taEnlargeSharp = nullptr;
+		bool taActive = false;
+		bool taFixedMode = false;
+		bool taLinearHook = false;
+		bool taHdrPq = false;
+		bool taEnlargePure = false;
+		bool taEnlargeHasCarry = false;
 	};
 }
