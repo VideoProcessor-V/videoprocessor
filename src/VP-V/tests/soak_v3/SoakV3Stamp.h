@@ -60,11 +60,14 @@ struct StampLevels {
     static constexpr double kNormHi      = 0.55;
     static constexpr double kMinContrast = 0.25;
 
-    // Per-cell valid bit band margins derived from signal quantization and blend physics (M7):
-    // Worst-case 8-bit limited quantization + bilinear warp interior edge bleed is <= 6% of contrast,
-    // while the smallest linear frame-blend fault required to reject is 10% (alpha = 0.10).
-    // Valid 0 must lie in [lo - outerTol, lo + margin], valid 1 in [hi - margin, hi + outerTol],
-    // leaving a deadband (lo + margin, hi - margin) of 84% of contrast where any cell marks Mixed.
+    // Per-cell valid bit band margins derived from signal quantization and blend physics (M7 / M28):
+    // - kBitBandMarginFrac (0.08): worst-case 8-bit limited quantization + bilinear warp interior
+    //   edge bleed is <= 6% of contrast; 8% absorbs that while keeping a 84%-of-contrast deadband
+    //   (lo + 0.08, hi - 0.08) that catches the smallest required blend fault (alpha = 0.10).
+    // - kBitOuterTolFrac (0.15): outer overshoot/undershoot allowance beyond the nominal low/high
+    //   levels, derived from Gibbs/Lanczos ringing bound (~10% peak overshoot on a hard unit step)
+    //   plus 8-bit limited quantization + PQ/sRGB transfer curvature (~5%): 0.10 + 0.05 = 0.15.
+    // Valid 0 must lie in [lo - outerTol, lo + margin], valid 1 in [hi - margin, hi + outerTol].
     static constexpr double kBitBandMarginFrac   = 0.08;
     static constexpr double kBitOuterTolFrac     = 0.15;
 

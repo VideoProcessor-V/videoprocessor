@@ -284,6 +284,13 @@ bool IsSubstantiallyOccluded(const Rect& copyRect, uint32_t uPx,
                              const std::vector<ManifestBox>& manifest) noexcept {
     const uint64_t stampArea = copyRect.Area();
     if (stampArea == 0u || manifest.empty()) return false;
+    const Rect syncRect{
+        copyRect.x + uPx,
+        copyRect.y,
+        StampLayout::kDataCols * uPx,
+        uPx
+    };
+    const uint64_t syncArea = syncRect.Area();
     const Rect payloadRect = GetPayloadRect(copyRect, uPx);
     const uint64_t payloadArea = payloadRect.Area();
 
@@ -301,20 +308,23 @@ bool IsSubstantiallyOccluded(const Rect& copyRect, uint32_t uPx,
     }
 
     uint64_t uniqueBoxOverlap = 0u;
+    uint64_t uniqueSyncOverlap = 0u;
     uint64_t uniqueDataOverlap = 0u;
     for (uint32_t dy = 0; dy < copyRect.h; ++dy) {
         const uint32_t py = copyRect.y + dy;
+        const bool inSyncY =
+            !syncRect.Empty() && py >= syncRect.y && py < (syncRect.y + syncRect.h);
         const bool inPayloadY =
             !payloadRect.Empty() && py >= payloadRect.y && py < (payloadRect.y + payloadRect.h);
         const uint8_t* row = covered.data() + static_cast<size_t>(dy) * copyRect.w;
         for (uint32_t dx = 0; dx < copyRect.w; ++dx) {
             if (!row[dx]) continue;
             ++uniqueBoxOverlap;
-            if (inPayloadY) {
-                const uint32_t px = copyRect.x + dx;
-                if (px >= payloadRect.x && px < (payloadRect.x + payloadRect.w)) {
-                    ++uniqueDataOverlap;
-                }
+            const uint32_t px = copyRect.x + dx;
+            if (inSyncY && px >= syncRect.x && px < (syncRect.x + syncRect.w)) {
+                ++uniqueSyncOverlap;
+            } else if (inPayloadY && px >= payloadRect.x && px < (payloadRect.x + payloadRect.w)) {
+                ++uniqueDataOverlap;
             }
         }
     }
@@ -322,11 +332,15 @@ bool IsSubstantiallyOccluded(const Rect& copyRect, uint32_t uPx,
     const bool boxSubstantial =
         uniqueBoxOverlap * StampLayout::kOcclusionBoxDenominator >=
         stampArea * StampLayout::kOcclusionBoxNumerator;
+    const bool syncSubstantial =
+        (syncArea > 0u) &&
+        (uniqueSyncOverlap * StampLayout::kOcclusionDataDenominator >=
+         syncArea * StampLayout::kOcclusionDataNumerator);
     const bool dataSubstantial =
         (payloadArea > 0u) &&
         (uniqueDataOverlap * StampLayout::kOcclusionDataDenominator >=
          payloadArea * StampLayout::kOcclusionDataNumerator);
-    return boxSubstantial || dataSubstantial;
+    return boxSubstantial || syncSubstantial || dataSubstantial;
 }
 
 uint16_t Crc16CcittFalse(const uint8_t* data, size_t len) noexcept {

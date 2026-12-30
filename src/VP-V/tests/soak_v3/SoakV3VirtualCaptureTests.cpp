@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -625,7 +626,13 @@ public:
             Assert::AreEqual(uint64_t{ 4 }, dev->InjectedDropCount());
             Assert::AreEqual(uint64_t{ 0 }, dev->InjectedMissedCount());
             Assert::AreEqual(uint64_t{ 0 }, dev->LateDeliveryCount());
-            Assert::AreEqual(size_t{ 8 }, cb.SnapshotFrames().size());
+            const auto dropFrames = cb.SnapshotFrames();
+            const uint64_t expectedDropCounters[] = { 0u, 1u, 3u, 4u, 6u, 7u, 9u, 10u };
+            Assert::AreEqual(size_t{ 8 }, dropFrames.size());
+            for (size_t i = 0u; i < 8u; ++i) {
+                Assert::AreEqual(expectedDropCounters[i], dropFrames[i].counter,
+                                 L"M21 dropEveryN=3 must deliver exact frame counters");
+            }
         }
 
         // 2. missEveryN = 4 over 12 frames -> misses indices 3, 7, 11 (3 misses, 9 delivered).
@@ -651,13 +658,20 @@ public:
             Assert::AreEqual(uint64_t{ 3 }, dev->InjectedMissedCount());
             Assert::AreEqual(uint64_t{ 0 }, dev->InjectedDropCount());
             Assert::AreEqual(uint64_t{ 0 }, dev->LateDeliveryCount());
-            Assert::AreEqual(size_t{ 9 }, cb.SnapshotFrames().size());
+            const auto missFrames = cb.SnapshotFrames();
+            const uint64_t expectedMissCounters[] = { 0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u };
+            Assert::AreEqual(size_t{ 9 }, missFrames.size());
+            for (size_t i = 0u; i < 9u; ++i) {
+                Assert::AreEqual(expectedMissCounters[i], missFrames[i].counter,
+                                 L"M21 missEveryN=4 must deliver exact frame counters");
+            }
         }
 
         // 3. lateEveryN = 4, lateDelayMs = 60.0 at 30 fps (period = 33.33 ms) over 10 frames:
         //    Frames 3 and 7 are injected late. Subsequent non-injected frames (4 and 8) MUST NOT
-        //    fire in a near-zero catch-up burst (spacing >= 0.5 * periodMs) and BehindScheduleCount()
-        //    must remain 0.
+        //    fire in a near-zero catch-up burst (spacing >= 0.5 * periodMs), BehindScheduleCount()
+        //    must remain 0, arrival delay on 3 and 7 must be >= lateDelayMs - 10 ms, and scheduled
+        //    timestamps must match exact t0 + i * period within <= 1 QPC tick (no permanent drift).
         {
             VirtualCaptureConfig cfg{};
             cfg.width = 160u;
@@ -689,7 +703,21 @@ public:
             LARGE_INTEGER freq{};
             QueryPerformanceFrequency(&freq);
             const double qpcFreq = static_cast<double>((std::max)(int64_t{ 1 }, freq.QuadPart));
-            const double minPostLateGapMs = 0.5 * (1000.0 / 30.0); // 16.67 ms (burst is < 1 ms)
+            const double periodMs = 1000.0 / 30.0;
+            const double minPostLateGapMs = 0.5 * periodMs; // 16.67 ms (burst is < 1 ms)
+            const int64_t t0Arrival = frames[0].arrivalQpc;
+            const int64_t t0Ts = static_cast<int64_t>(frames[0].timestamp);
+
+            const size_t lateIndices[2] = { size_t{ 3 }, size_t{ 7 } };
+            for (size_t idx = 0u; idx < 2u; ++idx) {
+                const size_t lateIdx = lateIndices[idx];
+                const double arrivalOffsetMs =
+                    static_cast<double>(frames[lateIdx].arrivalQpc - t0Arrival) * 1000.0 / qpcFreq;
+                const double nominalMs = static_cast<double>(lateIdx) * periodMs;
+                Assert::IsTrue(
+                    (arrivalOffsetMs - nominalMs) >= (cfg.lateDelayMs - 10.0),
+                    L"M21 injected late frame must actually arrive >= lateDelayMs - 10 ms late");
+            }
             const size_t postLateIndices[2] = { size_t{ 4 }, size_t{ 8 } };
             for (size_t idx = 0u; idx < 2u; ++idx) {
                 const size_t postLateIdx = postLateIndices[idx];
@@ -700,15 +728,56 @@ public:
                     gapMs >= minPostLateGapMs,
                     L"Frame immediately following injectLate must not burst (< 0.5 * periodMs)");
             }
-            for (size_t i = 1u; i < frames.size(); ++i) {
-                Assert::IsTrue(frames[i].timestamp > frames[i - 1u].timestamp,
-                               L"Scheduled capture timestamps must remain strictly increasing");
+            for (size_t i = 0u; i < frames.size(); ++i) {
+                if (i > 0u) {
+                    Assert::IsTrue(frames[i].timestamp > frames[i - 1u].timestamp,
+                                   L"Scheduled capture timestamps must remain strictly increasing");
+                }
+                const double exactDelta = (qpcFreq * static_cast<double>(i)) / 30.0;
+                const int64_t actualDelta = static_cast<int64_t>(frames[i].timestamp) - t0Ts;
+                Assert::IsTrue(
+                    std::fabs(static_cast<double>(actualDelta) - exactDelta) <= 1.0,
+                    L"M21 scheduled capture timestamps must match t0 + i * period within <= 1 QPC tick");
             }
+            // M1/M21: Confirm arrival of frame 9 has NOT permanently drifted by 2 * lateDelayMs (120 ms).
+            const double frame9DelayMs =
+                (static_cast<double>(frames[9].arrivalQpc - t0Arrival) * 1000.0 / qpcFreq) - (9.0 * periodMs);
+            Assert::IsTrue(
+                frame9DelayMs < (cfg.lateDelayMs + 25.0),
+                L"M1/M21 frame 9 must recover smoothly and NOT drift forward by 2 * lateDelayMs");
+        }
+
+        // 4. M25: lateDelayMs == 0.0 with lateEveryN = 2 MUST leave LateDeliveryCount() == 0.
+        {
+            VirtualCaptureConfig cfg{};
+            cfg.width = 160u;
+            cfg.height = 120u;
+            cfg.fps = filesource::RationalRate{ 60u, 1u };
+            cfg.pixelFormat = VirtualPixelFormat::BGRA8;
+            cfg.ringBufferCount = 16u;
+            cfg.maxFrames = 6u;
+            cfg.lateEveryN = 2u;
+            cfg.lateDelayMs = 0.0;
+
+            ScopedVirtualDevice dev(new VirtualCaptureDevice(cfg));
+            Assert::IsTrue(dev->CanCapture());
+            RecordingCaptureCallback cb;
+            dev->SetCallbackHandler(&cb);
+            dev->StartCapture(4u);
+            Assert::IsTrue(cb.WaitUntilDone(5000));
+            dev->StopCapture();
+            dev->SetCallbackHandler(nullptr);
+
+            Assert::AreEqual(uint64_t{ 0 }, dev->LateDeliveryCount(),
+                             L"M25 zero lateDelayMs must never increment LateDeliveryCount()");
+            Assert::AreEqual(size_t{ 6 }, cb.SnapshotFrames().size());
         }
     }
 
     TEST_METHOD(ClockDriftPpmShiftsDeliveryTimingRelatively) {
-        auto measureSpanMs = [](double driftPpm) -> double {
+        // M30: Use OLS linear-regression slope (ms/frame) across all 120 arrivals so a single OS
+        // scheduling spike at frame 0 or frame 119 cannot invert the drift ordering.
+        auto measureSlopeMsPerFrame = [](double driftPpm) -> double {
             VirtualCaptureConfig cfg{};
             cfg.width = 160u;
             cfg.height = 120u;
@@ -732,20 +801,40 @@ public:
             LARGE_INTEGER freq{};
             QueryPerformanceFrequency(&freq);
             const double qpcFreq = static_cast<double>((std::max)(int64_t{ 1 }, freq.QuadPart));
-            return static_cast<double>(frames.back().arrivalQpc - frames.front().arrivalQpc) *
-                   1000.0 / qpcFreq;
+            const int64_t t0 = frames[0].arrivalQpc;
+            const double n = static_cast<double>(frames.size());
+            double sumX = 0.0;
+            double sumY = 0.0;
+            for (size_t i = 0u; i < frames.size(); ++i) {
+                sumX += static_cast<double>(i);
+                sumY += static_cast<double>(frames[i].arrivalQpc - t0) * 1000.0 / qpcFreq;
+            }
+            const double meanX = sumX / n;
+            const double meanY = sumY / n;
+            double num = 0.0;
+            double den = 0.0;
+            for (size_t i = 0u; i < frames.size(); ++i) {
+                const double dx = static_cast<double>(i) - meanX;
+                const double dy = (static_cast<double>(frames[i].arrivalQpc - t0) * 1000.0 / qpcFreq) - meanY;
+                num += dx * dy;
+                den += dx * dx;
+            }
+            return (den > 0.0) ? (num / den) : 0.0;
         };
 
-        const double spanPosMs = measureSpanMs(10000.0);   // faster clock -> shorter span
-        const double spanZeroMs = measureSpanMs(0.0);      // nominal baseline
-        const double spanNegMs = measureSpanMs(-10000.0);  // slower clock -> longer span
+        const double slopePos = measureSlopeMsPerFrame(10000.0);   // faster clock -> smaller ms/frame
+        const double slopeZero = measureSlopeMsPerFrame(0.0);      // nominal baseline
+        const double slopeNeg = measureSlopeMsPerFrame(-10000.0);  // slower clock -> larger ms/frame
+        const double spanPosMs = slopePos * 119.0;
+        const double spanZeroMs = slopeZero * 119.0;
+        const double spanNegMs = slopeNeg * 119.0;
 
         Assert::IsTrue(spanNegMs > spanPosMs + 15.0,
                        L"-10000 ppm must deliver noticeably slower than +10000 ppm (>15 ms spread on 2 s run)");
         Assert::IsTrue(spanNegMs > spanZeroMs,
-                       L"-10000 ppm span must exceed 0 ppm baseline");
+                       L"-10000 ppm fitted slope must exceed 0 ppm baseline");
         Assert::IsTrue(spanZeroMs > spanPosMs,
-                       L"0 ppm baseline span must exceed +10000 ppm span");
+                       L"0 ppm fitted slope must exceed +10000 ppm slope");
     }
 
     TEST_METHOD(RationalTimestampProgressionBoundedAtNtscRates) {
@@ -845,6 +934,83 @@ public:
                         L"Failure reason must be preserved (Rule 4)");
         Assert::AreEqual(size_t{ 0 }, dev->RingPoolSize(),
                          L"Rejected oversized pool must leave ring pool empty");
+
+        // 4. M21: Oversized formatSwitchAfterFrames > 0 (160x120 -> 7680x4320 BGRA8 x 48 = 6.37 GB).
+        VirtualCaptureConfig badSwitch{};
+        badSwitch.width = 160u;
+        badSwitch.height = 120u;
+        badSwitch.fps = filesource::RationalRate{ 60u, 1u };
+        badSwitch.pixelFormat = VirtualPixelFormat::BGRA8;
+        badSwitch.ringBufferCount = 48u;
+        badSwitch.formatSwitchAfterFrames = 2u;
+        badSwitch.switchWidth = 7680u;
+        badSwitch.switchHeight = 4320u;
+        badSwitch.switchFps = filesource::RationalRate{ 60u, 1u };
+        badSwitch.hasSwitchPixelFormat = true;
+        badSwitch.switchPixelFormat = VirtualPixelFormat::BGRA8;
+        Assert::IsFalse(
+            IsValidVirtualCaptureConfig(badSwitch),
+            L"M21 oversized switched 8K BGRA8 x 48 pool must be rejected by IsValidVirtualCaptureConfig");
+        ScopedVirtualDevice switchDev(new VirtualCaptureDevice(badSwitch));
+        Assert::IsFalse(switchDev->CanCapture(), L"M21 oversized switched pool device must fail closed");
+        Assert::IsFalse(switchDev->LastFailureError().empty(),
+                        L"M21 failure reason must be preserved (Rule 4)");
+        Assert::AreEqual(size_t{ 0 }, switchDev->RingPoolSize(),
+                         L"M21 rejected switched pool must leave ring pool empty");
+    }
+
+    TEST_METHOD(DelayJitterLatencyUpperBoundsEnforced) {
+        // M12: IsValidVirtualCaptureConfig must accept exact upper bounds and reject anything above.
+        VirtualCaptureConfig ok{};
+        ok.width = 160u;
+        ok.height = 120u;
+        ok.fps = filesource::RationalRate{ 60u, 1u };
+        ok.pixelFormat = VirtualPixelFormat::BGRA8;
+        ok.ringBufferCount = 8u;
+        ok.hwLatencyMs = VirtualCaptureLimits::kMaxHwLatencyMs;
+        ok.jitterMs = VirtualCaptureLimits::kMaxJitterMs;
+        ok.lateDelayMs = VirtualCaptureLimits::kMaxLateDelayMs;
+        Assert::IsTrue(IsValidVirtualCaptureConfig(ok), L"M12 exact delay/jitter upper bounds must be valid");
+
+        VirtualCaptureConfig badLate = ok;
+        badLate.lateDelayMs = VirtualCaptureLimits::kMaxLateDelayMs + 1.0;
+        Assert::IsFalse(IsValidVirtualCaptureConfig(badLate), L"M12 lateDelayMs > kMaxLateDelayMs must fail");
+
+        VirtualCaptureConfig badJitter = ok;
+        badJitter.jitterMs = VirtualCaptureLimits::kMaxJitterMs + 1.0;
+        Assert::IsFalse(IsValidVirtualCaptureConfig(badJitter), L"M12 jitterMs > kMaxJitterMs must fail");
+
+        VirtualCaptureConfig badHw = ok;
+        badHw.hwLatencyMs = VirtualCaptureLimits::kMaxHwLatencyMs + 1.0;
+        Assert::IsFalse(IsValidVirtualCaptureConfig(badHw), L"M12 hwLatencyMs > kMaxHwLatencyMs must fail");
+    }
+
+    TEST_METHOD(AnamorphicPhysicalTargetRejectsInvalidLensAndAspect) {
+        // M29: Invalid lens (0.4, 2.1, NaN, +Inf) and invalid aspect (0.0, -1.0, NaN, +Inf)
+        // must return 0.0 in BOTH configured=true and configured=false modes.
+        const double qNaN = std::numeric_limits<double>::quiet_NaN();
+        const double posInf = std::numeric_limits<double>::infinity();
+        const double badLenses[] = { 0.4, 2.1, qNaN, posInf };
+        const double badAspects[] = { 0.0, -1.0, qNaN, posInf };
+
+        for (bool configured : { true, false }) {
+            for (double lens : badLenses) {
+                Assert::AreEqual(
+                    0.0, AnamorphicPhysicalTarget(configured, 2.39, 16.0 / 9.0, lens),
+                    L"M29 invalid lens must return 0.0");
+            }
+            for (double badAspect : badAspects) {
+                const double screen = configured ? badAspect : 2.39;
+                const double outAspect = configured ? (16.0 / 9.0) : badAspect;
+                Assert::AreEqual(
+                    0.0, AnamorphicPhysicalTarget(configured, screen, outAspect, 1.33),
+                    L"M29 invalid aspect must return 0.0");
+            }
+        }
+
+        // Valid inputs return screen (configured=true) / outputAspect * lens (configured=false).
+        Assert::AreEqual(2.39, AnamorphicPhysicalTarget(true, 2.39, 16.0 / 9.0, 1.33), 1e-12);
+        Assert::AreEqual((16.0 / 9.0) * 1.33, AnamorphicPhysicalTarget(false, 2.39, 16.0 / 9.0, 1.33), 1e-12);
     }
 };
 

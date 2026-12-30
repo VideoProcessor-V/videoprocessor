@@ -509,11 +509,19 @@ def read_vpvocap1(path: str) -> Tuple[int, List[CapturedOutputFrame]]:
 # ---------------------------------------------------------------------------
 
 def _is_substantially_occluded(copy_rect: Rect, u_px: int, manifest: Sequence[Rect]) -> bool:
-    """Exact parity with C++ SoakV3Stamp.cpp::IsSubstantiallyOccluded:
-    true iff unique union overlap >= 25% of full stamp box OR >= 10% of payload cells."""
+    """Exact parity with C++ SoakV3Stamp.cpp::IsSubstantiallyOccluded (R4 sync_sub restored):
+    true iff unique union overlap >= 25% of full stamp box OR >= 10% of alternating sync row
+    OR >= 10% of payload cells."""
     stamp_area = copy_rect.area()
     if stamp_area <= 0 or not manifest:
         return False
+    sync_rect = Rect(
+        copy_rect.x + u_px,
+        copy_rect.y,
+        K_DATA_COLS * u_px,
+        u_px,
+    )
+    sync_area = sync_rect.area()
     payload_rect = Rect(
         copy_rect.x + u_px,
         copy_rect.y + u_px,
@@ -532,24 +540,30 @@ def _is_substantially_occluded(copy_rect: Rect, u_px: int, manifest: Sequence[Re
             start = (ry0 + dy) * copy_rect.w + rx0
             covered[start : start + bi.w] = b"\x01" * bi.w
     unique_box = 0
+    unique_sync = 0
     unique_data = 0
     for dy in range(copy_rect.h):
         py = copy_rect.y + dy
+        in_sy = sync_rect.y <= py < (sync_rect.y + sync_rect.h)
         in_py = payload_rect.y <= py < (payload_rect.y + payload_rect.h)
         row_off = dy * copy_rect.w
         for dx in range(copy_rect.w):
             if not covered[row_off + dx]:
                 continue
             unique_box += 1
-            if in_py:
-                px = copy_rect.x + dx
-                if payload_rect.x <= px < (payload_rect.x + payload_rect.w):
-                    unique_data += 1
+            px = copy_rect.x + dx
+            if in_sy and sync_rect.x <= px < (sync_rect.x + sync_rect.w):
+                unique_sync += 1
+            elif in_py and payload_rect.x <= px < (payload_rect.x + payload_rect.w):
+                unique_data += 1
     box_sub = (unique_box * K_OCCLUSION_BOX_DEN) >= (stamp_area * K_OCCLUSION_BOX_NUM)
+    sync_sub = (sync_area > 0) and (
+        (unique_sync * K_OCCLUSION_DATA_DEN) >= (sync_area * K_OCCLUSION_DATA_NUM)
+    )
     data_sub = (payload_area > 0) and (
         (unique_data * K_OCCLUSION_DATA_DEN) >= (payload_area * K_OCCLUSION_DATA_NUM)
     )
-    return box_sub or data_sub
+    return box_sub or sync_sub or data_sub
 
 
 def _sample_cell(
@@ -749,9 +763,9 @@ def check_captured_output_sequence(
     """Decode every captured output frame and verify monotonicity, zero freeze,
     zero drop, zero mix, zero decode fault, and real QPC present cadence."""
     period_sec = 1.0 / max(1.0, float(expected_fps))
-    # Derived tolerance: 2.0 source frame periods (e.g. 66.7 ms at 30 fps) covers DWM
-    # compositor vsync phase quantization (+/-1 refresh) while cleanly catching injected
-    # late frames (e.g. >= 150 ms).
+    # M30: Derived jitter/cadence tolerance = 2.0 source frame periods (e.g. 66.7 ms at 30 fps).
+    # Covers +/-1 DWM compositor vsync phase quantization plus ~1 period of OS scheduler jitter
+    # while cleanly rejecting injected stalls (e.g. 200 ms = 6 periods) and permanent drift.
     late_limit = float(max_late_sec) if (max_late_sec is not None and max_late_sec > 0.0) else (2.0 * period_sec)
     safe_freq = float(max(1, qpc_freq))
 
@@ -880,6 +894,7 @@ def check_captured_output_sequence(
                 counts["late"] += 1
                 faults.append({
                     "kind": "LateFrame",
+                    "late_kind": "non_monotonic",
                     "slot": idx,
                     "frame_id": inferred_ids.get(idx, dec.resolved.frame_index if dec.resolved else None),
                     "detail": f"non-monotonic present QPC: dt={dt * 1000.0:.3f} ms",
@@ -892,6 +907,7 @@ def check_captured_output_sequence(
                     counts["late"] += 1
                     faults.append({
                         "kind": "LateFrame",
+                        "late_kind": "gap",
                         "slot": idx,
                         "frame_id": inferred_ids.get(idx, dec.resolved.frame_index if dec.resolved else None),
                         "detail": f"present gap {gap_ms:.2f} ms exceeded limit {(period_sec + late_limit) * 1000.0:.2f} ms",
@@ -937,18 +953,23 @@ def check_captured_output_sequence(
         decoded_ids.append(got_id)
 
         # Cumulative schedule lateness check against real present QPC.
-        expected_rel_t = float(got_id - first_id) * period_sec
-        lateness_sec = t_sec - expected_rel_t
-        if lateness_sec * 1000.0 > max_lateness_ms:
-            max_lateness_ms = lateness_sec * 1000.0
-        if lateness_sec > late_limit:
-            counts["late"] += 1
-            faults.append({
-                "kind": "LateFrame",
-                "slot": idx,
-                "frame_id": got_id,
-                "detail": f"cumulative lateness {lateness_sec * 1000.0:.2f} ms > {late_limit * 1000.0:.2f} ms",
-            })
+        # Guard repeated frames (got_id == prev_id): a stuck/repeated frame arriving on-cadence
+        # is a freeze/repeat fault, NOT a delivery stall (non_monotonic/gap timing above still runs).
+        if prev_id is None or got_id != prev_id:
+            expected_rel_t = float(got_id - first_id) * period_sec
+            lateness_sec = t_sec - expected_rel_t
+            if lateness_sec * 1000.0 > max_lateness_ms:
+                max_lateness_ms = lateness_sec * 1000.0
+            if lateness_sec > late_limit:
+                counts["late"] += 1
+                faults.append({
+                    "kind": "LateFrame",
+                    "late_kind": "cumulative",
+                    "slot": idx,
+                    "frame_id": got_id,
+                    "lateness_ms": round(lateness_sec * 1000.0, 3),
+                    "detail": f"cumulative lateness {lateness_sec * 1000.0:.2f} ms > {late_limit * 1000.0:.2f} ms",
+                })
 
         # 3. Order / freeze / drop checks (subtract unreadable_since_prev_valid slots ONLY for
         #    forward drop gaps; NEVER mask UnexpectedRepeat/Frozen across unreadable slots).
@@ -1169,11 +1190,14 @@ def _self_test() -> int:
         # Negative control: NO manifest box -> MUST fail as FaultUnoccludedDrop.
         dec_unocc = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[])
         assert dec_unocc.status == "FaultUnoccludedDrop", f"R4 neg control failed: {dec_unocc.status}"
-        # 8. Exact C++ occlusion parity: sync-row-only sliver (< 25% box, 0% payload) MUST NOT be excused;
-        #    covering >= 25% of stamp box OR >= 10% of payload IS excused.
+        # 8. M7 / R4 exact C++ occlusion parity: sync row >= 10% IS excused (OkCopyB_A_Occluded),
+        #    while sync row < 10% (e.g. 1 of 16 data cols = 6.25%) MUST NOT be excused.
+        tiny_sync_panel = Rect(layout.copy_a.x + layout.u_px, layout.copy_a.y, layout.u_px, layout.u_px)
+        dec_tiny_sync = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[tiny_sync_panel])
+        assert dec_tiny_sync.status == "FaultUnoccludedDrop", f"sync < 10% must NOT be excused: {dec_tiny_sync.status}"
         sync_panel = Rect(layout.copy_a.x, layout.copy_a.y, layout.copy_a.w, max(1, layout.u_px - 1))
         dec_sync_only = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[sync_panel])
-        assert dec_sync_only.status == "FaultUnoccludedDrop", f"sync-row-only must NOT be excused: {dec_sync_only.status}"
+        assert dec_sync_only.status == "OkCopyB_A_Occluded", f"sync >= 10% occlusion failed: {dec_sync_only.status}"
         payload_panel = Rect(layout.copy_a.x + layout.u_px, layout.copy_a.y + layout.u_px, K_DATA_COLS * layout.u_px, layout.u_px)
         dec_occ = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[payload_panel])
         assert dec_occ.status == "OkCopyB_A_Occluded", f"payload >= 10% occlusion failed: {dec_occ.status}"

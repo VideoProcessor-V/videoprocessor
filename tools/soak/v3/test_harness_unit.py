@@ -13,6 +13,7 @@ from __future__ import annotations
 import array
 import dataclasses
 import json
+import math
 import os
 import struct
 import sys
@@ -26,6 +27,7 @@ if _THIS_DIR not in sys.path:
 
 import soak_v3_stamp_live as stamp_live  # noqa: E402
 import test_exe_lifecycle as lifecycle  # noqa: E402
+import dump_vpvocap_png as dump_png  # noqa: E402
 
 
 def _make_clean_frames(count: int = 20, width: int = 640, height: int = 360, fps: int = 30):
@@ -33,12 +35,16 @@ def _make_clean_frames(count: int = 20, width: int = 640, height: int = 360, fps
     with tempfile.TemporaryDirectory() as td:
         seq_path = os.path.join(td, "clean.vpvseq")
         stamp_live.write_stamped_vpvseq(seq_path, width, height, fps, 1, count, fault_mode="clean")
-        with open(seq_path, "rb") as f:
-            raw = f.read()
+        return _read_vpvseq_as_captured_frames(seq_path, fps=fps)
+
+
+def _read_vpvseq_as_captured_frames(seq_path: str, fps: int = 30, qpc_freq: int = 10_000_000):
+    """Read a real VPVSEQ01 file on disk and decode its frames into CapturedOutputFrame objects."""
+    with open(seq_path, "rb") as f:
+        raw = f.read()
     hdr = stamp_live.VPVSEQ_HEADER_STRUCT.unpack_from(raw, 0)
     fc = hdr[5]
     ft_off = hdr[6]
-    qpc_freq = 10_000_000
     step = qpc_freq // fps
     qpc = 1_000_000_000
     frames = []
@@ -286,6 +292,20 @@ class Finding1ColdCacheCopyPasteTests(unittest.TestCase):
         out_ok, _ = self._run_scenario_with_mocks(lifecycle.scenario_1g_empty_shader_cache_cold_start, shader_compile_events=2)
         self.assertEqual(out_ok["status"], lifecycle.STATUS_PASS, out_ok["failures"])
 
+    def test_parse_proof_of_life_counts_cold_vs_warm_cache_compiles(self):
+        warm_log = (
+            "libplacebo persistent shader cache loaded: 42 objects, 12345 bytes\n"
+            "Using cached DXBC shaders\n"
+        )
+        cold_log = (
+            "Shader compile while playing: +3 objects at source seq 1 (stage: render_image pass 'tone map' x 1)\n"
+            "Shader compile between frames: +1 objects before source seq 2 (stage: preview)\n"
+        )
+        pol_warm = lifecycle.parse_proof_of_life(warm_log)
+        pol_cold = lifecycle.parse_proof_of_life(cold_log)
+        self.assertEqual(pol_warm["startup_steady"]["startup"]["shader_compile_events"], 0)
+        self.assertEqual(pol_cold["startup_steady"]["startup"]["shader_compile_events"], 2)
+
 
 class Finding2OcclusionParityTests(unittest.TestCase):
     def setUp(self):
@@ -294,17 +314,30 @@ class Finding2OcclusionParityTests(unittest.TestCase):
         self.u = self.layout.u_px  # 4
         self.copy = self.layout.copy_a  # 72 x 28 = 2016 px
 
-    def test_sync_row_sliver_not_excused(self):
-        # 10% of sync row (row 0, width 64 = 64x4 = 256 px): 7x4 = 28 px = 1.39% of box, 0% of payload.
-        sliver = stamp_live.Rect(self.copy.x + self.u, self.copy.y, 7, self.u)
-        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, [sliver]))
+    def test_sync_row_sliver_not_excused_and_exact_10_percent_boundary(self):
+        # M7 / R4: sync row = 16 data cols x 1 row = 64 x 4 = 256 px.
+        # 1u x 1u = 4 x 4 = 16 px (6.25% of sync row < 10%) MUST NOT be excused.
+        tiny_sliver = stamp_live.Rect(self.copy.x + self.u, self.copy.y, self.u, self.u)
+        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, [tiny_sliver]))
 
-    def test_entire_sync_row_not_excused(self):
-        # Full row 0 (quiet + sync + quiet): 72x4 = 288 px = 14.29% of box (< 25%), 0% of payload.
+        # Exact numerator-1 vs numerator boundary on sync row (25/256 = 9.766% < 10%; 26/256 = 10.156% >= 10%).
+        sync_25 = [
+            stamp_live.Rect(self.copy.x + self.u, self.copy.y, 6, 4),       # 24
+            stamp_live.Rect(self.copy.x + self.u + 6, self.copy.y, 1, 1),   # +1 = 25
+        ]
+        sync_26 = [
+            stamp_live.Rect(self.copy.x + self.u, self.copy.y, 6, 4),       # 24
+            stamp_live.Rect(self.copy.x + self.u + 6, self.copy.y, 2, 1),   # +2 = 26
+        ]
+        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, sync_25))
+        self.assertTrue(stamp_live._is_substantially_occluded(self.copy, self.u, sync_26))
+
+    def test_entire_sync_row_excused(self):
+        # M7 / R4: Full row 0 covers 100% of the alternating sync bar (>= 10%) -> IS excused.
         row0 = stamp_live.Rect(self.copy.x, self.copy.y, self.copy.w, self.u)
-        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, [row0]))
+        self.assertTrue(stamp_live._is_substantially_occluded(self.copy, self.u, [row0]))
 
-    def test_decoder_rejects_sync_row_only_occlusion(self):
+    def test_decoder_sync_row_occlusion_parity(self):
         _, frames = _make_clean_frames(count=4)
         fr = frames[2]
         luma_mod = array.array("H", fr.luma)
@@ -312,17 +345,18 @@ class Finding2OcclusionParityTests(unittest.TestCase):
             for x in range(self.copy.x, self.copy.x + self.copy.w):
                 luma_mod[y * fr.width + x] = 0
         damaged = dataclasses.replace(fr, luma=luma_mod)
-        sync_panel = stamp_live.Rect(self.copy.x, self.copy.y, self.copy.w, self.u)
-        dec = stamp_live.decode_dual_stamp_from_output(damaged, 640, 360, manifest_src_boxes=[sync_panel])
-        self.assertEqual(dec.status, "FaultUnoccludedDrop", f"sync-row sliver must NOT be excused: {dec.status}")
 
-    def test_exact_box_threshold_25_percent(self):
-        # copy_a area = 72 * 28 = 2016; 25% = 504 exact px.
-        # Put box along left quiet column (x = copy.x, width 1) and row 0 so payload overlap is 0 px!
-        # Full row 0 = 72*4 = 288 px; add 18 rows of left quiet column (4*18 = 72) -> wait, need 504 non-payload px.
-        # Quiet border around payload is: row0=288, left=4*24=96, right=4*24=96 -> total non-payload = 480 < 504.
-        # So any >=504 px box overlaps payload; verify non-payload 480 px (23.81% box, 0% payload) is False,
-        # and verify 25% using a copy covering left 18 cols of full height (18*28 = 504 px, overlaps payload).
+        # Negative control: 1u x 1u (6.25% of sync row) must NOT excuse damaged sync bar.
+        tiny_panel = stamp_live.Rect(self.copy.x + self.u, self.copy.y, self.u, self.u)
+        dec_tiny = stamp_live.decode_dual_stamp_from_output(damaged, 640, 360, manifest_src_boxes=[tiny_panel])
+        self.assertEqual(dec_tiny.status, "FaultUnoccludedDrop", f"sync < 10% sliver must NOT be excused: {dec_tiny.status}")
+
+        # Full sync row (>= 10% of sync row) IS excused via R4 sync_sub.
+        sync_panel = stamp_live.Rect(self.copy.x, self.copy.y, self.copy.w, self.u)
+        dec_full = stamp_live.decode_dual_stamp_from_output(damaged, 640, 360, manifest_src_boxes=[sync_panel])
+        self.assertEqual(dec_full.status, "OkCopyB_A_Occluded", f"full sync row must be excused: {dec_full.status}")
+
+    def test_exact_box_and_payload_thresholds_with_sync_sub_restored(self):
         # Test exact 153 vs 154 px payload boundary first (payload = 64*24 = 1536 px; 153/1536 < 0.10, 154/1536 >= 0.10).
         px_153 = [
             stamp_live.Rect(self.copy.x + self.u, self.copy.y + self.u, 15, 10),  # 150
@@ -335,25 +369,42 @@ class Finding2OcclusionParityTests(unittest.TestCase):
         ]
         self.assertTrue(stamp_live._is_substantially_occluded(self.copy, self.u, px_154))
 
-        # Exact 503 vs 504 px box boundary using row 0 + row 1.. (non-overlapping with payload threshold):
-        # Row 0 = 288 px; add left quiet strip (4x24=96) + right quiet strip (4x24=96) = 480 px (0 payload).
-        border_480 = [
-            stamp_live.Rect(self.copy.x, self.copy.y, self.copy.w, self.u),
-            stamp_live.Rect(self.copy.x, self.copy.y + self.u, self.u, self.copy.h - self.u),
-            stamp_live.Rect(self.copy.x + self.copy.w - self.u, self.copy.y + self.u, self.u, self.copy.h - self.u),
+        # Non-sync-row quiet borders around copy_a (72x28 = 2016 px; 25% = 504 px):
+        # Left quiet column (4x28 = 112 px) + right quiet column (4x28 = 112 px) = 224 px (0 sync, 0 payload).
+        # With R4 sync_sub restored, max unexcused pixels across copy_a is:
+        #   224 (quiet borders) + 25 (max unexcused sync < 25.6) + 153 (max unexcused payload < 153.6) = 402 px < 504.
+        non_sync_borders = [
+            stamp_live.Rect(self.copy.x, self.copy.y, self.u, self.copy.h),
+            stamp_live.Rect(self.copy.x + self.copy.w - self.u, self.copy.y, self.u, self.copy.h),
         ]
-        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, border_480))
-        # Adding 24 px of payload (still < 10% payload = 153.6) gives 504 px total == exact 25% of 2016!
-        # Adding 23 px of payload gives 503 px total < 25% of 2016!
-        box_503 = border_480 + [stamp_live.Rect(self.copy.x + self.u, self.copy.y + self.u, 23, 1)]
-        box_504 = border_480 + [stamp_live.Rect(self.copy.x + self.u, self.copy.y + self.u, 24, 1)]
-        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, box_503))
-        self.assertTrue(stamp_live._is_substantially_occluded(self.copy, self.u, box_504))
+        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, non_sync_borders))
+
+        max_unexcused_402 = non_sync_borders + [
+            stamp_live.Rect(self.copy.x + self.u, self.copy.y, 25, 1),               # 25 px sync (< 10%)
+            stamp_live.Rect(self.copy.x + self.u, self.copy.y + self.u, 64, 2),      # 128 px payload
+            stamp_live.Rect(self.copy.x + self.u, self.copy.y + self.u + 2, 25, 1),  # +25 = 153 px payload (< 10%)
+        ]
+        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, max_unexcused_402))
+        # Exact +1 px into sync triggers sync_sub; exact +1 px into payload triggers data_sub.
+        self.assertTrue(stamp_live._is_substantially_occluded(
+            self.copy, self.u,
+            max_unexcused_402 + [stamp_live.Rect(self.copy.x + self.u + 25, self.copy.y, 1, 1)],
+        ))
+        self.assertTrue(stamp_live._is_substantially_occluded(
+            self.copy, self.u,
+            max_unexcused_402 + [stamp_live.Rect(self.copy.x + self.u + 25, self.copy.y + self.u + 2, 1, 1)],
+        ))
+        # Exact 25% box area (18 x 28 = 504 px) IS excused.
+        exact_box_504 = [stamp_live.Rect(self.copy.x, self.copy.y, 18, self.copy.h)]
+        self.assertTrue(stamp_live._is_substantially_occluded(self.copy, self.u, exact_box_504))
 
     def test_duplicate_manifest_boxes_not_double_counted(self):
         # 100 px inside payload (< 10% of 1536 and < 25% of 2016); repeating it 5 times must still be False.
         one = stamp_live.Rect(self.copy.x + self.u, self.copy.y + self.u, 10, 10)
         self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, [one] * 5))
+        # 20 px inside sync row (< 10% of 256); repeating it 5 times must still be False.
+        sync_one = stamp_live.Rect(self.copy.x + self.u, self.copy.y, 5, 4)
+        self.assertFalse(stamp_live._is_substantially_occluded(self.copy, self.u, [sync_one] * 5))
 
 
 class Finding3RepeatAcrossUnreadableTests(unittest.TestCase):
@@ -566,6 +617,7 @@ class Finding5AccountingCompileAndGenTests(unittest.TestCase):
         )
         pol = lifecycle.parse_proof_of_life(log)
         self.assertEqual(pol.get("ingress_rejected_total"), 4, pol)
+        self.assertEqual(pol.get("ingress_rejected_open_streak"), 0, pol)
         # 93 unique + 5 dropped + 8 queued + 4 ingress_rejected = 110
         res_ok = _make_run_result(
             frames_shown=95,
@@ -576,11 +628,39 @@ class Finding5AccountingCompileAndGenTests(unittest.TestCase):
             ingress_rejected_total=pol["ingress_rejected_total"],
             vc_delivered=110,
         )
-        self.assertEqual(lifecycle.check_delivery_accounting(res_ok), [])
+        # M9: Default cap=0 MUST FAIL when ingress_rejected_total=4 (prevents silent drop absorption).
+        errs_default = lifecycle.check_delivery_accounting(res_ok)
+        self.assertTrue(any("ingress_rejected_total=4 exceeded cap 0" in e for e in errs_default), errs_default)
+        # Explicit cap=4 reconciles cleanly.
+        self.assertEqual(lifecycle.check_delivery_accounting(res_ok, max_allowed_ingress_rejects=4), [])
+        # ingress_rejected_total=5 with cap=4 MUST FAIL.
+        res_over = dataclasses.replace(res_ok, ingress_rejected_total=5, vc_delivered=111)
+        errs_over = lifecycle.check_delivery_accounting(res_over, max_allowed_ingress_rejects=4)
+        self.assertTrue(any("ingress_rejected_total=5 exceeded cap 4" in e for e in errs_over), errs_over)
+        # Unrecovered open streak MUST FAIL even when total <= cap.
+        res_open = dataclasses.replace(res_ok, ingress_rejected_open_streak=2)
+        errs_open = lifecycle.check_delivery_accounting(res_open, max_allowed_ingress_rejects=4)
+        self.assertTrue(any("unrecovered !ingressLease rejection streak open" in e for e in errs_open), errs_open)
+        rate_hard, _, _ = lifecycle.check_drop_and_rate_health(res_open, 0.05)
+        self.assertTrue(any("unrecovered !ingressLease rejection streak open" in e for e in rate_hard), rate_hard)
         # Unexplained deficit MUST still fail!
         res_bad = dataclasses.replace(res_ok, vc_delivered=112)
-        errs = lifecycle.check_delivery_accounting(res_bad)
+        errs = lifecycle.check_delivery_accounting(res_bad, max_allowed_ingress_rejects=4)
         self.assertTrue(any("accounting mismatch" in e for e in errs), errs)
+
+    def test_enhanced_logging_disabled_fails_common_health(self):
+        pol_off = lifecycle.parse_proof_of_life("Startup diagnostics: enhanced_logging=0\n")
+        pol_on = lifecycle.parse_proof_of_life("Startup diagnostics: enhanced_logging=1\n")
+        self.assertIs(pol_off["enhanced_logging_enabled"], False)
+        self.assertIs(pol_on["enhanced_logging_enabled"], True)
+
+        args = lifecycle.parse_args(["--exe", "VideoProcessor.exe", "--vp-log", "vp.log", "--cfg-path", "vpv.cfg"])
+        res_off = _make_run_result(enhanced_logging_enabled=False)
+        errs = lifecycle.check_common_run_health(res_off, args)
+        self.assertTrue(any("enhanced logging is DISABLED" in e for e in errs), errs)
+        res_on = _make_run_result(enhanced_logging_enabled=True)
+        errs_on = lifecycle.check_common_run_health(res_on, args)
+        self.assertFalse(any("enhanced logging is DISABLED" in e for e in errs_on), errs_on)
 
     def test_shader_compile_rx_positive_and_negative(self):
         positives = [
@@ -634,6 +714,339 @@ class Finding5AccountingCompileAndGenTests(unittest.TestCase):
             os.unlink(base)
             found_no_base = lifecycle.discover_output_capture_sessions(base)
             self.assertEqual(found_no_base, [g1, g2, g10])
+
+
+class RealChainedFaultLegE2ETests(unittest.TestCase):
+    """M20 + M1 + M2 + M3: Real end-to-end chain:
+    write_stamped_vpvseq -> decode frames -> check_captured_output_sequence -> verify_fault_leg_exact_frames."""
+
+    def test_neg_frozen_frame_real_chain_and_negative_controls(self):
+        fps = 30
+        frame_count = 45
+        freeze_repeat_count = 3
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "neg_frozen.vpvseq")
+            meta = stamp_live.write_stamped_vpvseq(
+                seq_path, 640, 360, fps, 1, frame_count,
+                fault_mode="frozen", fault_every_n=18, freeze_repeat_count=freeze_repeat_count,
+            )
+            qpc_freq, frames = _read_vpvseq_as_captured_frames(seq_path, fps=fps)
+
+        injected = list(meta["injected_indices"])
+        self.assertEqual(injected, [18, 36])
+        summary = stamp_live.check_captured_output_sequence(
+            qpc_freq, frames, float(fps), 640, 360, min_decoded=12
+        )
+        self.assertFalse(summary["passed"])
+        # Exact real-chain assertion: 18 -> 18 -> 18 -> 18 -> 22 produces Frozen(18), UnexpectedRepeat(18),
+        # and DroppedFrame([19, 20, 21]).
+        self.assertTrue(any(f.get("kind") == "Frozen" and f.get("frame_id") == 18 for f in summary["faults_all"]))
+        self.assertTrue(any(f.get("kind") == "UnexpectedRepeat" and f.get("frame_id") == 18 for f in summary["faults_all"]))
+        self.assertTrue(
+            any(f.get("kind") == "DroppedFrame" and f.get("missing_frame_ids") == [19, 20, 21] for f in summary["faults_all"]),
+            summary["faults_all"],
+        )
+        ok, errs, detail = lifecycle.verify_fault_leg_exact_frames(
+            "neg_frozen_frame", summary, injected,
+            freeze_repeat_count=freeze_repeat_count, expected_fps=float(fps),
+        )
+        self.assertTrue(ok, f"neg_frozen_frame real chain must PASS: {errs} / {detail}")
+        self.assertIn([19, 20, 21], detail["frozen_drop_matched_ids"])
+
+        # Negative controls: extra dropped ID, subset, and non-injected DroppedFrame([30]) MUST FAIL.
+        for bad_missing in ([19, 20, 21, 22], [19, 20], [30]):
+            bad_summary = dict(summary)
+            bad_summary["faults_all"] = list(summary["faults_all"]) + [
+                {"kind": "DroppedFrame", "prev_frame_id": 18, "missing_frame_ids": bad_missing}
+            ]
+            bad_ok, _, _ = lifecycle.verify_fault_leg_exact_frames(
+                "neg_frozen_frame", bad_summary, injected,
+                freeze_repeat_count=freeze_repeat_count, expected_fps=float(fps),
+            )
+            self.assertFalse(bad_ok, f"neg_frozen_frame must reject unexpected drop {bad_missing}")
+
+    def test_neg_dropped_frame_real_chain_and_negative_control(self):
+        fps = 30
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "clean_for_drop.vpvseq")
+            stamp_live.write_stamped_vpvseq(seq_path, 640, 360, fps, 1, 48, fault_mode="clean")
+            qpc_freq, clean = _read_vpvseq_as_captured_frames(seq_path, fps=fps)
+
+        drop_ids = [12, 24, 36]
+        kept = _retime([fr for i, fr in enumerate(clean) if i not in drop_ids], qpc_freq=qpc_freq, fps=fps)
+        summary = stamp_live.check_captured_output_sequence(
+            qpc_freq, kept, float(fps), 640, 360, min_decoded=12
+        )
+        self.assertFalse(summary["passed"])
+        ok, errs, detail = lifecycle.verify_fault_leg_exact_frames(
+            "neg_dropped_frame", summary, drop_ids, expected_fps=float(fps)
+        )
+        self.assertTrue(ok, f"neg_dropped_frame real chain must PASS: {errs} / {detail}")
+
+        # Negative control: unexpected drop at non-injected ID MUST FAIL.
+        kept_extra = _retime([fr for i, fr in enumerate(clean) if i not in (drop_ids + [30])], qpc_freq=qpc_freq, fps=fps)
+        bad_summary = stamp_live.check_captured_output_sequence(
+            qpc_freq, kept_extra, float(fps), 640, 360, min_decoded=12
+        )
+        bad_ok, _, _ = lifecycle.verify_fault_leg_exact_frames(
+            "neg_dropped_frame", bad_summary, drop_ids, expected_fps=float(fps)
+        )
+        self.assertFalse(bad_ok, "neg_dropped_frame must FAIL on non-injected drop ID 30")
+
+    def test_neg_mixed_frame_real_chain_and_negative_control(self):
+        fps = 30
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "neg_mixed.vpvseq")
+            meta = stamp_live.write_stamped_vpvseq(
+                seq_path, 640, 360, fps, 1, 45,
+                fault_mode="mixed", fault_every_n=12, mix_alpha=0.30,
+            )
+            qpc_freq, frames = _read_vpvseq_as_captured_frames(seq_path, fps=fps)
+
+        injected = list(meta["injected_indices"])
+        self.assertEqual(injected, [12, 24, 36])
+        summary = stamp_live.check_captured_output_sequence(
+            qpc_freq, frames, float(fps), 640, 360, min_decoded=12
+        )
+        self.assertFalse(summary["passed"])
+        ok, errs, detail = lifecycle.verify_fault_leg_exact_frames(
+            "neg_mixed_frame", summary, injected, expected_fps=float(fps)
+        )
+        self.assertTrue(ok, f"neg_mixed_frame real chain must PASS: {errs} / {detail}")
+
+        # Negative control: missing an injected ID from expectation MUST FAIL.
+        bad_ok, _, _ = lifecycle.verify_fault_leg_exact_frames(
+            "neg_mixed_frame", summary, injected[:-1], expected_fps=float(fps)
+        )
+        self.assertFalse(bad_ok, "neg_mixed_frame must FAIL when injected set mismatches")
+
+    def test_neg_late_frame_real_chain_2x_recovery_and_negative_controls(self):
+        fps = 30
+        period_ms = 1000.0 / float(fps)
+        late_delay_ms = 200.0
+        injected = [12]
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "clean_for_late.vpvseq")
+            stamp_live.write_stamped_vpvseq(seq_path, 640, 360, fps, 1, 45, fault_mode="clean")
+            qpc_freq, clean = _read_vpvseq_as_captured_frames(seq_path, fps=fps)
+
+        # Synthesize arrival QPCs matching VirtualCaptureDevice.cpp M1 2x catch-up recovery:
+        # frame 12 delayed by 200 ms; subsequent frames paced at >= 0.5 * period back to nominal +0 ms.
+        def _apply_late_schedule(src_frames, permanent_drift: bool = False):
+            period_ticks = qpc_freq // fps
+            min_gap_ticks = max(1, period_ticks // 2)
+            delay_ticks = int(round((late_delay_ms / 1000.0) * qpc_freq))
+            t0 = 1_000_000_000
+            prev_t = None
+            out = []
+            for i, fr in enumerate(src_frames):
+                nominal_t = t0 + i * period_ticks
+                if i in injected:
+                    target_t = nominal_t + delay_ticks
+                elif permanent_drift and i > injected[0]:
+                    target_t = nominal_t + delay_ticks
+                else:
+                    target_t = nominal_t
+                    if prev_t is not None:
+                        target_t = max(target_t, prev_t + min_gap_ticks)
+                out.append(dataclasses.replace(fr, present_qpc=target_t))
+                prev_t = target_t
+            return out
+
+        late_frames = _apply_late_schedule(clean, permanent_drift=False)
+        summary = stamp_live.check_captured_output_sequence(
+            qpc_freq, late_frames, float(fps), 640, 360, min_decoded=12
+        )
+        self.assertFalse(summary["passed"])
+        ok, errs, detail = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame", summary, injected,
+            late_delay_ms=late_delay_ms, expected_fps=float(fps),
+        )
+        self.assertTrue(ok, f"neg_late_frame real chain must PASS with M1 recovery tail: {errs} / {detail}")
+        expected_max_tail = int(math.ceil(late_delay_ms / (0.5 * period_ms)))
+        self.assertTrue(detail["recovery_tail_late_ids"], f"expected cumulative recovery tail IDs: {detail}")
+        self.assertTrue(all(0 < (fid - 12) <= expected_max_tail for fid in detail["recovery_tail_late_ids"]))
+
+        # Negative control 1: permanent drift (never catches up past recovery tail) MUST FAIL.
+        drift_frames = _apply_late_schedule(clean, permanent_drift=True)
+        drift_summary = stamp_live.check_captured_output_sequence(
+            qpc_freq, drift_frames, float(fps), 640, 360, min_decoded=12
+        )
+        drift_ok, _, _ = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame", drift_summary, injected,
+            late_delay_ms=late_delay_ms, expected_fps=float(fps),
+        )
+        self.assertFalse(drift_ok, "neg_late_frame must FAIL on permanent drift past recovery tail")
+
+        # Negative control 2: late_kind='gap' on non-injected frame MUST FAIL.
+        gap_summary = dict(summary)
+        gap_summary["faults_all"] = list(summary["faults_all"]) + [
+            {"kind": "LateFrame", "late_kind": "gap", "frame_id": 14}
+        ]
+        gap_ok, _, _ = lifecycle.verify_fault_leg_exact_frames(
+            "neg_late_frame", gap_summary, injected,
+            late_delay_ms=late_delay_ms, expected_fps=float(fps),
+        )
+        self.assertFalse(gap_ok, "neg_late_frame must FAIL on late_kind='gap' at non-injected frame")
+
+        # Negative control 3: cross-kind faults MUST FAIL.
+        for cross in ({"kind": "DroppedFrame", "missing_frame_ids": [20]}, {"kind": "DecodeFailure", "slot": 5}):
+            cross_summary = dict(summary)
+            cross_summary["faults_all"] = list(summary["faults_all"]) + [cross]
+            cross_ok, _, _ = lifecycle.verify_fault_leg_exact_frames(
+                "neg_late_frame", cross_summary, injected,
+                late_delay_ms=late_delay_ms, expected_fps=float(fps),
+            )
+            self.assertFalse(cross_ok, f"neg_late_frame must FAIL on cross-kind fault {cross}")
+
+
+class AuditRemediationRegressionTests(unittest.TestCase):
+    """Red Team tests for M8, M16, M17, M19, M30, and M31."""
+
+    def test_m8_discover_sessions_authoritative_log_excludes_stray_gen99(self):
+        qpc_freq, frames = _make_clean_frames(count=4)
+        with tempfile.TemporaryDirectory() as td:
+            base = os.path.join(td, "leg.vpvocap1")
+            g1 = base + ".gen1"
+            g2 = base + ".gen2"
+            g10 = base + ".gen10"
+            g99 = base + ".gen99"
+            for p in (base, g1, g2, g10, g99):
+                _write_vpvocap1(p, qpc_freq, frames[:1])
+
+            log_text = (
+                f"SoakV3OutputCapture: closed path={base} frames_captured=1 errors=0 session=0\n"
+                f"SoakV3OutputCapture: closed path={g1} frames_captured=1 errors=0 session=1\n"
+            )
+            found_logged = lifecycle.discover_output_capture_sessions(base, log_text=log_text)
+            self.assertEqual(found_logged, [os.path.abspath(base), os.path.abspath(g1)])
+            self.assertNotIn(os.path.abspath(g99), found_logged)
+
+            # Empty log_text falls back to numeric directory discovery.
+            found_offline = lifecycle.discover_output_capture_sessions(base, log_text="")
+            self.assertEqual(found_offline, [base, g1, g2, g10, g99])
+
+    def test_m16_fatal_dialog_patterns_and_sample_process_metrics(self):
+        positives = [
+            "Fatal error",
+            "Microsoft Visual C++ Runtime Library",
+            "VideoProcessor.exe has stopped working",
+            "Application Error",
+        ]
+        for title in positives:
+            low = title.lower()
+            self.assertTrue(
+                any(pat in low for pat in lifecycle.FATAL_DIALOG_TITLE_PATTERNS),
+                f"expected fatal pattern match for {title!r}",
+            )
+        benign = "VideoProcessor Settings"
+        self.assertFalse(
+            any(pat in benign.lower() for pat in lifecycle.FATAL_DIALOG_TITLE_PATTERNS),
+            "benign window title must not match fatal patterns",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "vp.log")
+            with open(log_path, "wb") as f:
+                f.write(b"hello")
+            m = lifecycle.sample_process_metrics(os.getpid(), vp_log_path=log_path)
+            for key in ("ts", "pid", "working_set_bytes", "handle_count", "gdi_objects", "log_size_bytes", "is_iconic", "dwm_cloaked"):
+                self.assertIn(key, m)
+            self.assertEqual(m["pid"], os.getpid())
+            self.assertEqual(m["log_size_bytes"], 5)
+            if lifecycle.IS_WINDOWS:
+                self.assertGreater(int(m["working_set_bytes"]), 0)
+                self.assertGreater(int(m["handle_count"]), 0)
+
+    def test_m17_vc_stats_run_token_sum_and_periodic_window_dip(self):
+        log = (
+            "VirtualCaptureDevice: delivery stats phase=periodic delivered=150 achieved_fps=30.000 expected_fps=30.000 window_s=5.000 missed=0 injected_drops=0 pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=4 ring_size=16 mode=synthetic run=1\n"
+            "VirtualCaptureDevice: delivery stats phase=periodic delivered=280 achieved_fps=25.000 expected_fps=30.000 window_s=5.000 missed=0 injected_drops=0 pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=4 ring_size=16 mode=synthetic run=1\n"
+            "VirtualCaptureDevice: delivery stats phase=complete delivered=300 achieved_fps=29.500 expected_fps=30.000 window_s=10.169 missed=0 injected_drops=0 pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=4 ring_size=16 mode=synthetic run=1\n"
+            "VirtualCaptureDevice: delivery stats phase=complete delivered=120 achieved_fps=30.000 expected_fps=30.000 window_s=4.000 missed=0 injected_drops=0 pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=4 ring_size=16 mode=synthetic run=2\n"
+        )
+        pol = lifecycle.parse_proof_of_life(log)
+        self.assertEqual(pol["vc_delivered"], 420, pol)
+        self.assertEqual(pol["vc_delivered_by_run"], {"1": 300, "2": 120})
+        self.assertAlmostEqual(pol["vc_min_window_fps"], 25.0, places=3)
+
+        # Even though cumulative achieved_fps (29.5) >= 27.0 (90% of 30.0), periodic dip to 25.0 MUST FAIL!
+        res = _make_run_result(
+            vc_delivered=420,
+            vc_achieved_fps=29.5,
+            vc_expected_fps=30.0,
+            vc_min_window_fps=pol["vc_min_window_fps"],
+        )
+        hard_errs, _, _ = lifecycle.check_drop_and_rate_health(res, 0.05)
+        self.assertTrue(any("M17 feeder periodic window dip" in e for e in hard_errs), hard_errs)
+
+        # Negative control: healthy periodic window (29.5) passes.
+        res_ok = dataclasses.replace(res, vc_min_window_fps=29.5)
+        hard_ok, _, _ = lifecycle.check_drop_and_rate_health(res_ok, 0.05)
+        self.assertFalse(any("M17 feeder periodic window dip" in e for e in hard_ok), hard_ok)
+
+    def test_m19_check_output_pixel_liveness(self):
+        _, frames = _make_clean_frames(count=4)
+        ok, errs, info = lifecycle.check_output_pixel_liveness(frames)
+        self.assertTrue(ok, errs)
+        self.assertGreaterEqual(info["distinct_frames"], 2)
+
+        blacks = [_blank_frame(fr) for fr in frames]
+        ok_b, errs_b, _ = lifecycle.check_output_pixel_liveness(blacks)
+        self.assertFalse(ok_b)
+        self.assertTrue(any("near-black" in e for e in errs_b), errs_b)
+
+        frozen = [frames[0]] * 4
+        ok_f, errs_f, _ = lifecycle.check_output_pixel_liveness(frozen)
+        self.assertFalse(ok_f)
+        self.assertTrue(any("distinct sampled frame hash" in e for e in errs_f), errs_f)
+
+    def test_m30_osd_panels_to_src_rects_for_frame_respects_per_frame_crop(self):
+        panels = [{"x0": 100.0, "y0": 40.0, "x1": 200.0, "y1": 140.0}]
+        empty_luma = array.array("H", (0,))
+        fr_full = stamp_live.CapturedOutputFrame(
+            0, 1, 1, 0, 640, 360, 0.0, 0.0, 640.0, 360.0, 640, 360, 10, empty_luma
+        )
+        fr_crop = stamp_live.CapturedOutputFrame(
+            0, 1, 2, 0, 640, 360, 50.0, 20.0, 450.0, 220.0, 640, 360, 10, empty_luma
+        )
+        rects_full = lifecycle.osd_panels_to_src_rects_for_frame(panels, fr_full, 640, 360)
+        rects_crop = lifecycle.osd_panels_to_src_rects_for_frame(panels, fr_crop, 640, 360)
+        self.assertEqual(len(rects_full), 1)
+        self.assertEqual(len(rects_crop), 1)
+        self.assertEqual((rects_full[0].x, rects_full[0].y, rects_full[0].w, rects_full[0].h), (100, 40, 100, 100))
+        self.assertEqual((rects_crop[0].x, rects_crop[0].y, rects_crop[0].w, rects_crop[0].h), (80, 36, 160, 180))
+
+    def test_m31_dump_vpvocap_png_bounds_and_multigen_export(self):
+        self.assertEqual(dump_png.find_out_of_range_indices(5, [-1, 0, 4, 5, 99]), [-1, 5, 99])
+        self.assertEqual(dump_png.find_out_of_range_indices(5, [0, 2, 4]), [])
+
+        qpc_freq = 10_000_000
+        w, h = 32, 18
+        frames = [
+            stamp_live.CapturedOutputFrame(
+                1_000_000_000 + i * 333_333, 1, i + 1, 0, w, h,
+                0.0, 0.0, float(w), float(h), w, h, 10,
+                array.array("H", ((i * 200) % 1024,)) * (w * h),
+            )
+            for i in range(4)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            base = os.path.join(td, "cap.vpvocap1")
+            g1 = base + ".gen1"
+            out_dir = os.path.join(td, "pngs")
+            _write_vpvocap1(base, qpc_freq, frames[:2])
+            _write_vpvocap1(g1, qpc_freq, frames[2:4])
+
+            with self.assertRaises(IndexError):
+                dump_png.export_vpvocap_frames(base, out_dir, [0, 4])
+            with self.assertRaises(IndexError):
+                dump_png.export_vpvocap_frames(base, out_dir, [-1])
+
+            written = dump_png.export_vpvocap_frames(base, out_dir, [0, 3])
+            self.assertEqual(len(written), 2)
+            for p in written:
+                self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0)
 
 
 if __name__ == "__main__":

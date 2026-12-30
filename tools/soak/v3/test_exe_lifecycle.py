@@ -88,6 +88,12 @@ STATUS_INCOMPLETE_DEV_ALLOWED = "INCOMPLETE_DEV_ALLOWED"
 
 FULLSCREEN_WINDOW_CLASS = "Fullscreen Window"
 FATAL_ERROR_WINDOW_TITLE = "fatal error"
+FATAL_DIALOG_TITLE_PATTERNS = (
+    "fatal error",
+    "microsoft visual c++ runtime library",
+    "has stopped working",
+    "application error",
+)
 DEPLOYED_PROTECTED_ROOTS: Tuple[str, ...] = (
     r"c:\program files",
     r"c:\program files (x86)",
@@ -299,8 +305,10 @@ FIRST_LIVE_FRAME_REVEAL_RX = re.compile(
 SOAK_PRESENT_SUMMARY_RX = re.compile(
     r"SoakV3PresentSummary:\s+presented_frames=(\d+)\s+pathway=(vpv|original)\s+generation=(\d+)"
     r"(?:\s+dropped_total=(\d+)\s+queue_depth=(\d+)\s+repeated_frames=(\d+)"
-    r"(?:\s+scene_repeats=(\d+))?)?"
+    r"(?:\s+scene_repeats=(\d+))?"
+    r"(?:\s+snapshot_valid=([01])(?:\s+post_join=([01]))?)?)?"
 )
+VP_ENHANCED_LOGGING_RX = re.compile(r"\benhanced_logging=([01])\b")
 SOAK_OUTPUT_CAPTURE_CLOSED_RX = re.compile(
     r"SoakV3OutputCapture:\s+closed\s+path=(.+?)\s+frames_captured=(\d+)\s+errors=(\d+)(?:\s+session=(\d+))?"
 )
@@ -351,6 +359,7 @@ VC_STATS_RX = re.compile(
     r"late=(\d+)\s+behind_frames=(\d+)"
     r"(?:.*?max_held_buffers=(\d+))?"
     r"(?:.*?ring_size=(\d+))?"
+    r"(?:.*?\brun=(\d+))?"
 )
 OSD_PLACEMENT_PANEL_RX = re.compile(
     r"Alpha native profile OSD placement:.*?output_panel=([0-9.]+),([0-9.]+)-([0-9.]+),([0-9.]+).*?screen=([0-9.]+),([0-9.]+)-([0-9.]+),([0-9.]+)"
@@ -582,17 +591,103 @@ def _read_child_window_texts(hwnd: int) -> List[str]:
     return texts
 
 
+def sample_process_metrics(
+    target_pid: int,
+    vp_log_path: str = "",
+    hwnd: int = 0,
+) -> Dict[str, object]:
+    """M16: Sample process RAM working set, handle count, GDI objects, vp.log size,
+    and target window minimized/cloaked state."""
+    out: Dict[str, object] = {
+        "ts": round(time.monotonic(), 3),
+        "pid": int(target_pid),
+        "working_set_bytes": 0,
+        "handle_count": 0,
+        "gdi_objects": 0,
+        "log_size_bytes": 0,
+        "is_iconic": None,
+        "dwm_cloaked": None,
+    }
+    if vp_log_path and os.path.isfile(vp_log_path):
+        try:
+            out["log_size_bytes"] = int(os.path.getsize(vp_log_path))
+        except OSError:
+            pass
+    if not IS_WINDOWS or target_pid <= 0:
+        return out
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_VM_READ = 0x0010
+        hproc = _kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(target_pid)
+        )
+        if hproc:
+            try:
+                class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+                pmc = _PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                    out["working_set_bytes"] = int(pmc.WorkingSetSize)
+                hcount = wintypes.DWORD(0)
+                if _kernel32.GetProcessHandleCount(hproc, ctypes.byref(hcount)):
+                    out["handle_count"] = int(hcount.value)
+                gdi = _user32.GetGuiResources(hproc, 0)  # GR_GDIOBJECTS
+                out["gdi_objects"] = int(gdi)
+            finally:
+                _kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    if hwnd:
+        try:
+            out["is_iconic"] = bool(_user32.IsIconic(hwnd))
+        except Exception:
+            pass
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+            cloaked = wintypes.DWORD(0)
+            DWMWA_CLOAKED = 14
+            hr = dwmapi.DwmGetWindowAttribute(
+                hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+            )
+            if hr == 0:
+                out["dwm_cloaked"] = bool(cloaked.value != 0)
+        except Exception:
+            pass
+    return out
+
+
 def find_fatal_error_windows(target_pid: int, dismiss: bool = False) -> List[str]:
-    """R12 / Must-Fix #6: Detect any window whose title contains 'Fatal error' (substring,
-    case-insensitive) owned by `target_pid` and capture its body text."""
+    """R12 / Must-Fix #6 / M16: Detect any fatal/assert/crash dialog owned by `target_pid`
+    (Fatal error, CRT assert, WER 'has stopped working', Application Error) and capture body text."""
     if not IS_WINDOWS or target_pid <= 0:
         return []
     found: List[str] = []
     for win in enum_windows_for_pid(target_pid):
-        if FATAL_ERROR_WINDOW_TITLE in win.title.strip().lower():
+        low_title = win.title.strip().lower()
+        title_hit = any(pat in low_title for pat in FATAL_DIALOG_TITLE_PATTERNS)
+        dialog_hit = False
+        body_parts: List[str] = []
+        if title_hit or win.class_name == "#32770":
             body_parts = _read_child_window_texts(win.hwnd)
+            low_body = " ".join(body_parts).lower()
+            if win.class_name == "#32770" and any(pat in low_body for pat in FATAL_DIALOG_TITLE_PATTERNS):
+                dialog_hit = True
+        if title_hit or dialog_hit:
             detail = " | ".join(body_parts) if body_parts else "(no dialog body text)"
-            found.append(f"Fatal error dialog (hwnd={win.hwnd}): {detail}")
+            found.append(f"Fatal error dialog [{win.title}] (hwnd={win.hwnd}): {detail}")
             if dismiss:
                 try:
                     _user32.PostMessageW(win.hwnd, WM_CLOSE, 0, 0)
@@ -606,18 +701,33 @@ def sleep_watching_for_fatal(
     duration_sec: float,
     fatal_out: Optional[List[str]] = None,
     poll_sec: float = 1.0,
+    vp_log_path: str = "",
+    metrics_out: Optional[List[Dict[str, object]]] = None,
+    metrics_interval_sec: float = 5.0,
 ) -> bool:
-    """Sleep up to `duration_sec` while polling for any 'Fatal error' dialog every `poll_sec`
-    (1.0 s derived poll interval balances prompt abort vs minimal EnumWindows overhead).
+    """Sleep up to `duration_sec` while polling for any fatal/assert/crash dialog every `poll_sec`
+    (1.0 s derived poll interval balances prompt abort vs minimal EnumWindows overhead) and
+    optionally sampling process RAM/handle/GDI/log/window metrics every `metrics_interval_sec`.
     Returns True if a fatal error dialog was detected (exiting sleep early)."""
     deadline = time.monotonic() + max(0.0, float(duration_sec))
+    next_sample = time.monotonic()
     while True:
         hits = find_fatal_error_windows(pid, dismiss=True)
         if hits:
             if fatal_out is not None:
                 fatal_out.extend(hits)
             return True
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        if metrics_out is not None and now >= next_sample:
+            hwnd = 0
+            try:
+                main_win = select_main_window(enum_windows_for_pid(pid))
+                hwnd = main_win.hwnd if main_win else 0
+            except Exception:
+                hwnd = 0
+            metrics_out.append(sample_process_metrics(pid, vp_log_path=vp_log_path, hwnd=hwnd))
+            next_sample = now + max(1.0, float(metrics_interval_sec))
+        remaining = deadline - now
         if remaining <= 0.0:
             return False
         time.sleep(min(max(0.1, float(poll_sec)), remaining))
@@ -1124,7 +1234,11 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
     render_stall_count = 0
     max_render_cycle_ms = 0.0
     max_vc_delivered = 0
+    vc_delivered_by_run: Dict[str, int] = {}
+    vc_has_run_tags = False
     vc_achieved_fps = 0.0
+    vc_min_window_fps = 0.0
+    vc_periodic_samples: List[Dict[str, object]] = []
     vc_expected_fps = 0.0
     vc_window_s = 0.0
     vc_behind_frames = 0
@@ -1136,9 +1250,14 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
     output_capture_errors = 0
     ingress_rejected_total = 0
     ingress_rejected_open_streak = 0
+    enhanced_logging_enabled: Optional[bool] = None
     idcancel_routed = False
 
     for line_idx, line in enumerate(log_text.splitlines()):
+        m_enh = VP_ENHANCED_LOGGING_RX.search(line)
+        if m_enh:
+            enhanced_logging_enabled = (m_enh.group(1) == "1")
+
         m_gpu = DXGI_ADAPTER_RX.search(line)
         if m_gpu:
             gpu_adapter = m_gpu.group(1).strip()
@@ -1173,6 +1292,10 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
                 entry["queue_depth"] = s_qd
                 entry["repeated_frames"] = s_rep
                 entry["scene_repeats"] = s_sc_rep
+                if m_sum.group(8) is not None:
+                    entry["snapshot_valid"] = (m_sum.group(8) == "1")
+                if m_sum.group(9) is not None:
+                    entry["post_join"] = (m_sum.group(9) == "1")
                 if s_drop >= summary_drops_by_gen.get(s_gen, 0):
                     summary_drops_by_gen[s_gen] = s_drop
                 if s_sc_rep >= summary_scene_repeats_by_gen.get(s_gen, 0):
@@ -1246,12 +1369,31 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
 
         m_vc = VC_STATS_RX.search(line)
         if m_vc:
+            vc_phase = m_vc.group(1)
             vc_deliv = int(m_vc.group(2))
+            vc_fps_sample = float(m_vc.group(3))
+            vc_exp_sample = float(m_vc.group(4))
+            vc_win_sample = float(m_vc.group(5))
+            vc_run_tag = m_vc.group(13)
+            if vc_run_tag is not None:
+                vc_has_run_tags = True
+                if vc_deliv >= vc_delivered_by_run.get(vc_run_tag, 0):
+                    vc_delivered_by_run[vc_run_tag] = vc_deliv
+            if vc_phase == "periodic" and vc_win_sample >= 0.5:
+                vc_periodic_samples.append({
+                    "delivered": vc_deliv,
+                    "achieved_fps": vc_fps_sample,
+                    "expected_fps": vc_exp_sample,
+                    "window_s": vc_win_sample,
+                    "run": vc_run_tag,
+                })
+                if vc_min_window_fps == 0.0 or vc_fps_sample < vc_min_window_fps:
+                    vc_min_window_fps = vc_fps_sample
             if vc_deliv >= max_vc_delivered:
                 max_vc_delivered = vc_deliv
-                vc_achieved_fps = float(m_vc.group(3))
-                vc_expected_fps = float(m_vc.group(4))
-                vc_window_s = float(m_vc.group(5))
+                vc_achieved_fps = vc_fps_sample
+                vc_expected_fps = vc_exp_sample
+                vc_window_s = vc_win_sample
             vc_pool_exhausted = max(vc_pool_exhausted, int(m_vc.group(8)))
             vc_behind_frames = max(vc_behind_frames, int(m_vc.group(10)))
             if m_vc.group(11) is not None:
@@ -1288,7 +1430,8 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
     summary_scene_repeats = sum(summary_scene_repeats_by_gen.values())
     log_drop_floor = max(sum(player_drops_by_gen.values()), backlog_recovery_drops) + held_backlog_shed_frames
     player_dropped_total = max(summary_dropped_total, log_drop_floor) if summary_has_accounting else log_drop_floor
-    capture_running = bool(capture_hits) or (max_vc_delivered > 0) or (len(reveals) > 0)
+    total_vc_delivered = sum(vc_delivered_by_run.values()) if vc_has_run_tags else max_vc_delivered
+    capture_running = bool(capture_hits) or (total_vc_delivered > 0) or (len(reveals) > 0)
     clean_shutdown_complete = bool(CLEAN_SHUTDOWN_COMPLETE_RX.search(log_text)) and not bool(
         FORCED_SHUTDOWN_RX.search(log_text)
     )
@@ -1318,8 +1461,11 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         "max_render_cycle_ms": round(max_render_cycle_ms, 3),
         "hard_overflow_hits": hard_overflow_hits,
         "fatal_error_log_hits": fatal_error_log_hits,
-        "vc_delivered": max_vc_delivered,
+        "vc_delivered": total_vc_delivered,
+        "vc_delivered_by_run": vc_delivered_by_run,
         "vc_achieved_fps": round(vc_achieved_fps, 3),
+        "vc_min_window_fps": round(vc_min_window_fps, 3),
+        "vc_periodic_samples": vc_periodic_samples,
         "vc_expected_fps": round(vc_expected_fps, 3),
         "vc_window_s": round(vc_window_s, 3),
         "vc_behind_frames": vc_behind_frames,
@@ -1331,6 +1477,7 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         "output_capture_errors": output_capture_errors,
         "ingress_rejected_total": ingress_rejected_total,
         "ingress_rejected_open_streak": ingress_rejected_open_streak,
+        "enhanced_logging_enabled": enhanced_logging_enabled,
         "idcancel_routed": idcancel_routed,
         "osd_panels": osd_panels,
         "pool_exhausted_hits": pool_exhausted_hits,
@@ -1657,6 +1804,8 @@ class RunResult:
     held_backlog_shed_frames: int = 0
     ingress_rejected_total: int = 0
     ingress_rejected_open_streak: int = 0
+    enhanced_logging_enabled: Optional[bool] = None
+    vc_min_window_fps: float = 0.0
     fatal_error_dialogs: List[str] = dataclasses.field(default_factory=list)
     fatal_error_log_hits: List[str] = dataclasses.field(default_factory=list)
     startup_steady: Dict[str, object] = dataclasses.field(default_factory=dict)
@@ -2006,6 +2155,8 @@ def collect_run_result(
         held_backlog_shed_frames=int(pol.get("held_backlog_shed_frames", 0)),
         ingress_rejected_total=int(pol.get("ingress_rejected_total", 0)),
         ingress_rejected_open_streak=int(pol.get("ingress_rejected_open_streak", 0)),
+        enhanced_logging_enabled=pol.get("enhanced_logging_enabled"),  # type: ignore[arg-type]
+        vc_min_window_fps=float(pol.get("vc_min_window_fps", 0.0)),
         fatal_error_dialogs=list(fatal_error_dialogs or []),
         fatal_error_log_hits=list(pol.get("fatal_error_log_hits", [])),  # type: ignore[arg-type]
         startup_steady=dict(pol.get("startup_steady", {})),  # type: ignore[arg-type]
@@ -2054,14 +2205,30 @@ def check_common_run_health(
         errs.append(f"S9 virtual capture pool exhausted ({len(res.pool_exhausted_hits)} hit(s))")
     if res.delivery_fault_hits:
         errs.append(f"VirtualCaptureDevice delivery fault ({len(res.delivery_fault_hits)} hit(s)): {res.delivery_fault_hits[0]}")
+    if res.enhanced_logging_enabled is False:
+        errs.append("M9 FAILED: enhanced logging is DISABLED in vp.log (enhanced_logging=0); !ingressLease rejections would be invisible")
     return errs
 
 
-def check_delivery_accounting(res: RunResult) -> List[str]:
-    """R3 / R7: Fail when shown (unique submits excluding repeats) + dropped + queued differs from
+def check_delivery_accounting(
+    res: RunResult,
+    max_allowed_ingress_rejects: int = 0,
+) -> List[str]:
+    """R3 / R7 / M9: Fail when shown (unique submits excluding repeats) + dropped + queued differs from
     delivered, when repeated_frames > frames_shown, when summary_dropped_total omits logged drops/sheds,
-    or when present_summaries exist with vc_delivered == 0."""
+    when present_summaries exist with vc_delivered == 0, when an unrecovered !ingressLease rejection
+    streak remains open, or when ingress_rejected_total exceeds max_allowed_ingress_rejects."""
     errs: List[str] = []
+    if res.ingress_rejected_open_streak > 0:
+        errs.append(
+            f"M9 FAILED: unrecovered !ingressLease rejection streak open "
+            f"(ingress_rejected_open_streak={res.ingress_rejected_open_streak})"
+        )
+    if res.ingress_rejected_total > max_allowed_ingress_rejects:
+        errs.append(
+            f"M9 FAILED: ingress_rejected_total={res.ingress_rejected_total} exceeded cap "
+            f"{max_allowed_ingress_rejects} (unexpected host !ingressLease rejections)"
+        )
     if res.present_summaries and not res.summary_has_accounting:
         errs.append(
             "R3/R7 FAILED: SoakV3PresentSummary is missing dropped_total/queue_depth/repeated_frames fields"
@@ -2147,11 +2314,21 @@ def check_drop_and_rate_health(
                 f"N2 feeder rate too low: achieved_fps={res.vc_achieved_fps:.3f} < "
                 f"90% of expected_fps={res.vc_expected_fps:.3f}"
             )
+        if res.vc_min_window_fps > 0.0 and res.vc_min_window_fps < min_fps:
+            hard_errs.append(
+                f"M17 feeder periodic window dip: min_window_fps={res.vc_min_window_fps:.3f} < "
+                f"90% of expected_fps={res.vc_expected_fps:.3f}"
+            )
         max_behind = max(2, int(math.ceil(0.02 * res.vc_delivered)))
         if res.vc_behind_frames > max_behind:
             hard_errs.append(
                 f"N2 feeder fell behind schedule: behind_frames={res.vc_behind_frames} > {max_behind}"
             )
+    if res.ingress_rejected_open_streak > 0:
+        hard_errs.append(
+            f"M9 FAILED: unrecovered !ingressLease rejection streak open "
+            f"(ingress_rejected_open_streak={res.ingress_rejected_open_streak})"
+        )
 
     # Player drop / hard overflow / render stall check.
     denom = max(1, res.vc_delivered, res.frames_shown + res.player_dropped_total)
@@ -2626,6 +2803,7 @@ def scenario_0_normal_start_no_feeder(args: argparse.Namespace) -> Dict[str, obj
     """Normal launch without VP_VIRTUAL_CAPTURE_CONFIG must never arm or load the feeder."""
     failures: List[str] = []
     fatal_dialogs: List[str] = []
+    process_metrics: List[Dict[str, object]] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -3355,6 +3533,7 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
     magewell_limit = 32
     failures: List[str] = []
     fatal_dialogs: List[str] = []
+    process_metrics: List[Dict[str, object]] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -3491,6 +3670,7 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
 
     failures: List[str] = []
     fatal_dialogs: List[str] = []
+    process_metrics: List[Dict[str, object]] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -3526,7 +3706,10 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
                 proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
                 fatal_out=fatal_dialogs,
             )
-            sleep_watching_for_fatal(proc.pid, max(3.0, args.settle_sec), fatal_out=fatal_dialogs)
+            sleep_watching_for_fatal(
+                proc.pid, max(3.0, args.settle_sec), fatal_out=fatal_dialogs,
+                vp_log_path=args.vp_log, metrics_out=process_metrics,
+            )
         except Exception as exc:
             failures.append(f"exception: {exc}")
         finally:
@@ -3589,6 +3772,7 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
             "frames_shown": res.frames_shown,
             "player_dropped_total": res.player_dropped_total,
             "max_render_cycle_ms": res.max_render_cycle_ms,
+            "process_metrics": process_metrics,
             "run": dataclasses.asdict(res),
         },
     }
@@ -3599,11 +3783,25 @@ def _osd_panels_to_src_rects(
     frames: Sequence[_stamp_live.CapturedOutputFrame],
     src_w: int,
     src_h: int,
+    frame_index: int = 0,
 ) -> List[_stamp_live.Rect]:
-    """Map logged screen-space OSD rectangles (if any) back to source pixel coordinates for occlusion manifest."""
+    """M30: Map logged screen-space OSD rectangles back to source pixel coordinates using the
+    specified frame's own crop rect (defaults to frame_index=0 when constant)."""
     if not osd_panels or not frames:
         return []
-    fr = frames[0]
+    safe_idx = max(0, min(len(frames) - 1, int(frame_index)))
+    return osd_panels_to_src_rects_for_frame(osd_panels, frames[safe_idx], src_w, src_h)
+
+
+def osd_panels_to_src_rects_for_frame(
+    osd_panels: Sequence[Dict[str, float]],
+    fr: _stamp_live.CapturedOutputFrame,
+    src_w: int,
+    src_h: int,
+) -> List[_stamp_live.Rect]:
+    """Map logged OSD rectangles back to source pixel coordinates for a single captured frame."""
+    if not osd_panels:
+        return []
     crop_w = fr.crop_x1 - fr.crop_x0
     crop_h = fr.crop_y1 - fr.crop_y0
     if crop_w <= 1.0 or crop_h <= 1.0:
@@ -3624,12 +3822,62 @@ def _osd_panels_to_src_rects(
     return out
 
 
+def check_output_pixel_liveness(
+    frames: Sequence[_stamp_live.CapturedOutputFrame],
+    min_distinct_frames: int = 2,
+    max_black_ratio: float = 0.5,
+) -> Tuple[bool, List[str], Dict[str, object]]:
+    """M19: Lightweight sampled luma hash & black-frame liveness check so frozen or all-black
+    rendered output can never silently pass."""
+    errs: List[str] = []
+    if not frames:
+        return False, ["M19 liveness FAILED: 0 captured frames"], {"distinct_frames": 0, "black_frames": 0}
+    hashes: Set[int] = set()
+    black_frames = 0
+    for fr in frames:
+        n = len(fr.luma)
+        if n == 0:
+            black_frames += 1
+            continue
+        step = max(1, n // 256)
+        h = 0x811C9DC5
+        peak = 0
+        for i in range(0, n, step):
+            v = int(fr.luma[i])
+            if v > peak:
+                peak = v
+            h = ((h ^ v) * 0x01000193) & 0xFFFFFFFF
+        hashes.add(h)
+        if peak <= 1:
+            black_frames += 1
+    black_ratio = float(black_frames) / float(len(frames))
+    if black_ratio > max_black_ratio:
+        errs.append(
+            f"M19 liveness FAILED: {black_frames}/{len(frames)} frames ({black_ratio * 100.0:.1f}%) "
+            f"are near-black (limit {max_black_ratio * 100.0:.1f}%)"
+        )
+    if len(frames) >= min_distinct_frames and len(hashes) < min_distinct_frames:
+        errs.append(
+            f"M19 liveness FAILED: only {len(hashes)} distinct sampled frame hash(es) across "
+            f"{len(frames)} frames (required >= {min_distinct_frames})"
+        )
+    return len(errs) == 0, errs, {
+        "frame_count": len(frames),
+        "distinct_frames": len(hashes),
+        "black_frames": black_frames,
+        "black_ratio": round(black_ratio, 4),
+    }
+
+
 def verify_fault_leg_exact_frames(
     leg_name: str,
     check_summary: Dict[str, object],
     injected_frame_ids: Sequence[int],
+    freeze_repeat_count: int = 3,
+    late_delay_ms: float = 200.0,
+    expected_fps: float = 30.0,
 ) -> Tuple[bool, List[str], Dict[str, object]]:
-    """R5 (Must-Fix #4): Verify that a negative-control fault leg caught ALL of its OWN injected
+    """R5 / M1 / M2 / M3: Verify that a negative-control fault leg caught ALL of its OWN injected
     faults at the EXACT injected frame numbers within the captured window, with ZERO unexpected
     same-kind OR cross-kind faults anywhere in the leg."""
     errs: List[str] = []
@@ -3652,10 +3900,21 @@ def verify_fault_leg_exact_frames(
         return False, [f"R5 FAILED: unknown fault leg {leg_name!r}"], {}
     expected_kind = expected_kind_map[leg_name]
 
+    # M1/M3: Derive exact 2x catch-up recovery window (in source frames) from late_delay_ms & period_ms.
+    # VirtualCaptureDevice enforces minRecoveryGap = periodTicks / 2, draining delay by 0.5 * period_ms per frame.
+    period_ms = 1000.0 / max(1.0, float(expected_fps))
+    recovery_frames = (
+        int(math.ceil(max(0.0, float(late_delay_ms)) / (0.5 * period_ms)))
+        if (leg_name == "neg_late_frame" and late_delay_ms > 0.0)
+        else 0
+    )
+
     matched_ids: Set[int] = set()
     unexpected_ids: Set[int] = set()
     unexpected_cross_faults: List[Dict[str, object]] = []
     ambiguous_ranges: List[List[int]] = []
+    recovery_tail_late_ids: List[int] = []
+    frozen_drop_matched_ids: List[List[int]] = []
 
     for fl in faults_all:
         kind = str(fl.get("kind", ""))
@@ -3682,6 +3941,23 @@ def verify_fault_leg_exact_frames(
                         unexpected_ids.add(inf)
                 else:
                     unexpected_cross_faults.append(fl)
+            elif leg_name == "neg_late_frame":
+                fid = fl.get("frame_id")
+                if isinstance(fid, int):
+                    if fid in injected_set:
+                        matched_ids.add(fid)
+                    elif (
+                        fl.get("late_kind") == "cumulative"
+                        and recovery_frames > 0
+                        and any(0 < (fid - src_fid) <= recovery_frames for src_fid in injected_set)
+                    ):
+                        # M1/M3: Expected cumulative catch-up tail after an injected late frame
+                        # draining at the 2x catch-up rate (minRecoveryGap = periodTicks / 2).
+                        recovery_tail_late_ids.append(fid)
+                    else:
+                        unexpected_ids.add(fid)
+                else:
+                    unexpected_cross_faults.append(fl)
             else:
                 fid = fl.get("frame_id")
                 if isinstance(fid, int):
@@ -3699,6 +3975,26 @@ def verify_fault_leg_exact_frames(
         ):
             # A real frozen frame repeats the same injected source ID >= 2 times before emitting Frozen.
             continue
+        elif (
+            leg_name == "neg_frozen_frame"
+            and kind == "DroppedFrame"
+            and isinstance(fl.get("missing_frame_ids"), list)
+        ):
+            # M2: write_stamped_vpvseq("frozen", freeze_repeat_count=K) replaces [fid+1..fid+K]
+            # with copies of frame[fid], so after the repeats the decoder legitimately jumps from
+            # fid -> fid+K+1 and reports DroppedFrame(missing_frame_ids=[fid+1..fid+K]).
+            # Whitelist ONLY that exact contiguous ID list for an injected fid in injected_set.
+            m_ids_int = [int(x) for x in fl["missing_frame_ids"]]
+            prev_fid = fl.get("prev_frame_id")
+            exact_frozen_drop = False
+            for src_fid in injected_set:
+                expected_missing = list(range(src_fid + 1, src_fid + int(freeze_repeat_count) + 1))
+                if m_ids_int == expected_missing and (prev_fid is None or int(prev_fid) == src_fid):
+                    exact_frozen_drop = True
+                    frozen_drop_matched_ids.append(m_ids_int)
+                    break
+            if not exact_frozen_drop:
+                unexpected_cross_faults.append(fl)
         else:
             unexpected_cross_faults.append(fl)
 
@@ -3737,34 +4033,24 @@ def verify_fault_leg_exact_frames(
         "missing_expected_ids": missing_expected,
         "unexpected_fault_ids": sorted(unexpected_ids),
         "unexpected_cross_fault_count": len(unexpected_cross_faults),
+        "recovery_tail_late_ids": sorted(recovery_tail_late_ids),
+        "frozen_drop_matched_ids": frozen_drop_matched_ids,
     }
     return len(errs) == 0, errs, detail
 
 
 def discover_output_capture_sessions(base_cap_path: str, log_text: str = "") -> List[str]:
-    """Discover all VPVOCAP1 session files emitted by SoakOutputCapture for `base_cap_path`:
-    session 0 uses `base_cap_path`, session k>=1 uses `<base_cap_path>.gen<k>` (ordered numerically)."""
+    """M8: Discover VPVOCAP1 session files emitted by SoakOutputCapture for `base_cap_path`:
+    session 0 uses `base_cap_path`, session k>=1 uses `<base_cap_path>.gen<k>` (ordered numerically).
+    When `log_text` contains matching `SoakV3OutputCapture: closed path=...` lines for this base
+    path, those logged paths are AUTHORITATIVE (never merge unlogged stray files from os.listdir).
+    Directory scanning is used ONLY when `log_text` is empty (e.g. offline CLI tools)."""
     abs_base = os.path.abspath(base_cap_path)
     base_dir = os.path.dirname(abs_base) or "."
     base_name = os.path.basename(abs_base)
     gen_rx = re.compile(rf"^{re.escape(base_name)}\.gen(\d+)$")
 
-    found: Dict[int, str] = {}
-    if os.path.isdir(base_dir):
-        try:
-            for entry in os.listdir(base_dir):
-                full = os.path.join(base_dir, entry)
-                if not os.path.isfile(full):
-                    continue
-                if entry == base_name:
-                    found[0] = full
-                else:
-                    m = gen_rx.match(entry)
-                    if m:
-                        found[int(m.group(1))] = full
-        except OSError:
-            pass
-
+    found_from_log: Dict[int, str] = {}
     if log_text:
         for line in log_text.splitlines():
             m_cap = SOAK_OUTPUT_CAPTURE_CLOSED_RX.search(line)
@@ -3782,7 +4068,25 @@ def discover_output_capture_sessions(base_cap_path: str, log_text: str = "") -> 
                 sess_idx = int(m_g.group(1)) if sess_idx is None else sess_idx
             cand = logged_path if os.path.isfile(logged_path) else os.path.join(base_dir, logged_name)
             if os.path.isfile(cand):
-                found[sess_idx] = os.path.abspath(cand)
+                found_from_log[sess_idx] = os.path.abspath(cand)
+        if found_from_log:
+            return [found_from_log[k] for k in sorted(found_from_log.keys())]
+
+    found: Dict[int, str] = {}
+    if os.path.isdir(base_dir):
+        try:
+            for entry in os.listdir(base_dir):
+                full = os.path.join(base_dir, entry)
+                if not os.path.isfile(full):
+                    continue
+                if entry == base_name:
+                    found[0] = full
+                else:
+                    m = gen_rx.match(entry)
+                    if m:
+                        found[int(m.group(1))] = full
+        except OSError:
+            pass
 
     return [found[k] for k in sorted(found.keys())]
 
@@ -3888,12 +4192,22 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
 
                 seq_path = os.path.join(tmp_dir, f"{leg_name}.vpvseq")
                 cap_path = os.path.join(tmp_dir, f"{leg_name}.vpvocap1")
+                freeze_repeat_count = 3
                 leg_failures: List[str] = []
                 fatal_dialogs: List[str] = []
+                process_metrics: List[Dict[str, object]] = []
                 check_summary: Dict[str, object] = {}
                 exact_match_detail: Dict[str, object] = {}
                 kept_artifacts: List[str] = []
                 injected_frame_ids: List[int] = []
+
+                # M8: Remove any pre-existing <base> and <base>.gen* files before launching exe.
+                for stale_f in discover_output_capture_sessions(cap_path):
+                    try:
+                        if os.path.exists(stale_f):
+                            os.unlink(stale_f)
+                    except OSError:
+                        pass
 
                 try:
                     seq_meta = _stamp_live.write_stamped_vpvseq(
@@ -3905,7 +4219,7 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                         frame_count=frame_count,
                         fault_mode=seq_fault_mode,
                         fault_every_n=(18 if seq_fault_mode == "frozen" else (12 if seq_fault_mode == "mixed" else 0)),
-                        freeze_repeat_count=3,
+                        freeze_repeat_count=freeze_repeat_count,
                         mix_alpha=0.30,
                         loop_hint=False,
                     )
@@ -3976,7 +4290,10 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                     )
                     # Let the 120-frame (4.0 s) sequence stream through live capture and presentation
                     # (3.2 s post-reveal leaves ~0.8 s margin after startup reveal for tail frames).
-                    sleep_watching_for_fatal(proc.pid, 3.2, fatal_out=fatal_dialogs)
+                    sleep_watching_for_fatal(
+                        proc.pid, 3.2, fatal_out=fatal_dialogs,
+                        vp_log_path=args.vp_log, metrics_out=process_metrics,
+                    )
                 except Exception as exc:
                     leg_failures.append(f"exception: {exc}")
                 finally:
@@ -4070,6 +4387,9 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                                 f"N4 CLEAN LEG FAILED stamp/cadence check: fault_kinds={fault_kinds} "
                                 f"faults={check_summary.get('faults', [])[:4]}"
                             )
+                        live_ok, live_errs, _live_info = check_output_pixel_liveness(cap_frames)
+                        if not live_ok:
+                            leg_failures.extend(live_errs)
                     else:
                         if checker_passed:
                             leg_failures.append(
@@ -4083,7 +4403,12 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                             )
                         else:
                             exact_ok, exact_errs, exact_match_detail = verify_fault_leg_exact_frames(
-                                leg_name, check_summary, injected_frame_ids
+                                leg_name,
+                                check_summary,
+                                injected_frame_ids,
+                                freeze_repeat_count=freeze_repeat_count,
+                                late_delay_ms=float(extra_overrides.get("late_delay_ms", 200.0)),
+                                expected_fps=float(fps_num) / float(fps_den),
                             )
                             if not exact_ok:
                                 leg_failures.extend(exact_errs)
@@ -4113,6 +4438,7 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                         "injected_frame_ids": injected_frame_ids,
                         "exact_frame_match": exact_match_detail,
                         "kept_artifacts": kept_artifacts,
+                        "process_metrics": process_metrics,
                         "status": STATUS_PASS if not leg_failures else STATUS_FAIL,
                         "passed": len(leg_failures) == 0,
                         "failures": leg_failures,
@@ -4136,6 +4462,7 @@ def scenario_1g_empty_shader_cache_cold_start(args: argparse.Namespace) -> Dict[
     followed by steady-play verification (>= --steady-sec, 0 stalls, <= --max-drop-ratio drops)."""
     failures: List[str] = []
     fatal_dialogs: List[str] = []
+    process_metrics: List[Dict[str, object]] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -4403,6 +4730,7 @@ def scenario_2_source_change(args: argparse.Namespace) -> Dict[str, object]:
 
     failures: List[str] = []
     fatal_dialogs: List[str] = []
+    process_metrics: List[Dict[str, object]] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -4772,6 +5100,7 @@ def scenario_5_damaged_vpv_cfg(args: argparse.Namespace) -> Dict[str, object]:
     corrupt_payload = b"[[[CORRUPT_VPV_CFG\n=broken=line\x00\xff\n"
     failures: List[str] = []
     fatal_dialogs: List[str] = []
+    process_metrics: List[Dict[str, object]] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()

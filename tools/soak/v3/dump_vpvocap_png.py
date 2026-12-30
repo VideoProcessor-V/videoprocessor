@@ -29,6 +29,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import soak_v3_stamp_live as _stamp_live
+import test_exe_lifecycle as _lifecycle
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -190,6 +191,10 @@ def select_indices(
     return sorted(chosen)
 
 
+def find_out_of_range_indices(total_frames: int, explicit: Sequence[int]) -> List[int]:
+    return sorted({i for i in explicit if i < 0 or i >= total_frames})
+
+
 def export_vpvocap_frames(
     vpvocap_path: str,
     out_dir: str,
@@ -199,13 +204,17 @@ def export_vpvocap_frames(
     rgba: bool = False,
     prefix: str = "frame",
 ) -> List[str]:
-    _qpc_freq, frames = _stamp_live.read_vpvocap1(vpvocap_path)
+    # M31: Reuse read_vpvocap1_sessions so multi-gen `.gen<N>` captures are exported seamlessly.
+    _qpc_freq, frames, _sessions = _lifecycle.read_vpvocap1_sessions(vpvocap_path)
+    out_of_range = find_out_of_range_indices(len(frames), indices)
+    if out_of_range:
+        raise IndexError(
+            f"Requested frame index out of range for {len(frames)} frame(s): {out_of_range}"
+        )
     os.makedirs(out_dir, exist_ok=True)
     written: List[str] = []
     suffix = f"_crop{crop[0]}_{crop[1]}_{crop[2]}x{crop[3]}_z{zoom}" if crop else (f"_z{zoom}" if zoom > 1 else "")
     for idx in indices:
-        if idx < 0 or idx >= len(frames):
-            continue
         fr = frames[idx]
         w, h, pixels = luma_frame_to_rgb_bytes(fr, crop=crop, zoom=zoom, rgba=rgba)
         png_bytes = encode_png(w, h, pixels, rgba=rgba)
@@ -376,7 +385,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     crop = parse_crop(args.crop) if args.crop else None
     explicit = parse_frame_indices(args.frames) if args.frames else []
     flagged = collect_flagged_slots_from_report(args.from_report, args.leg) if args.from_report else []
-    _qpc_freq, frames = _stamp_live.read_vpvocap1(args.input)
+    _qpc_freq, frames, sessions = _lifecycle.read_vpvocap1_sessions(args.input)
+    out_of_range = find_out_of_range_indices(len(frames), explicit)
+    if out_of_range:
+        sys.stderr.write(
+            f"ERROR: requested --frames index out of range for {len(frames)} captured frame(s): {out_of_range}\n"
+        )
+        return 2
     indices = select_indices(len(frames), explicit=explicit, auto_fml=args.auto, flagged=flagged)
     if not indices:
         sys.stderr.write(f"ERROR: no valid frames selected from {args.input} (total={len(frames)})\n")
@@ -390,7 +405,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rgba=args.rgba,
         prefix=args.prefix,
     )
-    print(f"Exported {len(written)} PNG(s) from {len(frames)} captured frame(s) to {os.path.abspath(args.out_dir)}:")
+    print(
+        f"Exported {len(written)} PNG(s) from {len(frames)} captured frame(s) "
+        f"across {len(sessions)} session file(s) to {os.path.abspath(args.out_dir)}:"
+    )
     for path in written:
         print(f"  {path}")
     return 0
