@@ -2321,38 +2321,31 @@ namespace LookAheadWalkTest
 						MotionAhead::AheadView<S4WalkImpl, FakeNativeQueued, FakeClock> preView{ impl, preBatch, &clock, rate };
 						MotionAhead::RunQueueWalk(preView);
 					}
-					if (!enableS4PostBeginRetry)
-					{
-						// Negative control: exact pre-S4 bug where MotionAheadWalk.h:424 unconditionally cleared
-						// motionAheadP1DeferStreak to 0, leaving LvrHostQueueDispatch.cpp:693's retry dead.
-						impl.vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-					}
-					else
-					{
-						Assert::IsTrue(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0,
-							L"S4: pre-Begin walk in 1-ahead mode must preserve non-zero defer streak when N+1 waits for P1");
-						Assert::IsTrue(feed->HasWaitingAfter(n, 1u),
-							L"S4: MotionFeed::HasWaitingAfter(N, gen) must report waiting N+1");
-					}
+					Assert::IsTrue(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0,
+						L"S4: pre-Begin walk in 1-ahead mode must preserve non-zero defer streak when N+1 waits for P1");
+					Assert::IsTrue(feed->HasWaitingAfter(n, 1u),
+						L"S4: MotionFeed::HasWaitingAfter(N, gen) must report waiting N+1");
 
 					// 2. FramePhase::Begin(N): advances lastSeal_ from N-1 to N, followed by OnMotionFeedTaken(N).
 					(void)lane.OnRenderStart(n, 4000);
 					memo->OnSeal(n);
 					feed->OnTaken(n, 1u);
 
-					// 3. Post-Begin(N) retry gate (exact LvrHostQueueDispatch.cpp:696-809 logic):
-					const bool shouldRetry = enableS4PostBeginRetry
-						? (impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
-							(impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0 ||
-							 feed->HasWaitingAfter(n, 1u)))
-						: (impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
-							impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0);
-					if (shouldRetry)
+					// 3. Post-Begin(N) retry step via the real MotionAhead::RunQueueWalk seam (no hand-reset of
+					//    motionAheadP1DeferStreak and no inline duplicated LvrHostQueueDispatch condition).
+					//    Negative control (enableS4PostBeginRetry == false): simply omits the post-Begin retry walk,
+					//    observing the exact real unretried behavior without mutating production streak state.
+					//    NOTE: LvrHostQueueDispatch.cpp is compiled strictly into VPRenderer*.dll (VpvRendererCommon.items.props:50)
+					//    with no exported test entrypoint for OnFrameDequeued's S4 retry gate; invoking that exact host gate
+					//    requires a Blue-Team production extraction/export.
+					if (enableS4PostBeginRetry)
 					{
 						++out.postBeginRetries;
 						std::vector<FakeNativeQueued> retryBatch{ makeQueued(nextSeq) };
 						MotionAhead::AheadView<S4WalkImpl, FakeNativeQueued, FakeClock> retryView{ impl, retryBatch, &clock, rate };
 						MotionAhead::RunQueueWalk(retryView);
+						Assert::AreEqual(0, impl.vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire),
+							L"S4: successful post-Begin RunQueueWalk must clear motionAheadP1DeferStreak");
 					}
 
 					// 4. Producer builds pair (n -> n+1) after post-Begin retry submits n+1; verify Take(n -> n+1) for render of n!

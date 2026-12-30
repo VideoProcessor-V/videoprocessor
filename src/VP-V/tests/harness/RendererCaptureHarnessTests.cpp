@@ -12617,6 +12617,15 @@ namespace Tests
 					Assert::IsTrue(m.taken + m.missed > 0 && m.shareUsedPct() >= 80.0,
 						(wTag + L": Part B0 250ms self-gate requires >= 80% NVIDIA pairs used: " + HarnessWide(head)).c_str());
 				}
+				else
+				{
+					// Clean non-vacuous gate for 200 ms legs: Motion ahead must actively run and produce
+					// live pairs while keeping median capture-to-submit exit latency bounded by budget + 1 source period.
+					Assert::IsTrue(m.taken + m.missed > 0 && m.taken > 0,
+						(wTag + L": Part B0 200ms leg must actively evaluate and use NVIDIA pairs: " + HarnessWide(head)).c_str());
+					Assert::IsTrue(medExitMs > 0.0 && medExitMs <= static_cast<double>(c.budgetMs) + r.sourcePeriodMs,
+						(wTag + L": Part B0 200ms median exit latency must stay live and within budget + 1 period: " + HarnessWide(head)).c_str());
+				}
 			}
 		}
 
@@ -12801,6 +12810,7 @@ namespace Tests
 				int cutDetectedCount = 0;
 				int falseCutInShotA = 0;
 				int fadeDetectedCount = 0;
+				int falseFadeInShotA = 0;
 				bool cutOnRightFrame = false;
 				bool fadeOnRightFrame = false;
 				std::string cutSeqs;
@@ -12830,8 +12840,10 @@ namespace Tests
 						if (sFade)
 						{
 							++fadeDetectedCount;
-							if (sSeq >= 319 && sSeq <= 346)
+							if (sSeq >= 321 && sSeq <= 344)
 								fadeOnRightFrame = true;
+							else if (sSeq >= 40 && sSeq <= 240)
+								++falseFadeInShotA;
 						}
 					}
 				}
@@ -12840,9 +12852,9 @@ namespace Tests
 					if (ms > maxExitMs) maxExitMs = ms;
 				char summary[1024];
 				std::snprintf(summary, sizeof(summary),
-					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d,seqs=[%s]) fades=%d(planted=%d) | pairs=%.1f%% (%llu/%llu) | P1=%.1f%% (%llu/%llu) P4=%.1f%% (%llu/%llu) maxLateFill=%.2f ms | total=(%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
+					"B1b [%s]: presented=%d maxLate=%.2f ms analysisSummary=%d(proc=%llu,drop=%llu) renderThreadUnpacks=%llu maxExitMs=%.1f | cuts=%d(planted=%d,falseA=%d,seqs=[%s]) fades=%d(planted=%d,falseA=%d) | pairs=%.1f%% (%llu/%llu) | P1=%.1f%% (%llu/%llu) P4=%.1f%% (%llu/%llu) maxLateFill=%.2f ms | total=(%llu ahead, %llu in-render, %llu declined)\n  presentation: %s\n  skeleton: %s\n",
 					leg.name, r.presented ? 1 : 0, r.maxSourceLatenessMs, m.sawAnalysisSummary ? 1 : 0, m.analysisProcessed, m.analysisDropped, m.renderThreadUnpacks, maxExitMs,
-					cutDetectedCount, cutOnRightFrame ? 1 : 0, falseCutInShotA, cutSeqs.c_str(), fadeDetectedCount, fadeOnRightFrame ? 1 : 0,
+					cutDetectedCount, cutOnRightFrame ? 1 : 0, falseCutInShotA, cutSeqs.c_str(), fadeDetectedCount, fadeOnRightFrame ? 1 : 0, falseFadeInShotA,
 					m.shareUsedPct(), m.taken, m.taken + m.missed,
 					p1AheadPct, p1Ahead, p1Total, p4AheadPct, p4Ahead, p4Total, maxLateFillMs,
 					laneAhead, laneInRender, laneDeclined,
@@ -12863,7 +12875,8 @@ namespace Tests
 					(wName + L": P1 and P4 ahead readiness must both be >= 95% over 20s: " + HarnessWide(summary)).c_str());
 				Assert::IsTrue(cutOnRightFrame, (wName + L": planted cut must be detected on exact right frame (seq == 241, cutHere == 1): " + HarnessWide(summary)).c_str());
 				Assert::AreEqual(0, falseCutInShotA, (wName + L": 0 false-positive cuts in steady shot A [40..240]: " + HarnessWide(summary)).c_str());
-				Assert::IsTrue(fadeOnRightFrame, (wName + L": planted fade must be detected on frames 319..346: " + HarnessWide(summary)).c_str());
+				Assert::IsTrue(fadeOnRightFrame, (wName + L": planted fade must be detected on frames 321..344: " + HarnessWide(summary)).c_str());
+				Assert::AreEqual(0, falseFadeInShotA, (wName + L": 0 false-positive fades in steady shot A [40..240]: " + HarnessWide(summary)).c_str());
 			}
 		}
 
@@ -13194,7 +13207,9 @@ namespace Tests
 			}
 		}
 
-		// Part D1 T13: Original mode never constructs MotionFeed and emits no motion-feed status lines.
+		// Part D1 T13: Original mode never constructs MotionFeed and emits no motion-feed status lines
+		// across BOTH v210 and Dolby Vision tunnel inputs, with an in-test positive control (Original off)
+		// proving MotionFeed creation and status emission are genuinely detected when NOT in Original mode.
 		BEGIN_TEST_METHOD_ATTRIBUTE(PartD1_T13_OriginalMode_MotionFeedNeverCreated)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -13204,16 +13219,50 @@ namespace Tests
 			if (!RequireHardwareOrSkip("PartD1_T13_OriginalMode_MotionFeedNeverCreated")) return;
 			g_harnessWidth = 1920;
 			g_harnessHeight = 1080;
-			FramePlan plan;
-			plan.rateNumerator = 24000;
-			plan.rateDenominator = 1001;
-			plan.preRenderCount = 8;
-			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, true,
-				"dejudder_strength: 0.25\n[vpv]\npipeline_original_pathway: on\n", false, &plan);
-			Assert::IsTrue(r.presented, L"T13: Original mode presents frames cleanly");
-			Assert::AreEqual(0, CountLogged(r, "Motion feed: created"), L"T13: Original mode must NEVER construct MotionFeed");
-			Assert::IsFalse(r.Logged("motion feed:"), L"T13: Original mode must emit no motion feed status");
-			Assert::IsFalse(r.Logged("Motion ahead: engaged"), L"T13: Original mode must not engage VP-V motion ahead");
+			struct Leg { const char* name; bool dv; };
+			const Leg legs[] = {
+				{ "v210", false },
+				{ "DV tunnel", true },
+			};
+			for (const Leg& leg : legs)
+			{
+				const std::wstring wName = HarnessWide(leg.name);
+				g_harnessDolbyVision = leg.dv;
+				g_harnessDvFrames.clear();
+				if (leg.dv)
+					g_harnessDvFrames = BuildPreRenderedDvTunnelFrames(1920, 1080, 8, false, 8);
+				g_harnessDelayBudgetMs = 250;
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = 8;
+				const VideoFrameEncoding enc = leg.dv ? VideoFrameEncoding::R210 : VideoFrameEncoding::V210;
+
+				// Original mode ON: must NEVER construct MotionFeed or emit motion-feed status.
+				const RunResult rOrig = Run(enc, "gpu", 5.0, true,
+					"dejudder_strength: 0.25\n[vpv]\npipeline_original_pathway: on\n", false, &plan);
+				Assert::IsTrue(rOrig.presented, (wName + L" T13: Original mode presents frames cleanly").c_str());
+				Assert::AreEqual(0, CountLogged(rOrig, "Motion feed: created"),
+					(wName + L" T13: Original mode must NEVER construct MotionFeed").c_str());
+				Assert::IsFalse(rOrig.Logged("motion feed:"),
+					(wName + L" T13: Original mode must emit no motion feed status").c_str());
+				Assert::IsFalse(rOrig.Logged("Motion ahead: engaged"),
+					(wName + L" T13: Original mode must not engage VP-V motion ahead").c_str());
+
+				// In-test positive control (Original mode OFF, exact same input): proves the detector
+				// catches MotionFeed creation and status emission when NOT in Original mode.
+				const RunResult rPos = Run(enc, "gpu", 5.0, true,
+					"dejudder_strength: 0.25\n[vpv]\npipeline_original_pathway: off\n[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
+				Assert::IsTrue(rPos.presented, (wName + L" T13 positive control: VP-V mode presents frames cleanly").c_str());
+				Assert::IsTrue(CountLogged(rPos, "Motion feed: created") >= 1,
+					(wName + L" T13 positive control: VP-V mode MUST construct MotionFeed and log 'Motion feed: created'").c_str());
+				Assert::IsTrue(rPos.Logged("motion feed:"),
+					(wName + L" T13 positive control: VP-V mode MUST emit 'motion feed:' status").c_str());
+
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+				g_harnessDelayBudgetMs = 0;
+			}
 		}
 	};
 }

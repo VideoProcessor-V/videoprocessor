@@ -4,6 +4,8 @@
 #include <CppUnitTest.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -211,6 +213,237 @@ namespace SourceResolutionRaiseConfirmTestsNs
 				L"Evidence time must lie between 5.0 s and 10.0 s.");
 			Assert::AreEqual(0.5, t.Ratio(), 0.01,
 				L"F170: once >= 3 shots AND >= 5.0 s evidence are reached (< 10.0 s), tracker must declare 0.5.");
+		}
+
+		// Alternating higher non-native readings (0.667 -> 0.750 -> 0.667, and 0.667 -> 0.750 -> 0.800)
+		// must confirm cleanly without stalling raiseAgreeCount, and unconfirmed spikes must NOT be
+		// pushed into Tracker::window / EvidenceSeconds() prematurely.
+		TEST_METHOD(F36_AlternatingHigherNonNativeReadingsConfirmWithoutStallingAndDeferWindowEvidence)
+		{
+			SourceResolution::Tracker::Settings s;
+			s.minimumShots = 1;
+			s.minimumSeconds = 2.0;
+			s.latchFixes = true;
+
+			// Case 1: 0.667 -> 0.750 -> 0.667 (alternates back to pending lower bound).
+			{
+				SourceResolution::Tracker t(s);
+				int idx = 0;
+				double now = 0.0;
+				EstablishDeclared(t, 0.5, idx, now);
+				const double evBefore = t.EvidenceSeconds();
+
+				t.Update(MakeReading(0.667, idx++), now);
+				now += 0.5;
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6, L"First spike 0.667 must not raise.");
+				Assert::AreEqual(evBefore, t.EvidenceSeconds(), 1e-9,
+					L"Unconfirmed first spike 0.667 must NOT be pushed into window/evidence.");
+
+				t.Update(MakeReading(0.750, idx++), now);
+				now += 0.5;
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6, L"Second alternating spike 0.750 must not raise.");
+				Assert::AreEqual(evBefore, t.EvidenceSeconds(), 1e-9,
+					L"Unconfirmed alternating spike 0.750 must NOT be pushed into window/evidence.");
+
+				t.Update(MakeReading(0.667, idx++), now);
+				Assert::AreEqual(0.667, t.Ratio(), 1e-6,
+					L"0.667 -> 0.750 -> 0.667 must confirm cleanly at 0.667 without stalling.");
+				Assert::IsTrue(t.EvidenceSeconds() > evBefore,
+					L"Confirmed 3rd reading must advance window/evidence.");
+			}
+
+			// Case 2: 0.667 -> 0.750 -> 0.800 (strictly distinct 3rd higher non-native reading).
+			{
+				SourceResolution::Tracker t(s);
+				int idx = 0;
+				double now = 0.0;
+				EstablishDeclared(t, 0.5, idx, now);
+				const double evBefore = t.EvidenceSeconds();
+
+				t.Update(MakeReading(0.667, idx++), now);
+				now += 0.5;
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6);
+				Assert::AreEqual(evBefore, t.EvidenceSeconds(), 1e-9);
+
+				t.Update(MakeReading(0.750, idx++), now);
+				now += 0.5;
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6);
+				Assert::AreEqual(evBefore, t.EvidenceSeconds(), 1e-9);
+
+				t.Update(MakeReading(0.800, idx++), now);
+				Assert::AreEqual(0.667, t.Ratio(), 1e-6,
+					L"0.667 -> 0.750 -> 0.800 must confirm conservative lower bound 0.667 without stalling.");
+				Assert::IsTrue(t.EvidenceSeconds() > evBefore,
+					L"Confirmed 3rd reading must advance window/evidence.");
+			}
+		}
+
+		// Negative control: two stray higher non-native spikes (0.67) 99 s apart must NOT falsely raise to 0.67.
+		//   - Part A (no intervening frames, dt = 99.0 s > maximumGapSeconds): Tracker::Update calls
+		//     Discontinuity("gap"), resetting raiseAgreeCount/raisePendingRatio and disengaging declared to 1.0.
+		//   - Part B (continuous 0.5 stream at 1.0 s cadence between spikes): no discontinuity fires, and
+		//     the intervening 0.5 readings reset raiseAgreeCount so declared stays 0.5.
+		TEST_METHOD(F36_TwoStraySpikesNinetyNineSecondsApartDoNotRaise)
+		{
+			SourceResolution::Tracker::Settings s;
+			s.minimumShots = 1;
+			s.minimumSeconds = 2.0;
+			s.latchFixes = true;
+
+			// Part A: no intervening frames -> gap discontinuity disengages to native (1.0), not 0.67.
+			{
+				SourceResolution::Tracker t(s);
+				int idx = 0;
+				double now = 0.0;
+				EstablishDeclared(t, 0.5, idx, now);
+
+				t.Update(MakeReading(0.67, idx++), now);   // t = 3.0 s
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6, L"First stray spike must not raise.");
+
+				now += 99.0;                               // t = 102.0 s (> maximumGapSeconds = 2.0 s)
+				t.Update(MakeReading(0.67, idx++), now);
+				Assert::AreEqual(std::string("gap"), t.LastDiscontinuity(),
+					L"99 s gap without frames must trigger Discontinuity(\"gap\").");
+				Assert::AreEqual(1.0, t.Ratio(), 1e-6,
+					L"Gap discontinuity must disengage declared to native (1.0), not raise to 0.67.");
+			}
+
+			// Part B: intervening 0.5 frames every 1.0 s keep stream continuous -> declared remains 0.5, no false raise.
+			{
+				SourceResolution::Tracker t(s);
+				int idx = 0;
+				double now = 0.0;
+				EstablishDeclared(t, 0.5, idx, now);
+				const unsigned long long discBefore = t.Discontinuities();
+
+				t.Update(MakeReading(0.67, idx++), now);   // t = 3.0 s
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6, L"First stray spike must not raise.");
+
+				for (double ts = 4.0; ts <= 101.0; ts += 1.0)
+					t.Update(MakeReading(0.5, idx++), ts);
+				Assert::AreEqual(discBefore, t.Discontinuities(),
+					L"Continuous 1.0 s cadence (<= maximumGapSeconds = 2.0 s) must not trigger a discontinuity.");
+
+				t.Update(MakeReading(0.67, idx++), 102.0); // 99 s after first spike
+				Assert::AreEqual(discBefore, t.Discontinuities(),
+					L"Final 1.0 s step to t = 102.0 s must not trigger a discontinuity.");
+				Assert::AreEqual(0.5, t.Ratio(), 1e-6,
+					L"Two stray 0.67 spikes 99 s apart on a continuous 0.5 stream must NOT falsely raise.");
+			}
+		}
+
+		// Real Analyse() -> ReadFrame() -> Tracker::Update() end-to-end test using synthetic 128x128 tiles
+		// bilinearly upscaled from deterministic noise grids (range [0.35, 0.65] keeps sharpSteps == 0 and
+		// stays > 4 decades above the 10-bit quantization floor).
+		TEST_METHOD(RealAnalyseAndReadFrame_DriveNonNativeRaiseConfirmAndNativeImmediate)
+		{
+			auto nextUnit = [](uint32_t& state) -> float {
+				state = state * 1664525u + 1013904223u;
+				return 0.35f + 0.30f * (static_cast<float>(state >> 8) / static_cast<float>(0x01000000u));
+			};
+			auto makeUpscaledReading = [&](int srcSize, uint32_t seedBase, int idx) -> SourceResolution::FrameReading {
+				constexpr int kTileN = 128;
+				constexpr int kTileCount = 8;
+				SourceResolution::Thresholds th;
+				th.gridColumns = 4;
+				std::vector<SourceResolution::Spectrum> tiles;
+				tiles.reserve(kTileCount);
+				std::vector<float> buf(static_cast<size_t>(kTileN) * static_cast<size_t>(kTileN), 0.5f);
+				std::vector<float> base(static_cast<size_t>(srcSize) * static_cast<size_t>(srcSize), 0.5f);
+				for (int tileIdx = 0; tileIdx < kTileCount; ++tileIdx)
+				{
+					uint32_t rng = seedBase + static_cast<uint32_t>(tileIdx * 7919 + idx * 104729);
+					for (float& v : base)
+						v = nextUnit(rng);
+					if (srcSize == kTileN)
+					{
+						buf = base;
+					}
+					else
+					{
+						const float scale = static_cast<float>(srcSize) / static_cast<float>(kTileN);
+						for (int y = 0; y < kTileN; ++y)
+						{
+							const float fy = (static_cast<float>(y) + 0.5f) * scale - 0.5f;
+							const int y0 = (std::max)(0, (std::min)(srcSize - 1, static_cast<int>(std::floor(fy))));
+							const int y1 = (std::max)(0, (std::min)(srcSize - 1, y0 + 1));
+							const float wy = fy - std::floor(fy);
+							for (int x = 0; x < kTileN; ++x)
+							{
+								const float fx = (static_cast<float>(x) + 0.5f) * scale - 0.5f;
+								const int x0 = (std::max)(0, (std::min)(srcSize - 1, static_cast<int>(std::floor(fx))));
+								const int x1 = (std::max)(0, (std::min)(srcSize - 1, x0 + 1));
+								const float wx = fx - std::floor(fx);
+								const float v00 = base[static_cast<size_t>(y0) * srcSize + x0];
+								const float v01 = base[static_cast<size_t>(y0) * srcSize + x1];
+								const float v10 = base[static_cast<size_t>(y1) * srcSize + x0];
+								const float v11 = base[static_cast<size_t>(y1) * srcSize + x1];
+								const float top = v00 + (v01 - v00) * wx;
+								const float bot = v10 + (v11 - v10) * wx;
+								buf[static_cast<size_t>(y) * kTileN + x] = top + (bot - top) * wy;
+							}
+						}
+					}
+					SourceResolution::Spectrum spec;
+					Assert::IsTrue(SourceResolution::Analyse(buf.data(), kTileN, kTileN, spec, 1023),
+						L"SourceResolution::Analyse must succeed on 128x128 tile.");
+					tiles.push_back(std::move(spec));
+				}
+				SourceResolution::FrameReading r = SourceResolution::ReadFrame(tiles, th);
+				// Ensure distinct signatures across distinct frames so frozen-frame dedup never drops a frame.
+				r.signature += 0.001 * static_cast<double>(idx);
+				return r;
+			};
+
+			// Sanity check real Analyse() + ReadFrame() detections before feeding Tracker.
+			const SourceResolution::FrameReading nativeProbe = makeUpscaledReading(128, 1001u, 0);
+			Assert::IsTrue(nativeProbe.informative(), L"Native real tile reading must be informative.");
+			Assert::AreEqual(1.0, nativeProbe.ratio, 0.01, L"Native real tile reading must detect ratio == 1.0.");
+
+			SourceResolution::Tracker::Settings s;
+			s.minimumShots = 1;
+			s.minimumSeconds = 2.0;
+			s.latchFixes = true;
+			SourceResolution::Tracker tracker(s);
+
+			double now = 0.0;
+			for (int i = 0; i < 6; ++i)
+			{
+				const SourceResolution::FrameReading rHalf = makeUpscaledReading(64, 2003u, i);
+				Assert::IsTrue(rHalf.informative(), L"2x upscaled real tile reading must be informative.");
+				Assert::AreEqual(0.5, rHalf.ratio, 0.04, L"2x upscaled real tile reading must detect ~0.5.");
+				tracker.Update(rHalf, now);
+				now += 0.5;
+			}
+			Assert::AreEqual(0.5, tracker.Ratio(), 0.04,
+				L"Real Analyse/ReadFrame 2x upscaled readings must establish declared ~0.5.");
+
+			// Real 1.5x upscaled reading (~0.664): first frame waits for confirmation.
+			const SourceResolution::FrameReading rUp1 = makeUpscaledReading(85, 4001u, 10);
+			Assert::IsTrue(rUp1.informative(), L"1.5x upscaled real tile reading #1 must be informative.");
+			Assert::AreEqual(85.0 / 128.0, rUp1.ratio, 0.04, L"1.5x upscaled real tile reading #1 must detect ~0.664.");
+			const double evBeforeRaise = tracker.EvidenceSeconds();
+			tracker.Update(rUp1, now);
+			now += 0.5;
+			Assert::AreEqual(0.5, tracker.Ratio(), 0.04,
+				L"Single real 1.5x upscaled frame must NOT immediately raise declared ratio.");
+			Assert::AreEqual(evBeforeRaise, tracker.EvidenceSeconds(), 1e-9,
+				L"Unconfirmed real 1.5x spike must NOT advance window/evidence.");
+
+			// Second agreeing real 1.5x upscaled reading confirms the raise.
+			const SourceResolution::FrameReading rUp2 = makeUpscaledReading(85, 5003u, 11);
+			Assert::IsTrue(rUp2.informative(), L"1.5x upscaled real tile reading #2 must be informative.");
+			Assert::AreEqual(85.0 / 128.0, rUp2.ratio, 0.04, L"1.5x upscaled real tile reading #2 must detect ~0.664.");
+			tracker.Update(rUp2, now);
+			now += 0.5;
+			Assert::AreEqual(85.0 / 128.0, tracker.Ratio(), 0.04,
+				L"Two agreeing real 1.5x upscaled readings must confirm raise to ~0.664.");
+
+			// Real native frame raises immediately to 1.0.
+			const SourceResolution::FrameReading rNative = makeUpscaledReading(128, 6007u, 12);
+			tracker.Update(rNative, now);
+			Assert::AreEqual(1.0, tracker.Ratio(), 0.01,
+				L"Real native Analyse/ReadFrame reading must raise immediately to 1.0.");
 		}
 	};
 }

@@ -2728,7 +2728,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				constexpr double kMarkerActiveLuma = 840.0;
 				constexpr double kMarkerDetectThreshold = kMarkerBgLuma + (kMarkerActiveLuma - kMarkerBgLuma) / 8.0;
 				int continuousMarkerFallbackCount = 0;
+				int decodePanFrameSlotCalls = 0;
 				auto decodePanFrameSlot = [&](const CapturedImage10& img) -> int {
+					++decodePanFrameSlotCalls;
 					int firstActiveSlot = -1;
 					int bestSlot = -1;
 					double bestLuma = -1.0;
@@ -3124,12 +3126,55 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 
 				double sOff = 0.0, sDj05Anchor = 0.0, sDj10Anchor = 0.0;
 				std::string stOff, stDj05, stDj10, stInterp;
+				const int fbBeforeAnchors = continuousMarkerFallbackCount;
 				(void)runLiveMainAnchorLeg("LiveDj-Off", "0.0", sOff, stOff);
 				const SoakLegResult legDj05 = runLiveMainAnchorLeg("LiveDj-05", "0.5", sDj05Anchor, stDj05);
 				(void)runLiveMainAnchorLeg("LiveDj-10", "1.0", sDj10Anchor, stDj10);
+				const int anchorMarkerFallbacks = continuousMarkerFallbackCount - fbBeforeAnchors;
+				Assert::AreEqual(0, anchorMarkerFallbacks,
+					L"LiveHw01: unwarped main anchor frames must always decode via discrete V210 markers (0 continuous fallbacks)");
+
 				const double sDj05ExtraShiftPx = runLiveSubframeDejudderLeg("LiveDj-05-Extra");
 				const double s10 = runLiveSubframeInterpLeg("LiveInterp-Always", false, &stInterp);
-				const double sCam = runLiveSubframeInterpLeg("LiveInterp-CamFastObj", true);
+
+				// Multi-run stability loop for the heaviest warped subframe leg (camera_model + fast_objects + interpolation).
+				constexpr int kCamInterpStabilityRuns = 3;
+				double sCam = 0.0;
+				double sCamMin = 1e9;
+				double sCamMax = -1e9;
+				for (int rep = 0; rep < kCamInterpStabilityRuns; ++rep)
+				{
+					const double runShift = runLiveSubframeInterpLeg(
+						"LiveInterp-CamFastObj-R" + std::to_string(rep + 1), true);
+					Assert::IsTrue(runShift > 1.5,
+						SweepWide("LiveHw01 stability run " + std::to_string(rep + 1) +
+							" must shift same-sourceSequence bar centroid > 1.5 px (got " +
+							std::to_string(runShift) + ")").c_str());
+					sCamMin = (std::min)(sCamMin, runShift);
+					sCamMax = (std::max)(sCamMax, runShift);
+					if (rep == 0)
+						sCam = runShift;
+				}
+				// Derived upper bound: at most 1 continuous-scan fallback per warped subframe decode
+				// (LiveDj-05-Extra + LiveInterp-Always + kCamInterpStabilityRuns), and strictly below total decodes.
+				constexpr int kSubframeDecodeBudget = 1 + 1 + kCamInterpStabilityRuns;
+				{
+					std::ostringstream stabMsg;
+					stabMsg << "[LiveHw01] CamFastObj stability (" << kCamInterpStabilityRuns
+					        << " runs): min=" << sCamMin << " px, max=" << sCamMax
+					        << " px; markerFallbacks=" << continuousMarkerFallbackCount
+					        << "/" << decodePanFrameSlotCalls
+					        << " (anchorFallbacks=" << anchorMarkerFallbacks
+					        << ", maxAllowed=" << kSubframeDecodeBudget << ")";
+					Logger::WriteMessage(stabMsg.str().c_str());
+				}
+				Assert::IsTrue(continuousMarkerFallbackCount <= kSubframeDecodeBudget &&
+					continuousMarkerFallbackCount < decodePanFrameSlotCalls,
+					SweepWide("LiveHw01: continuousMarkerFallbackCount (" +
+						std::to_string(continuousMarkerFallbackCount) +
+						") exceeded derived subframe budget (" +
+						std::to_string(kSubframeDecodeBudget) +
+						") across " + std::to_string(decodePanFrameSlotCalls) + " decodes").c_str());
 
 				const bool offStatusIdle = stOff.empty() ||
 					(stOff.find("motion engine idle: no vector user (") == 0 &&

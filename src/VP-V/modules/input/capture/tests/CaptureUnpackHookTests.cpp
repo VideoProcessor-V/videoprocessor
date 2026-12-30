@@ -6,9 +6,15 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/modules/input/source_analysis/VpFrameAnalysisHost.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
+#include <VP-V/tests/SettingsTestSupport.h>
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -1295,14 +1301,22 @@ namespace VideoProcessorTest
 				std::string engagedReason;
 				bool logged = false;
 				std::atomic<bool> failed{ false };
+				FallbackStatus::Registry reg;
 				unpack.FinishSession(ok, VideoFrameEncoding::UYVY, 256, 2, true, logged, failed,
 					[&](const char* id, const std::string& reason) {
 						engagedId = id ? id : "";
 						engagedReason = reason;
+						FallbackCatalog::Decision d;
+						d.id = engagedId;
+						d.engaged = true;
+						d.reason = engagedReason;
+						FallbackCatalog::Sync(reg, d);
 					});
 				Assert::IsTrue(failed.load(std::memory_order_acquire), L"F105: failed latch must be set");
 				Assert::AreEqual(std::string("capture GPU unpack"), engagedId,
 					L"F105: failure must engage visible capture GPU unpack fallback");
+				Assert::IsTrue(reg.Engaged("capture GPU unpack"),
+					L"F105: FallbackStatus::Registry must record engaged capture GPU unpack fallback");
 				Assert::IsFalse(engagedReason.empty());
 				pl_tex_destroy(gpu, &planes[0]);
 				pl_tex_destroy(gpu, &planes[1]);
@@ -1320,41 +1334,220 @@ namespace VideoProcessorTest
 				bool logged = false;
 				bool engaged = false;
 				std::atomic<bool> failed{ false };
+				FallbackStatus::Registry reg;
 				unpack.FinishSession(true, VideoFrameEncoding::UYVY, 256, 2, false, logged, failed,
-					[&](const char*, const std::string&) { engaged = true; });
+					[&](const char* id, const std::string& reason) {
+						engaged = true;
+						FallbackCatalog::Decision d;
+						d.id = id ? id : "";
+						d.engaged = true;
+						d.reason = reason;
+						FallbackCatalog::Sync(reg, d);
+					});
 				Assert::IsFalse(failed.load(std::memory_order_acquire));
 				Assert::IsFalse(engaged, L"F105 negative control: successful unpack must not engage fallback");
+				Assert::IsFalse(reg.Engaged("capture GPU unpack"));
 			}
 		}
 
+		// F105 host seam (CaptureImpl.inl compiles only in renderer DLLs, same pattern as HubForgetHostTests):
+		//  1) Real EarlyUploadPolicy::Decide(!decision.early) -> FallbackCatalog::EarlyUpload -> FallbackStatus::Registry.
+		//  2) Comment-stripped CaptureImpl.inl SyncEarlyUpload !decision.early branch drains worker and clears
+		//     stale async flags (earlyOpenPending, earlyOpenFailedAsync, earlyOpenSyncFallbackNeeded) strictly
+		//     after drain, closes earlyUpload, and routes through self.SyncFallback(FallbackCatalog::EarlyUpload(...)).
+		//  3) UnpackRawPayload wires FinishSession directly to EngageFallback(id, reason).
+		BEGIN_TEST_METHOD_ATTRIBUTE(P1_F105_SyncEarlyUploadFallbackAndStaleAsyncFlagsClearedOnDisable)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P1_F105_SyncEarlyUploadFallbackAndStaleAsyncFlagsClearedOnDisable)
+		{
+			// 1. Runtime policy -> catalog -> registry path.
+			{
+				EarlyUploadPolicy::Input failIn;
+				failIn.mode = EarlyUploadPolicy::Mode::Auto;
+				failIn.device = true;
+				failIn.slots = 6;
+				failIn.frameBytes = static_cast<size_t>(16u) << 20;
+				failIn.budgetBytes = static_cast<uint64_t>(8u) << 30;
+				failIn.usageBytes = static_cast<uint64_t>(1u) << 30;
+				failIn.openFailed = true;
+				const EarlyUploadPolicy::Decision failDecision = EarlyUploadPolicy::Decide(failIn);
+				Assert::IsFalse(failDecision.early, L"F105: openFailed=true must produce !decision.early");
+				const std::string failWhy = failDecision.FallbackReason();
+				Assert::IsFalse(failWhy.empty(), L"F105: !decision.early must carry a visible fallback reason");
+
+				FallbackStatus::Registry reg;
+				FallbackCatalog::Sync(reg, FallbackCatalog::EarlyUpload(true, false, failWhy));
+				Assert::IsTrue(reg.Engaged("early upload"),
+					L"F105: SyncFallback(EarlyUpload(true, false, why)) must engage visible early upload fallback");
+
+				// Negative control: healthy policy input produces decision.early == true and clears the entry.
+				failIn.openFailed = false;
+				const EarlyUploadPolicy::Decision okDecision = EarlyUploadPolicy::Decide(failIn);
+				Assert::IsTrue(okDecision.early, L"F105 negative control: healthy input must allow early upload");
+				Assert::IsTrue(okDecision.FallbackReason().empty());
+				FallbackCatalog::Sync(reg, FallbackCatalog::EarlyUpload(true, true, std::string()));
+				Assert::IsFalse(reg.Engaged("early upload"),
+					L"F105 negative control: healthy early upload must clear fallback entry");
+			}
+
+			// 2. Host-seam verification on comment-stripped CaptureImpl.inl.
+			auto stripCppComments = [](const std::string& src) -> std::string {
+				std::string out;
+				out.reserve(src.size());
+				bool inLine = false, inBlock = false, inStr = false, inChar = false;
+				for (size_t i = 0; i < src.size(); ++i)
+				{
+					const char c = src[i];
+					const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+					if (inLine) { if (c == '\n') { inLine = false; out.push_back(c); } continue; }
+					if (inBlock) { if (c == '*' && next == '/') { inBlock = false; ++i; } else if (c == '\n') { out.push_back(c); } continue; }
+					if (inStr) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '"') inStr = false; continue; }
+					if (inChar) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '\'') inChar = false; continue; }
+					if (c == '/' && next == '/') { inLine = true; ++i; continue; }
+					if (c == '/' && next == '*') { inBlock = true; ++i; continue; }
+					if (c == '"') { inStr = true; out.push_back(c); continue; }
+					if (c == '\'') { inChar = true; out.push_back(c); continue; }
+					out.push_back(c);
+				}
+				return out;
+			};
+
+			auto verifyNotEarlyBranch = [](const std::string& code) -> bool {
+				const size_t fnPos = code.find("VpvHostAccess::ImplFn::SyncEarlyUpload(");
+				if (fnPos == std::string::npos)
+					return false;
+				const size_t ifPos = code.find("if (!decision.early)", fnPos);
+				if (ifPos == std::string::npos)
+					return false;
+				const size_t openPos = code.find('{', ifPos);
+				if (openPos == std::string::npos)
+					return false;
+				int depth = 0;
+				size_t closePos = std::string::npos;
+				for (size_t i = openPos; i < code.size(); ++i)
+				{
+					if (code[i] == '{') ++depth;
+					else if (code[i] == '}') { if (--depth == 0) { closePos = i; break; } }
+				}
+				if (closePos == std::string::npos)
+					return false;
+				const std::string body = code.substr(openPos, closePos - openPos + 1);
+				const size_t allowOff = body.find("self.earlyOpenAllowed.store(false");
+				const size_t drainPos = body.find("VpvDrainEarlyUploadWorker(&self);");
+				const size_t pendingOff = body.find("self.earlyOpenPending.store(false");
+				const size_t failedOff = body.find("self.earlyOpenFailedAsync.store(false");
+				const size_t syncNeededOff = body.find("self.earlyOpenSyncFallbackNeeded.store(false");
+				const size_t closePool = body.find("self.earlyUpload->Close();");
+				const size_t syncFb = body.find("self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));");
+				if (allowOff == std::string::npos || drainPos == std::string::npos ||
+					pendingOff == std::string::npos || failedOff == std::string::npos ||
+					syncNeededOff == std::string::npos || closePool == std::string::npos ||
+					syncFb == std::string::npos)
+					return false;
+				return allowOff < drainPos && drainPos < pendingOff &&
+					drainPos < failedOff && drainPos < syncNeededOff;
+			};
+
+			const std::string captureImplPath = SettingsTestSupport::RepoRoot() +
+				"src\\VP-V\\modules\\input\\capture\\CaptureImpl.inl";
+			std::ifstream in(captureImplPath, std::ios::binary);
+			Assert::IsTrue(in.is_open(), L"F105: could not open CaptureImpl.inl");
+			const std::string rawImpl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			const std::string codeImpl = stripCppComments(rawImpl);
+
+			Assert::IsTrue(verifyNotEarlyBranch(codeImpl),
+				L"F105: CaptureImpl.inl SyncEarlyUpload !decision.early must drain worker, clear stale async flags, close pool, and call SyncFallback");
+
+			// Negative control: pre-fix !decision.early branch missing stale async flag clears must fail verifier.
+			const std::string preFixSnippet =
+				"void VpvHostAccess::ImplFn::SyncEarlyUpload(VpvHostAccess::ImplState& self, size_t frameBytes) { "
+				"if (!decision.early) { "
+				"self.earlyOpenAllowed.store(false, std::memory_order_release); "
+				"VpvDrainEarlyUploadWorker(&self); "
+				"self.earlyOpenPending.store(false, std::memory_order_release); "
+				"self.earlyUpload->Close(); "
+				"const std::string why = decision.FallbackReason(); "
+				"if (!why.empty()) self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why)); "
+				"return; } }";
+			Assert::IsFalse(verifyNotEarlyBranch(preFixSnippet),
+				L"F105 negative control: verifier must reject pre-fix branch missing earlyOpenFailedAsync/earlyOpenSyncFallbackNeeded clears");
+
+			// Verify UnpackRawPayload wires FinishSession callback directly to EngageFallback.
+			const size_t unpackFn = codeImpl.find("VpvHostAccess::ImplState::UnpackRawPayload(");
+			Assert::IsTrue(unpackFn != std::string::npos, L"F105: UnpackRawPayload not found in CaptureImpl.inl");
+			const size_t finishCall = codeImpl.find("captureUnpack->FinishSession(", unpackFn);
+			Assert::IsTrue(finishCall != std::string::npos, L"F105: UnpackRawPayload must call captureUnpack->FinishSession");
+			const size_t engageCall = codeImpl.find("EngageFallback(id, reason);", finishCall);
+			Assert::IsTrue(engageCall != std::string::npos && (engageCall - finishCall) < 500,
+				L"F105: UnpackRawPayload FinishSession callback must engage fallback via EngageFallback(id, reason)");
+		}
+
 		// F171: prove frame_analysis_store on vs off has zero effect when consumer demand is active
-		// (as every VP-V renderer raises via EnsureSceneSeamDemand on capture and look-ahead routes).
+		// via the real SourceFrameTap::SetStoreDemand -> VpFrameAnalysis::Host applier execution seam
+		// (as VP-V renderer/skeleton raises on capture and look-ahead routes).
+		BEGIN_TEST_METHOD_ATTRIBUTE(P1_F171_FrameAnalysisStoreOnVsOffNoEffectWhenDemanded)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(P1_F171_FrameAnalysisStoreOnVsOffNoEffectWhenDemanded)
 		{
+			struct ScopedStoreDemand
+			{
+				const void* owner;
+				explicit ScopedStoreDemand(const void* o) : owner(o) {}
+				~ScopedStoreDemand() { VpFrameAnalysis::SourceFrameTap::SetStoreDemand(owner, false, std::string()); }
+			};
+
 			VpFrameAnalysis::Host host;
 			int ownerTag = 0;
+			ScopedStoreDemand demandGuard(&ownerTag);
 			host.Owner(&ownerTag);
 
 			// Negative control: with NO demand, Configure(false) vs Configure(true) genuinely differs.
-			host.ApplyDemand(false);
+			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(&ownerTag, false, std::string());
+			Assert::IsFalse(VpFrameAnalysis::SourceFrameTap::StoreDemanded(&ownerTag));
 			host.Configure(false, true);
 			Assert::IsFalse(host.Enabled(), L"F171 negative control: no demand + configured off => disabled");
+			Assert::IsFalse(host.RaisedByDemand());
 			host.Configure(true, true);
 			Assert::IsTrue(host.Enabled(), L"F171 negative control: no demand + configured on => enabled");
+			Assert::IsFalse(host.RaisedByDemand());
 
-			// With active VP-V demand (EnsureSceneSeamDemand): off and on produce identical running state.
-			host.ApplyDemand(true);
+			// Real demand execution seam: SourceFrameTap::SetStoreDemand triggers Host's registered applier.
+			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(&ownerTag, true, "scene cuts (Bill resets)");
+			Assert::IsTrue(VpFrameAnalysis::SourceFrameTap::StoreDemanded(&ownerTag));
 			host.Configure(false, true);
 			const bool enabledWhenOff = host.Enabled();
 			const bool raisedByDemandWhenOff = host.RaisedByDemand();
+			Assert::IsTrue(VpFrameAnalysis::SourceFrameTap::StoreRaisedByDemand(&ownerTag),
+				L"F171: SourceFrameTap::StoreRaisedByDemand must reflect demand-raised state when configured off");
+
 			host.Configure(true, true);
 			const bool enabledWhenOn = host.Enabled();
+			const bool raisedByDemandWhenOn = host.RaisedByDemand();
 
 			Assert::IsTrue(enabledWhenOff, L"F171: with active demand, frame_analysis_store=off still runs");
 			Assert::IsTrue(raisedByDemandWhenOff, L"F171: store reports RaisedByDemand() when configured off");
+			Assert::IsFalse(raisedByDemandWhenOn, L"F171: configured on must clear RaisedByDemand()");
 			Assert::AreEqual(enabledWhenOff, enabledWhenOn,
 				L"F171: frame_analysis_store on vs off must have zero effect on enabled state under VP-V demand");
-			host.ApplyDemand(false);
+
+			// Withdrawing demand via SourceFrameTap returns control to Configure(false).
+			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(&ownerTag, false, std::string());
+			host.Configure(false, true);
+			Assert::IsFalse(host.Enabled(), L"F171 negative control: withdrawn demand + configured off => disabled");
+
+			// Late-binding seam: demand recorded BEFORE Host::Owner binds still enables Host immediately.
+			int lateOwnerTag = 0;
+			ScopedStoreDemand lateDemandGuard(&lateOwnerTag);
+			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(&lateOwnerTag, true, "scene cuts (Bill resets)");
+			VpFrameAnalysis::Host lateHost;
+			lateHost.Configure(false, true);
+			Assert::IsFalse(lateHost.Enabled(), L"F171 precondition: unbound host is disabled");
+			lateHost.Owner(&lateOwnerTag);
+			Assert::IsTrue(lateHost.Enabled(), L"F171: pre-recorded SourceFrameTap demand must apply immediately on Owner()");
+			Assert::IsTrue(lateHost.RaisedByDemand());
+			lateHost.Configure(false, false);
 			host.Configure(false, false);
 		}
 	};

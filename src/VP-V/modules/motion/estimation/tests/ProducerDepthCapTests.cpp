@@ -6,6 +6,12 @@
 // guard, and sustained-behind visibility.
 #include "pch.h"
 #include <VP-V/core/PublishedSignalBroker.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionFeed.h>
@@ -14,6 +20,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -682,7 +690,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(hasPair(9u, 12u), L"T4 Drop: no pair may cross the dropped hole (9->12)");
 				Assert::IsTrue(hasPair(12u, 13u), L"T4 Drop: first good pair (12->13) resumes immediately after survivor");
 
-				// Gap with explicit seq (20): holds 20 until taken, then 21 resumes cleanly.
+				// Gap with explicit seq (20): holds 20 until taken, then 21 submits cleanly without counting 20 as p1LateDrops.
 				readyState.store(0, std::memory_order_release);
 				auto ka20 = std::make_shared<int>(20);
 				std::weak_ptr<int> w20 = ka20;
@@ -704,8 +712,16 @@ namespace VideoProcessorTest
 				feed->OnArrival(std::move(dup20));
 				Assert::AreEqual(3ull, feed->SnapshotStats().submits,
 					L"Pass 2 SF-1: OnArrival dedup must not erase OnQueueEvent(Gap) barrier");
+				const uint64_t p1LateBeforeGap20 = feed->SnapshotStats().p1LateDrops;
 				feed->OnTaken(20u, 1u);
 				Assert::IsTrue(w20.expired(), L"T4 Gap: taken frame releases frameKeepAlive");
+				const auto afterTaken20 = feed->SnapshotStats();
+				Assert::AreEqual(p1LateBeforeGap20, afterTaken20.p1LateDrops,
+					L"T4 Gap: entry held by queueGapBarrier must NOT increment p1LateDrops on OnTaken");
+				Assert::AreEqual(4ull, afterTaken20.submits,
+					L"T4 Gap: frame 21 must submit cleanly right after OnTaken(20)");
+				Assert::AreEqual(21ull, afterTaken20.lastSubmittedSeq,
+					L"T4 Gap: lastSubmittedSeq must advance to 21 after OnTaken(20)");
 				feed->OnTaken(21u, 1u);
 				Assert::AreEqual<size_t>(0u, feed->SnapshotStats().waiting,
 					L"T4: entries_ must be completely empty before empty-queue Gap(seq=-1) check");
@@ -848,6 +864,146 @@ namespace VideoProcessorTest
 					feed->OnArrival(MakeFeedEntry(1u, gen, buf));
 					Assert::AreEqual(subsBefore + 1u, feed->SnapshotStats().submits,
 						L"MF-1: new stream starting at seq=1 after gen bump must submit cleanly");
+				}
+
+				// ---- T4 Upgrade: Drop survivor arriving AFTER Drop, Gap Order B (Gap before arrival) + p1LateDrops
+				//      negative control, stale older generation in OnTaken/OnP1Published, and duplicate/non-monotonic guards ----
+				{
+					auto seamUp = std::make_shared<MotionAhead::Producer::TestEngine>();
+					seamUp->job = [](uint64_t, uint64_t) { return true; };
+					auto prodUp = std::make_shared<MotionAhead::Producer>();
+					struct UpStopGuard
+					{
+						std::shared_ptr<MotionAhead::Producer> p;
+						~UpStopGuard() { if (p) p->Stop(); }
+					} upStopGuard{ prodUp };
+					Assert::IsTrue(prodUp->StartForTest(seamUp));
+					auto hasUpPair = [&](uint64_t a, uint64_t b) -> bool {
+						return prodUp->Take(a, b) != nullptr;
+					};
+
+					auto feedUp = std::make_shared<MotionAhead::MotionFeed>();
+					std::atomic<int> upReady{ 1 };
+					feedUp->SetTestP1Hooks([&](uint64_t) { return upReady.load(std::memory_order_acquire); }, nullptr);
+					feedUp->Attach(nullptr, prodUp);
+					struct UpFeedGuard
+					{
+						std::shared_ptr<MotionAhead::MotionFeed> f;
+						~UpFeedGuard() { if (f) { f->DetachSignal(); f->Close(); } }
+					} upFeedGuard{ feedUp };
+					feedUp->SyncConfig(DefaultFeedConfig(5u));
+
+					// (a) Drop survivor arriving AFTER Drop: establish (12->13), fire Drop(14) while entries_ is empty
+					//     (latches pendingForceBreak_), then deliver consecutive 14 & 15 (continuous timestamps).
+					//     Pair (13->14) MUST be absent while (14->15) forms cleanly.
+					feedUp->OnArrival(MakeFeedEntry(12u, 5u, buf));
+					feedUp->OnArrival(MakeFeedEntry(13u, 5u, buf));
+					const auto wait12_13 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasUpPair(12u, 13u) && std::chrono::steady_clock::now() < wait12_13)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsTrue(hasUpPair(12u, 13u), L"T4 Drop-after precondition: (12->13) published");
+					Assert::AreEqual<size_t>(0u, feedUp->SnapshotStats().waiting);
+					feedUp->OnTaken(12u, 5u);
+
+					RendererExtension::QueueFacts dropLater;
+					dropLater.kind = RendererExtension::QueueEvent::Drop;
+					dropLater.seq = 14;
+					feedUp->OnQueueEvent(dropLater);
+					const uint64_t subsBefore14 = feedUp->SnapshotStats().submits;
+					feedUp->OnArrival(MakeFeedEntry(14u, 5u, buf));
+					feedUp->OnArrival(MakeFeedEntry(15u, 5u, buf));
+					Assert::AreEqual(subsBefore14 + 2u, feedUp->SnapshotStats().submits,
+						L"T4 Drop-after: survivor 14 and successor 15 submit after arriving post-Drop");
+					const auto wait14_15 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (!hasUpPair(14u, 15u) && std::chrono::steady_clock::now() < wait14_15)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsFalse(hasUpPair(13u, 14u),
+						L"T4 Drop-after: latched pendingForceBreak_ must pass breakBefore=true so (13->14) is ABSENT");
+					Assert::IsTrue(hasUpPair(14u, 15u),
+						L"T4 Drop-after: fresh pair (14->15) resumes cleanly");
+					feedUp->OnTaken(15u, 5u);
+
+					// (b) Gap Order B: Gap(20) arrives BEFORE frames 20 & 21 arrive.
+					//     Both must be held by queueGapBarrier; OnTaken(20) must NOT increment p1LateDrops; 21 submits cleanly.
+					RendererExtension::QueueFacts gapFirst;
+					gapFirst.kind = RendererExtension::QueueEvent::Gap;
+					gapFirst.seq = 20;
+					feedUp->OnQueueEvent(gapFirst);
+					const uint64_t subsBeforeGapB = feedUp->SnapshotStats().submits;
+					const uint64_t p1LateBeforeGapB = feedUp->SnapshotStats().p1LateDrops;
+					auto ka20b = std::make_shared<int>(20);
+					std::weak_ptr<int> w20b = ka20b;
+					feedUp->OnArrival(MakeFeedEntry(20u, 5u, buf, ka20b));
+					feedUp->OnArrival(MakeFeedEntry(21u, 5u, buf));
+					ka20b.reset();
+					Assert::AreEqual(subsBeforeGapB, feedUp->SnapshotStats().submits,
+						L"T4 Gap Order B: frames 20 and 21 arriving after Gap(20) must be held by queueGapBarrier");
+					Assert::IsFalse(w20b.expired(), L"T4 Gap Order B: held frame 20 remains queued");
+					// Stale older generation OnTaken (4 < 5) must NOT clear pendingGapSeqs_, drop gen-5 entries,
+					// advance lastTakenSeq_, or roll cfg_.generation backwards.
+					feedUp->OnTaken(999u, 4u);
+					Assert::AreEqual(subsBeforeGapB, feedUp->SnapshotStats().submits,
+						L"T4 stale OnTaken(gen=4 < 5): must not release gap barrier or submit gen-5 frames");
+					Assert::IsFalse(w20b.expired(), L"T4 stale OnTaken(gen=4 < 5): must not drop gen-5 frame 20");
+					Assert::AreEqual(5ull, feedUp->EngagedGeneration(),
+						L"T4 stale OnTaken(gen=4 < 5): must not roll generation backwards");
+					// Current-gen OnTaken(20, 5) releases barrier cleanly without incrementing p1LateDrops.
+					feedUp->OnTaken(20u, 5u);
+					Assert::IsTrue(w20b.expired(), L"T4 Gap Order B: frame 20 released on OnTaken(20)");
+					Assert::AreEqual(p1LateBeforeGapB, feedUp->SnapshotStats().p1LateDrops,
+						L"T4 Gap Order B: frame 20 held by queueGapBarrier must NOT increment p1LateDrops");
+					Assert::AreEqual(subsBeforeGapB + 1u, feedUp->SnapshotStats().submits,
+						L"T4 Gap Order B: frame 21 must submit cleanly right after OnTaken(20)");
+					Assert::AreEqual(21ull, feedUp->SnapshotStats().lastSubmittedSeq);
+					feedUp->OnTaken(21u, 5u);
+
+					// Negative control for p1LateDrops: a frame waiting for P1 with NO queueGapBarrier MUST increment p1LateDrops.
+					upReady.store(0, std::memory_order_release);
+					feedUp->OnArrival(MakeFeedEntry(22u, 5u, buf));
+					const uint64_t p1LateBeforeNeg = feedUp->SnapshotStats().p1LateDrops;
+					feedUp->OnTaken(22u, 5u);
+					Assert::AreEqual(p1LateBeforeNeg + 1u, feedUp->SnapshotStats().p1LateDrops,
+						L"T4 p1LateDrops negative control: non-gap P1-waiting frame dropped at OnTaken must increment p1LateDrops");
+
+					// Stale OnP1Published / stale-gen entry isolation: while gen==5 and P1 not ready, gen-4 entry is dropped as stale
+					// and OnP1Published(23) never submits or releases the waiting gen-5 entry.
+					auto ka23 = std::make_shared<int>(23);
+					std::weak_ptr<int> w23 = ka23;
+					feedUp->OnArrival(MakeFeedEntry(23u, 5u, buf, ka23));
+					ka23.reset();
+					const uint64_t staleBeforeOldGen = feedUp->SnapshotStats().staleDropped;
+					feedUp->OnArrival(MakeFeedEntry(23u, 4u, buf));
+					Assert::AreEqual(staleBeforeOldGen + 1u, feedUp->SnapshotStats().staleDropped,
+						L"T4 stale gen: older gen-4 frame rejected as staleDropped");
+					feedUp->OnP1Published(23u);
+					Assert::IsFalse(w23.expired(), L"T4: waiting gen-5 frame 23 stays queued while P1 slot is unready");
+					upReady.store(1, std::memory_order_release);
+					feedUp->OnP1Published(23u);
+					Assert::IsTrue(w23.expired(), L"T4: gen-5 frame 23 submits once P1 slot is ready");
+
+					// Re-arrival of already-submitted equal (23) and lower (21) seqs on gen 5:
+					// MotionFeed::OnArrival filters them cleanly (zero extra submits, zero duplicates, zero non-monotonic submits);
+					// direct Producer::Submit non-monotonic re-submit of older seq (21 < 23) increments Producer::duplicateSubmits.
+					const auto beforeDup = feedUp->SnapshotStats();
+					feedUp->OnArrival(MakeFeedEntry(23u, 5u, buf));
+					feedUp->OnArrival(MakeFeedEntry(21u, 5u, buf));
+					const auto afterDup = feedUp->SnapshotStats();
+					Assert::AreEqual(beforeDup.submits, afterDup.submits,
+						L"T4 dup/non-monotonic: re-arriving submitted seqs 23 and 21 must not re-submit");
+					Assert::AreEqual(0ull, afterDup.duplicateSubmits,
+						L"T4 dup: MotionFeed duplicateSubmits stays 0");
+					Assert::AreEqual(0ull, afterDup.nonMonotonicSubmits,
+						L"T4 non-monotonic: MotionFeed nonMonotonicSubmits stays 0");
+					Assert::AreEqual(0ull, prodUp->GetStats().duplicateSubmits,
+						L"T4 dup: Producer duplicateSubmits stays 0 through MotionFeed");
+					// Verify Producer's duplicate ring directly catches a non-monotonic re-submit of 21 (< lastSubmitted 23).
+					const auto wait23 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					while (prodUp->GetStats().frames < 6u && std::chrono::steady_clock::now() < wait23)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					AnalysisLumaSource emptySrc;
+					prodUp->Submit(21u, 5u, emptySrc);
+					Assert::AreEqual(1ull, prodUp->GetStats().duplicateSubmits,
+						L"T4 dup negative control: direct Producer::Submit of older seq 21 must increment duplicateSubmits");
 				}
 				feed->DetachSignal();
 				feed->Close();
@@ -1181,6 +1337,234 @@ namespace VideoProcessorTest
 
 			feed->DetachSignal();
 			feed->Close();
+		}
+
+		// Part D1 real end-to-end integration test (no SetTestP1Hooks):
+		// SkeletonModule -> PublishedSignalBroker -> PublishedSlotValid -> MotionFeed -> MotionAhead::Producer.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PartD1_SkeletonModule_Broker_PublishedSlotValid_MotionFeed_EndToEnd)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PartD1_SkeletonModule_Broker_PublishedSlotValid_MotionFeed_EndToEnd)
+		{
+			namespace RE = RendererExtension;
+			namespace Tap = VpFrameAnalysis::SourceFrameTap;
+
+			constexpr uint32_t kW = 64u;
+			constexpr uint32_t kH = 48u;
+			static std::atomic<int> cfgCounter{ 0 };
+			char tempDir[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tempDir);
+			const std::string cfgPath = std::string(tempDir) + "vp-motionfeed-e2e-" +
+				std::to_string(GetCurrentProcessId()) + "-" + std::to_string(cfgCounter.fetch_add(1)) + ".cfg";
+			struct TempCfgGuard
+			{
+				std::string path;
+				~TempCfgGuard() { std::remove(path.c_str()); }
+			} cfgGuard{ cfgPath };
+			{
+				std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+				out << "[vpv.skeleton]\nanalysis_lane=on\n";
+			}
+
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			struct HubGuard
+			{
+				~HubGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+			} hubGuard;
+
+			std::atomic<uint64_t> clkBase{ 1000u };
+			std::atomic<uint64_t> clkCalls{ 0u };
+			auto loader = [cfgPath](ConfigFile& c) { return c.Load(cfgPath, ConfigFile::ReadPolicy::Fresh); };
+			auto skOwned = std::make_unique<Vpv::Skeleton::SkeletonModule>(
+				loader, [&clkBase, &clkCalls]() { return clkBase.load() + clkCalls.fetch_add(1u); });
+			auto resyncOwned = std::make_unique<Vpv::Resync::ResyncExtension>();
+			Vpv::Skeleton::SkeletonModule* const sk = skOwned.get();
+			Vpv::Resync::ResyncExtension* const resync = resyncOwned.get();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(resyncOwned));
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(skOwned));
+
+			struct FakeRenderer
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			} fakeRenderer;
+			struct LifeGuard
+			{
+				Vpv::Skeleton::SkeletonModule* m;
+				FakeRenderer* r;
+				~LifeGuard()
+				{
+					if (m && r)
+					{
+						RE::LifecycleFacts f;
+						f.host = r;
+						f.kind = RE::Lifecycle::GpuReleased;
+						m->OnLifecycle(f);
+					}
+				}
+			} lifeGuard{ sk, &fakeRenderer };
+
+			// Deterministic 10-bit luma backing store for Tap::Deliver across frames 0..8.
+			std::vector<uint16_t> lumaStore(9u * size_t(kW) * size_t(kH), 512u);
+			for (size_t i = 0; i < lumaStore.size(); ++i)
+				lumaStore[i] = static_cast<uint16_t>(128u + ((i * 73u) % 768u));
+			auto makeView = [&](uint64_t seq) {
+				VpSkeleton::SourceFrameView v;
+				v.seq = seq;
+				v.luma = lumaStore.data() + size_t(seq % 9u) * size_t(kW) * size_t(kH);
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				return v;
+			};
+			auto driveLifecycle = [&]() {
+				RE::LifecycleFacts rs;
+				rs.host = &fakeRenderer;
+				rs.kind = RE::Lifecycle::SettingsApplied;
+				rs.subject = "on";
+				resync->OnLifecycle(rs);
+				RE::LifecycleFacts gpu;
+				gpu.host = &fakeRenderer;
+				gpu.kind = RE::Lifecycle::GpuCreated;
+				sk->OnLifecycle(gpu);
+			};
+			auto ingress = [&](int64_t seq) {
+				RE::IngressContext c;
+				c.host = &fakeRenderer;
+				c.seq = seq;
+				c.queueGeneration = 1;
+				c.stateKey = 0x1000;
+				c.formatKey = 7;
+				c.frameCounter = seq;
+				c.timestamp = seq * 1000;
+				c.ticksPerSecond = 24000;
+				c.measuredRateHz = 24.0;
+				resync->OnIngress(c);
+			};
+			auto beginFrame = [&](int64_t seq) {
+				clkBase += 40000u;
+				RE::FrameContext c;
+				c.host = &fakeRenderer;
+				c.phase = RE::FramePhase::Begin;
+				c.seq = seq;
+				resync->OnFrame(c);
+				(void)sk->OnFrame(c);
+			};
+			auto afterFrame = [&](int64_t seq) {
+				RE::FrameContext c;
+				c.host = &fakeRenderer;
+				c.phase = RE::FramePhase::AfterRender;
+				c.seq = seq;
+				(void)sk->OnFrame(c);
+			};
+
+			// Initialize SkeletonModule + ResyncExtension and seal frame 1 so the real lane bundle and
+			// PublishedSink -> PublishedSignalBroker wiring are live.
+			driveLifecycle();
+			ingress(1);
+			Assert::IsTrue(Tap::Deliver(&fakeRenderer, makeView(1u)),
+				L"E2E precondition: frame 1 delivered to SourceFrameTap");
+			beginFrame(1);
+			afterFrame(1);
+			Assert::IsTrue(sk->Active(&fakeRenderer),
+				L"E2E precondition: SkeletonModule lane must be active");
+
+			auto buf = std::make_shared<std::vector<uint8_t>>(size_t(kW) * size_t(kH) * 3u, 112u);
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->job = [](uint64_t, uint64_t) { return true; };
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			struct ProdGuard
+			{
+				std::shared_ptr<MotionAhead::Producer> p;
+				~ProdGuard() { if (p) p->Stop(); }
+			} prodGuard{ producer };
+			Assert::IsTrue(producer->StartForTest(seam));
+			producer->SetDepth(2);
+			producer->SetLead(2);
+
+			// Real production path: NO SetTestP1Hooks! MotionFeed subscribes via IExternalDemand::Demand()
+			// to the real SkeletonModule::publishedBroker_ and validates slots via real PublishedSlotValid().
+			auto feed = std::make_shared<MotionAhead::MotionFeed>();
+			feed->Attach(&fakeRenderer, producer);
+			struct FeedGuard
+			{
+				std::shared_ptr<MotionAhead::MotionFeed> f;
+				~FeedGuard() { if (f) { f->DetachSignal(); f->Close(); } }
+			} feedGuard{ feed };
+			feed->SyncConfig(DefaultFeedConfig(1u));
+
+			// Negative control (slot-is-truth over real broker): queue seq 2 BEFORE delivering seq 2 to Tap,
+			// then emit real spurious broker signals for seq 2 and seq 99. Zero submits allowed!
+			feed->OnArrival(MakeFeedEntry(2u, 1u, buf));
+			sk->NotifyPublished(&fakeRenderer, VpSkeleton::kP1HalfLuma, 99u);
+			sk->NotifyPublished(&fakeRenderer, VpSkeleton::kP1HalfLuma, 2u);
+			const auto sFalseWake = feed->SnapshotStats();
+			Assert::IsTrue(sFalseWake.p1Signals >= 2ull,
+				L"E2E negative control: MotionFeed must receive signals from real SkeletonModule broker");
+			Assert::AreEqual(0ull, sFalseWake.submits,
+				L"E2E negative control: real PublishedSlotValid must reject spurious broker wake-ups before P1 is published");
+			Assert::AreEqual(0ull, sFalseWake.noLaneOffers,
+				L"E2E: real lane slot path must be used (zero no-lane offers)");
+
+			// Positive path 1: deliver real source frame 2 -> SkeletonModule worker computes & publishes kP1HalfLuma(2)
+			// -> PublishedSignalBroker notifies MotionFeed::OnP1Published(2) -> PublishedSlotValid(2) == true -> Producer::Submit(2).
+			const uint64_t signalsBeforeDeliver2 = sFalseWake.p1Signals;
+			Assert::IsTrue(Tap::Deliver(&fakeRenderer, makeView(2u)));
+			const auto waitSeq2 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (feed->SnapshotStats().submits < 1ull && std::chrono::steady_clock::now() < waitSeq2)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			const auto sAfter2 = feed->SnapshotStats();
+			Assert::AreEqual(1ull, sAfter2.submits,
+				L"E2E: real SkeletonModule P1 publish must trigger MotionFeed submit for seq 2 via broker");
+			Assert::IsTrue(sAfter2.p1Signals > signalsBeforeDeliver2,
+				L"E2E: real worker publish must fire SkeletonModule PublishedSignalBroker");
+			Assert::AreEqual(0ull, sAfter2.noLaneOffers);
+
+			// Positive path 2: advance seal to frame 2, queue & deliver frame 3 -> submits seq 3 cleanly.
+			feed->OnTaken(2u, 1u);
+			ingress(2);
+			beginFrame(2);
+			afterFrame(2);
+			feed->OnArrival(MakeFeedEntry(3u, 1u, buf));
+			Assert::IsTrue(Tap::Deliver(&fakeRenderer, makeView(3u)));
+			const auto waitSeq3 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (feed->SnapshotStats().submits < 2ull && std::chrono::steady_clock::now() < waitSeq3)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+			// Positive path 3 (early P1 publish before MotionFeed::OnArrival): deliver frame 4 first,
+			// wait until slot 4 is published by SkeletonModule, then call OnArrival(4).
+			feed->OnTaken(3u, 1u);
+			ingress(3);
+			beginFrame(3);
+			afterFrame(3);
+			const uint64_t signalsBeforeDeliver4 = feed->SnapshotStats().p1Signals;
+			Assert::IsTrue(Tap::Deliver(&fakeRenderer, makeView(4u)));
+			const auto waitP1_4 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (feed->SnapshotStats().p1Signals <= signalsBeforeDeliver4 &&
+				std::chrono::steady_clock::now() < waitP1_4)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			feed->OnArrival(MakeFeedEntry(4u, 1u, buf));
+			const auto waitSeq4 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (feed->SnapshotStats().submits < 3ull && std::chrono::steady_clock::now() < waitSeq4)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+			const auto sFinal = feed->SnapshotStats();
+			Assert::AreEqual(3ull, sFinal.submits,
+				L"E2E: frames 2, 3, and 4 must each submit once through real SkeletonModule -> broker -> PublishedSlotValid -> MotionFeed");
+			Assert::AreEqual(4ull, sFinal.lastSubmittedSeq);
+			Assert::AreEqual(0ull, sFinal.noLaneOffers,
+				L"E2E: zero no-lane fallback offers when real SkeletonModule lane serves P1");
+			Assert::AreEqual(0ull, sFinal.duplicateSubmits);
+			Assert::AreEqual(0ull, sFinal.nonMonotonicSubmits);
+			Assert::AreEqual(3ull, producer->GetStats().submits,
+				L"E2E: real Producer::Submit count must match MotionFeed submits");
+			Assert::AreEqual(0ull, producer->GetStats().duplicateSubmits);
+			Assert::IsTrue(sFinal.p1ToSubmitCount >= 1ull,
+				L"E2E: P1-to-Submit latency must be recorded from real broker publish timestamps");
 		}
 	};
 }

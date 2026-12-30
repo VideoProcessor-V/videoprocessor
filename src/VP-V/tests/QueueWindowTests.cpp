@@ -438,5 +438,142 @@ namespace QueueWindowTestsNs
 			Assert::IsFalse(memo.AheadCutByBudget(kP10dSingleSplitD, 55u),
 				L"S3 negative control: un-cut plan (AheadStep::None) must NOT report memory");
 		}
+
+		TEST_METHOD(SkeletonMemo_MakeAheadNeed_WiresCompactReserveStepDownAndHistory)
+		{
+			constexpr uint64_t kW = 3840u;
+			constexpr uint64_t kH = 2160u;
+			constexpr uint64_t kRenderSplitFull2x = kW * kH * 16u * 2u;
+			constexpr uint64_t kAheadSplitCompact = kW * kH * 8u;
+			constexpr uint64_t kDPlaneR32f = kW * kH * 4u;
+
+			QueueWindowTerms t = Terms(0, 0, 8, 4, 0);
+			t.aheadNeed = 4;
+			t.aheadNeedBy = "grain separation";
+			const QueueWindow w = DeriveWindow(t, 50, 0);
+
+			SkeletonMemo memo;
+			OwnerFill p10Fill;
+			p10Fill.reserveBytes = kRenderSplitFull2x;
+			p10Fill.aheadReserveBytes = kAheadSplitCompact;
+			p10Fill.stepDownFrameByFrame = false;
+			p10Fill.jobClass = JobClass::Core;
+			p10Fill.aheadDepth = 4;
+			p10Fill.historyFrames = 0;
+			p10Fill.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
+			memo.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill);
+
+			OwnerFill p10dFill;
+			p10dFill.reserveBytes = kDPlaneR32f;
+			p10dFill.aheadReserveBytes = 0u;
+			p10dFill.stepDownFrameByFrame = true;
+			p10dFill.jobClass = JobClass::Derived;
+			p10dFill.aheadDepth = 4;
+			p10dFill.historyFrames = 8;
+			p10dFill.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
+			memo.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split_d", p10dFill);
+
+			// Compute exact budget for 2 ahead frames at Compact + D (above 0-ahead base).
+			const uint64_t baseBackBytes = uint64_t(w.back) * (kRenderSplitFull2x + kDPlaneR32f);
+			const uint64_t grantFor2Ahead = baseBackBytes + 2u * (kAheadSplitCompact + kDPlaneR32f);
+			memo.SetGpuBudget(true, grantFor2Ahead);
+
+			// MakeAheadNeed calls SkeletonMemo::FillAheadNeedLocked directly.
+			const AheadNeed need = memo.MakeAheadNeed(w, QueueMode::Normal, nullptr);
+			Assert::AreEqual(grantFor2Ahead, need.grantBytes);
+			Assert::AreEqual(uint64_t(0), need.heldBytes);
+			Assert::AreEqual(size_t(2), need.costs.size());
+
+			const AheadCost* p10Cost = nullptr;
+			const AheadCost* p10dCost = nullptr;
+			for (const AheadCost& c : need.costs)
+			{
+				if (c.id == uint16_t(kP10GrainSplit)) p10Cost = &c;
+				else if (c.id == uint16_t(kP10dSingleSplitD)) p10dCost = &c;
+			}
+			Assert::IsNotNull(p10Cost, L"FillAheadNeedLocked must include registered kP10GrainSplit");
+			Assert::IsNotNull(p10dCost, L"FillAheadNeedLocked must include registered kP10dSingleSplitD");
+			Assert::AreEqual(kRenderSplitFull2x, p10Cost->bytesPerFrame);
+			Assert::AreEqual(kAheadSplitCompact, p10Cost->aheadBytesPerFrame);
+			Assert::IsFalse(p10Cost->stepDownFrameByFrame);
+			Assert::IsTrue(p10Cost->hasOwnBack);
+			Assert::IsTrue(p10Cost->cls == JobClass::Core);
+			Assert::AreEqual<uint16_t>(4u, p10Cost->declaredDepth);
+
+			Assert::AreEqual(kDPlaneR32f, p10dCost->bytesPerFrame);
+			Assert::AreEqual(uint64_t(0), p10dCost->aheadBytesPerFrame);
+			Assert::IsTrue(p10dCost->stepDownFrameByFrame);
+			Assert::IsTrue(p10dCost->hasOwnBack);
+			Assert::AreEqual<uint16_t>(8u, p10dCost->backFrames);
+			Assert::IsTrue(p10dCost->cls == JobClass::Derived);
+			Assert::AreEqual<uint16_t>(4u, p10dCost->declaredDepth);
+
+			const AheadPlan wiredPlan = PlanAheadLadder(need);
+			uint16_t p10Depth = 99u, dDepth = 99u;
+			Assert::IsTrue(wiredPlan.Has(uint16_t(kP10GrainSplit), 0, &p10Depth) && p10Depth == 2u,
+				L"FillAheadNeedLocked wiring must fit 2 Compact ahead frames");
+			Assert::IsTrue(wiredPlan.Has(uint16_t(kP10dSingleSplitD), 0, &dDepth) && dDepth == 2u,
+				L"FillAheadNeedLocked wiring must fit 2 step-down D frames");
+
+			// Negative control: without aheadReserveBytes wired (0), Full*2 billing fails to fit 2 ahead
+			// under the exact same grantBytes.
+			SkeletonMemo uncompacted;
+			p10Fill.aheadReserveBytes = 0u;
+			uncompacted.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill);
+			uncompacted.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split_d", p10dFill);
+			uncompacted.SetGpuBudget(true, grantFor2Ahead);
+			const AheadPlan negPlan = PlanAheadLadder(uncompacted.MakeAheadNeed(w, QueueMode::Normal, nullptr));
+			uint16_t negP10Depth = 99u;
+			Assert::IsTrue(negPlan.Has(uint16_t(kP10GrainSplit), 0, &negP10Depth) && negP10Depth < 2u,
+				L"Negative control: omitting aheadReserveBytes bills Full*2 and cannot fit 2 ahead frames");
+		}
+
+		TEST_METHOD(AheadCutByBudget_AsymmetricDepths_P10dCutAt2WhileP10Fits4)
+		{
+			QueueWindowTerms t = Terms(0, 0, 8, 4, 0);
+			t.aheadNeed = 4;
+			t.aheadNeedBy = "grain separation";
+			const QueueWindow w = DeriveWindow(t, 50, 0);
+
+			AheadPlan asymPlan;
+			asymPlan.step = AheadStep::DropDerived;
+			asymPlan.aheadCap = 4u;
+			AheadPlan::Entry e10;
+			e10.id = uint16_t(kP10GrainSplit);
+			e10.variant = 0u;
+			e10.depth = 4u;
+			AheadPlan::Entry eD;
+			eD.id = uint16_t(kP10dSingleSplitD);
+			eD.variant = 0u;
+			eD.depth = 2u;
+			asymPlan.depth = { e10, eD };
+
+			const QueueWindow wAsym = WithAheadPlan(w, asymPlan);
+			Assert::AreEqual<uint16_t>(4u, wAsym.aheadCompute,
+				L"WithAheadPlan keeps window.aheadCompute == 4 when p10 fits 4 while p10d is cut to 2");
+			Assert::IsTrue(wAsym.aheadBinding == AheadBinding::Consumer,
+				L"window.aheadBinding must remain Consumer (not Budget) when max planned depth == aheadCompute");
+
+			SkeletonMemo memo;
+			memo.SetWindow(wAsym);
+			memo.SetAheadPlan(asymPlan);
+			memo.OnSeal(50u);
+
+			// p10d (planned 2 < window.aheadCompute 4): cut reported strictly for seq > 52.
+			Assert::IsFalse(memo.AheadCutByBudget(kP10dSingleSplitD, 50u),
+				L"Already-sealed seq 50 is never cut by budget");
+			Assert::IsFalse(memo.AheadCutByBudget(kP10dSingleSplitD, 52u),
+				L"p10d seq 52 (2 ahead == planned 2) MUST NOT report memory cut");
+			Assert::IsTrue(memo.AheadCutByBudget(kP10dSingleSplitD, 53u),
+				L"p10d seq 53 (3 ahead > planned 2 < window 4) MUST report memory cut");
+
+			// Negative control: p10 (planned 4 == window.aheadCompute 4) MUST NOT report memory cut at 3, 4, or 5 ahead.
+			Assert::IsFalse(memo.AheadCutByBudget(kP10GrainSplit, 53u),
+				L"Negative control: p10 seq 53 (3 ahead <= planned 4) must NOT report memory cut");
+			Assert::IsFalse(memo.AheadCutByBudget(kP10GrainSplit, 54u),
+				L"Negative control: p10 seq 54 (4 ahead <= planned 4) must NOT report memory cut");
+			Assert::IsFalse(memo.AheadCutByBudget(kP10GrainSplit, 55u),
+				L"Negative control: p10 seq 55 (planned 4 == window 4, Consumer binding) must NOT report memory cut");
+		}
 	};
 }

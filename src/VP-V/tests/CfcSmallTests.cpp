@@ -158,6 +158,95 @@ namespace CfcSmallTest
 			step(2ull, 14000ull);
 			Assert::IsTrue(last.engaged, L"new increment after restart must re-engage");
 			Assert::IsTrue(Contains(last.reason, "2 frame(s)"));
+
+			// External pool restart while shown != 0 and noSlot == 0: must immediately emit clear so
+			// the FallbackStatus registry latch never stays stuck engaged.
+			{
+				uint64_t rLastSeen = 0, rLastIncMs = 0, rShown = 0, rShownAtMs = 0;
+				FallbackStatus::Registry reg;
+				FallbackCatalog::Decision d = FallbackCatalog::EarlyUploadPoolFull(0ull);
+				auto rStep = [&](uint64_t noSlot, uint64_t nowMs) {
+					const Vpv::Capture::EarlyPoolFullLatchResult r =
+						Vpv::Capture::UpdateEarlyPoolFullLatch(noSlot, nowMs, kWindow, rLastSeen, rLastIncMs, rShown, rShownAtMs);
+					if (r.emit)
+					{
+						d = FallbackCatalog::EarlyUploadPoolFull(r.publishedCount);
+						FallbackCatalog::Sync(reg, d);
+					}
+					return r;
+				};
+
+				const auto engage = rStep(10ull, 1000ull);
+				Assert::IsTrue(engage.emit);
+				Assert::AreEqual(10ull, engage.publishedCount);
+				Assert::AreEqual(10ull, rShown);
+				Assert::IsTrue(reg.Engaged("early upload pool full"));
+
+				// Negative control: steady non-restart call strictly below kWindow emits nothing.
+				const auto steady = rStep(10ull, 1200ull);
+				Assert::IsFalse(steady.emit, L"negative control: unchanged count below kWindow must not emit");
+				Assert::IsTrue(reg.Engaged("early upload pool full"));
+
+				// Restart to zero while shown != 0 must emit clear immediately.
+				const auto cleared = rStep(0ull, 1500ull);
+				Assert::IsTrue(cleared.emit, L"restart to noSlot==0 while shown!=0 must emit clear");
+				Assert::AreEqual(0ull, cleared.publishedCount);
+				Assert::AreEqual(0ull, rLastSeen);
+				Assert::AreEqual(0ull, rLastIncMs);
+				Assert::AreEqual(0ull, rShown);
+				Assert::AreEqual(1500ull, rShownAtMs);
+				Assert::IsFalse(reg.Engaged("early upload pool full"),
+					L"registry latch must clear immediately on external restart to zero");
+
+				// Negative control: repeated zero after clear emits nothing.
+				const auto quiet = rStep(0ull, 2000ull);
+				Assert::IsFalse(quiet.emit, L"negative control: repeated zero after clear must not re-emit");
+			}
+
+			// External pool restart while shown != 0 and 0 < noSlot < lastSeen: must immediately update
+			// state and emit the new fault count instead of swallowing it.
+			{
+				uint64_t rLastSeen = 0, rLastIncMs = 0, rShown = 0, rShownAtMs = 0;
+				FallbackStatus::Registry reg;
+				FallbackCatalog::Decision d = FallbackCatalog::EarlyUploadPoolFull(0ull);
+				auto rStep = [&](uint64_t noSlot, uint64_t nowMs) {
+					const Vpv::Capture::EarlyPoolFullLatchResult r =
+						Vpv::Capture::UpdateEarlyPoolFullLatch(noSlot, nowMs, kWindow, rLastSeen, rLastIncMs, rShown, rShownAtMs);
+					if (r.emit)
+					{
+						d = FallbackCatalog::EarlyUploadPoolFull(r.publishedCount);
+						FallbackCatalog::Sync(reg, d);
+					}
+					return r;
+				};
+
+				const auto engage = rStep(10ull, 1000ull);
+				Assert::IsTrue(engage.emit);
+				Assert::AreEqual(10ull, rShown);
+				Assert::IsTrue(reg.Engaged("early upload pool full"));
+
+				const auto restarted = rStep(3ull, 1500ull);
+				Assert::IsTrue(restarted.emit, L"restart to 0 < noSlot < lastSeen while shown!=0 must emit new fault");
+				Assert::AreEqual(3ull, restarted.publishedCount);
+				Assert::AreEqual(3ull, rLastSeen);
+				Assert::AreEqual(3ull, rShown);
+				Assert::AreEqual(1500ull, rLastIncMs);
+				Assert::AreEqual(1500ull, rShownAtMs);
+				Assert::IsTrue(reg.Engaged("early upload pool full"));
+				Assert::IsTrue(Contains(d.reason, "3 frame(s)"),
+					L"emitted reason must reflect restarted count 3");
+				Assert::IsFalse(Contains(d.reason, "10 frame(s)"),
+					L"emitted reason must not carry stale pre-restart count 10");
+
+				// Idle release still honors kWindow relative to restarted timestamp (1500 ms).
+				const auto hold = rStep(3ull, 11499ull);
+				Assert::IsFalse(hold.emit);
+				Assert::IsTrue(reg.Engaged("early upload pool full"));
+				const auto release = rStep(3ull, 11500ull);
+				Assert::IsTrue(release.emit);
+				Assert::AreEqual(0ull, release.publishedCount);
+				Assert::IsFalse(reg.Engaged("early upload pool full"));
+			}
 		}
 
 		// Team 7 L4-1: NativePlanarEarly derives rawFullRange and contract.sampleRange together for P010 & P210.

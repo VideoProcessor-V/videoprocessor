@@ -3183,8 +3183,12 @@ namespace Tests
 		// F9 (Owner 2026-12-24): Prove VP-V pathway substitutes Bill's restored NLS.glsl / NLSPlus.glsl
 		// with vp_NLS.glsl / vp_NLSPlus.glsl (carrying the radius_pow guard), while Original pathway
 		// leaves Bill's unmodified shaders untouched (no radius_pow patch in Bill's files).
+		// Note: inherits class-level GpuHardware category from tools/test-categories.json for OriginalPathwayMatrixTests.
 		TEST_METHOD(F9_NlsShaderRoutingAndBillRestore)
 		{
+			Assert::IsTrue(Vpv::RendererHost::IsNlsHook("NLS.glsl"));
+			Assert::IsTrue(Vpv::RendererHost::IsNlsHook("NLSPlus.glsl"));
+			Assert::IsFalse(Vpv::RendererHost::IsNlsHook("Adaptive sharpen.hlsl"));
 			Assert::AreEqual(std::string("vp_NLS.glsl"),
 				Vpv::RendererHost::VpNlsSubstituteFilename("NLS.glsl"));
 			Assert::AreEqual(std::string("vp_NLSPlus.glsl"),
@@ -3208,10 +3212,10 @@ namespace Tests
 				return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 			};
 
-			const std::string billNls = readText(repoRoot + "\\shaders\\NLS.glsl");
-			const std::string billNlsPlus = readText(repoRoot + "\\shaders\\NLSPlus.glsl");
-			const std::string vpNls = readText(repoRoot + "\\shaders\\vp_NLS.glsl");
-			const std::string vpNlsPlus = readText(repoRoot + "\\shaders\\vp_NLSPlus.glsl");
+			const std::string billNls = readText(repoRoot + "shaders\\NLS.glsl");
+			const std::string billNlsPlus = readText(repoRoot + "shaders\\NLSPlus.glsl");
+			const std::string vpNls = readText(repoRoot + "shaders\\vp_NLS.glsl");
+			const std::string vpNlsPlus = readText(repoRoot + "shaders\\vp_NLSPlus.glsl");
 
 			const std::string kGuard = "radius_pow = radius > 0.0 ? pow(radius, curve) : 0.0;";
 			Assert::IsTrue(vpNls.find(kGuard) != std::string::npos,
@@ -3226,23 +3230,157 @@ namespace Tests
 				billNlsPlus.find("pow(radius, curve)") != std::string::npos,
 				L"F9: Bill's restored shaders/NLSPlus.glsl must not carry VP-V's radius_pow edit");
 
-			// Confirm CoreSegments.inl calls ResolveVpNlsHook only on the VP-V pathway (after Original early-return).
-			const std::string coreSeg = readText(repoRoot + "\\src\\VP-V\\segments\\CoreSegments.inl");
-			const size_t resolvePos = coreSeg.find("Vpv::RendererHost::ResolveVpNlsHook");
-			Assert::IsTrue(resolvePos != std::string::npos,
-				L"F9: CoreSegments.inl must route NLS through Vpv::RendererHost::ResolveVpNlsHook");
-			const size_t commentPos = coreSeg.rfind("Original pathway returns early above", resolvePos);
-			Assert::IsTrue(commentPos != std::string::npos && commentPos < resolvePos && (resolvePos - commentPos) < 400,
-				L"F9: ResolveVpNlsHook must remain gated strictly to the VP-V pathway");
+			// Exercise real VP-V NLS warmup staging and Original restore API on the real shader files.
+			auto readRepoShader = [](const std::string& filename, std::string& outSrc,
+				std::string& outPath, std::string& outReason) -> bool
+			{
+				const std::string path = SettingsTestSupport::RepoRoot() + "shaders\\" + filename;
+				std::ifstream in(path, std::ios::binary);
+				if (!in.is_open())
+				{
+					outReason = "could not open " + path;
+					return false;
+				}
+				outSrc.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+				outPath = path;
+				return true;
+			};
+			CustomHookChain::TemplateValues templates{};
+			templates.outputWidth = 3840;
+			templates.outputHeight = 2160;
+			templates.sourceWidth = 1920;
+			templates.sourceHeight = 1080;
+			templates.refreshHz = 60.0;
+			templates.sourceFps = 24.0;
+			const std::map<std::string, std::string> nlsFixed = {
+				{ "strength", "0.85" },
+				{ "curve", "2.0" },
+				{ "geometry", "0" },
+				{ "center_protection", "0.1" },
+				{ "axis_balance", "0.5" },
+				{ "max_center_zoom", "1.1" },
+				{ "horizontal_center_protection", "0.1" },
+				{ "vertical_center_protection", "0.1" }
+			};
+			struct VpNlsStateGuard
+			{
+				const void* key;
+				~VpNlsStateGuard() noexcept { Vpv::RendererHost::ForgetVpNlsHostState(key); }
+			};
+			for (const char* name : { "NLS.glsl", "NLSPlus.glsl" })
+			{
+				int hostTag = 0;
+				VpNlsStateGuard stateGuard{ &hostTag };
+				ConfiguredShaderRule rule{};
+				rule.filename = name;
+				const std::string origSrc = (std::string(name) == "NLS.glsl") ? billNls : billNlsPlus;
+				std::string activeSrc = origSrc;
+				Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+					&hostTag, activeSrc, rule, nlsFixed, templates, readRepoShader);
+				Assert::AreNotEqual(origSrc, activeSrc,
+					(L"F9: StageVpNlsShaderSourceForWarmup must substitute " + WideOf(name)).c_str());
+				Assert::IsTrue(activeSrc.find(kGuard) != std::string::npos,
+					(L"F9: staged VP-V shader must carry radius_pow guard for " + WideOf(name)).c_str());
+				Assert::IsTrue(activeSrc.find("0.85") != std::string::npos,
+					(L"F9: staged VP-V shader must expand fixed parameters for " + WideOf(name)).c_str());
+				Vpv::RendererHost::RestoreBillNlsShaderSource(&hostTag, activeSrc);
+				Assert::AreEqual(origSrc, activeSrc,
+					(L"F9: RestoreBillNlsShaderSource must restore Bill's exact source for " + WideOf(name)).c_str());
+			}
+			// Negative control: non-NLS shader rule leaves source untouched during staging.
+			{
+				int hostTag = 0;
+				VpNlsStateGuard stateGuard{ &hostTag };
+				ConfiguredShaderRule nonNlsRule{};
+				nonNlsRule.filename = "Adaptive sharpen.hlsl";
+				const std::string sentinel = "//!HOOK OUTPUT\n// untouched non-NLS source\n";
+				std::string activeSrc = sentinel;
+				Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+					&hostTag, activeSrc, nonNlsRule, nlsFixed, templates, readRepoShader);
+				Assert::AreEqual(sentinel, activeSrc,
+					L"F9 negative control: non-NLS rule must never modify staged shader source");
+			}
 
-			const std::string entranceCpp = readText(repoRoot + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
-			Assert::IsTrue(entranceCpp.find("Vpv::RendererHost::StageVpNlsShaderSourceForWarmup") != std::string::npos,
-				L"F9: LvrHostRenderEntrance.cpp must stage vp_NLS*.glsl for VP-V warmup");
+			// Verify real control-flow gating on comment-stripped CoreSegments.inl (no comment-string grep).
+			auto stripCppComments = [](const std::string& src) -> std::string {
+				std::string out;
+				out.reserve(src.size());
+				bool inLine = false, inBlock = false, inStr = false, inChar = false;
+				for (size_t i = 0; i < src.size(); ++i)
+				{
+					const char c = src[i];
+					const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+					if (inLine) { if (c == '\n') { inLine = false; out.push_back(c); } continue; }
+					if (inBlock) { if (c == '*' && next == '/') { inBlock = false; ++i; } else if (c == '\n') { out.push_back(c); } continue; }
+					if (inStr) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '"') inStr = false; continue; }
+					if (inChar) { out.push_back(c); if (c == '\\' && i + 1 < src.size()) out.push_back(src[++i]); else if (c == '\'') inChar = false; continue; }
+					if (c == '/' && next == '/') { inLine = true; ++i; continue; }
+					if (c == '/' && next == '*') { inBlock = true; ++i; continue; }
+					if (c == '"') { inStr = true; out.push_back(c); continue; }
+					if (c == '\'') { inChar = true; out.push_back(c); continue; }
+					out.push_back(c);
+				}
+				return out;
+			};
+			auto hasOriginalEarlyReturnBeforeResolve = [](const std::string& code) -> bool {
+				const size_t fnPos = code.find("VpvHostAccess::CollectFrameHooks(");
+				if (fnPos == std::string::npos)
+					return false;
+				const size_t bodyOpen = code.find('{', fnPos);
+				const size_t resolvePos = code.find("Vpv::RendererHost::ResolveVpNlsHook(", bodyOpen);
+				if (bodyOpen == std::string::npos || resolvePos == std::string::npos)
+					return false;
+				// Verify the enclosing function never closed before ResolveVpNlsHook.
+				int depth = 0;
+				for (size_t i = bodyOpen; i < resolvePos; ++i)
+				{
+					if (code[i] == '{') ++depth;
+					else if (code[i] == '}') { if (--depth == 0) return false; }
+				}
+				if (depth <= 0)
+					return false;
+				const size_t guardPos = code.find("if (OriginalPathwayOf(hostImpl))", bodyOpen);
+				if (guardPos == std::string::npos || guardPos >= resolvePos)
+					return false;
+				const size_t guardOpen = code.find('{', guardPos);
+				if (guardOpen == std::string::npos || guardOpen >= resolvePos)
+					return false;
+				int guardDepth = 0;
+				size_t guardClose = std::string::npos;
+				for (size_t i = guardOpen; i < resolvePos; ++i)
+				{
+					if (code[i] == '{') ++guardDepth;
+					else if (code[i] == '}') { if (--guardDepth == 0) { guardClose = i; break; } }
+				}
+				if (guardClose == std::string::npos)
+					return false;
+				const std::string guardBody = code.substr(guardOpen, guardClose - guardOpen + 1);
+				return guardBody.find("return VpvS3FrameGuard{};") != std::string::npos;
+			};
+
+			const std::string coreSegCode = stripCppComments(readText(repoRoot + "src\\VP-V\\segments\\CoreSegments.inl"));
+			Assert::IsTrue(hasOriginalEarlyReturnBeforeResolve(coreSegCode),
+				L"F9: CollectFrameHooks must unconditionally early-return on OriginalPathwayOf(hostImpl) before calling ResolveVpNlsHook");
+			// Negative control: same scanner must reject a CollectFrameHooks lacking the early return.
+			const std::string unguardedSample =
+				"VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(void* hostImpl) { "
+				"effectiveNls = Vpv::RendererHost::ResolveVpNlsHook(submittedNls); return VpvS3FrameGuard{}; }";
+			Assert::IsFalse(hasOriginalEarlyReturnBeforeResolve(unguardedSample),
+				L"F9 negative control: control-flow verifier must reject unguarded ResolveVpNlsHook");
+
+			const std::string entranceCode = stripCppComments(readText(repoRoot + "src\\VP-V\\host\\LvrHostRenderEntrance.cpp"));
+			Assert::IsTrue(entranceCode.find("Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(") != std::string::npos,
+				L"F9: LvrHostRenderEntrance.cpp must invoke StageVpNlsShaderSourceForWarmup in live code");
 		}
 
-		// F77 (Claude Fix Answers 1 §2): Limited-range matrix probe with 10-bit BTB/WTW codes
-		// 40 (below limited black 64) and 980 (above limited white 940). Records clearly what the
-		// build does today across Bill, Original, and VP-V without modifying libplacebo (switch deferred to Batch 2).
+		// F77 (Claude Fix Answers 1 §2 / ADR-0002): Limited-range matrix probe with 10-bit BTB/WTW codes
+		// 40 (below limited black 64) and 980 (above limited white 940), alongside legal reference bars
+		// (64, 502, 940). Proves:
+		//  (1) Original pathway matches Bill byte-for-byte (raw_r10_sha256 + bar medians).
+		//  (2) VP-V active pathway (preserve_extended_range on by default) preserves BOTH BTB (< 64)
+		//      and WTW (> 940) strictly monotonically across all 5 bars and diverges from Bill's clip.
+		//  (3) Negative controls: both a synthetic [64, 940]-clamped baseline and the real switch-OFF
+		//      rendered baselines (Bill / Original) fail the BTB/WTW preservation invariant.
 		BEGIN_TEST_METHOD_ATTRIBUTE(F77_LimitedRangeBtbWtw40And980Record)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -3264,9 +3402,10 @@ namespace Tests
 			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
 			SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 
-			const std::string oursOrigConfig = std::string(kDeterministicProfileBase) + "[vpv]\npipeline_original_pathway: on\n";
+			const std::string f77ProfileBase = std::string(kDeterministicProfileBase) + "output_range: limited\n";
+			const std::string oursOrigConfig = f77ProfileBase + "[vpv]\npipeline_original_pathway: on\n";
 			const std::string billConfig = StripVpOnlyConfig(oursOrigConfig);
-			const std::string vpvActiveConfig = std::string(kDeterministicProfileBase) + "[vpv]\npipeline_original_pathway: off\n";
+			const std::string vpvActiveConfig = f77ProfileBase + "[vpv]\npipeline_original_pathway: off\n";
 
 			MatrixRunOptions billOpt;
 			billOpt.encoding = VideoFrameEncoding::P010;
@@ -3303,14 +3442,120 @@ namespace Tests
 				failures);
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
 
-			const char* origVsBill = (origRes.captureHash == billRes.captureHash) ? "MATCHES_BILL" : "DIVERGES_FROM_BILL";
-			const char* vpvVsBill = (vpvRes.captureHash == billRes.captureHash) ? "MATCHES_BILL" : "DIVERGES_FROM_BILL";
+			// 1. Strict Original vs Bill parity.
+			Assert::AreEqual(billRes.captureHash, origRes.captureHash,
+				L"F77: Original pathway must match Bill bit-for-bit on limited-range BTB/WTW (40/980)");
+
+			// Sample interior median R, G, B 10-bit codes across each of the 5 vertical bars (central 50%
+			// horizontally and vertically so downscale filter taps near bar boundaries do not contaminate).
+			using BarMedians = std::array<std::array<int, 3>, 5>;
+			auto sampleBarMedians = [](const std::string& metadataPath, const wchar_t* label) -> BarMedians {
+				int cw = 0, ch = 0;
+				const std::vector<int> codes = LoadCaptureCodesExact(metadataPath, cw, ch);
+				Assert::IsTrue(cw >= 20 && ch >= 4 && codes.size() >= static_cast<size_t>(cw) * ch * 3u,
+					(std::wstring(L"F77: failed to decode capture PNG for ") + label).c_str());
+				BarMedians out{};
+				const int y0 = ch / 4;
+				const int y1 = (std::max)(y0 + 1, (ch * 3) / 4);
+				for (int b = 0; b < 5; ++b)
+				{
+					const int bx0 = (b * cw) / 5;
+					const int bx1 = ((b + 1) * cw) / 5;
+					const int bw = bx1 - bx0;
+					const int x0 = bx0 + bw / 4;
+					const int x1 = (std::max)(x0 + 1, bx1 - bw / 4);
+					std::array<std::vector<int>, 3> chVals;
+					for (int y = y0; y < y1; ++y)
+						for (int x = x0; x < x1; ++x)
+						{
+							const size_t base = (static_cast<size_t>(y) * cw + x) * 3u;
+							for (int c = 0; c < 3; ++c)
+								chVals[c].push_back(codes[base + c]);
+						}
+					for (int c = 0; c < 3; ++c)
+					{
+						Assert::IsFalse(chVals[c].empty(), L"F77: empty interior bar sample");
+						std::sort(chVals[c].begin(), chVals[c].end());
+						out[b][c] = chVals[c][chVals[c].size() / 2];
+					}
+				}
+				return out;
+			};
+
+			auto preservesBtbAndWtw = [](const BarMedians& bars) -> bool {
+				for (int c = 0; c < 3; ++c)
+				{
+					if (!(bars[0][c] < 64))
+						return false;
+					if (!(bars[4][c] > 940))
+						return false;
+					if (!(bars[0][c] < bars[1][c] &&
+						bars[1][c] < bars[2][c] &&
+						bars[2][c] < bars[3][c] &&
+						bars[3][c] < bars[4][c]))
+						return false;
+				}
+				return true;
+			};
+
+			auto formatBars = [](const BarMedians& bars) -> std::string {
+				std::ostringstream b;
+				b << "{";
+				for (int i = 0; i < 5; ++i)
+				{
+					if (i > 0) b << ",";
+					b << "(" << bars[i][0] << "," << bars[i][1] << "," << bars[i][2] << ")";
+				}
+				b << "}";
+				return b.str();
+			};
+
+			const BarMedians billBars = sampleBarMedians(billRes.captureMetadata, L"bill");
+			const BarMedians origBars = sampleBarMedians(origRes.captureMetadata, L"orig");
+			const BarMedians vpvBars = sampleBarMedians(vpvRes.captureMetadata, L"vpv");
+
 			std::ostringstream os;
 			os << "[F77-LIMITED-BTB-WTW-40-980] codes={40,64,502,940,980}"
-			   << " bill=" << billRes.captureHash << " (std=" << billRes.stdDev << ")"
-			   << " orig=" << origRes.captureHash << " (std=" << origRes.stdDev << ", " << origVsBill << ")"
-			   << " vpv=" << vpvRes.captureHash << " (std=" << vpvRes.stdDev << ", " << vpvVsBill << ")\n";
+			   << " bill=" << billRes.captureHash << " bars=" << formatBars(billBars)
+			   << " orig=" << origRes.captureHash << " bars=" << formatBars(origBars)
+			   << " vpv=" << vpvRes.captureHash << " bars=" << formatBars(vpvBars) << "\n";
 			Logger::WriteMessage(os.str().c_str());
+
+			for (int b = 0; b < 5; ++b)
+				for (int c = 0; c < 3; ++c)
+					Assert::AreEqual(billBars[b][c], origBars[b][c],
+						L"F77: Original bar median must match Bill bar median");
+
+			// 2. VP-V active pathway must preserve both BTB (40 < 64) and WTW (980 > 940)
+			//    strictly monotonically without clipping to [64, 940], and anchor legal 64 / 940.
+			Assert::IsTrue(preservesBtbAndWtw(vpvBars),
+				L"F77: VP-V active limited-range path must preserve BTB (< 64) and WTW (> 940) monotonically across all 5 bars");
+			for (int c = 0; c < 3; ++c)
+			{
+				Assert::IsTrue(std::abs(vpvBars[1][c] - 64) <= 2,
+					L"F77: VP-V legal limited black bar (64) must stay within +/-2 LSB");
+				Assert::IsTrue(std::abs(vpvBars[3][c] - 940) <= 2,
+					L"F77: VP-V legal limited white bar (940) must stay within +/-2 LSB");
+			}
+			Assert::AreNotEqual(billRes.captureHash, vpvRes.captureHash,
+				L"F77: VP-V BTB/WTW-preserving output must differ from Bill's clipped baseline");
+
+			// 3. Negative controls:
+			//    (a) Exact same 5-bar input codes clamped to [64, 940] fail the invariant.
+			constexpr int kInputBars[5] = { 40, 64, 502, 940, 980 };
+			BarMedians clampedRefBars{};
+			for (int b = 0; b < 5; ++b)
+			{
+				const int clipped = (std::max)(64, (std::min)(940, kInputBars[b]));
+				clampedRefBars[b] = { clipped, clipped, clipped };
+			}
+			Assert::IsFalse(preservesBtbAndWtw(clampedRefBars),
+				L"F77 negative control: [64, 940]-clamped baseline must fail BTB/WTW preservation invariant");
+			//    (b) Real switch-OFF rendered baselines (Bill and Original) fail the invariant.
+			Assert::IsFalse(preservesBtbAndWtw(billBars),
+				L"F77 negative control: Bill's unpatched limited-range output must fail BTB/WTW preservation (clips 40/980)");
+			Assert::IsFalse(preservesBtbAndWtw(origBars),
+				L"F77 negative control: Original switch-OFF output must fail BTB/WTW preservation (matches Bill clip)");
 		}
 	};
 }

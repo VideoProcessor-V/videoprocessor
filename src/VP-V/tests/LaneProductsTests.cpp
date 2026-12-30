@@ -1650,6 +1650,216 @@ namespace HalfLumaUnitTestsNs
 			Logger::WriteMessage(msg);
 		}
 
+		// SIMD parity edge cases: multi-chunk SourceStats::Accumulator::AddRows(rowBegin > 0),
+		// unaligned-mod-16 buffer pointers & row strides with sentinel padding, and unmasked 16-bit junk bits
+		// in HalfLuma::HalfRow (with negative control proving junk bits overflow/diverge if unmasked).
+		TEST_METHOD(PartB3_SimdEdgeCases_MultiChunk_Unaligned_JunkBits)
+		{
+			std::mt19937 rng(20261230u);
+			auto misalign16 = [](std::vector<uint16_t>& storage) -> uint16_t* {
+				const uintptr_t addr = reinterpret_cast<uintptr_t>(storage.data());
+				return storage.data() + ((addr % 16u == 0u) ? 1u : 0u);
+			};
+			auto misalign16u8 = [](std::vector<uint8_t>& storage) -> uint8_t* {
+				const uintptr_t addr = reinterpret_cast<uintptr_t>(storage.data());
+				return storage.data() + ((addr % 16u == 0u) ? 1u : 0u);
+			};
+
+			// 1. Multi-chunk SourceStats::Accumulator::AddRows(rowBegin > 0) + unaligned-mod-16 pointer.
+			for (uint32_t hw : { 1u, 7u, 8u, 9u, 17u, 33u, 64u, 65u, 129u })
+			{
+				for (uint32_t hh : { 5u, 17u, 37u })
+				{
+					std::vector<uint16_t> backing(size_t(hw) * hh + 4u, 0xBEEFu);
+					uint16_t* half = misalign16(backing);
+					Assert::IsTrue((reinterpret_cast<uintptr_t>(half) % 16u) != 0u || (hw == 0u),
+						L"test precondition: SourceStats half pointer is unaligned mod 16");
+					for (size_t i = 0; i < size_t(hw) * hh; ++i)
+						half[i] = static_cast<uint16_t>(rng() & 0xFFFFu);
+
+					VpUnit::SourceStats::Accumulator oneShotRef, chunkRef, chunkSimd;
+					oneShotRef.Reset(hw, hh);
+					oneShotRef.AddRowsScalar(half, 0, hh);
+					VpUnit::SourceStats::Record recOneShot{};
+					oneShotRef.Finish(&recOneShot);
+
+					// Exercise rowBegin > 0 across grain-block and cell boundaries.
+					const std::vector<std::vector<uint32_t>> schedules = {
+						{ 0u, 1u, (std::min)(5u, hh), (std::min)(13u, hh), hh },
+						{ 0u, (std::min)(3u, hh), (std::min)(6u, hh), (std::min)(9u, hh), (std::min)(12u, hh), hh }
+					};
+					for (const auto& cuts : schedules)
+					{
+						chunkRef.Reset(hw, hh);
+						chunkSimd.Reset(hw, hh);
+						uint32_t prev = cuts[0];
+						for (size_t ci = 1; ci < cuts.size(); ++ci)
+						{
+							const uint32_t cur = cuts[ci];
+							if (cur > prev)
+							{
+								chunkRef.AddRowsScalar(half, prev, cur);
+								chunkSimd.AddRows(half, prev, cur);
+								prev = cur;
+							}
+						}
+						VpUnit::SourceStats::Record recChunkRef{}, recChunkSimd{};
+						chunkRef.Finish(&recChunkRef);
+						chunkSimd.Finish(&recChunkSimd);
+						Assert::AreEqual(0, std::memcmp(&recChunkSimd, &recChunkRef, sizeof(recChunkSimd)),
+							L"multi-chunk unaligned SourceStats AddRows SIMD == AddRowsScalar");
+						Assert::AreEqual(0, std::memcmp(&recChunkSimd, &recOneShot, sizeof(recChunkSimd)),
+							L"multi-chunk SourceStats AddRows SIMD == single-shot scalar");
+					}
+				}
+			}
+
+			// 2. Unaligned row pointers & non-multiple-of-16 row strides in HalfLuma SIMD + sentinel guard.
+			for (uint32_t w : { 1u, 2u, 3u, 5u, 7u, 8u, 15u, 16u, 17u, 31u, 33u, 38u, 64u, 65u })
+			{
+				const uint32_t hw = VpUnit::HalfLuma::HalfDim(w);
+				const uint32_t qw = VpUnit::HalfLuma::QuarterDim(w);
+				for (uint32_t pad : { 3u, 5u, 7u })
+				{
+					const uint32_t stride = w + pad;
+					for (uint8_t shift : { uint8_t(0), uint8_t(2), uint8_t(4), uint8_t(6) })
+					{
+						const uint32_t mask = shift == 0u ? 0xFFFFu : (shift == 2u ? 0x3FFFu : (shift == 4u ? 0x0FFFu : 0x03FFu));
+						std::vector<uint16_t> srcStore(size_t(stride) * 2u + 4u, 0xBEEFu);
+						uint16_t* r0 = misalign16(srcStore);
+						uint16_t* r1 = r0 + stride;
+						for (uint32_t x = 0; x < w; ++x)
+						{
+							r0[x] = static_cast<uint16_t>(rng() & mask);
+							r1[x] = static_cast<uint16_t>(rng() & mask);
+						}
+						std::vector<uint16_t> hsStore(size_t(hw) + 4u, 0xDEADu), hrStore(size_t(hw) + 4u, 0xDEADu);
+						std::vector<uint8_t> esStore(size_t(hw) + 4u, 0xCCu), erStore(size_t(hw) + 4u, 0xCCu);
+						uint16_t* hs = misalign16(hsStore);
+						uint16_t* hr = misalign16(hrStore);
+						uint8_t* es = misalign16u8(esStore);
+						uint8_t* er = misalign16u8(erStore);
+						VpUnit::HalfLuma::HalfRow(r0, r1, w, shift, hs, es);
+						VpUnit::HalfLuma::HalfRowScalar(r0, r1, w, shift, hr, er);
+						Assert::AreEqual(0, std::memcmp(hs, hr, size_t(hw) * 2u), L"unaligned HalfRow SIMD == scalar");
+						Assert::AreEqual(0, std::memcmp(es, er, size_t(hw)), L"unaligned HalfRow engine8 SIMD == scalar");
+						Assert::AreEqual(uint16_t(0xDEADu), hs[hw], L"HalfRow must not write past hw");
+						Assert::AreEqual(uint8_t(0xCCu), es[hw], L"HalfRow engine8 must not write past hw");
+
+						std::vector<uint16_t> qsStore(size_t(qw) + 4u, 0xDEADu), qrStore(size_t(qw) + 4u, 0xDEADu);
+						std::vector<uint8_t> eqsStore(size_t(qw) + 4u, 0xCCu), eqrStore(size_t(qw) + 4u, 0xCCu);
+						uint16_t* qs = misalign16(qsStore);
+						uint16_t* qr = misalign16(qrStore);
+						uint8_t* eqs = misalign16u8(eqsStore);
+						uint8_t* eqr = misalign16u8(eqrStore);
+						VpUnit::HalfLuma::QuarterRow(hs, hs, hw, qs);
+						VpUnit::HalfLuma::QuarterRowScalar(hr, hr, hw, qr);
+						VpUnit::HalfLuma::Engine8QuarterRow(es, es, hw, eqs);
+						VpUnit::HalfLuma::Engine8QuarterRowScalar(er, er, hw, eqr);
+						Assert::AreEqual(0, std::memcmp(qs, qr, size_t(qw) * 2u), L"unaligned QuarterRow SIMD == scalar");
+						Assert::AreEqual(0, std::memcmp(eqs, eqr, size_t(qw)), L"unaligned Engine8QuarterRow SIMD == scalar");
+						Assert::AreEqual(uint16_t(0xDEADu), qs[qw], L"QuarterRow must not write past qw");
+						Assert::AreEqual(uint8_t(0xCCu), eqs[qw], L"Engine8QuarterRow must not write past qw");
+					}
+				}
+			}
+
+			// 3. Unaligned-mod-16 rowBytes with sentinel padding in SampleLumaRow / TapRow12.
+			for (VideoFrameEncoding enc : { VideoFrameEncoding::R210, VideoFrameEncoding::R10b, VideoFrameEncoding::R10l })
+			{
+				const int w = 38, h = 5;
+				for (size_t extraBytes : { size_t(4), size_t(12) })
+				{
+					const size_t rowBytes = static_cast<size_t>(w) * 4u + extraBytes;
+					std::vector<uint8_t> buf(rowBytes * static_cast<size_t>(h), 0xA5u);
+					for (int y = 0; y < h; ++y)
+						for (size_t x = 0; x < static_cast<size_t>(w) * 4u; ++x)
+							buf[static_cast<size_t>(y) * rowBytes + x] = static_cast<uint8_t>(rng() & 0xFFu);
+					for (uint8_t align : { uint8_t(1), uint8_t(2) })
+					{
+						for (bool full : { false, true })
+						{
+							std::vector<uint16_t> s12(size_t(w)), r12(size_t(w));
+							VpvAnalysisLumaSource src{};
+							src.data = buf.data();
+							src.dataBytes = buf.size();
+							src.rowBytes = rowBytes;
+							src.width = w;
+							src.height = h;
+							src.encoding = enc;
+							src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+							src.rgbBitAlignment = align;
+							src.limitedDomain = true;
+							src.fullRangeYuv = full;
+							std::vector<uint16_t> s10(size_t(w));
+							for (int y = 0; y < h; ++y)
+							{
+								const uint8_t* rp = buf.data() + static_cast<size_t>(y) * rowBytes;
+								DvTunnelTapLaw::TapRow12(rp, w, enc, align, full, s12.data());
+								DvTunnelTapLaw::TapRow12Scalar(rp, w, enc, align, full, r12.data());
+								Assert::AreEqual(0, std::memcmp(s12.data(), r12.data(), s12.size() * 2u),
+									L"DV unaligned-stride TapRow12 SIMD == scalar");
+								Assert::IsTrue(src.SampleLumaRow(0, y, w, s10.data()));
+								for (int x = 0; x < w; ++x)
+								{
+									AnalysisLumaSample s{};
+									Assert::IsTrue(src.Sample(x, y, s));
+									Assert::AreEqual(s.luma, s10[size_t(x)], L"DV unaligned-stride SampleLumaRow == scalar");
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// 4. Unmasked 16-bit junk upper bits in HalfLuma::HalfRow (shift 6: bits 10..15; shift 4: bits 12..15)
+			//    + mandatory same-input negative control proving unmasked raw addition diverges/overflows.
+			for (uint8_t shift : { uint8_t(6), uint8_t(4) })
+			{
+				const uint16_t junkMask = (shift == 6u) ? 0xFC00u : 0xF000u;
+				const uint16_t codeMask = (shift == 6u) ? 0x03FFu : 0x0FFFu;
+				const uint16_t lowJunkBit = (shift == 6u) ? 0x0400u : 0x1000u;
+				const uint16_t highJunkMask = static_cast<uint16_t>(junkMask & ~uint16_t((shift == 6u) ? 0x0C00u : 0x3000u));
+				for (uint32_t w : { 1u, 2u, 3u, 7u, 8u, 15u, 16u, 17u, 33u, 64u, 65u })
+				{
+					const uint32_t hw = VpUnit::HalfLuma::HalfDim(w);
+					std::vector<uint16_t> r0(w), r1(w);
+					for (uint32_t x = 0; x < w; ++x)
+					{
+						// Guarantee non-cancelling low junk bit at (0, 0) while packing upper junk bits on all pixels.
+						const uint16_t j0 = (x == 0u) ? static_cast<uint16_t>(highJunkMask | lowJunkBit)
+							: static_cast<uint16_t>((rng() & highJunkMask) | highJunkMask);
+						const uint16_t j1 = static_cast<uint16_t>((rng() & highJunkMask) | highJunkMask);
+						r0[x] = static_cast<uint16_t>((rng() & codeMask) | j0);
+						r1[x] = static_cast<uint16_t>((rng() & codeMask) | j1);
+					}
+					std::vector<uint16_t> simdH(hw), refH(hw);
+					std::vector<uint8_t> simdE(hw), refE(hw);
+					VpUnit::HalfLuma::HalfRow(r0.data(), r1.data(), w, shift, simdH.data(), simdE.data());
+					VpUnit::HalfLuma::HalfRowScalar(r0.data(), r1.data(), w, shift, refH.data(), refE.data());
+					Assert::AreEqual(0, std::memcmp(simdH.data(), refH.data(), simdH.size() * 2u),
+						L"HalfRow SIMD must mask upper junk bits identically to HalfRowScalar");
+					Assert::AreEqual(0, std::memcmp(simdE.data(), refE.data(), simdE.size()),
+						L"HalfRow engine8 SIMD must mask upper junk bits identically to HalfRowScalar");
+
+					// Negative control: unmasked 16-bit addition before shift preserves lowJunkBit into the output
+					// (bit 14 = 0x4000), whereas masked HalfRow discards all upper junk bits.
+					const int outShift = (shift == 6u) ? 4 : 2;
+					size_t unmaskedDiffs = 0;
+					for (uint32_t x = 0; x < hw; ++x)
+					{
+						const uint32_t x0 = VpUnit::HalfLuma::Tap0(x, w);
+						const uint32_t x1 = VpUnit::HalfLuma::Tap1(x, w);
+						const uint16_t unmasked = static_cast<uint16_t>((uint32_t(r0[x0]) + r0[x1] + r1[x0] + r1[x1]) << outShift);
+						if (unmasked != refH[x])
+							++unmaskedDiffs;
+					}
+					Assert::IsTrue(unmaskedDiffs > 0u,
+						L"negative control: unmasked junk bits must diverge from masked HalfRowScalar");
+				}
+			}
+		}
+
 		// Part A13 + A4 + A7 + A10 + A11: unified 12-bit DV tunnel P1 (lane == no-lane fill, limited & full),
 		// SystemRam residency audit, DriftDrop preserves ahead pairs, P1 preempts P4, plannedAhead ring sizing + WaitingSlot reason.
 		TEST_METHOD(PartA_UnifiedDvP1_DriftDrop_Priority_And_PlannedRing)

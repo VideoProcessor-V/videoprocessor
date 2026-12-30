@@ -16,6 +16,7 @@
 
 #include <ConfigFile.h>
 #include <CpuFeatures.h>
+#include <DebugLog.h>
 #include <DisplayMode.h>
 #include <P210FrameLayout.h>
 #include <QueueConfiguration.h>
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -570,10 +572,12 @@ namespace Tests
 			}
 		}
 
-		// F82 safety: unconfirmed progressive non-DV SDR with neutral R and smooth B must NOT be
-		// black-screened (Cue 2 is gated on m_tunnelConfirmed), and interlaced (!m_tunnelCapable)
-		// signals must pass through to SDR even with noisy-B pixels. Negative control: the exact
-		// same noisy-B damaged-tunnel buffer on progressive still blocks SDR fallback via Cue 1.
+		// S1/S2 & F82 safety: unconfirmed progressive tunnel-like content evaluates BOTH Cue 1 and Cue 2
+		// before lock and holds black for at most UnconfirmedTunnelHoldFrames() (~1.001 s) so dark tunnel
+		// openings never flash red while rare progressive SDR with neutral R releases cleanly to SDR.
+		// Interlaced (!m_tunnelCapable) signals pass through to SDR even with noisy-B pixels.
+		// Negative control: the exact same noisy-B damaged-tunnel buffer on progressive still blocks
+		// SDR fallback via Cue 1.
 		BEGIN_TEST_METHOD_ATTRIBUTE(F82_ProgressiveNonDvSdrWithNeutralRNotBlackScreenedAndInterlacedPassesThrough)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -801,6 +805,120 @@ namespace Tests
 				L"F82 negative control: grey SDR past 2 s window must clear requiresBlackFrame");
 			Assert::IsTrue(exitMd.allowSdrFallback,
 				L"F82 negative control: smooth grey SDR past 2 s window must allow SDR fallback");
+		}
+
+		// S1/S2 backwards-counter re-arm: once unconfirmed tunnel-like content has released to SDR
+		// (m_unconfirmedTunnelReleased == true), a monotonic forward counter keeps SDR released,
+		// whereas a backwards counter (counter < m_unconfirmedTunnelStartCounter, e.g. stream loop
+		// without OnVideoState) must re-arm the pre-lock black hold and emit the pre-lock hold
+		// diagnostic log exactly once per episode.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S1S2_UnconfirmedPreLockBackwardsCounterRearmsAfterReleaseAndLogsOncePerEpisode)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(S1S2_UnconfirmedPreLockBackwardsCounterRearmsAfterReleaseAndLogsOncePerEpisode)
+		{
+			struct ScopedDebugLogCapture
+			{
+				static std::mutex& Mutex() { static std::mutex m; return m; }
+				static std::vector<std::string>& Lines() { static std::vector<std::string> v; return v; }
+				static void __cdecl Sink(const char* msg)
+				{
+					if (!msg)
+						return;
+					std::lock_guard<std::mutex> lock(Mutex());
+					Lines().emplace_back(msg);
+				}
+				ScopedDebugLogCapture()
+				{
+					{
+						std::lock_guard<std::mutex> lock(Mutex());
+						Lines().clear();
+					}
+					DebugLog::SetExternalSink(&Sink);
+				}
+				~ScopedDebugLogCapture() { DebugLog::SetExternalSink(nullptr); }
+				size_t CountContaining(const char* needle) const
+				{
+					std::lock_guard<std::mutex> lock(Mutex());
+					size_t n = 0;
+					for (const std::string& line : Lines())
+						if (line.find(needle) != std::string::npos)
+							++n;
+					return n;
+				}
+			};
+
+			constexpr uint32_t kW = 130u, kH = 128u;
+			VideoStateComPtr stProgressive = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			const uint32_t stride = stProgressive->BytesPerRow();
+			std::vector<BYTE> smoothDarkSdr(stProgressive->BytesPerFrame(), 0);
+			for (uint32_t y = 0; y < kH; ++y)
+				for (uint32_t x = 0; x < kW; ++x)
+					DvAvx2TestNs::PackPixel(smoothDarkSdr.data() + y * stride + x * 4u,
+						VideoFrameEncoding::R210, true, 128u, 20u, 20u);
+
+			VpvDolbyVisionTunnelFormatter::RasterView smoothRaster;
+			smoothRaster.data = smoothDarkSdr.data();
+			smoothRaster.width = kW;
+			smoothRaster.height = kH;
+			smoothRaster.stride = stride;
+			smoothRaster.encoding = VideoFrameEncoding::R210;
+			Assert::IsTrue(VpvDolbyVisionTunnelFormatter::LooksLikeTunnelContent(smoothRaster),
+				L"Precondition: Cue 2 matches R=128,G=20,B=20");
+
+			const char* const kHoldLogNeedle = "pre-lock hold outputting black for unconfirmed tunnel-like content";
+			ScopedDebugLogCapture logCapture;
+			VpvDolbyVisionTunnelFormatter fmt;
+			fmt.OnVideoState(stProgressive);
+			const uint64_t holdLimit = fmt.UnconfirmedTunnelHoldFrames();
+			Assert::IsTrue(holdLimit >= 2ull, L"S1/S2: derived pre-lock hold limit must be >= 2 pictures");
+
+			// Episode 1 starts at counter=10 so counter=1 later is strictly < m_unconfirmedTunnelStartCounter.
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u, 0, nullptr));
+			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"S1/S2 Episode 1: initial unconfirmed tunnel-like frame must hold black");
+			Assert::AreEqual(static_cast<size_t>(1), logCapture.CountContaining(kHoldLogNeedle),
+				L"S1/S2 Episode 1: pre-lock hold must log once on episode entry");
+
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 11u, 0, nullptr));
+			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"S1/S2 Episode 1: second frame within hold limit must stay held black");
+			Assert::AreEqual(static_cast<size_t>(1), logCapture.CountContaining(kHoldLogNeedle),
+				L"S1/S2 Episode 1: pre-lock hold log must be once per episode");
+
+			// Release cleanly at UnconfirmedTunnelHoldFrames().
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u + holdLimit - 1u, 0, nullptr));
+			const VpvDolbyVisionMetadata ep1Released = fmt.GetVpvDolbyVisionMetadata();
+			Assert::IsFalse(ep1Released.valid);
+			Assert::IsTrue(ep1Released.allowSdrFallback,
+				L"S1/S2 Episode 1: must release to SDR at UnconfirmedTunnelHoldFrames()");
+
+			// Negative control: monotonic forward counter while released stays released without re-arming or re-logging.
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 10u + holdLimit, 0, nullptr));
+			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"S1/S2 negative control: forward counter while released must not re-arm pre-lock hold");
+			Assert::AreEqual(static_cast<size_t>(1), logCapture.CountContaining(kHoldLogNeedle),
+				L"S1/S2 negative control: forward counter while released must not emit a second hold log");
+
+			// Episode 2: backwards counter (1 < 10) without OnVideoState must re-arm the pre-lock hold
+			// and emit the pre-lock hold diagnostic exactly once for the new episode.
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 1u, 0, nullptr));
+			const VpvDolbyVisionMetadata ep2Rearmed = fmt.GetVpvDolbyVisionMetadata();
+			Assert::IsFalse(ep2Rearmed.valid);
+			Assert::IsFalse(ep2Rearmed.allowSdrFallback,
+				L"S1/S2 Episode 2: backwards counter (< startCounter) must re-arm pre-lock hold after release without OnVideoState");
+			Assert::AreEqual(static_cast<size_t>(2), logCapture.CountContaining(kHoldLogNeedle),
+				L"S1/S2 Episode 2: re-armed pre-lock hold must emit its diagnostic log once for Episode 2");
+
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), 2u, 0, nullptr));
+			Assert::IsFalse(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"S1/S2 Episode 2: subsequent frame within hold limit must stay held black");
+			Assert::AreEqual(static_cast<size_t>(2), logCapture.CountContaining(kHoldLogNeedle),
+				L"S1/S2 Episode 2: pre-lock hold log must stay once per episode");
+
+			(void)fmt.AnalyzeFrame(VideoFrame(smoothDarkSdr.data(), holdLimit, 0, nullptr));
+			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
+				L"S1/S2 Episode 2: re-armed episode must release cleanly again at UnconfirmedTunnelHoldFrames()");
 		}
 	};
 }

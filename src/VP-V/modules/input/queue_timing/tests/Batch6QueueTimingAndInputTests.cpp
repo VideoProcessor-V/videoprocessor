@@ -582,7 +582,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(avrDrops > 50u && avrDrops < 120u);
 			// Derived 1/4-frame sawtooth-window tolerance (at 24 Hz, 1 frame = 41.67 ms; 600 s = 7.2 drop cycles).
 			Assert::IsTrue(std::fabs(avrLast - avrFirst) < 0.25 * kDispPeriodMs);
-			Assert::IsTrue(avrLast < 260.0);
+			Assert::IsTrue(avrLast < static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + kDispPeriodMs + 1.0);
 
 			// F8 Standard (250 ms, 1-ahead padded hold): stays steady over 2 hours with zero creep!
 			double stdFirst = 0.0, stdLast = 0.0, stdMax = 0.0;
@@ -590,7 +590,7 @@ namespace VideoProcessorTest
 			runTwoHourSim(LatencyMode::Standard, false, stdFirst, stdLast, stdMax, stdDrops);
 			Assert::IsTrue(stdDrops > 50u && stdDrops < 120u);
 			Assert::IsTrue(std::fabs(stdLast - stdFirst) < 0.25 * kDispPeriodMs);
-			Assert::IsTrue(stdLast < 310.0);
+			Assert::IsTrue(stdLast < static_cast<double>(Vpv::QueueDefaults::kStandardDelayMs) + kDispPeriodMs + 1.0);
 
 			// Negative control (pre-fix hold OFF falling back to 5-frame frame-count queue on 24 on 24 AVR):
 			// total delay explodes to ~340-400 ms, violating the 200 ms AVR ceiling by > 130 ms!
@@ -1411,6 +1411,292 @@ namespace VideoProcessorTest
 				Assert::IsFalse(VpQueueRules::CanAffordGapRepair(3u, 2u, hz),
 					L"F43: gap of 3 frames does not fit in target-2 recovery budget");
 			}
+		}
+
+		TEST_METHOD(LowLatency_FractionalCadences_23976To60_24To5994_23976To50_50To60_30To60)
+		{
+			constexpr int kFrames = 2000;
+			using VpQueueTiming::LowLatency::FrameInput;
+			using VpQueueTiming::LowLatency::LowLatencyScheduler;
+			using VpQueueTiming::LowLatency::ScheduleDecision;
+			using VpQueueTiming::LowLatency::SlipAction;
+			using VpQueueTiming::LowLatency::SlipReason;
+
+			// 1. 23.976 -> 60 Hz (ratio = 2.5025025...): nominal 3:2 pulldown steps {2, 3},
+			//    with periodic 3-3 slip adjustments (~1 every 400 frames = 5 in 2000 frames)
+			//    surfaced via SlipAction::Repeat and counted while repeatPriorVsyncs stays 0.
+			{
+				LowLatencyScheduler sched;
+				FrameInput in;
+				in.sourceRateHz = 24000.0 / 1001.0;
+				in.displayRateHz = 60.0;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				int64_t prevDelta = 0;
+				uint32_t doubleThreeSlips = 0u;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) * 1001.0 / 24000.0;
+					const ScheduleDecision d = sched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid);
+					Assert::IsFalse(d.dropFrame);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					if (k > 0)
+					{
+						Assert::IsTrue(d.vsyncDelta == 2 || d.vsyncDelta == 3,
+							L"23.976->60 must stay on {2, 3} refresh cadence steps");
+						if (k > 1 && prevDelta == 3 && d.vsyncDelta == 3)
+						{
+							Assert::IsTrue(d.slip.action == SlipAction::Repeat &&
+								d.slip.reason == SlipReason::SourceSlowerThanDisplay &&
+								d.slip.count == 1u &&
+								!d.diagnosticNote.empty(),
+								L"23.976->60 3-3 adjustment must be surfaced and counted as a Repeat slip");
+							++doubleThreeSlips;
+						}
+						prevDelta = d.vsyncDelta;
+					}
+				}
+				Assert::AreEqual(static_cast<uint32_t>(5), doubleThreeSlips,
+					L"23.976->60 over 2000 frames must produce exactly 5 periodic 3-3 slips");
+				Assert::AreEqual(static_cast<uint64_t>(doubleThreeSlips), sched.Counters().repeats);
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().drops);
+				Assert::AreEqual(static_cast<uint64_t>(doubleThreeSlips), sched.Counters().totalSlips);
+			}
+
+			// Negative control for 3-3 slips: exact 24.0 -> 60.0 (ratio = 2.500000) produces 0 slips.
+			{
+				LowLatencyScheduler exact24;
+				FrameInput in;
+				in.sourceRateHz = 24.0;
+				in.displayRateHz = 60.0;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) / 24.0;
+					const ScheduleDecision d = exact24.ScheduleFrame(in);
+					Assert::IsTrue(d.valid && !d.dropFrame);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+				}
+				Assert::AreEqual(static_cast<uint64_t>(0), exact24.Counters().totalSlips);
+			}
+
+			// 2. 24.0 -> 59.94 Hz (ratio = 2.4975025...): periodic 2-2 adjustments (no 3-3 repeat slip).
+			{
+				LowLatencyScheduler sched;
+				FrameInput in;
+				in.sourceRateHz = 24.0;
+				in.displayRateHz = 60000.0 / 1001.0;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				int64_t prevDelta = 0;
+				uint32_t doubleTwoSteps = 0u;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) / 24.0;
+					const ScheduleDecision d = sched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid && !d.dropFrame);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					if (k > 0)
+					{
+						Assert::IsTrue(d.vsyncDelta == 2 || d.vsyncDelta == 3,
+							L"24->59.94 must stay on {2, 3} refresh cadence steps");
+						if (k > 1 && prevDelta == 2 && d.vsyncDelta == 2)
+							++doubleTwoSteps;
+						prevDelta = d.vsyncDelta;
+					}
+				}
+				Assert::IsTrue(doubleTwoSteps >= 4u && doubleTwoSteps <= 6u,
+					L"24->59.94 over 2000 frames must produce ~5 periodic 2-2 cadence steps");
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().repeats);
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().drops);
+			}
+
+			// 3. 23.976 -> 50.0 Hz (ratio = 2.0854...): outside integer cadence hysteresis -> {2, 3} steps, 0 slips.
+			{
+				LowLatencyScheduler sched;
+				FrameInput in;
+				in.sourceRateHz = 24000.0 / 1001.0;
+				in.displayRateHz = 50.0;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) * 1001.0 / 24000.0;
+					const ScheduleDecision d = sched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid && !d.dropFrame);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					if (k > 0)
+						Assert::IsTrue(d.vsyncDelta == 2 || d.vsyncDelta == 3);
+				}
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().repeats);
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().drops);
+			}
+
+			// 4. 50.0 -> 60.0 Hz (ratio = 1.2 < 1.5): {1, 2} steps with 1-refresh repeat counted every 5 frames.
+			{
+				LowLatencyScheduler sched;
+				FrameInput in;
+				in.sourceRateHz = 50.0;
+				in.displayRateHz = 60.0;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				uint32_t repeatedFrames = 0u;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) / 50.0;
+					const ScheduleDecision d = sched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid && !d.dropFrame);
+					if (k > 0)
+					{
+						Assert::IsTrue(d.vsyncDelta == 1 || d.vsyncDelta == 2);
+						Assert::AreEqual(static_cast<uint32_t>(d.vsyncDelta - 1), d.repeatPriorVsyncs);
+						if (d.vsyncDelta == 2)
+							++repeatedFrames;
+					}
+				}
+				Assert::IsTrue(repeatedFrames >= 399u && repeatedFrames <= 401u,
+					L"50->60 over 2000 frames must repeat ~400 frames");
+				Assert::AreEqual(static_cast<uint64_t>(repeatedFrames), sched.Counters().repeats);
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().drops);
+			}
+
+			// 5. 30.0 -> 60.0 Hz (exact integer ratio = 2.0): constant 2-vsync cadence, 0 slips.
+			{
+				LowLatencyScheduler sched;
+				FrameInput in;
+				in.sourceRateHz = 30.0;
+				in.displayRateHz = 60.0;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) / 30.0;
+					const ScheduleDecision d = sched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid && !d.dropFrame);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					if (k > 0)
+						Assert::AreEqual(int64_t{ 2 }, d.vsyncDelta);
+				}
+				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().totalSlips);
+			}
+		}
+
+		TEST_METHOD(VpFixedBudgetPolicy_RenderStallClassificationUsesQueueRateHz)
+		{
+			constexpr double kCaptureHz = 60.0;
+			constexpr double kFilmHz = 24000.0 / 1001.0;
+			const double stallAtCaptureMs = VpQueueRules::RenderStallThresholdMs(kCaptureHz);
+			const double stallAtFilmMs = VpQueueRules::RenderStallThresholdMs(kFilmHz);
+			Assert::IsTrue(stallAtFilmMs > stallAtCaptureMs + 20.0);
+			const double midRenderMs = 0.5 * (stallAtCaptureMs + stallAtFilmMs);
+
+			QueueTimingPolicy::BacklogContext ctx;
+			ctx.fileSource = false;
+			ctx.qpcAvailable = true;
+			ctx.queueBefore = 5u;
+			ctx.target = 4u;
+			ctx.frontFilmHz = kFilmHz;
+			ctx.captureRateHz = kCaptureHz;
+			ctx.measuredSignalRateHz = kCaptureHz;
+			ctx.oldestQueuedAgeMs = 1000.0; // stale beyond target so EvaluateBacklog recovers
+			ctx.renderCycleMs = midRenderMs;
+
+			// Fixed path (queueTimingFixes = true): evaluates against queueRateHz = frontFilmHz (23.976 Hz),
+			// so midRenderMs (< stallAtFilmMs) classifies as StaleAge, NOT RenderStall.
+			{
+				VpQueueTiming::Options fixedOpts;
+				fixedOpts.queueTimingFixes = true;
+				VpQueueTiming::VpFixedBudgetPolicy fixedPolicy(fixedOpts);
+				QueueTimingPolicy::BacklogRunState run;
+				const QueueTimingPolicy::BacklogDecision d = fixedPolicy.EvaluateBacklog(ctx, run);
+				Assert::IsTrue(d.recover);
+				Assert::AreEqual(kFilmHz, d.queueRateHz, 1e-6);
+				Assert::IsTrue(d.trigger == QueueTimingPolicy::Trigger::StaleAge,
+					L"Mid-range render time at 23.976p film inside 60 Hz capture must classify as StaleAge, not RenderStall");
+
+				// True stall above RenderStallThresholdMs(queueRateHz) STILL classifies as RenderStall.
+				QueueTimingPolicy::BacklogContext trueStallCtx = ctx;
+				trueStallCtx.renderCycleMs = stallAtFilmMs + 5.0;
+				const QueueTimingPolicy::BacklogDecision dStall = fixedPolicy.EvaluateBacklog(trueStallCtx, run);
+				Assert::IsTrue(dStall.recover);
+				Assert::IsTrue(dStall.trigger == QueueTimingPolicy::Trigger::RenderStall,
+					L"Render time above RenderStallThresholdMs(queueRateHz) must classify as RenderStall");
+			}
+
+			// Negative control (queueTimingFixes = false): falls back to captureRateHz = 60 Hz,
+			// misclassifying the exact same midRenderMs as RenderStall.
+			{
+				VpQueueTiming::Options legacyOpts;
+				legacyOpts.queueTimingFixes = false;
+				VpQueueTiming::VpFixedBudgetPolicy legacyPolicy(legacyOpts);
+				QueueTimingPolicy::BacklogRunState run;
+				const QueueTimingPolicy::BacklogDecision d = legacyPolicy.EvaluateBacklog(ctx, run);
+				Assert::IsTrue(d.recover);
+				Assert::AreEqual(kCaptureHz, d.queueRateHz, 1e-6);
+				Assert::IsTrue(d.trigger == QueueTimingPolicy::Trigger::RenderStall,
+					L"Negative control: evaluating against captureRateHz=60 falsely triggers RenderStall");
+			}
+		}
+
+		TEST_METHOD(PendingDropChunks_DriftDropDoesNotDiscardAdjacentQueueOverflowDrop)
+		{
+			// Fixed LvrHostQueueDispatch.cpp:615 path passes driftDropDelta = 0u to BuildPendingDropChunks
+			// because m_sceneCorrectionDropCount increments AFTER OnFrameDequeued on an already-dequeued frame.
+			// Adjacent un-dequeued queue drops {101, 102} immediately before survivor 103 MUST both be emitted.
+			const std::vector<uint64_t> pending = { 101u, 102u };
+			const auto fixedChunks = Vpv::QueueFlight::BuildPendingDropChunks(pending, 103u, 0u);
+			Assert::AreEqual(size_t{ 1 }, fixedChunks.size());
+			Assert::AreEqual(uint64_t{ 103u }, fixedChunks[0].survivorSeq);
+			Assert::AreEqual(uint32_t{ 2u }, fixedChunks[0].count);
+
+			// Negative control (pre-fix call passing driftDropDelta = 1u): silently strips adjacent drop 102!
+			const auto preFixChunks = Vpv::QueueFlight::BuildPendingDropChunks(pending, 103u, 1u);
+			Assert::AreEqual(size_t{ 1 }, preFixChunks.size());
+			Assert::AreEqual(uint64_t{ 102u }, preFixChunks[0].survivorSeq);
+			Assert::AreEqual(uint32_t{ 1u }, preFixChunks[0].count);
+
+			// Single adjacent queue drop {102} before survivor 103 with driftDropDelta = 1u:
+			// pre-fix drops the entire notification; fixed preserves it intact.
+			const auto fixedSingle = Vpv::QueueFlight::BuildPendingDropChunks({ 102u }, 103u, 0u);
+			Assert::AreEqual(size_t{ 1 }, fixedSingle.size());
+			Assert::AreEqual(uint64_t{ 103u }, fixedSingle[0].survivorSeq);
+			Assert::AreEqual(uint32_t{ 1u }, fixedSingle[0].count);
+			const auto preFixSingle = Vpv::QueueFlight::BuildPendingDropChunks({ 102u }, 103u, 1u);
+			Assert::AreEqual(size_t{ 0 }, preFixSingle.size(),
+				L"Negative control: pre-fix drift-drop suffix subtraction discards adjacent queue drop 102");
+
+			// QueueFlightStateT overflow counter contract: > kMaxPendingDropSeqs records exact overflow count.
+			using FlightState = Vpv::QueueFlight::QueueFlightStateT<int>;
+			FlightState flight;
+			const uint64_t totalDrops = FlightState::kMaxPendingDropSeqs + 4u;
+			for (uint64_t s = 1u; s <= totalDrops; ++s)
+				flight.RecordPendingDropLocked(s);
+			Assert::AreEqual(FlightState::kMaxPendingDropSeqs, flight.pendingDropSeqs.size());
+			Assert::AreEqual(uint64_t{ 4u }, flight.pendingDropSeqsOverflowCount);
+			flight.ResetLocked(FlightState::ResetMode::GenerationReset);
+			Assert::AreEqual(uint64_t{ 0u }, flight.pendingDropSeqsOverflowCount);
+		}
+
+		TEST_METHOD(ArrivalWalkTimeMargin_LedOnlyTriggerAndStaleLedMeanExclusion)
+		{
+			// 1. LED-only walk (ledWanted && !motionRunning): ShouldTriggerArrivalMotionWalk with
+			//    lastSubmittedSeq = 0u triggers cleanly on any newly arrived frame without a motion producer.
+			Assert::IsTrue(VpQueueRules::ShouldTriggerArrivalMotionWalk(5u, 0u, 1u, 4u, 1u),
+				L"LED-only arrival walk must trigger when newestSeq advances even with no motion producer");
+			Assert::IsFalse(VpQueueRules::ShouldTriggerArrivalMotionWalk(5u, 5u, 1u, 4u, 1u),
+				L"Negative control: passing lastSubmittedSeq == newestSeq suppresses the arrival walk");
+
+			// 2. Stale meanLedMs exclusion when !ledWanted (matching QueueDelayHold.inl:321-340):
+			//    motionRunning=true (0.5 ms mean, 10 samples), stale ledMean=20.0 ms (10 samples), 2.0 ms remaining.
+			constexpr int64_t kTimeLeftUs = 2000;
+			constexpr double kMotionMeanMs = 0.5;
+			constexpr uint64_t kMotionCount = 10u;
+			constexpr double kStaleLedMeanMs = 20.0;
+			constexpr uint64_t kStaleLedCount = 10u;
+			const bool allowedWithoutStaleLed = VpQueueTiming::ArrivalWalkHasTimeMargin(
+				kTimeLeftUs, kMotionMeanMs, kMotionCount);
+			Assert::IsTrue(allowedWithoutStaleLed,
+				L"Excluding stale meanLedMs when !ledWanted must allow motion walk inside 2 ms margin");
+			const bool blockedWithStaleLed = VpQueueTiming::ArrivalWalkHasTimeMargin(
+				kTimeLeftUs, kMotionMeanMs + kStaleLedMeanMs, kMotionCount + kStaleLedCount);
+			Assert::IsFalse(blockedWithStaleLed,
+				L"Negative control: including stale 20 ms LED mean falsely blocks the 0.5 ms motion walk");
 		}
 	};
 }

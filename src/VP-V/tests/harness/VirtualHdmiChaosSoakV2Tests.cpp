@@ -43,6 +43,7 @@
 #include "ChaosSoakV2Oracles.h"
 
 #include <VP-V/abi/VpvHdr10PlusInterface.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAllocator.h>
 #include <VP-V/core/PipelineSlots.h>
@@ -3097,31 +3098,186 @@ namespace VirtualHdmiChaosSoakV2Test
 				for (const std::string& cap : legDv.captureJsons) DeleteCaptureFiles(cap);
 			}
 
-			// AUDIT-3-8-R2-C §4: one chaos leg running with the default 250 ms delay budget.
+			// AUDIT-3-8-R2-C §4: non-trivial active timed delay-hold (queueDelayBudgetMs > 0) Chaos Soak leg
+			// with full capture + Oracle 1/2/4/5 + live budget step transition (250 -> 295 ms) + fallback audit
+			// + explicit assertions that timed hold actually activated and exit latency respected budget.
 			{
+				constexpr int kInitialBudgetMs = 250;
+				constexpr int kSteppedBudgetMs = 295;
+				constexpr int kBudgetStepFrame = 22;
 				SoakLegOptions optDefault250 = optFault;
 				optDefault250.name = "WarpSmoke-Default250msDelayBudget";
-				optDefault250.applySnapshotBeforeBuild = false;
-				optDefault250.queueDelayBudgetMs = 250;
+				optDefault250.applySnapshotBeforeBuild = true;
+				optDefault250.queueCapacity = 12;
+				optDefault250.rateNum = 24000;
+				optDefault250.rateDen = 1001;
+				optDefault250.framePeriodMs = env.hardwareMode ? 42 : 55;
+				optDefault250.queueDelayBudgetMs = kInitialBudgetMs;
 				optDefault250.queueStartupPolicy = 2;
 				optDefault250.queueSteadyPolicy = 5;
-				optDefault250.totalFrames = 14;
-				optDefault250.warmupFrames = 4;
-				optDefault250.captureAtFrames.clear();
+				optDefault250.totalFrames = 44;
+				optDefault250.warmupFrames = 6;
+				optDefault250.captureAtFrames = { 16, 30, 40 };
+				optDefault250.latencySampleStride = 6;
+				optDefault250.memorySampleStride = 0;
+				optDefault250.reuseHwnd = sharedHwnd.hwnd;
+				optDefault250.keepHwndOnClose = true;
 				optDefault250.configText = BuildWaveAChaosConfigText(recSpec);
-				optDefault250.onFrame = nullptr;
-				optDefault250.afterLastFrame = nullptr;
+
+				bool budgetStepApplied = false;
+				LiveTransitionProgressTracker delayProgress(kBudgetStepFrame);
+				optDefault250.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>&) -> FrameAction {
+					if (f == kBudgetStepFrame && !budgetStepApplied && h.extension != nullptr)
+					{
+						VpvCalls::SetQueueDelayBudget(h.extension, kSteppedBudgetMs);
+						budgetStepApplied = true;
+					}
+					delayProgress.ObserveFrame(f, h.renderer);
+					return FrameAction{};
+				};
+				optDefault250.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					delayProgress.ObserveFinal(optDefault250.totalFrames, h.renderer);
+				};
+
 				ChaosSoakV2::Oracle1LegTrace o1Default250;
-				const SoakLegResult legDefault250 = ExecuteSoakLegUnderOracle1(optDefault250, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Default250);
-				for (const std::string& cap : legDefault250.captureJsons) DeleteCaptureFiles(cap);
+				const SoakLegResult legDefault250 = ExecuteSoakLegUnderOracle1(
+					optDefault250, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Default250);
 				Assert::IsTrue(legDefault250.created && legDefault250.presented && legDefault250.framesSent >= optDefault250.totalFrames,
 					L"Default250msDelayBudget leg must create, present, and send all configured frames");
+				Assert::IsTrue(budgetStepApplied,
+					L"Default250msDelayBudget leg must apply live 250->295 ms delay budget transition");
 				Assert::AreEqual(uint64_t{ 0 }, legDefault250.droppedFrames,
 					L"Default250msDelayBudget leg must drop 0 frames");
 				Assert::AreEqual(0, legDefault250.logErrorsOrNans,
 					L"Default250msDelayBudget leg must report 0 log errors or NaNs");
 				Assert::IsTrue(legDefault250.errorDetail.empty(),
 					(L"Default250msDelayBudget leg must finish without error: " + std::wstring(legDefault250.errorDetail.begin(), legDefault250.errorDetail.end())).c_str());
+
+				// Oracle 2 (scratch balance) & Oracle 4 (pixel + active-crop bar integrity across pre/post captures).
+				const ChaosSoakV2::Oracle2ScratchSnapshot o2Default250 =
+					ExtractOracle2FromLeg(optDefault250.name, legDefault250);
+				AssertOracleVerdict(
+					ChaosSoakV2::EvaluateOracle2ScratchShortageAndBalance(o2Default250), optDefault250.name);
+				std::vector<CaptureVerification> default250Caps;
+				const ChaosSoakV2::OracleVerdict o4Default250 = VerifyLegCapturesWithOracle4(
+					optDefault250.name, legDefault250, kW, kH,
+					ChaosSoakV2::SignalTransferDomain::Sdr10Bit, barPolicy, nullptr, &default250Caps);
+				AssertOracleVerdict(o4Default250, optDefault250.name);
+				Assert::IsTrue(default250Caps.size() >= 3u,
+					L"Default250msDelayBudget leg must capture and verify >= 3 frames across 250->295 ms transition");
+				for (const std::string& cap : legDefault250.captureJsons) DeleteCaptureFiles(cap);
+
+				// Oracle 5 forward progress after live budget transition.
+				const ChaosSoakV2::ForwardProgressSegment delaySeg =
+					delayProgress.BuildSegment("default250-post-budget-step-295", 4ULL);
+				Assert::IsTrue(
+					delayProgress.transitionObserved &&
+					!delaySeg.pausedViaSlotsOffOrIdle &&
+					delaySeg.finalGpuSourceSeq >= delaySeg.initialGpuSourceSeq + 4ULL,
+					L"Default250msDelayBudget leg must continue advancing GPU source sequence after 250->295 ms step");
+
+				// Explicit proof that timed delay hold ACTUALLY activated for both 250 ms and 295 ms
+				// (parses QueueDelayHold.inl:208 active hold lines; never satisfied by static "ms total" echo).
+				bool sawActive250 = false;
+				bool sawActive295 = false;
+				double active250HoldMs = 0.0;
+				double active295HoldMs = 0.0;
+				size_t active250TargetFrames = 0u;
+				bool sawHoldDroppedOff = false;
+				std::string delayLogDiag;
+				for (const std::string& ln : legDefault250.log)
+				{
+					if (ln.find("Delay budget:") == std::string::npos)
+						continue;
+					delayLogDiag += ln + "\n";
+					if (ln.find("Delay budget: hold off (not feasible)") != std::string::npos ||
+						ln.find("Delay budget: hold off (low latency)") != std::string::npos)
+					{
+						sawHoldDroppedOff = true;
+					}
+					int parsedBudget = 0;
+					int parsedLookAhead = 0;
+					double parsedHoldMs = 0.0;
+					unsigned long long parsedTarget = 0ULL;
+					double parsedFrac = 0.0;
+					double parsedPadMs = 0.0;
+					const size_t at = ln.find("Delay budget: ");
+					if (at != std::string::npos &&
+						sscanf_s(ln.c_str() + at + 14,
+							"%d ms at %*f Hz (signal %*f Hz): %d look-ahead frames, hold %lf ms = target %llu + %lf frames, padding %lf ms",
+							&parsedBudget, &parsedLookAhead, &parsedHoldMs, &parsedTarget, &parsedFrac, &parsedPadMs) == 6)
+					{
+						if (parsedBudget == kInitialBudgetMs)
+						{
+							sawActive250 = true;
+							active250HoldMs = parsedHoldMs;
+							active250TargetFrames = static_cast<size_t>(parsedTarget);
+						}
+						else if (parsedBudget == kSteppedBudgetMs)
+						{
+							sawActive295 = true;
+							active295HoldMs = parsedHoldMs;
+						}
+					}
+				}
+				Assert::IsFalse(sawHoldDroppedOff,
+					WideOf("Default250msDelayBudget: timed delay hold unexpectedly fell off!\n" + delayLogDiag).c_str());
+				Assert::IsTrue(sawActive250 && active250HoldMs > 0.0 && active250TargetFrames >= 1u,
+					WideOf("Default250msDelayBudget: timed delay hold did NOT activate at 250 ms!\n" + delayLogDiag).c_str());
+				Assert::IsTrue(sawActive295 && active295HoldMs > active250HoldMs,
+					WideOf("Default250msDelayBudget: live 250->295 ms step did NOT increase active holdMs!\n" + delayLogDiag).c_str());
+
+				// Exit-latency budget compliance & non-bypass proof (captureToSubmitMs ends at submit,
+				// so upper bound is activeBudgetMs + 1 paced frame period + DelayBudget::kProcessingAllowanceMs).
+				Assert::IsTrue(legDefault250.latencySamples.size() >= 3u,
+					L"Default250msDelayBudget leg must collect >= 3 live ExitLatencyMs samples");
+				const double stepSlackMs = static_cast<double>((std::max)(42, optDefault250.framePeriodMs)) +
+					DelayBudget::kProcessingAllowanceMs;
+				const int stepRelSampleIdx = kBudgetStepFrame - optDefault250.warmupFrames;
+				double maxPreStepExitMs = 0.0;
+				double maxPostStepExitMs = 0.0;
+				for (const LatencySample& ls : legDefault250.latencySamples)
+				{
+					Assert::IsTrue(std::isfinite(ls.exitLatencyMs) && ls.exitLatencyMs > 0.0,
+						L"Default250msDelayBudget: ExitLatencyMs gauge must be finite and > 0");
+					if (ls.frameIndex < stepRelSampleIdx)
+					{
+						if (ls.exitLatencyMs > maxPreStepExitMs) maxPreStepExitMs = ls.exitLatencyMs;
+						Assert::IsTrue(ls.exitLatencyMs <= static_cast<double>(kInitialBudgetMs) + stepSlackMs,
+							WideOf("Default250msDelayBudget: pre-step exit latency " +
+								std::to_string(ls.exitLatencyMs) + " ms exceeded 250 ms budget + jitter slack " +
+								std::to_string(static_cast<double>(kInitialBudgetMs) + stepSlackMs) + " ms").c_str());
+					}
+					else
+					{
+						if (ls.exitLatencyMs > maxPostStepExitMs) maxPostStepExitMs = ls.exitLatencyMs;
+						Assert::IsTrue(ls.exitLatencyMs <= static_cast<double>(kSteppedBudgetMs) + stepSlackMs,
+							WideOf("Default250msDelayBudget: post-step exit latency " +
+								std::to_string(ls.exitLatencyMs) + " ms exceeded 295 ms budget + jitter slack " +
+								std::to_string(static_cast<double>(kSteppedBudgetMs) + stepSlackMs) + " ms").c_str());
+					}
+				}
+				Assert::IsTrue(maxPreStepExitMs >= active250HoldMs * 0.5,
+					WideOf("Default250msDelayBudget: pre-step exit latency " + std::to_string(maxPreStepExitMs) +
+						" ms is below half of active holdMs (" + std::to_string(active250HoldMs) +
+						" ms), indicating hold was bypassed").c_str());
+
+				// Fallback audit: delay budget / look-ahead must report zero fault tokens.
+				for (const ChaosSoakV2::ParsedFallbackEntry& fb : ChaosSoakV2::ParseFallbacksHeading(legDefault250.fallbacksStatus))
+				{
+					if (fb.id != "delay budget" && fb.id != "look-ahead")
+						continue;
+					std::string lower = fb.reason;
+					std::transform(lower.begin(), lower.end(), lower.begin(),
+						[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+					Assert::IsTrue(
+						lower.find("fail") == std::string::npos &&
+						lower.find("error") == std::string::npos &&
+						lower.find("infeasible") == std::string::npos &&
+						lower.find("overflow") == std::string::npos &&
+						lower.find("timeout") == std::string::npos,
+						WideOf("Default250msDelayBudget: unexpected fallback fault on '" + fb.id + "': " + fb.reason).c_str());
+				}
 			}
 
 			// HIGH-1: Non-vacuous pipeline_slots_off paused-teardown leg — explicitly enable temporal_detail="on",

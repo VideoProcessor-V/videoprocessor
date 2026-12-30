@@ -471,11 +471,14 @@ namespace Tests
 				}
 			}
 
-			// SID-32: honest chroma origin label without altering the W1 golden "; SID safety rules: off" LatchClause.
+			// SID-32: honest chroma origin label without altering the W1 golden "; SID safety rules: off" LatchClause,
+			// verified through the real ChainDetailText / ChainEstimator::DetailText and SourceResolutionMonitor
+			// ChainStatusCached / Describe production caller seams.
 			TEST_METHOD(Sid32_ChromaOriginStatusText_HonestPendingAndPreservesW1LatchClause)
 			{
+				const std::string expectedOrigin = "chroma origin: uncalibrated table pending";
 				Assert::AreEqual(
-					std::string("chroma origin: uncalibrated table pending"),
+					expectedOrigin,
 					C::StatusDetail::ChromaOriginStatusText());
 
 				C::ChainStatusInput offIn;
@@ -485,6 +488,58 @@ namespace Tests
 					std::string("; SID safety rules: off"),
 					C::StatusDetail::LatchClause(offIn),
 					L"W1 golden LatchClause must stay byte-identical when safety rules and joint latch are off");
+
+				// 1. ChainDetailText negative control (not running returns early without chroma origin line)
+				//    and positive caller check (running with safetyRules=false, jointLatch=false).
+				offIn.running = false;
+				Assert::IsTrue(C::ChainDetailText(offIn).find(expectedOrigin) == std::string::npos,
+					L"SID-32 negative control: stopped ChainDetailText returns early without chroma origin line");
+				offIn.running = true;
+				offIn.tapAttached = true;
+				offIn.haveRecord = true;
+				const std::string detailRunning = C::ChainDetailText(offIn);
+				Assert::IsTrue(detailRunning.find(expectedOrigin) != std::string::npos,
+					L"SID-32: ChainDetailText must emit honest chroma origin pending line");
+				Assert::IsTrue(C::ChainStatusLine(offIn).find("; SID safety rules: off") != std::string::npos,
+					L"SID-32: W1 LatchClause remains intact in ChainStatusLine when safety rules and joint latch are off");
+				Assert::IsTrue(detailRunning.find("; SID safety rules: off") != std::string::npos,
+					L"SID-32: W1 LatchClause remains intact inside ChainDetailText when safety rules and joint latch are off");
+
+				// 2. Real ChainEstimator::DetailText() caller seam.
+				{
+					ChainFx::ManualClock clock;
+					C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+					est.SetSynchronous(true);
+					est.SetSafetyRules(false);
+					est.SetMode(C::EstimatorMode::Shadow);
+					const std::string estDetail = est.DetailText();
+					Assert::IsTrue(estDetail.find(expectedOrigin) != std::string::npos,
+						L"SID-32: ChainEstimator::DetailText() must surface honest chroma origin pending status");
+					est.Stop();
+				}
+
+				// 3. Real SourceResolutionMonitor::Read() (ChainStatusCached) + Describe() + ChainDetailText() seams.
+				{
+					SourceResolutionMonitor::Monitor m;
+					// Negative control: chain disabled -> no chainNote / no chroma origin in Describe().
+					const SourceResolutionMonitor::Snapshot snapOff = m.Read();
+					Assert::IsTrue(snapOff.chainNote.empty(),
+						L"SID-32 negative control: chainNote must be empty while chain estimator is disabled");
+					Assert::IsTrue(SourceResolutionMonitor::Describe(snapOff, 1.0, false).find("chroma origin:") == std::string::npos,
+						L"SID-32 negative control: Describe() must omit chroma origin while chain estimator is disabled");
+
+					m.SetSourceIdMode(SourceResolutionMonitor::Monitor::SourceIdMode::Shadow);
+					m.SetChainEnabled(true);
+					const SourceResolutionMonitor::Snapshot snapOn = m.Read();
+					Assert::IsTrue(snapOn.chainNote.find(" | " + expectedOrigin) != std::string::npos,
+						L"SID-32: Monitor::ChainStatusCached() via Read().chainNote must include honest chroma origin status");
+					const std::string described = SourceResolutionMonitor::Describe(snapOn, 1.0, false);
+					Assert::IsTrue(described.find(expectedOrigin) != std::string::npos,
+						L"SID-32: SourceResolutionMonitor::Describe() must include honest chroma origin status");
+					Assert::IsTrue(m.ChainDetailText().find(expectedOrigin) != std::string::npos,
+						L"SID-32: Monitor::ChainDetailText() must include honest chroma origin status");
+					m.SetChainEnabled(false);
+				}
 			}
 
 			// SID-44: default-off zero writes, UNC & traversal rejection, real disk writes, rolling cap + real disk eviction.
@@ -864,6 +919,41 @@ namespace Tests
 						++events;
 				}
 				Assert::AreEqual(0, events, L"steady picture must never fire an ABR step event");
+
+				// Positive control on the exact same detector & sample cadence: a real ABR drop step
+				// (quality 0.85 -> 0.45, deliveredRatio 1.0 -> 0.50 at seq 21, t = 5.0 s) must fire once.
+				SourceIdentity::AbrStepDetector stepDet;
+				int stepEvents = 0;
+				SourceIdentity::AbrEvent lastEv;
+				for (int i = 0; i < 40; ++i)
+				{
+					const bool afterStep = (i >= 20);
+					SourceIdentity::QualitySample s;
+					s.seq = static_cast<uint64_t>(i + 1);
+					s.timeUs = static_cast<int64_t>(i) * 250000;
+					s.quality = afterStep ? 0.45 : 0.85;
+					s.deliveredRatio = afterStep ? 0.50 : 1.0;
+					s.apl = 0.45;
+					SourceIdentity::AbrEvent ev;
+					if (stepDet.Push(s, ev))
+					{
+						lastEv = ev;
+						++stepEvents;
+					}
+				}
+				Assert::AreEqual(1, stepEvents, L"positive control: real ABR drop step must fire exactly one event");
+				Assert::IsTrue(lastEv.direction == SourceIdentity::AbrDirection::Drop,
+					L"positive control: ABR event direction must be Drop");
+				Assert::AreEqual(uint64_t(21), lastEv.seq,
+					L"positive control: ABR event must localize boundary sample seq 21");
+				Assert::AreEqual(int64_t(5000000), lastEv.timeUs,
+					L"positive control: ABR event must localize boundary timestamp 5.0 s");
+				Assert::AreEqual(0.40, lastEv.magnitude, 1e-9,
+					L"positive control: ABR event magnitude must equal |0.45 - 0.85|");
+				Assert::AreEqual(-0.50, lastEv.ratioStep, 1e-9,
+					L"positive control: ABR event ratioStep must equal 0.50 - 1.00");
+				Assert::IsTrue(lastEv.confidence > 0.0,
+					L"positive control: ABR event confidence must be positive");
 			}
 
 			TEST_METHOD(AbrNoticePolicy_DropFiresOnce_SameTitle)

@@ -16,8 +16,11 @@
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/light_level/LightLevelBlocks.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -1155,6 +1158,331 @@ namespace VideoProcessorTest
 			const std::vector<float> wantBright = r.Mirror(r.stats[1], sdr, nullptr, true, true);
 			Assert::AreEqual(0, Compare(gotHostCut, wantBright, "F184 host-wired cut matches unsmoothed bright mirror"),
 				L"F184 host path: output must jump directly to unsmoothed bright scene on U7 cut");
+
+			// Same-rig non-cut resumption frame (seq2, sc.cut = false): one-pole smoothing must resume cleanly
+			// on the bright cut frame (seq1) instead of resetting again.
+			const uint64_t seq2 = seq0 + 2u;
+			fillUniform(240.0f, r.stats[2]);
+			{
+				FrameAnalysis::Identity id2{};
+				id2.seq = seq2;
+				id2.width = kW;
+				id2.height = kH;
+				store.Begin(id2, FrameAnalysis::kScene);
+				FrameAnalysis::Scene sc2{};
+				sc2.cut = false;
+				sc2.confirmed = true;
+				sc2.cutHere = false;
+				store.PublishScene(seq2, sc2);
+			}
+			const std::vector<float> wantResumeUnsmoothed = r.Mirror(r.stats[2], sdr, nullptr, true, true);
+			const std::vector<float> wantResumeSmoothed = r.Mirror(r.stats[2], sdr, &wantBright, true, true);
+			Assert::IsTrue(Compare(wantResumeUnsmoothed, wantResumeSmoothed, "F184 resume discriminator") > 0,
+				L"F184 host path non-vacuous: unsmoothed seq2 must differ from smoothed seq2");
+
+			r.FillP11(2);
+			{
+				VpLaneProducts::KernelContext c2 = r.MakeContext(seq2, false, true, true);
+				c2.out[0] = c2.own->Ring(0, 0);
+				c2.outCount = 1;
+				c2.ownPrevRingSlot = 1;
+				Assert::IsTrue(hostKernel->Step(c2, 0), L"F184 host path: non-cut resumption seq2 step must succeed");
+			}
+			Assert::IsTrue(hostKernel->LastUsedPrev(),
+				L"F184 host path: same-rig non-cut frame (sc.cut = false) must resume one-pole smoothing");
+			const std::vector<float> gotHostResume = r.Out(false, 0);
+			Assert::AreEqual(0, Compare(gotHostResume, wantResumeSmoothed, "F184 host-wired resume matches smoothed mirror"),
+				L"F184 host path: resumed frame must match one-pole smoothed mirror from bright cut frame");
+		}
+
+		// A2 / F17 (LaneGpuRegionKernel.cpp:839-862, 1019-1056): GPU-vs-CPU reference parity for the <=720p
+		// nestedBands (re_band_block) shader variant where P10 uses a coarser integer-multiple block lattice
+		// (p10B = 16) than P11 (B = 8), using odd grid dimensions (328x488 -> P11 41x61, P10 21x31) to exercise
+		// both interior 2x2 nesting and right/bottom edge clamping, plus a naive blk-indexed negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NestedBandsAt720pOrBelowMatchesCpuReference)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NestedBandsAt720pOrBelowMatchesCpuReference)
+		{
+			constexpr int kNestedW = 328;
+			constexpr int kNestedH = 488;
+			const int p11B = RE::BlockSizeFor(kNestedH);
+			const int p10B = GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(kNestedH));
+			Assert::AreEqual(8, p11B, L"<=720p P11 block size must be 8");
+			Assert::AreEqual(16, p10B, L"<=720p P10 block size must be 16");
+			Assert::IsTrue(p10B > p11B && (p10B % p11B) == 0, L"nestedBands precondition: p10B > B and p10B % B == 0");
+
+			const RE::Grid p11Grid = RE::MakeGrid(kNestedW, kNestedH, p11B);
+			const RE::Grid p10Grid = RE::MakeGrid(kNestedW, kNestedH, p10B);
+			Assert::AreEqual(41, p11Grid.gw);
+			Assert::AreEqual(61, p11Grid.gh);
+			Assert::AreEqual(21, p10Grid.gw);
+			Assert::AreEqual(31, p10Grid.gh);
+
+			class P10NestedStand : public VpLaneProducts::IProductKernel
+			{
+			public:
+				ProductId Product() const override { return kP10GrainSplit; }
+				ProductTexLayout Layout(Dims d) const override
+				{
+					const int b10 = GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(int(d.height)));
+					const RE::Grid g = RE::MakeGrid(int(d.width), int(d.height), b10);
+					ProductTexLayout l;
+					TexTerm a;
+					a.fmt = TexFormat::RG16F;
+					TexTerm b;
+					b.fmt = TexFormat::RG16;
+					TexTerm c;
+					c.shift = 4;
+					c.fmt = TexFormat::RGBA32F;
+					c.absW = uint32_t(g.gw);
+					c.absH = uint32_t(g.gh);
+					l.terms.push_back(a);
+					l.terms.push_back(b);
+					l.terms.push_back(c);
+					return l;
+				}
+				uint32_t Steps(Dims) const override { return VpLaneProducts::kP10SplitterSteps; }
+				bool NeedsTap() const override { return false; }
+				bool Step(VpLaneProducts::KernelContext&, uint32_t) override { return true; }
+				void Release(pl_gpu) override {}
+			};
+
+			// Build synthetic letterboxed 10-bit frame well above off-edge threshold inside [96, 392).
+			RE::Rect pic;
+			pic.left = 0;
+			pic.top = 96;
+			pic.right = kNestedW;
+			pic.bottom = 392;
+			std::vector<uint16_t> codes(size_t(kNestedW) * kNestedH, 64u);
+			std::vector<float> luma(codes.size(), 64.0f);
+			uint32_t seed = 0x517C1234u;
+			for (int y = pic.top; y < pic.bottom; ++y)
+				for (int x = pic.left; x < pic.right; ++x)
+				{
+					seed = seed * 1664525u + 1013904223u;
+					const int v = 220 + (x * 3) % 450 + (y * 2) % 150 + int((seed >> 24) % 13u);
+					const uint16_t c = uint16_t((std::min)(v, 880));
+					codes[size_t(y) * kNestedW + x] = c;
+					luma[size_t(y) * kNestedW + x] = float(c);
+				}
+
+			// Build real P4 record via SourceStats::Accumulator from the half plane.
+			const uint32_t hw = uint32_t(kNestedW / 2), hh = uint32_t(kNestedH / 2);
+			std::vector<uint16_t> half(size_t(hw) * hh, 0u);
+			for (uint32_t hy = 0; hy < hh; ++hy)
+				for (uint32_t hx = 0; hx < hw; ++hx)
+				{
+					const uint32_t s = uint32_t(codes[size_t(2u * hy) * kNestedW + 2u * hx])
+						+ uint32_t(codes[size_t(2u * hy) * kNestedW + 2u * hx + 1u])
+						+ uint32_t(codes[size_t(2u * hy + 1u) * kNestedW + 2u * hx])
+						+ uint32_t(codes[size_t(2u * hy + 1u) * kNestedW + 2u * hx + 1u]);
+					half[size_t(hy) * hw + hx] = uint16_t((s << 4) & 0xFFFFu);
+				}
+			VpUnit::SourceStats::Accumulator acc;
+			acc.Reset(hw, hh);
+			acc.AddRows(half.data(), 0, hh);
+			VpLaneProducts::SourceStatsRecord p4Rec{};
+			acc.Finish(&p4Rec);
+			std::vector<uint8_t> p4Buf(VpLaneProducts::kStatsBytes, 0);
+			VpLaneProducts::WriteStatsRecord(p4Rec, p4Buf.data(), p4Buf.size());
+			const RE::Rect effectivePic = VpLaneProducts::PictureFromStats(p4Buf.data(), p4Buf.size(), kNestedW, kNestedH);
+
+			// Distinct coarse P10 Compact bands (N, e3, e1, e2) so wrong block indexing fails unmistakably.
+			std::vector<float> p10Compact(p10Grid.Count() * 4, 0.0f);
+			for (int gy = 0; gy < p10Grid.gh; ++gy)
+				for (int gx = 0; gx < p10Grid.gw; ++gx)
+				{
+					const size_t i = size_t(gy) * p10Grid.gw + gx;
+					const float N = 0.5f + float(gx) * 0.25f + float(gy) * 0.125f;
+					const float e3 = 3.0f + float(gx * 7 + gy * 11);
+					const float e1 = 50.0f + float(gx * 17 + gy * 29);
+					const float e2 = 25.0f + float(gx * 13 + gy * 19);
+					p10Compact[i * 4 + 0] = N;
+					p10Compact[i * 4 + 1] = e3;
+					p10Compact[i * 4 + 2] = e1;
+					p10Compact[i * 4 + 3] = e2;
+				}
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo test device");
+			SkeletonGpuDispatcher disp(fixture.Gpu(), true);
+			auto* regKernel = new VpLaneProducts::RegionStatsKernel();
+			regKernel->SetOptionalOutputDemand(false);   // pure P11 nested pass first
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new P10NestedStand()));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(regKernel));
+
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+			const Dims dims{ uint32_t(kNestedW), uint32_t(kNestedH) };
+			ConsumerDecl c;
+			c.id = 1;
+			AddConsume(c, kP11RegionBlockStats);
+			GraphSettings gs;
+			gs.dims = dims;
+			gs.queueDepth = 4;
+			gs.laneLead = 1;
+			const Graph graph = BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+			TierPlan plan;
+			for (ProductId id : { kP10GrainSplit, kP11RegionBlockStats })
+			{
+				TierEntry e;
+				e.id = id;
+				e.backend = Backend::GpuCompute;
+				e.grant = Grant::Lane;
+				plan.entries.push_back(e);
+			}
+			Assert::IsTrue(disp.Configure(graph, reg, plan, dims), L"nestedBands dispatcher configure");
+
+			// Upload P10 coarse band texture into P10 term 2 ring slot 0 and live buffer 0.
+			pl_tex_params tp{};
+			tp.w = p10Grid.gw;
+			tp.h = p10Grid.gh;
+			tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::RGBA32F);
+			tp.sampleable = true;
+			tp.initial_data = p10Compact.data();
+			struct ScopedTex { pl_gpu g; pl_tex t; ~ScopedTex() { if (g && t) pl_tex_destroy(g, &t); } } bandSrc{ fixture.Gpu(), pl_tex_create(fixture.Gpu(), &tp) };
+			Assert::IsNotNull(bandSrc.t, L"nested P10 band source texture");
+			const VpLaneProducts::GpuProductTextures* t10 = disp.TexturesOf(kP10GrainSplit);
+			Assert::IsNotNull(t10);
+			Assert::IsTrue(CopyPass(disp.Dispatcher(), bandSrc.t, t10->Ring(0, 2)));
+			Assert::IsTrue(CopyPass(disp.Dispatcher(), bandSrc.t, t10->Live(0, 2)));
+
+			auto nodeOf = [&graph](ProductId id) -> const Node& {
+				for (const Node& n : graph.nodes)
+					if (n.id == id) return n;
+				Assert::Fail(L"node not found");
+				return graph.nodes[0];
+			};
+			const Node& n10 = nodeOf(kP10GrainSplit);
+			const Node& n11 = nodeOf(kP11RegionBlockStats);
+			const uint64_t seq = uint64_t(n10.ring) * 2u;
+
+			// Run lane form (pure P11 nestedBands pass).
+			{
+				SlotSet set10(kP10GrainSplit, uint16_t(n10.ring), uint16_t(n10.livePool));
+				SlotSet set4(kP4SourceStats, 2, 1);
+				LaneInputs pins;
+				pins.count = n11.inputCount;
+				for (size_t k = 0; k < n11.inputCount; ++k)
+				{
+					pins.liveIndex[k] = -1;
+					pins.seqs[k] = seq;
+					pins.sets[k] = nullptr;
+					if (n11.inputs[k].product == kP10GrainSplit) pins.sets[k] = &set10;
+					else if (n11.inputs[k].product == kP4SourceStats) pins.sets[k] = &set4;
+				}
+				SourceFrameView srcView;
+				srcView.seq = seq;
+				srcView.luma = codes.data();
+				srcView.width = uint32_t(kNestedW);
+				srcView.height = uint32_t(kNestedH);
+				srcView.strideSamples = uint32_t(kNestedW);
+				srcView.msbShift = 6;
+				LaneJobContext job;
+				job.node = &n11;
+				job.seq = seq;
+				job.ringSlot = 0;
+				job.inputs = &pins;
+				job.source = &srcView;
+				for (size_t k = 0; k < n11.inputCount; ++k)
+					if (n11.inputs[k].product == kP4SourceStats) job.inputData[k] = p4Buf.data();
+				Assert::IsTrue(disp.Dispatch(job, 0, 1), L"nestedBands P11 lane dispatch");
+			}
+			Assert::IsTrue(regKernel->BandsUsed(), L"nestedBands must bind P10 bands");
+			Assert::IsFalse(Find(regKernel->Fallbacks(), "region_stats_bands").engaged,
+				L"nestedBands must not engage region_stats_bands fallback");
+
+			const VpLaneProducts::GpuProductTextures* t11 = disp.TexturesOf(kP11RegionBlockStats);
+			std::vector<float> gotPure[6];
+			for (size_t t = 0; t < 6; ++t)
+				gotPure[t] = Download<float>(fixture.Gpu(), t11->Ring(0, t), 4);
+
+			// Run live form (fused P11+P16 nestedBands pass) and verify u0..u5 are bit-identical to pure P11.
+			regKernel->SetOptionalOutputDemand(true);
+			{
+				VpLaneProducts::KernelContext kc;
+				kc.gpu = fixture.Gpu();
+				kc.dispatch = disp.Dispatcher();
+				kc.id = kP11RegionBlockStats;
+				kc.seq = seq;
+				kc.dims = dims;
+				kc.live = true;
+				kc.tap = disp.TapOf(seq, false);
+				kc.extended = disp.TapOf(seq, true);
+				kc.picture = effectivePic;
+				for (size_t t = 0; t < 6; ++t)
+					kc.out[t] = t11->Live(0, t);
+				kc.outCount = 6;
+				kc.inCount = 1;
+				kc.in[0].id = kP10GrainSplit;
+				kc.in[0].tex = t10;
+				kc.in[0].live = 0;
+				kc.in[0].missing = false;
+				Assert::IsTrue(kc.extended != nullptr);
+				Assert::IsTrue(regKernel->Step(kc, 0), L"nestedBands fused P11+P16 live step");
+			}
+			for (size_t t = 0; t < 6; ++t)
+			{
+				const std::vector<float> gotFused = Download<float>(fixture.Gpu(), t11->Live(0, t), 4);
+				Assert::IsTrue(SameBits(gotPure[t], gotFused), L"nestedBands: fused P11+P16 u0..u5 must match pure P11 bit-for-bit");
+			}
+
+			// Build nestedBands CPU reference (min((blk * p11B) / p10B, p10Grid - 1), swizzled Compact -> (e1, e2, e3, N))
+			// and naive un-nested negative control (min(blk, p10Grid - 1)).
+			std::vector<float> nestedBands(p11Grid.Count() * 4, 0.0f);
+			std::vector<float> naiveBands(p11Grid.Count() * 4, 0.0f);
+			auto writeSwizzled = [&](std::vector<float>& dst, int bx, int by, int gx, int gy) {
+				const size_t si = size_t(gy) * p10Grid.gw + gx;
+				const size_t di = size_t(by) * p11Grid.gw + bx;
+				dst[di * 4 + 0] = p10Compact[si * 4 + 2];   // e1
+				dst[di * 4 + 1] = p10Compact[si * 4 + 3];   // e2
+				dst[di * 4 + 2] = p10Compact[si * 4 + 1];   // e3
+				dst[di * 4 + 3] = p10Compact[si * 4 + 0];   // N
+			};
+			for (int by = 0; by < p11Grid.gh; ++by)
+				for (int bx = 0; bx < p11Grid.gw; ++bx)
+				{
+					writeSwizzled(nestedBands, bx, by,
+						(std::min)((bx * p11B) / p10B, p10Grid.gw - 1),
+						(std::min)((by * p11B) / p10B, p10Grid.gh - 1));
+					writeSwizzled(naiveBands, bx, by,
+						(std::min)(bx, p10Grid.gw - 1),
+						(std::min)(by, p10Grid.gh - 1));
+				}
+
+			const RE::Externals ex;
+			const RE::StatsConstants sk = RE::MakeStatsConstants(kNestedW, kNestedH, p11B, effectivePic, ex, true, RE::VisibilityParams());
+			std::vector<float> refNested, refNaive;
+			RE::StatsGridMirror(sk, luma.data(), nestedBands.data(), refNested);
+			RE::StatsGridMirror(sk, luma.data(), naiveBands.data(), refNaive);
+
+			int bad = 0, naiveBad = 0, auxBad = 0;
+			double worst = 0.0;
+			for (size_t i = 0; i < p11Grid.Count(); ++i)
+			{
+				for (int ch = 0; ch < RE::kStatsChannels; ++ch)
+				{
+					const bool trans = ch == RE::kMeanNits || ch == RE::kMeanPq || ch == RE::kVisibilityStat;
+					const double tol = trans ? 2e-3 : 1e-4;
+					const double gv = gotPure[ch / 4][i * 4 + (ch % 4)];
+					const double rv = refNested[i * RE::kStatsChannels + ch];
+					const double nv = refNaive[i * RE::kStatsChannels + ch];
+					const double err = std::fabs(gv - rv) / (std::max)(std::fabs(rv), 1.0);
+					const double nErr = std::fabs(gv - nv) / (std::max)(std::fabs(nv), 1.0);
+					worst = (std::max)(worst, err);
+					if (err > tol) ++bad;
+					if (nErr > tol) ++naiveBad;
+				}
+				for (int ch = 0; ch < 4; ++ch)
+					if (gotPure[5][i * 4 + ch] != 0.0f) ++auxBad;
+			}
+			char msg[200];
+			snprintf(msg, sizeof(msg), "P11_NESTED_BANDS blocks=%zu bad=%d naive_bad=%d aux_bad=%d worst=%.2e\n",
+				p11Grid.Count(), bad, naiveBad, auxBad, worst);
+			Logger::WriteMessage(msg);
+			Assert::AreEqual(0, bad, L"nestedBands GPU output must match CPU StatsGridMirror with re_band_block indexing");
+			Assert::AreEqual(0, auxBad, L"nestedBands aux texel must be zeros");
+			Assert::IsTrue(naiveBad > 0, L"negative control: naive un-nested blk indexing must diverge from GPU output");
 		}
 	};
 }

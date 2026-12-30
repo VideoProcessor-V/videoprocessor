@@ -16,6 +16,7 @@
 
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -161,31 +162,143 @@ namespace P1AcquireSourceTestsNs
 		TEST_METHOD(AnotherTapShiftIsRefusedBeforeAcquire)
 		{
 			const Frame f = Make(Kind::P010, 4);
-			SkeletonMemo memo;
-			P1Owner owner;
-			owner.source = f.source;
-			Assert::IsTrue(owner.Register(memo));
-			int acquires = 0;
-			// A13: msbShift 6 (10-bit) and msbShift 4 (12-bit DV tunnel) are exact and accepted;
-			// unsupported shifts (e.g. msbShift 2) are refused before any Acquire.
-			VpFrameAnalysis::P1AcquireSource reader([&](uint64_t seq) {
-				++acquires;
-				return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
-			}, 2);
+			std::vector<uint8_t> wantP010;
+			int wantW = 0, wantH = 0;
+			Assert::IsTrue(MotionAhead::HalfLuma8(f.source, wantP010, wantW, wantH));
+
+			// Build a real packed Dolby Vision 12-bit tunnel frame (R210) and its exact shift-4 P1 8-bit engine view.
+			int dvHost = 0;
+			struct ScopedDvPool { int* h; ~ScopedDvPool() { VpFrameAnalysis::ReleasePlanePool(h); } } dvPoolGuard{ &dvHost };
+			const int dvW = 64, dvH = 48;
+			const size_t dvRowBytes = static_cast<size_t>(dvW) * 4u;
+			std::vector<uint8_t> dvBuf(dvRowBytes * static_cast<size_t>(dvH));
+			uint32_t dvSeed = 0x5A17C0DEu;
+			for (uint8_t& b : dvBuf)
+			{
+				dvSeed = dvSeed * 1664525u + 1013904223u;
+				b = static_cast<uint8_t>(dvSeed >> 24);
+			}
+			VpvAnalysisLumaSource dvSrc{};
+			dvSrc.data = dvBuf.data();
+			dvSrc.dataBytes = dvBuf.size();
+			dvSrc.rowBytes = dvRowBytes;
+			dvSrc.width = dvW;
+			dvSrc.height = dvH;
+			dvSrc.encoding = VideoFrameEncoding::R210;
+			dvSrc.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+			dvSrc.rgbBitAlignment = 1;
+			dvSrc.limitedDomain = true;
+			dvSrc.fullRangeYuv = false;
+			const Dims dvDims{ static_cast<uint32_t>(dvW), static_cast<uint32_t>(dvH) };
+			SourceFrameView dvView12;
+			Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(3u, dvSrc, dvView12, &dvHost));
+			Assert::AreEqual(uint8_t(4), dvView12.msbShift);
+			std::vector<uint8_t> dvFullP1(VpLaneProducts::HalfLumaBytes(dvDims), 0);
+			Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(dvView12, dvFullP1.data(), dvFullP1.size()));
+			const size_t dvOff = VpLaneProducts::HalfLumaEngine8HalfOffset(dvDims);
+			const size_t dvLen = VpLaneProducts::HalfLumaEngine8HalfBytes(dvDims);
+			const std::vector<uint8_t> wantDv12(dvFullP1.begin() + static_cast<std::ptrdiff_t>(dvOff),
+				dvFullP1.begin() + static_cast<std::ptrdiff_t>(dvOff + dvLen));
+
 			std::vector<uint8_t> out;
 			int w = 0, h = 0;
 			P1ReadKind how = P1ReadKind::LiveFill;
-			Assert::IsFalse(reader.ReadEngine8(3, f.source, out, w, h, how), L"msbShift 2: Engine8Half is not exact");
-			Assert::IsTrue(how == P1ReadKind::None);
-			Assert::AreEqual<uint64_t>(1u, reader.OwnDecode());
-			Assert::AreEqual<uint64_t>(0u, reader.Acquired());
-			Assert::AreEqual(0, acquires, L"no Acquire for a refused depth");
-			Assert::AreEqual(0, owner.fills.load(), L"no P1 build for a refused depth");
-			// Both shift-6 (10-bit) and shift-4 (12-bit DV tunnel, A13) readers acquire cleanly.
-			VpFrameAnalysis::P1AcquireSource ten([&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); }, 6);
-			Assert::IsTrue(ten.ReadEngine8(3, f.source, out, w, h, how));
-			VpFrameAnalysis::P1AcquireSource twelve([&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); }, 4);
-			Assert::IsTrue(twelve.ReadEngine8(3, f.source, out, w, h, how));
+
+			// 1. P010 (10-bit law: shift 6): unsupported shift 2 AND cross-law shift 4 are refused BEFORE Acquire.
+			{
+				SkeletonMemo memo;
+				P1Owner owner;
+				owner.source = f.source;
+				Assert::IsTrue(owner.Register(memo));
+				for (uint8_t badShift : { uint8_t(2), uint8_t(4) })
+				{
+					int acquires = 0;
+					VpFrameAnalysis::P1AcquireSource reader([&](uint64_t seq) {
+						++acquires;
+						return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
+					}, badShift);
+					how = P1ReadKind::LiveFill;
+					out.assign(16, 0xAA);
+					w = -1;
+					h = -1;
+					Assert::IsFalse(reader.ReadEngine8(3, f.source, out, w, h, how),
+						badShift == 2 ? L"msbShift 2: refused on P010" : L"cross-law msbShift 4: refused on P010");
+					Assert::IsTrue(how == P1ReadKind::None);
+					Assert::AreEqual<uint64_t>(1u, reader.OwnDecode());
+					Assert::AreEqual<uint64_t>(0u, reader.Acquired());
+					Assert::AreEqual(0, acquires, L"no Acquire for a refused shift");
+					Assert::AreEqual(0, owner.fills.load(), L"no P1 build for a refused shift");
+				}
+				// Matching shift 6 and default kStreamExactTapMsbShift (0xFF) succeed with exact P010 bytes & LiveFill.
+				for (uint8_t okShift : { VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift,
+					VpFrameAnalysis::P1AcquireSource::kStreamExactTapMsbShift })
+				{
+					VpFrameAnalysis::P1AcquireSource ten([&memo](uint64_t seq) {
+						return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
+					}, okShift);
+					how = P1ReadKind::None;
+					out.clear();
+					w = 0;
+					h = 0;
+					Assert::IsTrue(ten.ReadEngine8(3, f.source, out, w, h, how), L"P010 shift 6 / stream-exact must succeed");
+					Assert::IsTrue(how == P1ReadKind::LiveFill, L"P010 read must report LiveFill");
+					Assert::IsTrue(w == wantW && h == wantH && out == wantP010, L"P010 out bytes must match HalfLuma8");
+					Assert::AreEqual<uint64_t>(1u, ten.Acquired());
+					Assert::AreEqual<uint64_t>(0u, ten.OwnDecode());
+				}
+				Assert::AreEqual(1, owner.fills.load(), L"one P1 build reused across exact shift-6 and stream-exact reads");
+			}
+
+			// 2. PackedDvR210 (12-bit DV tunnel law: shift 4): cross-law shift 6 AND unsupported shift 2 refused BEFORE Acquire.
+			{
+				SkeletonMemo memo;
+				std::atomic<int> dvFills{ 0 };
+				OwnerFill fill;
+				fill.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+					++dvFills;
+					o.bytes = dvFullP1;
+					return true;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Cpu, SkeletonMemo::OwnerUnitOf(kP1HalfLuma),
+					std::move(fill)) == SkeletonMemo::Registration::Registered);
+				for (uint8_t badShift : { uint8_t(6), uint8_t(2) })
+				{
+					int acquires = 0;
+					VpFrameAnalysis::P1AcquireSource reader([&](uint64_t seq) {
+						++acquires;
+						return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
+					}, badShift);
+					how = P1ReadKind::LiveFill;
+					out.assign(16, 0xBB);
+					w = -1;
+					h = -1;
+					Assert::IsFalse(reader.ReadEngine8(3, dvSrc, out, w, h, how),
+						badShift == 6 ? L"cross-law msbShift 6: refused on PackedDvR210" : L"msbShift 2: refused on PackedDvR210");
+					Assert::IsTrue(how == P1ReadKind::None);
+					Assert::AreEqual<uint64_t>(1u, reader.OwnDecode());
+					Assert::AreEqual<uint64_t>(0u, reader.Acquired());
+					Assert::AreEqual(0, acquires, L"no Acquire for a refused DV12 shift");
+					Assert::AreEqual(0, dvFills.load(), L"no P1 build for a refused DV12 shift");
+				}
+				// Matching shift 4 and default kStreamExactTapMsbShift (0xFF) succeed with exact DV12 bytes & LiveFill.
+				for (uint8_t okShift : { VpFrameAnalysis::P1AcquireSource::kExactP1Dv12TapMsbShift,
+					VpFrameAnalysis::P1AcquireSource::kStreamExactTapMsbShift })
+				{
+					VpFrameAnalysis::P1AcquireSource twelve([&memo](uint64_t seq) {
+						return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
+					}, okShift);
+					how = P1ReadKind::None;
+					out.clear();
+					w = 0;
+					h = 0;
+					Assert::IsTrue(twelve.ReadEngine8(3, dvSrc, out, w, h, how), L"PackedDvR210 shift 4 / stream-exact must succeed");
+					Assert::IsTrue(how == P1ReadKind::LiveFill, L"PackedDvR210 read must report LiveFill");
+					Assert::IsTrue(w == dvW / 2 && h == dvH / 2 && out == wantDv12, L"PackedDvR210 out bytes must match exact 12-bit P1 view");
+					Assert::AreEqual<uint64_t>(1u, twelve.Acquired());
+					Assert::AreEqual<uint64_t>(0u, twelve.OwnDecode());
+				}
+				Assert::AreEqual(1, dvFills.load(), L"one DV12 P1 build reused across exact shift-4 and stream-exact reads");
+			}
 		}
 
 		TEST_METHOD(AP1ResultOfAnotherSizeIsRefused)
@@ -1347,6 +1460,245 @@ namespace P1AcquireSourceTestsNs
 			adopter.join();
 			Assert::IsTrue(acqOk && nw->copyOk && nw->copied == std::vector<uint8_t>({ 0x11, 0x22, 0x33, 0x44 }),
 				L"negative control: CopyPublished must adopt exact bytes once active filler publishes Entry::Ready");
+
+			// Part 3: Repeated quiet (10x) + under-load (10x) AB-BA cycles proving zero hang/race across repeats,
+			// with fresh per-iteration ExtensionHub / P1CpuModule / SlotTable / SkeletonMemo.
+			auto runAbbaIteration = [&](bool underLoad, const wchar_t* tag) {
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				VpIndicator::Indicator itInd(1u, 64u);
+				SlotTable itTable(graph);
+				itTable.SetStampSource([&itInd](uint64_t s) { return itInd.StampOf(s); });
+				itTable.SetIndicator(&itInd);
+				CpuBuffers itBufs(*graph.Find(kP1HalfLuma));
+				SlotSet* itSet = itTable.Find(kP1HalfLuma);
+				Assert::IsNotNull(itSet, tag);
+				itSet->SetLaneGranted(true);
+				int itHost = 0;
+				SkeletonMemo itMemo;
+				itMemo.SetHost(&itHost);
+				itMemo.SetRenderThread(std::this_thread::get_id());
+				std::unique_ptr<FakeLaneSkeleton> itSk(new FakeLaneSkeleton());
+				itSk->demand.memo = &itMemo;
+				itSk->demand.lease = LaneLease::Borrow(&itTable, &itBufs, &itInd);
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(itSk));
+				Vpv::FrameAnalysis::RegisterP1CpuModule();
+				Vpv::FrameAnalysis::NoteP1CpuDemand(&itHost, true);
+				Vpv::FrameAnalysis::OfferP1CpuSource(&itHost, 3, f.source);
+				ComputeOnce::Global().Reset();
+
+				const auto rs = std::make_shared<AbbaState>();
+				std::thread b([&, rs]() {
+					LaneTicket t;
+					const bool didClaim = (itSet->Claim(3, Provenance::AheadLane, ~uint64_t(0), &t) == ClaimResult::Claimed);
+					{
+						std::lock_guard<std::mutex> lk(rs->m);
+						rs->claimed = didClaim;
+					}
+					rs->cv.notify_all();
+					if (didClaim) {
+						const auto syncDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+						while (!itMemo.HasLaneWaiter(kP1HalfLuma, 3, AcquireForm::Cpu)
+							&& std::chrono::steady_clock::now() < syncDeadline) {
+							std::this_thread::yield();
+						}
+						rs->sawLaneWaiter = itMemo.HasLaneWaiter(kP1HalfLuma, 3, AcquireForm::Cpu);
+						rs->threadBAdopted = itMemo.CopyPublished(kP1HalfLuma, 3, itBufs.Ring(t.slot), halfBytes);
+						if (!rs->threadBAdopted && itSet->StartWriting(t)) {
+							const ComputeOnce::FrameScope fs(3, "lane", int64_t(kP1HalfLuma));
+							const bool computed = VpLaneProducts::ComputeHalfLuma(view, itBufs.Ring(t.slot), halfBytes);
+							itSet->LaneHeader(t).reads = graph.Find(kP1HalfLuma)->reads;
+							itSet->LaneHeader(t).honoured = itInd.StampOf(3);
+							rs->threadBPublished = computed && (itSet->Publish(t) == PublishResult::Published);
+						}
+					}
+					{
+						std::lock_guard<std::mutex> lk(rs->m);
+						rs->threadBDone = true;
+					}
+					rs->cv.notify_all();
+				});
+				std::thread a([&, rs]() {
+					{
+						std::unique_lock<std::mutex> lk(rs->m);
+						rs->cv.wait_for(lk, std::chrono::seconds(3), [&rs]() { return rs->claimed; });
+					}
+					VpFrameAnalysis::P1AcquireSource reader(
+						[&itMemo](uint64_t seq) { return itMemo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+					rs->threadAOk = reader.ReadEngine8(3, f.source, rs->got, rs->gw, rs->gh, rs->how);
+					{
+						std::lock_guard<std::mutex> lk(rs->m);
+						rs->threadADone = true;
+					}
+					rs->cv.notify_all();
+				});
+				bool done = false;
+				{
+					std::unique_lock<std::mutex> lk(rs->m);
+					done = rs->cv.wait_for(lk, std::chrono::seconds(3), [&rs]() { return rs->threadADone && rs->threadBDone; });
+				}
+				a.join();
+				b.join();
+				Assert::IsTrue(done, tag);
+				Assert::IsTrue(rs->claimed && rs->sawLaneWaiter && !rs->threadBAdopted && rs->threadBPublished, tag);
+				Assert::IsTrue(rs->threadAOk && rs->how == P1ReadKind::LiveFill && rs->gw == refW && rs->gh == refH && rs->got == refEngine8, tag);
+				Assert::AreEqual<uint64_t>(0u, itMemo.CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::LanePending)], tag);
+				uint64_t calls = 0, dups = 0;
+				for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows()) {
+					if (row.unit == "U3") {
+						calls += row.calls;
+						dups += row.dupFrames;
+					}
+				}
+				Assert::AreEqual<uint64_t>(1u, calls, underLoad ? L"under-load repeat: U3 executed once" : L"quiet repeat: U3 executed once");
+				Assert::AreEqual<uint64_t>(0u, dups, underLoad ? L"under-load repeat: zero U3 dups" : L"quiet repeat: zero U3 dups");
+			};
+			for (int i = 0; i < 10; ++i)
+				runAbbaIteration(false, L"quiet AB-BA repeat");
+			{
+				std::atomic<bool> stopLoad{ false };
+				std::vector<std::thread> loadThreads;
+				struct ScopedLoadJoin {
+					std::atomic<bool>& stop;
+					std::vector<std::thread>& threads;
+					~ScopedLoadJoin()
+					{
+						stop.store(true, std::memory_order_release);
+						for (std::thread& th : threads)
+							if (th.joinable()) th.join();
+					}
+				} loadGuard{ stopLoad, loadThreads };
+				for (int l = 0; l < 2; ++l) {
+					loadThreads.emplace_back([&stopLoad, l]() {
+						volatile uint64_t x = static_cast<uint64_t>(l) + 1u;
+						while (!stopLoad.load(std::memory_order_relaxed)) {
+							x = x * 6364136223846793005ull + 1442695040888963407ull;
+						}
+					});
+				}
+				for (int i = 0; i < 10; ++i)
+					runAbbaIteration(true, L"under-load AB-BA repeat");
+			}
+
+			// Part 4: Bounded progressive wait/backoff timeout & post-wait diagnostic accuracy.
+			// (4a) Slot held Claimed past DelayBudget::kProcessingAllowanceMs -> LanePending + "lane wait timed out".
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				VpIndicator::Indicator toInd(1u, 64u);
+				SlotTable toTable(graph);
+				toTable.SetStampSource([&toInd](uint64_t s) { return toInd.StampOf(s); });
+				toTable.SetIndicator(&toInd);
+				CpuBuffers toBufs(*graph.Find(kP1HalfLuma));
+				SlotSet* toSet = toTable.Find(kP1HalfLuma);
+				Assert::IsNotNull(toSet);
+				toSet->SetLaneGranted(true);
+				int toHost = 0;
+				SkeletonMemo toMemo;
+				toMemo.SetHost(&toHost);
+				toMemo.SetRenderThread(std::this_thread::get_id());
+				std::unique_ptr<FakeLaneSkeleton> toSk(new FakeLaneSkeleton());
+				toSk->demand.memo = &toMemo;
+				toSk->demand.lease = LaneLease::Borrow(&toTable, &toBufs, &toInd);
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(toSk));
+				Vpv::FrameAnalysis::RegisterP1CpuModule();
+				Vpv::FrameAnalysis::NoteP1CpuDemand(&toHost, true);
+				Vpv::FrameAnalysis::OfferP1CpuSource(&toHost, 3, f.source);
+
+				LaneTicket heldTicket;
+				Assert::IsTrue(toSet->Claim(3, Provenance::AheadLane, ~uint64_t(0), &heldTicket) == ClaimResult::Claimed);
+				bool ok = true;
+				P1ReadKind toHow = P1ReadKind::None;
+				double elapsedMs = 0.0;
+				std::vector<uint8_t> toGot;
+				int tw = 0, th = 0;
+				std::thread waiter([&]() {
+					const auto t0 = std::chrono::steady_clock::now();
+					VpFrameAnalysis::P1AcquireSource reader(
+						[&toMemo](uint64_t seq) { return toMemo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+					ok = reader.ReadEngine8(3, f.source, toGot, tw, th, toHow);
+					elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+				});
+				waiter.join();
+				toSet->Unclaim(heldTicket);
+
+				Assert::IsFalse(ok, L"timeout: held Claimed slot must fail ReadEngine8");
+				Assert::IsTrue(toHow == P1ReadKind::Unread, L"timeout: must report P1ReadKind::Unread");
+				Assert::AreEqual<uint64_t>(1u, toMemo.CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::LanePending)]);
+				Assert::IsTrue(elapsedMs >= DelayBudget::kProcessingAllowanceMs * 0.75 && elapsedMs < 500.0,
+					L"progressive wait/backoff must be bounded near DelayBudget::kProcessingAllowanceMs");
+				const std::string cause = toMemo.LastCause(kP1HalfLuma);
+				Assert::IsTrue(cause.find("p1_cpu: lane wait timed out") != std::string::npos,
+					L"post-wait diagnostic must report lane wait timed out when slot remains Claimed past deadline");
+			}
+
+			// (4b) Slot Unclaimed mid-wait -> exits early and distinguishes "recycled past frame" from timeout.
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				VpIndicator::Indicator rcInd(1u, 64u);
+				SlotTable rcTable(graph);
+				rcTable.SetStampSource([&rcInd](uint64_t s) { return rcInd.StampOf(s); });
+				rcTable.SetIndicator(&rcInd);
+				CpuBuffers rcBufs(*graph.Find(kP1HalfLuma));
+				SlotSet* rcSet = rcTable.Find(kP1HalfLuma);
+				Assert::IsNotNull(rcSet);
+				rcSet->SetLaneGranted(true);
+				int rcHost = 0;
+				SkeletonMemo rcMemo;
+				rcMemo.SetHost(&rcHost);
+				rcMemo.SetRenderThread(std::this_thread::get_id());
+				std::unique_ptr<FakeLaneSkeleton> rcSk(new FakeLaneSkeleton());
+				rcSk->demand.memo = &rcMemo;
+				rcSk->demand.lease = LaneLease::Borrow(&rcTable, &rcBufs, &rcInd);
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(rcSk));
+				Vpv::FrameAnalysis::RegisterP1CpuModule();
+				Vpv::FrameAnalysis::NoteP1CpuDemand(&rcHost, true);
+				Vpv::FrameAnalysis::OfferP1CpuSource(&rcHost, 3, f.source);
+
+				LaneTicket heldTicket;
+				Assert::IsTrue(rcSet->Claim(3, Provenance::AheadLane, ~uint64_t(0), &heldTicket) == ClaimResult::Claimed);
+				bool ok = true;
+				P1ReadKind rcHow = P1ReadKind::None;
+				std::vector<uint8_t> rcGot;
+				int rw = 0, rh = 0;
+				std::thread waiter([&]() {
+					VpFrameAnalysis::P1AcquireSource reader(
+						[&rcMemo](uint64_t seq) { return rcMemo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+					ok = reader.ReadEngine8(3, f.source, rcGot, rw, rh, rcHow);
+				});
+				const auto syncDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+				while (!rcMemo.HasLaneWaiter(kP1HalfLuma, 3, AcquireForm::Cpu)
+					&& std::chrono::steady_clock::now() < syncDeadline) {
+					std::this_thread::yield();
+				}
+				Assert::IsTrue(rcMemo.HasLaneWaiter(kP1HalfLuma, 3, AcquireForm::Cpu), L"waiter entered EnterLaneWait before Unclaim");
+				Assert::IsTrue(rcSet->Unclaim(heldTicket), L"Unclaim during wait");
+				waiter.join();
+
+				Assert::IsFalse(ok, L"mid-wait Unclaim must return false");
+				Assert::IsTrue(rcHow == P1ReadKind::Unread, L"mid-wait Unclaim must report P1ReadKind::Unread");
+				const std::string cause = rcMemo.LastCause(kP1HalfLuma);
+				Assert::IsTrue(cause.find("p1_cpu: lane slot recycled past frame") != std::string::npos,
+					L"post-wait diagnostic must report recycled past frame after mid-wait Unclaim");
+				Assert::IsTrue(cause.find("timed out") == std::string::npos,
+					L"post-wait diagnostic must NOT misreport mid-wait Unclaim as a timeout");
+
+				// (4c) Unoffered frame decline reason + clean OnStatus(Fallbacks) baseline (0 DV12 fallback lines).
+				std::vector<uint8_t> dummyGot;
+				int dw = 0, dh = 0;
+				P1ReadKind dHow = P1ReadKind::LiveFill;
+				VpFrameAnalysis::P1AcquireSource missReader(
+					[&rcMemo](uint64_t seq) { return rcMemo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				Assert::IsFalse(missReader.ReadEngine8(9, f.source, dummyGot, dw, dh, dHow));
+				Assert::IsTrue(dHow == P1ReadKind::None);
+				Assert::IsTrue(rcMemo.LastCause(kP1HalfLuma).find("p1_cpu: no source offered for frame") != std::string::npos,
+					L"declineReason must surface visibly via SkeletonMemo::LastCause");
+				RendererExtension::Context statusCtx{};
+				statusCtx.host = &rcHost;
+				std::vector<std::string> statusLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
+				for (const std::string& line : statusLines)
+					Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 fell back") == std::string::npos,
+						L"clean baseline: zero DV12 fallback status lines when no DV12 refusal occurred");
+			}
 		}
 
 		// Part A13: Unified 12-bit law for packed Dolby Vision tunnel P1 — lane path (ShareViewOf12, msbShift == 4)
@@ -1398,57 +1750,81 @@ namespace P1AcquireSourceTestsNs
 				}
 			};
 
-			const int w = 64, h = 48;
-			const size_t rowBytes = static_cast<size_t>(w) * 4u;
-			std::vector<uint8_t> dvBuf(rowBytes * static_cast<size_t>(h));
+			// Part A13: Unified 12-bit law for packed Dolby Vision tunnel P1 across all containers (R210, R10b, R10l),
+			// bit alignments (1, 2), widths (64 and non-multiple-of-64 w=38), and both limited and full range.
+			// Note: P1CpuFill's dv12Fallback branch is unreachable for valid frames because SourceViewOf12 asserts
+			// DvTunnelTapLaw::Supports (implied by IsValid()) and only fails on OOM (bad_alloc/length_error).
+			const VideoFrameEncoding encs[] = { VideoFrameEncoding::R210, VideoFrameEncoding::R10b, VideoFrameEncoding::R10l };
+			const int widths[] = { 64, 38 };
+			const int h = 48;
 			uint32_t seed = 0xA132026u;
-			for (uint8_t& b : dvBuf)
+			for (VideoFrameEncoding enc : encs)
 			{
-				seed = seed * 1664525u + 1013904223u;
-				b = static_cast<uint8_t>(seed >> 24);
-			}
-			for (bool full : { false, true })
-			{
-				ScopedHub hub;
-				VpvAnalysisLumaSource src{};
-				src.data = dvBuf.data();
-				src.dataBytes = dvBuf.size();
-				src.rowBytes = rowBytes;
-				src.width = w;
-				src.height = h;
-				src.encoding = VideoFrameEncoding::R210;
-				src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
-				src.rgbBitAlignment = 1;
-				src.limitedDomain = true;
-				src.fullRangeYuv = full;
-				VpFrameAnalysis::ReleasePlanePool(&hub.host);
+				for (uint8_t align : { uint8_t(1), uint8_t(2) })
+				{
+					for (int w : widths)
+					{
+						const size_t rowBytes = static_cast<size_t>(w) * 4u;
+						std::vector<uint8_t> dvBuf(rowBytes * static_cast<size_t>(h));
+						for (uint8_t& b : dvBuf)
+						{
+							seed = seed * 1664525u + 1013904223u;
+							b = static_cast<uint8_t>(seed >> 24);
+						}
+						for (bool full : { false, true })
+						{
+							ScopedHub hub;
+							VpvAnalysisLumaSource src{};
+							src.data = dvBuf.data();
+							src.dataBytes = dvBuf.size();
+							src.rowBytes = rowBytes;
+							src.width = w;
+							src.height = h;
+							src.encoding = enc;
+							src.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+							src.rgbBitAlignment = align;
+							src.limitedDomain = true;
+							src.fullRangeYuv = full;
+							VpFrameAnalysis::ReleasePlanePool(&hub.host);
 
-				// Path 1: Lane P1 from 12-bit ShareViewOf12 (msbShift == 4)
-				SourceFrameView view12;
-				Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(10u, src, view12, &hub.host), L"A13: ShareViewOf12");
-				Assert::AreEqual(uint8_t(4), view12.msbShift, L"A13: 12-bit DV tap shift 4");
-				const Dims dvDims{ uint32_t(w), uint32_t(h) };
-				std::vector<uint8_t> laneBytes(VpLaneProducts::HalfLumaBytes(dvDims));
-				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view12, laneBytes.data(), laneBytes.size()), L"A13: lane ComputeHalfLuma");
+							// Path 1: Lane P1 from 12-bit ShareViewOf12 (msbShift == 4)
+							SourceFrameView view12;
+							Assert::IsTrue(VpFrameAnalysis::ShareViewOf12(10u, src, view12, &hub.host), L"A13: ShareViewOf12");
+							Assert::AreEqual(uint8_t(4), view12.msbShift, L"A13: 12-bit DV tap shift 4");
+							const Dims dvDims{ uint32_t(w), uint32_t(h) };
+							std::vector<uint8_t> laneBytes(VpLaneProducts::HalfLumaBytes(dvDims));
+							Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view12, laneBytes.data(), laneBytes.size()), L"A13: lane ComputeHalfLuma");
 
-				// Path 2: No-lane P1CpuFill via memo.Acquire
-				Vpv::FrameAnalysis::OfferP1CpuSource(&hub.host, 10u, src);
-				const AcquireResult acq = hub.memo.Acquire(kP1HalfLuma, 10u, AcquireForm::Cpu);
-				Assert::IsTrue(acq.Ok() && acq.cpu != nullptr && acq.cpuBytes == laneBytes.size(), L"A13: P1CpuFill acquire");
-				Assert::AreEqual(0, std::memcmp(laneBytes.data(), acq.cpu, laneBytes.size()),
-					L"A13: lane P1 and no-lane P1CpuFill must be bit-identical on DV tunnel (limited and full)");
+							// Path 2: No-lane P1CpuFill via memo.Acquire
+							Vpv::FrameAnalysis::OfferP1CpuSource(&hub.host, 10u, src);
+							const AcquireResult acq = hub.memo.Acquire(kP1HalfLuma, 10u, AcquireForm::Cpu);
+							Assert::IsTrue(acq.Ok() && acq.cpu != nullptr && acq.cpuBytes == laneBytes.size(), L"A13: P1CpuFill acquire");
+							Assert::AreEqual(0, std::memcmp(laneBytes.data(), acq.cpu, laneBytes.size()),
+								L"A13: lane P1 and no-lane P1CpuFill must be bit-identical on DV tunnel (R210/R10b/R10l, align 1/2, w=64/38, limited/full)");
 
-				// Negative control: old 10-bit SourceViewOf path (msbShift == 6) loses bottom 2 bits of 12-bit luma and differs!
-				VpvAnalysisLumaSource src10 = src;
-				VpFrameAnalysis::DecodeSharedLuma(src10);
-				SourceFrameView view10;
-				Assert::IsTrue(VpFrameAnalysis::SourceViewOf(src10, view10), L"A13 negative control: 10-bit SourceViewOf");
-				Assert::AreEqual(uint8_t(6), view10.msbShift);
-				std::vector<uint8_t> old10Bytes(VpLaneProducts::HalfLumaBytes(dvDims));
-				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view10, old10Bytes.data(), old10Bytes.size()));
-				Assert::AreNotEqual(0, std::memcmp(laneBytes.data(), old10Bytes.data(), laneBytes.size()),
-					L"A13 negative control: old 10-bit P1 path differs from unified 12-bit DV tunnel law");
-				VpFrameAnalysis::ReleasePlanePool(&hub.host);
+							// Clean baseline: valid DV12 frame must emit zero DV12 fallback lines on OnStatus(Fallbacks).
+							RendererExtension::Context statusCtx{};
+							statusCtx.host = &hub.host;
+							std::vector<std::string> statusLines;
+							Vpv::Hub::ExtensionHub::Instance().OnStatus(statusCtx, RendererExtension::StatusKind::Fallbacks, statusLines, nullptr, nullptr);
+							for (const std::string& line : statusLines)
+								Assert::IsTrue(line.find("DV 12-bit ShareViewOf12 fell back") == std::string::npos,
+									L"A13: valid DV12 frame must not emit fallback status");
+
+							// Negative control: old 10-bit SourceViewOf path (msbShift == 6) loses bottom 2 bits of 12-bit luma and differs!
+							VpvAnalysisLumaSource src10 = src;
+							VpFrameAnalysis::DecodeSharedLuma(src10);
+							SourceFrameView view10;
+							Assert::IsTrue(VpFrameAnalysis::SourceViewOf(src10, view10), L"A13 negative control: 10-bit SourceViewOf");
+							Assert::AreEqual(uint8_t(6), view10.msbShift);
+							std::vector<uint8_t> old10Bytes(VpLaneProducts::HalfLumaBytes(dvDims));
+							Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view10, old10Bytes.data(), old10Bytes.size()));
+							Assert::AreNotEqual(0, std::memcmp(laneBytes.data(), old10Bytes.data(), laneBytes.size()),
+								L"A13 negative control: old 10-bit P1 path differs from unified 12-bit DV tunnel law");
+							VpFrameAnalysis::ReleasePlanePool(&hub.host);
+						}
+					}
+				}
 			}
 		}
 	};
