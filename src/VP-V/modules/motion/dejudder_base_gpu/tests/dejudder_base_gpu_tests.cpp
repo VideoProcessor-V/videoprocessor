@@ -6549,6 +6549,186 @@ void CSTestEncodeSnorm16Exact(uint3 id : SV_DispatchThreadID) {
                 "bad=" + std::to_string(bad_coords) + " max_err=" + std::to_string(max_coord_err) + " " + rb_on_err);
         }
     }
+
+    // D7i (BH4 #1: CSApplyOpt4MaskAndHold 2x2 quad OR + holdC priority over restoreC):
+    {
+        struct alignas(16) CbDrawBh4 {
+            uint32_t gW4, gH4, gW, gH;
+            float gSEff;
+            uint32_t gUseSoftShare, gUseOpt5, gUseKeep;
+            uint32_t gPartPixelLuma, gHasPrefilterA, gHasPrefilterB, gHasWo;
+            uint32_t gOpt4Hold, gWaterMode, gWriteP4, gPad1;
+        };
+        static_assert(sizeof(CbDrawBh4) == 64, "CbDrawBh4 must match Station6_Draw.hlsl DrawParams");
+
+        const std::string draw_path = cli.shader_dir + "\\Station6_Draw.hlsl";
+        ComPtr<ID3D11ComputeShader> cs_opt4;
+        std::string sh_err;
+        if (!CompileTestCS(gpu.device.Get(), draw_path, "CSApplyOpt4MaskAndHold", &cs_opt4, &sh_err, { cli.shader_dir })) {
+            tc->Check(false, "D7i Compile CSApplyOpt4MaskAndHold (/WX)", sh_err);
+        } else {
+            constexpr uint32_t kOW4 = 32u, kOH4 = 16u, kOW = 16u, kOH = 8u;
+            SimpleTex t_src_ya{}, t_src_uva{}, t_fg4p{}, t_fg4q{}, t_mambp{}, t_mambq{};
+            SimpleTex t_bgy{}, t_bguv{}, t_bgfr{}, u_out_y{}, u_out_uv{}, u_fr_idx{};
+            const bool ok = CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, false, &t_src_ya)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, false, &t_src_uva)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R8_UINT, false, &t_fg4p)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R8_UINT, false, &t_fg4q)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mambp)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R32G32B32A32_FLOAT, false, &t_mambq)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, false, &t_bgy)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, false, &t_bguv)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_UINT, false, &t_bgfr)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R16_UNORM, true, &u_out_y)
+                && CreateSimpleTex(gpu.device.Get(), kOW, kOH, DXGI_FORMAT_R16G16_UNORM, true, &u_out_uv)
+                && CreateSimpleTex(gpu.device.Get(), kOW4, kOH4, DXGI_FORMAT_R32_UINT, true, &u_fr_idx);
+            tc->Check(ok, "D7i Allocate CSApplyOpt4MaskAndHold 2x2 chroma quad test textures");
+            if (ok) {
+                std::vector<uint16_t> src_y(kOW4 * kOH4, Code10ToMsb16(700u));
+                std::vector<uint16_t> bg_y(kOW4 * kOH4, Code10ToMsb16(200u));
+                std::vector<uint16_t> init_y(kOW4 * kOH4, Code10ToMsb16(512u));
+                std::vector<uint16_t> src_uv(kOW * kOH * 2u), bg_uv(kOW * kOH * 2u), init_uv(kOW * kOH * 2u);
+                for (size_t i = 0; i < kOW * kOH; ++i) {
+                    src_uv[i * 2u + 0u] = Code10ToMsb16(800u); src_uv[i * 2u + 1u] = Code10ToMsb16(200u);
+                    bg_uv[i * 2u + 0u] = Code10ToMsb16(200u);  bg_uv[i * 2u + 1u] = Code10ToMsb16(800u);
+                    init_uv[i * 2u + 0u] = Code10ToMsb16(512u); init_uv[i * 2u + 1u] = Code10ToMsb16(512u);
+                }
+                std::vector<uint8_t> fg4p(kOW4 * kOH4, 0u), fg4q(kOW4 * kOH4, 0u);
+                // Shift ma = (-8, 0) half-px at s=0.5 -> back() projects xy4 to (x4 + 8, y4).
+                // Quad (10,4) [h=(5,2)]: top-left (10,4) clean, top-right (11,4) restore4 (markP via (19,4), dx=8 > 4).
+                fg4p[4u * kOW4 + 19u] = Fg4PrePullBits::kOpt4UnconfFg4;
+                // Quad (16,10) [h=(8,5)]: top-left (16,10) restore4 (markP via (24,10), dx=8 > 4),
+                // top-right (17,10) hold4 (footA via (21,10), dx=4 <= 4; (16,10) has dx=5 > 4).
+                fg4p[10u * kOW4 + 24u] = Fg4PrePullBits::kOpt4UnconfFg4;
+                fg4p[10u * kOW4 + 21u] = Fg4PrePullBits::kOpt4UnconfFg4;
+
+                std::vector<float> mambp(kOW * kOH * 4u, 0.0f), mambq(kOW * kOH * 4u, 0.0f);
+                for (size_t i = 0; i < kOW * kOH; ++i) {
+                    mambp[i * 4u + 0u] = -8.0f;
+                }
+                std::vector<uint32_t> fr_zero(kOW4 * kOH4, 0u);
+                gpu.ctx->UpdateSubresource(t_src_ya.tex.Get(), 0, nullptr, src_y.data(), kOW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_src_uva.tex.Get(), 0, nullptr, src_uv.data(), kOW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4p.tex.Get(), 0, nullptr, fg4p.data(), kOW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_fg4q.tex.Get(), 0, nullptr, fg4q.data(), kOW4 * sizeof(uint8_t), 0);
+                gpu.ctx->UpdateSubresource(t_mambp.tex.Get(), 0, nullptr, mambp.data(), kOW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_mambq.tex.Get(), 0, nullptr, mambq.data(), kOW * 4u * sizeof(float), 0);
+                gpu.ctx->UpdateSubresource(t_bgy.tex.Get(), 0, nullptr, bg_y.data(), kOW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_bguv.tex.Get(), 0, nullptr, bg_uv.data(), kOW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(t_bgfr.tex.Get(), 0, nullptr, fr_zero.data(), kOW4 * sizeof(uint32_t), 0);
+                gpu.ctx->UpdateSubresource(u_out_y.tex.Get(), 0, nullptr, init_y.data(), kOW4 * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_out_uv.tex.Get(), 0, nullptr, init_uv.data(), kOW * 2u * sizeof(uint16_t), 0);
+                gpu.ctx->UpdateSubresource(u_fr_idx.tex.Get(), 0, nullptr, fr_zero.data(), kOW4 * sizeof(uint32_t), 0);
+
+                CbDrawBh4 cbd{};
+                cbd.gW4 = kOW4; cbd.gH4 = kOH4; cbd.gW = kOW; cbd.gH = kOH;
+                cbd.gSEff = 0.5f; cbd.gOpt4Hold = 1u;
+                UploadCb(gpu, cbd);
+                ID3D11ShaderResourceView* srvs[22] = {};
+                srvs[0] = t_src_ya.srv.Get();
+                srvs[1] = t_src_uva.srv.Get();
+                srvs[8] = t_fg4p.srv.Get();
+                srvs[9] = t_fg4q.srv.Get();
+                srvs[10] = t_mambp.srv.Get();
+                srvs[11] = t_mambq.srv.Get();
+                srvs[19] = t_bgy.srv.Get();
+                srvs[20] = t_bguv.srv.Get();
+                srvs[21] = t_bgfr.srv.Get();
+                ID3D11UnorderedAccessView* uavs[3] = { u_out_y.uav.Get(), u_out_uv.uav.Get(), u_fr_idx.uav.Get() };
+                gpu.ctx->CSSetShaderResources(0, 22, srvs);
+                gpu.ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+                gpu.ctx->CSSetShader(cs_opt4.Get(), nullptr, 0);
+                gpu.ctx->Dispatch((kOW4 + 7u) / 8u, (kOH4 + 7u) / 8u, 1u);
+                ClearCs(gpu.ctx.Get());
+
+                std::vector<uint16_t> got_uv;
+                if (ReadbackSimpleTex(gpu, u_out_uv, 2u, &got_uv)) {
+                    const size_t i_odd = (2u * kOW + 5u) * 2u;   // quad (10,4): odd-only restore4 -> bg (200,800)
+                    const size_t i_pri = (5u * kOW + 8u) * 2u;   // quad (16,10): restore4 + hold4 -> srcA (800,200)
+                    const bool odd_ok = (got_uv[i_odd + 0u] == Code10ToMsb16(200u)
+                        && got_uv[i_odd + 1u] == Code10ToMsb16(800u));
+                    const bool pri_ok = (got_uv[i_pri + 0u] == Code10ToMsb16(800u)
+                        && got_uv[i_pri + 1u] == Code10ToMsb16(200u));
+                    tc->Check(odd_ok && pri_ok,
+                        "D7i CSApplyOpt4MaskAndHold 2x2 quad OR updates odd-only restore4 and enforces holdC > restoreC",
+                        "odd=(" + std::to_string(got_uv[i_odd] / 64u) + "," + std::to_string(got_uv[i_odd + 1u] / 64u)
+                        + ") pri=(" + std::to_string(got_uv[i_pri] / 64u) + "," + std::to_string(got_uv[i_pri + 1u] / 64u) + ")");
+                } else {
+                    tc->Check(false, "D7i ReadbackSimpleTex failed");
+                }
+            }
+        }
+    }
+
+    // D1c & D1d (BH4 #2 fail-closed missing canonical bar ref & BH4 #4 locked bar clears kFrFlagOpt4Unconf):
+    {
+        DjBaseSwitches sw = MakeL12Switches(false);
+        sw.opt2_black_bar = true;
+        sw.opt4_unsure_no_vote = true;
+        sw.outline_pull = false;
+        sw.soft_share = false;
+        sw.bg_frame_agreement = false;
+        const uint64_t sw_hash = ComputeSwitchHashS1ToS4(sw);
+
+        DjBaseGpuPipeline pipe_nobar, pipe_bar;
+        std::string err;
+        HostFrameBuf src_f = MakeSolidFrame(kW4, kH4, 400u, 512u, 512u);
+        SyntheticFramePackData pk = MakeUniformPackData(kW4, kH4, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        // Poison kOpt4UnconfFg4 inside the top bar (y4 < kBarH4) so D1d proves locked bar clears bit30.
+        for (uint32_t y4 = 0u; y4 < static_cast<uint32_t>(kBarH4); ++y4) {
+            for (uint32_t x4 = 0u; x4 < kW4; ++x4) {
+                pk.fg4_pre_pull[static_cast<size_t>(y4) * kW4 + x4] |= Fg4PrePullBits::kOpt4UnconfFg4;
+            }
+        }
+        StageAInputs sA{};
+        sA.slot_A = 0; sA.slot_B = 1; sA.has_opt4_A = true; sA.has_bar_box = true; sA.bar_box4 = kActiveBox;
+        StageBInputs sB{};
+        sB.moment.s_eff = 0.5; sB.moment.avail_mask = 0x3u; sB.moment.active_frame_count = 2;
+        sB.slot_A = 0; sB.slot_B = 1; sB.has_opt4 = true; sB.has_bar_box = true; sB.bar_box4 = kActiveBox;
+
+        // D1c: without UploadCanonicalBarRef, RunStageB MUST fail closed visibly!
+        if (pipe_nobar.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err)
+            && pipe_nobar.Configure(kW4, kH4, sw, &err)
+            && pipe_nobar.UploadSourceFrame(0, src_f.View(), &err)
+            && pipe_nobar.UploadSourceFrame(1, src_f.View(), &err)
+            && LoadSyntheticPackIntoPipeline(&pipe_nobar, 0, 0, kW4, kH4, sw_hash, DjPackStage::Final, pk, &err)
+            && LoadSyntheticPackIntoPipeline(&pipe_nobar, 1, 1, kW4, kH4, sw_hash, DjPackStage::Final, pk, &err)
+            && pipe_nobar.RunStageA(sA, &err)) {
+            std::string b_err;
+            const bool b_ok = pipe_nobar.RunStageB(sB, &b_err);
+            tc->Check(!b_ok && b_err.find("UploadCanonicalBarRef") != std::string::npos,
+                "D1c RunStageB fails closed when opt2_black_bar has bar_box4 without UploadCanonicalBarRef", b_err);
+        } else {
+            tc->Check(false, "D1c setup failed", err);
+        }
+
+        // D1d: with UploadCanonicalBarRef, locked bar pixels MUST have kFrFlagOpt4Unconf (bit30) == 0!
+        err.clear();
+        std::vector<uint32_t> fr_idx_out;
+        if (pipe_bar.Initialize(gpu.device.Get(), gpu.ctx.Get(), cli.shader_dir, cli.prefer_warp, &err)
+            && pipe_bar.Configure(kW4, kH4, sw, &err)
+            && pipe_bar.UploadSourceFrame(0, src_f.View(), &err)
+            && pipe_bar.UploadSourceFrame(1, src_f.View(), &err)
+            && pipe_bar.UploadCanonicalBarRef(bar_ref.View(), &err)
+            && LoadSyntheticPackIntoPipeline(&pipe_bar, 0, 0, kW4, kH4, sw_hash, DjPackStage::Final, pk, &err)
+            && LoadSyntheticPackIntoPipeline(&pipe_bar, 1, 1, kW4, kH4, sw_hash, DjPackStage::Final, pk, &err)
+            && pipe_bar.RunStageA(sA, &err)
+            && pipe_bar.RunStageB(sB, &err)
+            && pipe_bar.ReadbackFrIdx(&fr_idx_out, &err)) {
+            constexpr uint32_t kOpt4Bit = 1u << 30;
+            uint32_t leaked = 0u;
+            for (uint32_t y4 = 0u; y4 < static_cast<uint32_t>(kBarH4); ++y4) {
+                for (uint32_t x4 = 0u; x4 < kW4; ++x4) {
+                    if ((fr_idx_out[static_cast<size_t>(y4) * kW4 + x4] & kOpt4Bit) != 0u) ++leaked;
+                }
+            }
+            tc->Check(leaked == 0u,
+                "D1d CSBarClampLockLuma clears kFrFlagOpt4Unconf on locked black-bar pixels",
+                "leaked_bar_opt4_px=" + std::to_string(leaked));
+        } else {
+            tc->Check(false, "D1d setup/run failed", err);
+        }
+    }
 }
 
 // =============================================================================
