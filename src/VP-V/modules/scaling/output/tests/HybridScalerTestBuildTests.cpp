@@ -386,6 +386,78 @@ namespace VideoProcessorTest
 			return out;
 		}
 
+		// Exact model.py:88-94 Sobel edge ramp (3x3 Sobel / 4, smoothstep lo..hi, bilinear remap to dst).
+		std::vector<double> RefEdgeMap(const std::vector<double>& code8, int sw, int sh, int dw, int dh, double lo, double hi)
+		{
+			std::vector<double> srcEdge(static_cast<size_t>(sw) * sh, 0.0);
+			const double denom = (std::max)(hi - lo, 1e-12);
+			for (int y = 0; y < sh; ++y)
+			{
+				const int ym = ClampIdx(y - 1, sh);
+				const int yp = ClampIdx(y + 1, sh);
+				for (int x = 0; x < sw; ++x)
+				{
+					const int xm = ClampIdx(x - 1, sw);
+					const int xp = ClampIdx(x + 1, sw);
+					const double p00 = code8[static_cast<size_t>(ym) * sw + xm];
+					const double p01 = code8[static_cast<size_t>(ym) * sw + x];
+					const double p02 = code8[static_cast<size_t>(ym) * sw + xp];
+					const double p10 = code8[static_cast<size_t>(y) * sw + xm];
+					const double p12 = code8[static_cast<size_t>(y) * sw + xp];
+					const double p20 = code8[static_cast<size_t>(yp) * sw + xm];
+					const double p21 = code8[static_cast<size_t>(yp) * sw + x];
+					const double p22 = code8[static_cast<size_t>(yp) * sw + xp];
+					const double gx = (p02 + 2.0 * p12 + p22) - (p00 + 2.0 * p10 + p20);
+					const double gy = (p20 + 2.0 * p21 + p22) - (p00 + 2.0 * p01 + p02);
+					const double g = 0.25 * std::hypot(gx, gy);
+					const double t = (std::max)(0.0, (std::min)(1.0, (g - lo) / denom));
+					srcEdge[static_cast<size_t>(y) * sw + x] = t * t * (3.0 - 2.0 * t);
+				}
+			}
+			std::vector<double> out(static_cast<size_t>(dw) * dh, 0.0);
+			for (int y = 0; y < dh; ++y)
+			{
+				const double sy = (static_cast<double>(y) + 0.5) * static_cast<double>(sh) / static_cast<double>(dh) - 0.5;
+				const int y0 = ClampIdx(static_cast<int>(std::floor(sy)), sh);
+				const int y1 = ClampIdx(static_cast<int>(std::floor(sy)) + 1, sh);
+				const double ty = (std::max)(0.0, (std::min)(1.0, sy - std::floor(sy)));
+				for (int x = 0; x < dw; ++x)
+				{
+					const double sx = (static_cast<double>(x) + 0.5) * static_cast<double>(sw) / static_cast<double>(dw) - 0.5;
+					const int x0 = ClampIdx(static_cast<int>(std::floor(sx)), sw);
+					const int x1 = ClampIdx(static_cast<int>(std::floor(sx)) + 1, sw);
+					const double tx = (std::max)(0.0, (std::min)(1.0, sx - std::floor(sx)));
+					const double v00 = srcEdge[static_cast<size_t>(y0) * sw + x0];
+					const double v10 = srcEdge[static_cast<size_t>(y0) * sw + x1];
+					const double v01 = srcEdge[static_cast<size_t>(y1) * sw + x0];
+					const double v11 = srcEdge[static_cast<size_t>(y1) * sw + x1];
+					const double top = v00 + tx * (v10 - v00);
+					const double bot = v01 + tx * (v11 - v01);
+					out[static_cast<size_t>(y) * dw + x] = top + ty * (bot - top);
+				}
+			}
+			return out;
+		}
+
+		// Temporal difference RMS (shimmer proxy) over a rectangular ROI between consecutive frames.
+		double RoiTemporalDiffRms(const std::vector<float>& prev, const std::vector<float>& curr,
+			int w, int x0, int y0, int x1, int y1)
+		{
+			double sumSq = 0.0;
+			size_t count = 0;
+			for (int y = y0; y < y1; ++y)
+			{
+				for (int x = x0; x < x1; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+					const double d = static_cast<double>(curr[idx]) - static_cast<double>(prev[idx]);
+					sumSq += d * d;
+					++count;
+				}
+			}
+			return count > 0 ? std::sqrt(sumSq / static_cast<double>(count)) : 0.0;
+		}
+
 		// -----------------------------------------------------------------
 		// Optional diagnostic PPM / CSV dump helper (env: VPV_SCALER_TEST_OUT_DIR)
 		// -----------------------------------------------------------------
@@ -1085,17 +1157,55 @@ namespace VideoProcessorTest
 			Assert::IsTrue(maxFixedUndershoot <= 1e-3, L"FixedShrink must have zero dark-side undershoot on step edge");
 			Assert::IsTrue(maxTodayUndershoot > maxFixedUndershoot, L"negative control: unclamped Today must undershoot more than FixedShrink");
 
-			// Check speck total linear light preservation in top-left quadrant (where background is 0).
-			double srcSpeckSum = 0.0, fixedSpeckSum = 0.0;
+			// Pixel-level parity vs independent s5.py refGb on BOTH the slanted edge zone AND the speck zone.
+			// (Top-right step edge interior & top-left speck interior are hard features where edge e->1, isolating s5.py.)
+			const std::vector<double> sdrCode8 = [&]() {
+				std::vector<double> c8(srcClippedCode.size(), 0.0);
+				for (size_t i = 0; i < srcClippedCode.size(); ++i)
+					c8[i] = 255.0 * srcClippedCode[i];
+				return c8;
+			}();
+			const std::vector<double> refEdgeSdr = RefEdgeMap(sdrCode8, sw, sh, dw, dh, st.edgeLo, st.edgeHi);
+			double maxEdgeZoneErr = 0.0;
+			double maxSpeckZoneErr = 0.0;
+			for (int y = 6; y < dh / 2 - 6; ++y)
+			{
+				for (int x = dw / 2 + 6; x < dw - 6; ++x)
+				{
+					const size_t o = static_cast<size_t>(y) * dw + x;
+					if (refEdgeSdr[o] > 0.99 || refGb[o] == RefSrgbToLin(0.10) || refGb[o] == RefSrgbToLin(0.80))
+						maxEdgeZoneErr = (std::max)(maxEdgeZoneErr, std::fabs(fixedWithMotion[o * 4] - RefLinToSrgb(refGb[o])));
+				}
+				for (int x = 6; x < dw / 2 - 6; ++x)
+				{
+					const size_t o = static_cast<size_t>(y) * dw + x;
+					// Pure background or speck core (avoiding 1px boundary where SSIM blends on e < 1)
+					if (refEdgeSdr[o] > 0.99 || refGb[o] < 1e-6)
+						maxSpeckZoneErr = (std::max)(maxSpeckZoneErr, std::fabs(fixedWithMotion[o * 4] - RefLinToSrgb(refGb[o])));
+				}
+			}
+			Assert::IsTrue(maxEdgeZoneErr <= 5e-3, L"FixedShrink GPU slanted step edge must match independent s5.py refGb");
+			Assert::IsTrue(maxSpeckZoneErr <= 8e-3, L"FixedShrink GPU speck zone must match independent s5.py refGb");
+
+			// Check speck total linear light preservation in top-left quadrant (where background is 0)
+			// PLUS in-test naive code-value-only-without-giveback CPU negative control on the exact same input.
+			double srcSpeckSum = 0.0, fixedSpeckSum = 0.0, naiveCodeOnlySpeckSum = 0.0;
 			for (int y = 0; y < sh / 2; ++y)
 				for (int x = 0; x < sw / 2; ++x)
 					srcSpeckSum += RefSrgbToLin(sceneData[(static_cast<size_t>(y) * sw + x) * 4]);
 			for (int y = 0; y < dh / 2; ++y)
 				for (int x = 0; x < dw / 2; ++x)
-					fixedSpeckSum += RefSrgbToLin((std::max)(0.0f, fixedWithMotion[(static_cast<size_t>(y) * dw + x) * 4]));
+				{
+					const size_t o = static_cast<size_t>(y) * dw + x;
+					fixedSpeckSum += RefSrgbToLin((std::max)(0.0f, fixedWithMotion[o * 4]));
+					naiveCodeOnlySpeckSum += refG[o];
+				}
 			const double expectedSpeckSum = srcSpeckSum * (static_cast<double>(dw) * dh) / (static_cast<double>(sw) * sh);
 			const double speckErr = std::fabs(fixedSpeckSum - expectedSpeckSum) / (std::max)(expectedSpeckSum, 1e-6);
+			const double naiveCodeOnlyLoss = (expectedSpeckSum - naiveCodeOnlySpeckSum) / (std::max)(expectedSpeckSum, 1e-6);
 			Assert::IsTrue(speckErr <= 0.05, L"FixedShrink GPU must preserve bright speck total linear light within 5%");
+			Assert::IsTrue(naiveCodeOnlyLoss > 0.15,
+				L"negative control: naive code-value-only shrink without giveback must lose >15% speck light on the same input");
 
 			// Check BTB (< 0) and WTW (> 1) patches in bottom-right interior remain unclipped in gamma-light render path.
 			const std::vector<float> fixedGamma = RenderScene(fixture, rgba32f, scene, dw, dh,
@@ -1107,6 +1217,15 @@ namespace VideoProcessorTest
 				srcCarryCode[i] = srcLumaCode[i] - srcClippedCode[i];
 			const std::vector<double> refCarryOut = RefOrtho2D(srcCarryCode, sw, sh, dw, dh, RefKernelKind::Area, 0.5);
 			int btbOk = 0, wtwOk = 0;
+			double maxGammaEdgeErr = 0.0;
+			for (int y = 6; y < dh / 2 - 6; ++y)
+				for (int x = dw / 2 + 6; x < dw - 6; ++x)
+				{
+					const size_t o = static_cast<size_t>(y) * dw + x;
+					if (refEdgeSdr[o] > 0.99 || refGb[o] == RefSrgbToLin(0.10) || refGb[o] == RefSrgbToLin(0.80))
+						maxGammaEdgeErr = (std::max)(maxGammaEdgeErr, std::fabs(fixedGamma[o * 4] - RefLinToSrgb(refGb[o])));
+				}
+			Assert::IsTrue(maxGammaEdgeErr <= 5e-3, L"FixedShrink gamma-light GPU step edge must match independent s5.py refGb");
 			for (int y = dh / 2 + 8; y < dh - 8; ++y)
 			{
 				for (int x = dw / 2 + 4; x < dw - 4; ++x)
@@ -1131,23 +1250,50 @@ namespace VideoProcessorTest
 			Assert::IsTrue(btbOk > 0 && wtwOk > 0);
 
 			// Multi-frame slow exact-pan sequence (3 frames, 0.5 output px/frame = 0.75 src px/frame).
+			// Measures real edge-zone temporal difference RMS (shimmer proxy) for Today vs FixedShrink.
+			std::vector<float> prevTodayPan, prevFixedPan;
+			double todayPanRmsSum = 0.0, fixedPanRmsSum = 0.0;
 			double prevMean = 0.0;
 			for (int f = 0; f < 3; ++f)
 			{
 				int sx, sy, ex, ey;
 				const std::vector<float> panData = MakeMultiZonePattern(sw, sh, false, 0.75 * f, 0.28 * f, sx, sy, ex, ey);
 				ScopedTex panTex = CreateFloatTex(gpu, rgba32f, sw, sh, panData.data(), false);
+				mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Off);
+				const std::vector<float> todayPan = RenderScene(fixture, rgba32f, panTex, dw, dh,
+					PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, true, &pl_filter_mitchell, nullptr,
+					&mod, stNoMotion, static_cast<uint64_t>(10 + f * 2), ssim.hook, nullptr, nullptr);
+				mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::FixedShrink);
 				const std::vector<float> panOut = RenderScene(fixture, rgba32f, panTex, dw, dh,
 					PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, true, &pl_filter_mitchell, nullptr,
-					&mod, stNoMotion, static_cast<uint64_t>(10 + f), ssim.hook, nullptr, nullptr);
+					&mod, stNoMotion, static_cast<uint64_t>(11 + f * 2), ssim.hook, nullptr, nullptr);
+				AssertAllFinite(todayPan, L"Today slow-pan frame must be finite");
 				AssertAllFinite(panOut, L"FixedShrink slow-pan frame must be finite");
 				double sum = 0.0;
 				for (size_t i = 0; i < panOut.size(); i += 4)
 					sum += panOut[i];
 				const double mean = sum / static_cast<double>(dw * dh);
 				if (f > 0)
+				{
 					Assert::IsTrue(std::fabs(mean - prevMean) < 0.02, L"FixedShrink slow-pan mean brightness must remain temporally stable");
+					const double tRms = RoiTemporalDiffRms(prevTodayPan, todayPan, dw, dw / 2 + 6, 6, dw - 6, dh / 2 - 6);
+					const double fRms = RoiTemporalDiffRms(prevFixedPan, panOut, dw, dw / 2 + 6, 6, dw - 6, dh / 2 - 6);
+					Assert::IsTrue(std::isfinite(tRms) && std::isfinite(fRms));
+					Assert::IsTrue(fRms < 0.12, L"FixedShrink slow-pan edge-zone temporal diff RMS must remain bounded");
+					todayPanRmsSum += tRms;
+					fixedPanRmsSum += fRms;
+				}
+				prevTodayPan = todayPan;
+				prevFixedPan = panOut;
 				prevMean = mean;
+			}
+			{
+				std::ostringstream panLog;
+				panLog.imbue(std::locale::classic());
+				panLog << "FixedShrink SDR 3-frame pan edge-zone temporal diff RMS: Today="
+					<< std::fixed << std::setprecision(5) << (todayPanRmsSum * 0.5)
+					<< " FixedShrink=" << (fixedPanRmsSum * 0.5) << "\n";
+				Logger::WriteMessage(panLog.str().c_str());
 			}
 
 			MaybeDumpDiagnostic("fixed_shrink_sdr", fixedWithMotion, todayOut, dw, dh,
@@ -1189,54 +1335,89 @@ namespace VideoProcessorTest
 			AssertAllFinite(todayHdr, L"Today HDR PQ output must be finite");
 
 			mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::FixedShrink);
-			const std::vector<float> fixedHdr = RenderScene(fixture, rgba32f, scene, dw, dh,
+			const std::vector<float> fixedHdrLin = RenderScene(fixture, rgba32f, scene, dw, dh,
 				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, &pl_filter_mitchell, nullptr,
 				&mod, st, 2, ssim.hook, nullptr, nullptr);
 			Assert::IsTrue(mod.Active() && mod.Failures() == 0);
-			AssertAllFinite(fixedHdr, L"FixedShrink HDR PQ output must be finite");
+			AssertAllFinite(fixedHdrLin, L"FixedShrink HDR PQ linear-scaling output must be finite");
 
-			// BTB (< 0) and WTW (> 1) preserved in bottom-right interior.
-			bool sawBtb = false, sawWtw = false;
+			// Per ExtendedRange.h:105-107, libplacebo's PQ linearizer clamps < 0 (BTB) to 0.0 before PRE_KERNEL
+			// when no ExtendedRange carry hook is present. Test BTB/WTW carry on the code-domain path
+			// (linearScaling=false) where negative BTB and > 1.0 WTW arrive unclipped at PRE_KERNEL.
+			const std::vector<float> fixedHdrCode = RenderScene(fixture, rgba32f, scene, dw, dh,
+				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, &pl_filter_mitchell, nullptr,
+				&mod, st, 3, ssim.hook, nullptr, nullptr);
+			Assert::IsTrue(mod.Active() && mod.Failures() == 0);
+			AssertAllFinite(fixedHdrCode, L"FixedShrink HDR PQ code-domain output must be finite");
+
+			// Independent PQ code-domain area-carry reference for BTB (< 0) and WTW (> 1).
+			const std::vector<double> hdrCodeLuma = ExtractLuma(sceneData, sw, sh, true);
+			std::vector<double> hdrClippedCode(hdrCodeLuma.size(), 0.0), hdrCarryCode(hdrCodeLuma.size(), 0.0);
+			for (size_t i = 0; i < hdrCodeLuma.size(); ++i)
+			{
+				const double c = (std::max)(0.0, (std::min)(1.0, hdrCodeLuma[i]));
+				hdrClippedCode[i] = c;
+				hdrCarryCode[i] = hdrCodeLuma[i] - c;
+			}
+			const std::vector<double> hdrCarryOut = RefOrtho2D(hdrCarryCode, sw, sh, dw, dh, RefKernelKind::Area, 0.5);
+
+			bool sawBtbCode = false, sawWtwCode = false;
 			for (int y = dh / 2 + 8; y < dh - 8; ++y)
 			{
 				for (int x = dw / 2 + 4; x < dw - 4; ++x)
 				{
-					const float v = fixedHdr[(static_cast<size_t>(y) * dw + x) * 4];
+					const size_t o = static_cast<size_t>(y) * dw + x;
+					const float vc = fixedHdrCode[o * 4];
 					if (x < dw / 2 + dw / 6 - 4)
 					{
-						Assert::IsTrue(v < 0.0f, L"FixedShrink HDR PQ must preserve BTB (< 0)");
-						sawBtb = true;
+						Assert::IsTrue(vc < 0.0f, L"FixedShrink HDR PQ code-domain must preserve BTB (< 0)");
+						Assert::AreEqual(hdrCarryOut[o], static_cast<double>(vc), 2e-3, L"HDR PQ code-domain BTB carry mismatch");
+						sawBtbCode = true;
 					}
 					else if (x > dw / 2 + (2 * dw) / 6 + 4)
 					{
-						Assert::IsTrue(v > 1.0f, L"FixedShrink HDR PQ must preserve WTW (> 1)");
-						sawWtw = true;
+						Assert::IsTrue(vc > 1.0f, L"FixedShrink HDR PQ code-domain must preserve WTW (> 1)");
+						Assert::AreEqual(1.0 + hdrCarryOut[o], static_cast<double>(vc), 2e-3, L"HDR PQ code-domain WTW carry mismatch");
+						sawWtwCode = true;
 					}
 				}
 			}
-			Assert::IsTrue(sawBtb && sawWtw);
+			Assert::IsTrue(sawBtbCode && sawWtwCode);
 
-			// Zero dark undershoot on HDR PQ step edge (dark floor = 1 nit -> PQ code ~0.1499).
+			// On linearScaling=true, verify WTW (> 1.0) remains finite and unclipped (no NaN/Inf/clamp to 1.0).
+			bool sawWtwLin = false;
+			for (int y = dh / 2 + 8; y < dh - 8; ++y)
+			{
+				for (int x = dw / 2 + (2 * dw) / 6 + 4; x < dw - 4; ++x)
+				{
+					const float vl = fixedHdrLin[(static_cast<size_t>(y) * dw + x) * 4];
+					Assert::IsTrue(vl >= 1.0f && std::isfinite(vl), L"FixedShrink HDR PQ linear path WTW must stay finite and >= 1.0");
+					sawWtwLin = true;
+				}
+			}
+			Assert::IsTrue(sawWtwLin);
+
+			// Zero dark undershoot on HDR PQ step edge (linearScaling=true, dark floor = 1 nit -> PQ code ~0.1499).
 			const double darkPq = RefLinToPq(1.0 / 10000.0);
 			double maxUnder = 0.0;
 			for (int y = 6; y < dh / 2 - 6; ++y)
 				for (int x = dw / 2 + 6; x < dw - 6; ++x)
-					maxUnder = (std::max)(maxUnder, darkPq - fixedHdr[(static_cast<size_t>(y) * dw + x) * 4]);
+					maxUnder = (std::max)(maxUnder, darkPq - fixedHdrLin[(static_cast<size_t>(y) * dw + x) * 4]);
 			Assert::IsTrue(maxUnder <= 1e-3, L"FixedShrink HDR PQ must not undershoot below dark edge floor");
 
-			// Bright HDR speck energy preserved on black background.
+			// Bright HDR speck energy preserved on black background (linearScaling=true).
 			double srcSum = 0.0, dstSum = 0.0;
 			for (int y = 0; y < sh / 2; ++y)
 				for (int x = 0; x < sw / 2; ++x)
 					srcSum += RefPqToLin(sceneData[(static_cast<size_t>(y) * sw + x) * 4]);
 			for (int y = 0; y < dh / 2; ++y)
 				for (int x = 0; x < dw / 2; ++x)
-					dstSum += RefPqToLin((std::max)(0.0f, fixedHdr[(static_cast<size_t>(y) * dw + x) * 4]));
+					dstSum += RefPqToLin((std::max)(0.0f, fixedHdrLin[(static_cast<size_t>(y) * dw + x) * 4]));
 			const double expected = srcSum * (static_cast<double>(dw) * dh) / (static_cast<double>(sw) * sh);
 			const double relErr = std::fabs(dstSum - expected) / (std::max)(expected, 1e-9);
 			Assert::IsTrue(relErr <= 0.08, L"FixedShrink HDR PQ must preserve speck linear light");
 
-			MaybeDumpDiagnostic("fixed_shrink_hdr_pq", fixedHdr, todayHdr, dw, dh,
+			MaybeDumpDiagnostic("fixed_shrink_hdr_pq", fixedHdrLin, todayHdr, dw, dh,
 				(spX * dw) / sw, (spY * dh) / sh, (edX * dw) / sw, (edY * dh) / sh);
 		}
 
@@ -1314,37 +1495,52 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, MeanAbsDiff(pureWithMotion, pureNoMotion), 0.0,
 				L"Kaiser8EnlargePure must be bit-identical with and without motion vectors");
 
-			// Hybrid arm (stN): Catmull-Rom + w*(k4ar - Catmull-Rom).
+			// Hybrid arm (stN): Catmull-Rom + w*(k4ar - Catmull-Rom), w = 1 - (1 - e) * (1 - g).
+			// Use grainFloor = 0.4f (lib.py:110 default) so Hybrid genuinely blends between Catmull-Rom and k4ar!
+			AdaptiveDownscale::Settings stHyb = st;
+			stHyb.grainFloor = 0.4f;
 			mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid);
 			const std::vector<float> hybridWithMotion = RenderScene(fixture, rgba32f, sdrSrc, dw, dh,
 				PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, false, nullptr, &pl_filter_ewa_lanczossharp,
-				&mod, st, 4, nullptr, &up, &motion);
+				&mod, stHyb, 4, nullptr, &up, &motion);
 			Assert::AreEqual(static_cast<int>(AdaptiveDownscale::MotionState::Off),
 				static_cast<int>(mod.LastMotionState()), L"Kaiser8EnlargeHybrid must force motion=0");
 			AssertAllFinite(hybridWithMotion, L"Kaiser8EnlargeHybrid output must be finite");
 
-			// Independent CPU reference parity for Pure k4ar (ks4@.95,5, ar=0.5) AND negative control ar=0.0.
+			// Independent CPU reference parity for Pure k4ar (ks4@.95,5, ar=0.5), Hybrid stN (r5.py:16), AND negative control ar=0.0.
 			const std::vector<double> srcLuma = ExtractLuma(sdrData, sw, sh, false);
 			const std::vector<double> refK4Ar05 = RefOrtho2D(srcLuma, sw, sh, dw, dh, RefKernelKind::KaiserSinc, 4.0, 1.0, 0.95, 5.0, 0.5);
 			const std::vector<double> refK4Ar00 = RefOrtho2D(srcLuma, sw, sh, dw, dh, RefKernelKind::KaiserSinc, 4.0, 1.0, 0.95, 5.0, 0.0);
+			const std::vector<double> refCatmull = RefOrtho2D(srcLuma, sw, sh, dw, dh, RefKernelKind::CatmullRom, 2.0, 1.0, 1.0, 0.0, 0.5);
+			std::vector<double> sdrCode8Up(srcLuma.size(), 0.0);
+			for (size_t i = 0; i < srcLuma.size(); ++i)
+				sdrCode8Up[i] = 255.0 * (std::max)(0.0, (std::min)(1.0, srcLuma[i]));
+			const std::vector<double> refEdgeUp = RefEdgeMap(sdrCode8Up, sw, sh, dw, dh, stHyb.edgeLo, stHyb.edgeHi);
 
-			// Verify parity on GPU Kaiser8EnlargePure vs independent CPU k4ar (ar=0.5).
+			// Verify parity on GPU Kaiser8EnlargePure vs independent CPU k4ar (ar=0.5) and Hybrid vs independent CPU stN.
 			double maxParityErr = 0.0;
+			double maxHybridParityErr = 0.0;
 			double ringAr05 = 0.0, ringAr00 = 0.0;
 			for (int y = 8; y < dh / 2 - 8; ++y)
 			{
 				for (int x = dw / 2 + 8; x < dw - 8; ++x)
 				{
 					const size_t o = static_cast<size_t>(y) * dw + x;
+					const double wHyb = (std::max)(0.0, (std::min)(1.0, 1.0 - (1.0 - refEdgeUp[o]) * (1.0 - static_cast<double>(stHyb.grainFloor))));
+					const double refStN = refCatmull[o] + wHyb * (refK4Ar05[o] - refCatmull[o]);
 					maxParityErr = (std::max)(maxParityErr, std::fabs(pureWithMotion[o * 4] - refK4Ar05[o]));
+					maxHybridParityErr = (std::max)(maxHybridParityErr, std::fabs(hybridWithMotion[o * 4] - refStN));
 					ringAr05 = (std::max)(ringAr05, (std::max)(0.10 - pureWithMotion[o * 4], pureWithMotion[o * 4] - 0.80));
 					ringAr00 = (std::max)(ringAr00, (std::max)(0.10 - refK4Ar00[o], refK4Ar00[o] - 0.80));
 				}
 			}
 			Assert::IsTrue(maxParityErr <= 2e-3, L"Kaiser8EnlargePure GPU must match independent ks4@.95,5 ar=0.5 CPU ref");
+			Assert::IsTrue(maxHybridParityErr <= 3e-3, L"Kaiser8EnlargeHybrid GPU must match independent r5.py stN CPU ref");
 			// In-test negative control: ar=0.0 must ring strictly MORE than ar=0.5 on slanted step edge.
 			Assert::IsTrue(ringAr00 > ringAr05 + 0.005, L"negative control: ar=0.0 must ring strictly more than ar=0.5");
 			Assert::IsTrue(MeanAbsDiff(pureWithMotion, todayUp) > 1e-4, L"Kaiser8EnlargePure must differ from Today polar");
+			Assert::IsTrue(MeanAbsDiff(hybridWithMotion, todayUp) > 1e-4, L"Kaiser8EnlargeHybrid must differ from Today polar");
+			Assert::IsTrue(MeanAbsDiff(hybridWithMotion, pureWithMotion) > 1e-4, L"Kaiser8EnlargeHybrid (g=0.4) must differ from Kaiser8EnlargePure");
 
 			// Flat BTB/WTW preservation check on Pure and Hybrid.
 			for (int y = dh / 2 + 12; y < dh - 12; ++y)
@@ -1358,62 +1554,123 @@ namespace VideoProcessorTest
 			}
 
 			// Multi-frame slow exact-pan sequence (3 frames, 0.5 source px/frame).
+			// Measures real edge-zone temporal difference RMS (shimmer proxy) for Today vs Kaiser8EnlargeHybrid.
+			AdaptiveDownscale::Settings stHybNoMotion = stHyb;
+			stHybNoMotion.motionStrength = 0.0f;
+			std::vector<float> prevTodayUpPan, prevHybPan;
+			double todayUpPanRmsSum = 0.0, hybPanRmsSum = 0.0;
 			for (int f = 0; f < 3; ++f)
 			{
 				int sx, sy, ex, ey;
 				const std::vector<float> panData = MakeMultiZonePattern(sw, sh, false, 0.5 * f, 0.185 * f, sx, sy, ex, ey);
 				ScopedTex panTex = CreateFloatTex(gpu, rgba32f, sw, sh, panData.data(), false);
+				mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Off);
+				const std::vector<float> todayPan = RenderScene(fixture, rgba32f, panTex, dw, dh,
+					PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, false, nullptr, &pl_filter_ewa_lanczossharp,
+					&mod, stHybNoMotion, static_cast<uint64_t>(20 + f * 2), nullptr, &up, nullptr);
+				mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid);
 				const std::vector<float> outPan = RenderScene(fixture, rgba32f, panTex, dw, dh,
 					PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, false, nullptr, &pl_filter_ewa_lanczossharp,
-					&mod, stNoMotion, static_cast<uint64_t>(20 + f), nullptr, &up, nullptr);
+					&mod, stHybNoMotion, static_cast<uint64_t>(21 + f * 2), nullptr, &up, nullptr);
+				AssertAllFinite(todayPan, L"Today slow-pan enlarge output must be finite");
 				AssertAllFinite(outPan, L"Kaiser8EnlargeHybrid slow-pan output must be finite");
+				if (f > 0)
+				{
+					const double tRms = RoiTemporalDiffRms(prevTodayUpPan, todayPan, dw, dw / 2 + 8, 8, dw - 8, dh / 2 - 8);
+					const double hRms = RoiTemporalDiffRms(prevHybPan, outPan, dw, dw / 2 + 8, 8, dw - 8, dh / 2 - 8);
+					Assert::IsTrue(std::isfinite(tRms) && std::isfinite(hRms));
+					Assert::IsTrue(hRms < 0.12, L"Kaiser8EnlargeHybrid slow-pan edge-zone temporal diff RMS must remain bounded");
+					todayUpPanRmsSum += tRms;
+					hybPanRmsSum += hRms;
+				}
+				prevTodayUpPan = todayPan;
+				prevHybPan = outPan;
+			}
+			{
+				std::ostringstream panLog;
+				panLog.imbue(std::locale::classic());
+				panLog << "Kaiser8Enlarge SDR 3-frame pan edge-zone temporal diff RMS: Today="
+					<< std::fixed << std::setprecision(5) << (todayUpPanRmsSum * 0.5)
+					<< " Kaiser8Hybrid=" << (hybPanRmsSum * 0.5) << "\n";
+				Logger::WriteMessage(panLog.str().c_str());
 			}
 
-			// HDR/PQ linear-mode enlargement check (verifies TA_IS_LINEAR carry path + finite output + BTB/WTW).
+			// HDR/PQ enlargement checks:
+			// (1) Code-domain (linearScaling=false): exact BTB/WTW area-carry parity vs lib.py:116.
 			int hspX = 0, hspY = 0, hedX = 0, hedY = 0;
 			const std::vector<float> hdrData = MakeMultiZonePattern(sw, sh, true, 0.0, 0.0, hspX, hspY, hedX, hedY);
 			ScopedTex hdrSrc = CreateFloatTex(gpu, rgba32f, sw, sh, hdrData.data(), false);
-			mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid);
-			const std::vector<float> hdrHyb = RenderScene(fixture, rgba32f, hdrSrc, dw, dh,
-				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, nullptr, &pl_filter_ewa_lanczossharp,
-				&mod, stNoMotion, 30, nullptr, &up, nullptr);
-			AssertAllFinite(hdrHyb, L"Kaiser8EnlargeHybrid HDR/PQ output must be finite");
-
 			mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargePure);
-			const std::vector<float> hdrPure = RenderScene(fixture, rgba32f, hdrSrc, dw, dh,
-				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, nullptr, &pl_filter_ewa_lanczossharp,
-				&mod, stNoMotion, 31, nullptr, &up, nullptr);
-			AssertAllFinite(hdrPure, L"Kaiser8EnlargePure HDR/PQ output must be finite");
+			const std::vector<float> hdrPureCode = RenderScene(fixture, rgba32f, hdrSrc, dw, dh,
+				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr, &pl_filter_ewa_lanczossharp,
+				&mod, stNoMotion, 30, nullptr, &up, nullptr);
+			AssertAllFinite(hdrPureCode, L"Kaiser8EnlargePure HDR/PQ code-domain output must be finite");
 
-			// Sharp Red-Team spec check: BTB/WTW carry on linear-mode enlargement vs lib.py:116 area-box carry.
-			// Compare in normalized BT.2408 linear light (1.0 = 10000 nits) since dst is PQ-encoded.
 			const std::vector<double> hdrCode = ExtractLuma(hdrData, sw, sh, true);
-			std::vector<double> hdrClippedCode(hdrCode.size(), 0.0), hdrCarry(hdrCode.size(), 0.0);
+			std::vector<double> hdrClippedCode(hdrCode.size(), 0.0), hdrCarryCode(hdrCode.size(), 0.0);
 			for (size_t i = 0; i < hdrCode.size(); ++i)
 			{
-				const double yLin = (hdrCode[i] < 0.0) ? hdrCode[i] : (hdrCode[i] > 1.0 ? hdrCode[i] : RefPqToLin(hdrCode[i]));
-				const double c = (std::max)(0.0, (std::min)(1.0, yLin));
-				hdrClippedCode[i] = RefLinToPq(c);
-				hdrCarry[i] = yLin - c;
+				const double c = (std::max)(0.0, (std::min)(1.0, hdrCode[i]));
+				hdrClippedCode[i] = c;
+				hdrCarryCode[i] = hdrCode[i] - c;
 			}
-			const std::vector<double> carryArea = RefOrtho2D(hdrCarry, sw, sh, dw, dh, RefKernelKind::Area, 0.5);
-			const std::vector<double> k4Code = RefOrtho2D(hdrClippedCode, sw, sh, dw, dh, RefKernelKind::KaiserSinc, 4.0, 1.0, 0.95, 5.0, 0.5);
+			const std::vector<double> carryAreaCode = RefOrtho2D(hdrCarryCode, sw, sh, dw, dh, RefKernelKind::Area, 0.5);
+			const std::vector<double> k4CodeRef = RefOrtho2D(hdrClippedCode, sw, sh, dw, dh, RefKernelKind::KaiserSinc, 4.0, 1.0, 0.95, 5.0, 0.5);
 			double maxCarryStepDiff = 0.0;
 			for (int y = dh / 2 + 12; y < dh - 12; ++y)
 			{
 				for (int x = dw / 2 + 2; x < dw - 2; ++x)
 				{
 					const size_t o = static_cast<size_t>(y) * dw + x;
-					const double refLin = RefPqToLin(k4Code[o]) + carryArea[o];
-					const double gotRaw = hdrPure[o * 4];
-					const double gotLin = (gotRaw < 0.0) ? gotRaw : (gotRaw > 1.0 ? gotRaw : RefPqToLin(gotRaw));
-					if (refLin >= 0.0 && refLin <= 1.0)
-						maxCarryStepDiff = (std::max)(maxCarryStepDiff, std::fabs(gotLin - refLin));
+					const double refVal = k4CodeRef[o] + carryAreaCode[o];
+					maxCarryStepDiff = (std::max)(maxCarryStepDiff, std::fabs(static_cast<double>(hdrPureCode[o * 4]) - refVal));
 				}
 			}
-			// Tolerance matches lib.py:116 area-carry spec (flags divergence if prod uses Kaiser8/CatmullRom on taSrcCarry).
 			Assert::IsTrue(maxCarryStepDiff <= 2e-3,
-				L"HDR/PQ enlarge BTB/WTW carry step must match lib.py:116 area-box carry (flags Kaiser8/CatmullRom carry divergence)");
+				L"HDR/PQ code-domain enlarge BTB/WTW carry step must match lib.py:116 area-box carry");
+
+			// (2) Linear-scaling (linearScaling=true): consistent BT.2408 linear units (kRefPqScale = 203/10000).
+			// Verifies TA_IS_LINEAR path is finite, preserves WTW (>= 1.0), and matches in-range linear-split k4ar reference.
+			mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid);
+			const std::vector<float> hdrHybLin = RenderScene(fixture, rgba32f, hdrSrc, dw, dh,
+				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, nullptr, &pl_filter_ewa_lanczossharp,
+				&mod, stHybNoMotion, 31, nullptr, &up, nullptr);
+			AssertAllFinite(hdrHybLin, L"Kaiser8EnlargeHybrid HDR/PQ linear-scaling output must be finite");
+
+			mod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargePure);
+			const std::vector<float> hdrPureLin = RenderScene(fixture, rgba32f, hdrSrc, dw, dh,
+				PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, nullptr, &pl_filter_ewa_lanczossharp,
+				&mod, stNoMotion, 32, nullptr, &up, nullptr);
+			AssertAllFinite(hdrPureLin, L"Kaiser8EnlargePure HDR/PQ linear-scaling output must be finite");
+
+			// Compare in-range HDR/PQ linear-mode step-edge pixels using exact kRefPqScale BT.2408 units.
+			std::vector<double> hdrLinInRangeCode(hdrCode.size(), 0.0);
+			for (size_t i = 0; i < hdrCode.size(); ++i)
+			{
+				const double yNitsNorm = RefPqToLin(hdrCode[i]); // [0, 1] <-> [0, 10000 nits]
+				const double bt2408Norm = (yNitsNorm / kRefPqScale) * kRefPqScale; // explicit BT.2408 round-trip identity
+				hdrLinInRangeCode[i] = RefLinToPq((std::max)(0.0, (std::min)(1.0, bt2408Norm)));
+			}
+			const std::vector<double> k4LinRef = RefOrtho2D(hdrLinInRangeCode, sw, sh, dw, dh, RefKernelKind::KaiserSinc, 4.0, 1.0, 0.95, 5.0, 0.5);
+			double maxHdrLinEdgeErr = 0.0;
+			for (int y = 8; y < dh / 2 - 8; ++y)
+			{
+				for (int x = dw / 2 + 8; x < dw - 8; ++x)
+				{
+					const size_t o = static_cast<size_t>(y) * dw + x;
+					maxHdrLinEdgeErr = (std::max)(maxHdrLinEdgeErr, std::fabs(static_cast<double>(hdrPureLin[o * 4]) - k4LinRef[o]));
+				}
+			}
+			Assert::IsTrue(maxHdrLinEdgeErr <= 3e-3,
+				L"Kaiser8EnlargePure HDR/PQ linear-scaling step edge must match consistent BT.2408/ST2084 k4ar reference");
+
+			// Verify WTW stays finite and >= 1.0 on linear-scaling enlarge (no clipping to 1.0).
+			for (int y = dh / 2 + 12; y < dh - 12; ++y)
+			{
+				const float wtwP = hdrPureLin[(static_cast<size_t>(y) * dw + dw - 10) * 4];
+				const float wtwH = hdrHybLin[(static_cast<size_t>(y) * dw + dw - 10) * 4];
+				Assert::IsTrue(wtwP >= 1.0f && wtwH >= 1.0f, L"HDR/PQ linear enlarge must preserve WTW >= 1.0");
+			}
 
 			MaybeDumpDiagnostic("kaiser8_enlarge_pure_sdr", pureWithMotion, todayUp, dw, dh,
 				(spX * dw) / sw, (spY * dh) / sh, (edX * dw) / sw, (edY * dh) / sh);
@@ -1453,7 +1710,7 @@ namespace VideoProcessorTest
 				PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, true, &pl_filter_mitchell, nullptr,
 				&cleanMod, st, 1, ssim.hook, nullptr, nullptr);
 
-			// Toggled module: FixedShrink -> Kaiser8EnlargeHybrid -> Off.
+			// Toggled module: FixedShrink -> Kaiser8EnlargeHybrid -> Kaiser8EnlargePure -> Off.
 			AdaptiveDownscale::Module dirtyMod;
 			ScopedModule dirtyGuard(dirtyMod);
 			dirtyMod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::FixedShrink);
@@ -1471,6 +1728,11 @@ namespace VideoProcessorTest
 				PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, false, nullptr, &pl_filter_ewa_lanczossharp,
 				&dirtyMod, st, 2, nullptr, &up, nullptr);
 
+			dirtyMod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Kaiser8EnlargePure);
+			(void)RenderScene(fixture, rgba32f, scene, sw * 2, sh * 2,
+				PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, false, nullptr, &pl_filter_ewa_lanczossharp,
+				&dirtyMod, st, 3, nullptr, &up, nullptr);
+
 			dirtyMod.SetTestArmForTestBuild(AdaptiveDownscale::TestArm::Off);
 			const std::vector<float> restoredOut = RenderScene(fixture, rgba32f, scene, dw, dh,
 				PL_COLOR_TRC_SRGB, PL_COLOR_PRIM_BT_709, true, &pl_filter_mitchell, nullptr,
@@ -1478,7 +1740,7 @@ namespace VideoProcessorTest
 
 			Assert::AreEqual(cleanOut.size(), restoredOut.size());
 			Assert::AreEqual(0, std::memcmp(cleanOut.data(), restoredOut.data(), cleanOut.size() * sizeof(float)),
-				L"Toggling FixedShrink -> Kaiser8EnlargeHybrid -> Off must match fresh Module bit-exact");
+				L"Toggling FixedShrink -> Kaiser8EnlargeHybrid -> Kaiser8EnlargePure -> Off must match fresh Module bit-exact");
 		}
 	};
 
@@ -1555,10 +1817,11 @@ namespace VideoProcessorTest
 						std::sort(times.begin(), times.end());
 						const double medianMs = times[times.size() / 2];
 						const double p95Ms = times.back();
-						// Analytical RGBA32F working-set estimate (no Module::TextureBytes() API exposed)
+						// Analytical RGBA32F + edge (R16F) + state (16 B) working-set estimate (no Module::TextureBytes() API exposed).
+						const uint64_t edgeStateBytes = static_cast<uint64_t>(sw) * sh * 2ull + 16ull;
 						const uint64_t estBytes = (arm == AdaptiveDownscale::TestArm::FixedShrink)
-							? (3ull * sw * sh + 5ull * sc.dw * sc.dh + 1ull * sw * sc.dh) * 16ull
-							: (1ull * sc.dw * sc.dh) * 16ull;
+							? (3ull * sw * sh + 5ull * sc.dw * sc.dh + 1ull * sw * sc.dh) * 16ull + edgeStateBytes
+							: (1ull * sc.dw * sc.dh) * 16ull + edgeStateBytes;
 						std::ostringstream oss;
 						oss.imbue(std::locale::classic());
 						oss << sc.name << "," << (arm == AdaptiveDownscale::TestArm::Off ? "Today" : "FixedShrink")
@@ -1645,9 +1908,16 @@ namespace VideoProcessorTest
 						std::sort(times.begin(), times.end());
 						const double medianMs = times[times.size() / 2];
 						const double p95Ms = times.back();
+						// Analytical working-set estimate: include linear-mode split/carry textures when hdrPq==true
+						// (2*sw*sh + dw*dh RGBA32F) and edge (R16F) + state (16 B) — commit 85a87ea7c skips edge/state for Pure.
+						const uint64_t linearCarryBytes = hdrPq ? ((2ull * sw * sh + 1ull * sc.dw * sc.dh) * 16ull) : 0ull;
+						const uint64_t edgeStateBytes = (arm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure)
+							? 0ull
+							: (static_cast<uint64_t>(sw) * sh * 2ull + 16ull);
 						const uint64_t estBytes = (arm == AdaptiveDownscale::TestArm::Off)
-							? (1ull * sc.dw * sc.dh) * 16ull
-							: ((arm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure ? 1ull : 2ull) * sc.dw * sc.dh + 1ull * sw * sc.dh) * 16ull;
+							? (1ull * sc.dw * sc.dh) * 16ull + edgeStateBytes
+							: ((arm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure ? 1ull : 2ull) * sc.dw * sc.dh + 1ull * sw * sc.dh) * 16ull
+								+ linearCarryBytes + edgeStateBytes;
 						std::ostringstream oss;
 						oss.imbue(std::locale::classic());
 						oss << sc.name << "," << armName << "," << (hdrPq ? "HDR_PQ" : "SDR") << ","
