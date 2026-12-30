@@ -22,7 +22,7 @@ from unittest.mock import patch
 # Enforce pure CPU BEFORE importing torch.
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
-DJ_BASE_ROOT = r"D:\codex\reviews-scratch\dj-base"
+DJ_BASE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DJ_BASE_ROOT not in sys.path:
     sys.path.insert(0, DJ_BASE_ROOT)
 

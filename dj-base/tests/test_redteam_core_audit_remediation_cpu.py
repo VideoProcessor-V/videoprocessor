@@ -42,11 +42,12 @@ import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.dont_write_bytecode = True
 
-DJ_BASE_ROOT = r"D:\codex\reviews-scratch\dj-base"
+DJ_BASE_ROOT = str(Path(__file__).resolve().parent.parent)
 if DJ_BASE_ROOT not in sys.path:
     sys.path.insert(0, DJ_BASE_ROOT)
 
@@ -75,7 +76,12 @@ from stations.station3_things_order import run_station3_things_order
 from stations.station7_limits_checks import run_station7_limits_checks
 
 CPU = torch.device("cpu")
-PREFIX_OPT5_PATH = r"D:\codex\reviews-scratch\layers-options\setL_v5c\opt5_rim.py"
+_EXT_FIXTURES_ROOT = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
+PREFIX_OPT5_PATH = (
+    os.path.join(_EXT_FIXTURES_ROOT, "layers-options", "setL_v5c", "opt5_rim.py")
+    if _EXT_FIXTURES_ROOT
+    else os.path.join("layers-options", "setL_v5c", "opt5_rim.py")
+)
 OPT6B_REFEREE_PATH = os.path.join(DJ_BASE_ROOT, "stations", "opt6b_referee.py")
 
 
@@ -1043,8 +1049,6 @@ class Test06_H11_Station7DiagnosticsPropagation(unittest.TestCase):
 # Item 7: H-12 (Underscore-adjacent AST Lint + Prod Scan) — MUST FAIL RED
 # ==============================================================================
 class Test07_H12_UnderscoreAdjacentASTLint(unittest.TestCase):
-    FORBIDDEN_CLIPS = ("Jockey", "ReadySetGo", "YachtRide", "crowd_run", "park_joy")
-    TIGHT_PLACE_RE = re.compile(r"(?<![A-Za-z0-9])(?:O(?:0[1-9]|1[0-8])|B(?:0[1-9]|1[0-9]|2[0-6]))(?![A-Za-z0-9])")
 
     def test_h12_dj_base_lint_catches_underscore_adjacent_clips_and_places(self):
         """H-12: `TestZeroClipNamesAndSizesASTLint._scan_source` MUST catch all 5 underscore-adjacent
@@ -1122,18 +1126,35 @@ class Test07_H12_UnderscoreAdjacentASTLint(unittest.TestCase):
             if fn.endswith(".py"):
                 targets.append(os.path.join(st_dir, fn))
 
+        try:
+            from ast_lint_helper import FORBIDDEN_CLIP_RES, FORBIDDEN_PLACE_RE, scan_algorithm_source
+        except ImportError:
+            _hp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ast_lint_helper.py")
+            _sp = importlib.util.spec_from_file_location("ast_lint_helper", _hp)
+            assert _sp is not None and _sp.loader is not None
+            _mod = importlib.util.module_from_spec(_sp)
+            _sp.loader.exec_module(_mod)
+            FORBIDDEN_CLIP_RES = _mod.FORBIDDEN_CLIP_RES
+            FORBIDDEN_PLACE_RE = _mod.FORBIDDEN_PLACE_RE
+            scan_algorithm_source = _mod.scan_algorithm_source
+
         hits: List[str] = []
         for path in targets:
             rel = os.path.relpath(path, DJ_BASE_ROOT)
             with open(path, "r", encoding="utf-8") as fh:
                 src = fh.read()
-            for clip in self.FORBIDDEN_CLIPS:
-                for m in re.finditer(rf"(?<![A-Za-z0-9]){re.escape(clip)}(?![A-Za-z0-9])", src, flags=re.IGNORECASE):
+            if os.path.normpath(rel).startswith(os.path.join("stations", "")):
+                hits.extend(scan_algorithm_source(src, rel))
+            else:
+                # Non-algorithm infra files (datasets, ext_modules, metrics, ops, run, etc.)
+                # are checked for clip/place tokens only.
+                for clip, clip_re in FORBIDDEN_CLIP_RES:
+                    for m in clip_re.finditer(src):
+                        ln = src.count("\n", 0, m.start()) + 1
+                        hits.append(f"{rel}:{ln}: forbidden clip token {m.group(0)!r}")
+                for m in FORBIDDEN_PLACE_RE.finditer(src):
                     ln = src.count("\n", 0, m.start()) + 1
-                    hits.append(f"{rel}:{ln}: forbidden clip token {m.group(0)!r}")
-            for m in self.TIGHT_PLACE_RE.finditer(src):
-                ln = src.count("\n", 0, m.start()) + 1
-                hits.append(f"{rel}:{ln}: forbidden place token {m.group(0)!r}")
+                    hits.append(f"{rel}:{ln}: forbidden place token {m.group(0)!r}")
 
         self.assertEqual(hits, [], "H-12 production files contain forbidden clip/place tokens:\n" + "\n".join(hits))
 

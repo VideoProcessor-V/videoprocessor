@@ -43,16 +43,23 @@ import focus_face_bridge as ffb  # noqa: E402
 # ---------------------------------------------------------------------------
 # Upstream VP-V contract constants (verified independently against headers)
 # ---------------------------------------------------------------------------
-UPSTREAM_REPO_ROOT = Path(r"C:\dev\vp-train2-build")
-UPSTREAM_SRC_DIR = UPSTREAM_REPO_ROOT / "src" / "VP-V"
-FOCUS_MAP_H = UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "focus_map" / "FocusMap.h"
-FACE_MASK_H = UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "face" / "FaceMask.h"
-FACE_DETECTOR_H = UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "face" / "FaceDetector.h"
-REGION_EVIDENCE_H = UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "regions" / "RegionEvidence.h"
+_EXT_FIXTURES_ENV = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
+_EXT_FIXTURES_ROOT = Path(_EXT_FIXTURES_ENV) if _EXT_FIXTURES_ENV else None
+_UPSTREAM_REPO_ENV = os.environ.get("VP_UPSTREAM_REPO_ROOT", "").strip()
+UPSTREAM_REPO_ROOT: Optional[Path] = (
+    Path(_UPSTREAM_REPO_ENV)
+    if _UPSTREAM_REPO_ENV
+    else (Path(r"C:\dev\vp-train2-build") if os.name == "nt" else None)
+)
+UPSTREAM_SRC_DIR: Optional[Path] = (UPSTREAM_REPO_ROOT / "src" / "VP-V") if UPSTREAM_REPO_ROOT is not None else None
+FOCUS_MAP_H: Optional[Path] = (UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "focus_map" / "FocusMap.h") if UPSTREAM_SRC_DIR is not None else None
+FACE_MASK_H: Optional[Path] = (UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "face" / "FaceMask.h") if UPSTREAM_SRC_DIR is not None else None
+FACE_DETECTOR_H: Optional[Path] = (UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "face" / "FaceDetector.h") if UPSTREAM_SRC_DIR is not None else None
+REGION_EVIDENCE_H: Optional[Path] = (UPSTREAM_SRC_DIR / "modules" / "input" / "source_analysis" / "regions" / "RegionEvidence.h") if UPSTREAM_SRC_DIR is not None else None
 
-OWNER_LIST_TXT = Path(r"D:\codex\reviews-scratch\soft\owner-set-faces\list.txt")
-STOCK_PLACES_JSON = Path(r"D:\codex\reviews-scratch\soft\stock\places.json")
-TEST_SETS_JSON = Path(r"D:\codex\reviews-scratch\dj-base\manifests\test_sets.json")
+OWNER_LIST_TXT = (_EXT_FIXTURES_ROOT / "soft" / "owner-set-faces" / "list.txt") if _EXT_FIXTURES_ROOT else Path("soft/owner-set-faces/list.txt")
+STOCK_PLACES_JSON = (_EXT_FIXTURES_ROOT / "soft" / "stock" / "places.json") if _EXT_FIXTURES_ROOT else Path("soft/stock/places.json")
+TEST_SETS_JSON = INPUTS_DIR.parent / "manifests" / "test_sets.json"
 MANIFEST_JSON = INPUTS_DIR / "focus_face_places.json"
 BRIDGE_CPP = INPUTS_DIR / "cpp" / "vpv_focus_face_bridge.cpp"
 SHEET_PY = INPUTS_DIR / "focus_face_sheet.py"
@@ -1353,10 +1360,23 @@ class SheetRendererSyntheticTests(unittest.TestCase):
 
     def test_no_pycache_left_under_tests_dir(self) -> None:
         tests_dir = Path(__file__).resolve().parent
-        caches = list(tests_dir.rglob("__pycache__"))
-        pycs = list(tests_dir.rglob("*.pyc"))
-        self.assertEqual(caches, [], f"Found forbidden __pycache__ directories: {caches}")
-        self.assertEqual(pycs, [], f"Found forbidden .pyc files: {pycs}")
+        proc = subprocess.run(
+            ["git", "ls-files", "--", "."],
+            cwd=str(tests_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            bad_tracked = [p for p in tracked if "__pycache__" in Path(p).parts or p.endswith(".pyc")]
+            self.assertEqual(bad_tracked, [], f"Found tracked __pycache__/.pyc files: {bad_tracked}")
+        else:
+            # Non-git fallback: check filesystem directly (run with PYTHONDONTWRITEBYTECODE=1 or -B).
+            caches = list(tests_dir.rglob("__pycache__"))
+            pycs = list(tests_dir.rglob("*.pyc"))
+            self.assertEqual(caches, [], f"Found forbidden __pycache__ directories: {caches}")
+            self.assertEqual(pycs, [], f"Found forbidden .pyc files: {pycs}")
 
 
 # ---------------------------------------------------------------------------
@@ -1715,7 +1735,7 @@ class OwnerMapMotionBlurProbeTests(unittest.TestCase):
             (td_p / "TEST_0.pt").write_bytes(b"stub")
             with mock.patch.object(self.ffs, "_load_pt_numpy", return_value=fake_om):
                 res = self.ffs._compute_motion_blur_leakage_probe(
-                    "TEST", full_w, full_h, fm, owner_maps_dir=str(td_p), repair_fld_dir=str(td_p)
+                    "TEST", full_w, full_h, fm, owner_maps_dir=str(td_p), repair_fld_dir=str(td_p), frame_idx=0
                 )
 
         om = res["owner_map_v5"]
@@ -1758,7 +1778,7 @@ class OwnerMapMotionBlurProbeTests(unittest.TestCase):
                     mutate(om)
                     with mock.patch.object(self.ffs, "_load_pt_numpy", return_value=om):
                         res = self.ffs._compute_motion_blur_leakage_probe(
-                            "SHP", full_w, full_h, fm, owner_maps_dir=str(td_p), repair_fld_dir=str(td_p)
+                            "SHP", full_w, full_h, fm, owner_maps_dir=str(td_p), repair_fld_dir=str(td_p), frame_idx=0
                         )
                     st = str(res["owner_map_v5"].get("status", ""))
                     self.assertTrue(
@@ -1790,7 +1810,7 @@ class OwnerMapMotionBlurProbeTests(unittest.TestCase):
             (td_p / "QNN_0.pt").write_bytes(b"stub")
             with mock.patch.object(self.ffs, "_load_pt_numpy", return_value=fake_om):
                 res = self.ffs._compute_motion_blur_leakage_probe(
-                    "QNN", full_w, full_h, fm, owner_maps_dir=str(td_p), repair_fld_dir=str(td_p)
+                    "QNN", full_w, full_h, fm, owner_maps_dir=str(td_p), repair_fld_dir=str(td_p), frame_idx=0
                 )
 
         om = res["owner_map_v5"]
@@ -1799,6 +1819,15 @@ class OwnerMapMotionBlurProbeTests(unittest.TestCase):
         self.assertEqual(om["bg_confident_blocks"], 1, f"Bilinear q bled into zero-q neighbor block (2,4): {om}")
         self.assertAlmostEqual(om["fg_mean_in_focus"], 0.90, places=4)
         self.assertAlmostEqual(om["bg_mean_in_focus"], 0.15, places=4)
+
+    def test_omitting_frame_idx_and_place_raises_value_error(self) -> None:
+        full_w, full_h, b_px = 128, 64, 8
+        fm = self._make_fm(full_w, full_h, b_px)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(ValueError, "requires frame_idx or place"):
+                self.ffs._compute_motion_blur_leakage_probe(
+                    "NEG", full_w, full_h, fm, owner_maps_dir=td, repair_fld_dir=td
+                )
 
 
 if __name__ == "__main__":

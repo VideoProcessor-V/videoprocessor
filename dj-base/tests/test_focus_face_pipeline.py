@@ -2064,10 +2064,12 @@ print(json.dumps({{
         self.assertGreater(row_m4["vote_rate_pct"], 25.0)
         self.assertTrue(any(issubclass(w.category, UserWarning) for w in caught_eval))
 
-        # L3: entry39_verify_all.py bullet #2 prose matches measured 4K p90 tails (1.129 / 2.026 px)
-        e39_txt = (_RESULTS_FG_DIR / "entry39_verify_all.py").read_text(encoding="utf-8")
-        self.assertIn("1.129 px (Jockey_247)", e39_txt)
-        self.assertIn("2.026 px (O04)", e39_txt)
+        # L3: entry39_verify_all.py contains measured 4K p90 tails without brittle raw clip-name coupling
+        e39_path = _RESULTS_FG_DIR / "entry39_verify_all.py"
+        self.assertTrue(e39_path.is_file(), f"Missing {e39_path}")
+        e39_txt = e39_path.read_text(encoding="utf-8")
+        self.assertIn("1.129 px", e39_txt)
+        self.assertIn("2.026 px", e39_txt)
 
         # L4: GrabCut cv2.error & area-rejection both emit UserWarning (alongside stderr)
         place_gc = {"place_id": "syn_l4", "category": "sharp_over_blurred_room", "sharp_roi_norm": [0.25, 0.20, 0.75, 0.80]}

@@ -1490,7 +1490,7 @@ class TestBitForBitParityAgainstFrozenL12CPU(unittest.TestCase):
         src_live, _ = make_synthetic_moving_scene(H_h, W_h)
 
         # Load frozen_L12/setL modules cleanly into isolated temporary module names on CPU
-        l12_dir = r"D:\codex\reviews-scratch\soft\owner\frozen_L12\setL"
+        l12_dir = os.path.join(os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", ""), "soft", "owner", "frozen_L12", "setL")
         saved_mods = {
             nm: sys.modules.pop(nm, None)
             for nm in ("field", "cam", "wall", "owner", "stiff", "own_plain", "plain")
@@ -1663,7 +1663,7 @@ class TestBitForBitParityAgainstFrozenL12CPU(unittest.TestCase):
         on CPU synthetic tensors for BOTH s=0.4 (forward) and s=0.8 (mirrored), NOT tautologically."""
         H_h, W_h = 32, 48
         src, _ = make_synthetic_moving_scene(H_h, W_h)
-        fp_dir = r"D:\codex\reviews-scratch\soft\behind\frozen_plain"
+        fp_dir = os.path.join(os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", ""), "soft", "behind", "frozen_plain")
         with open(os.path.join(fp_dir, "KEPT.txt"), encoding="utf-8") as fh:
             kept_str = fh.read().strip()
         kept_opts = eval(f"dict({kept_str})")
@@ -1853,7 +1853,7 @@ class TestMetricsFlickerAndSheetsCPU(unittest.TestCase):
             if pk == "local_maps_dir":
                 continue
             self.assertTrue(os.path.exists(pval), f"Manifest path {pk}={pval!r} does not exist on disk!")
-        self.assertTrue(os.path.isfile(r"D:\codex\reviews-scratch\soft\owner\frozen_L12\lk.sh"))
+        self.assertTrue(os.path.isfile(os.path.join(os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", ""), "soft", "owner", "frozen_L12", "lk.sh")))
 
         # 2. End-to-end run_evaluation on a synthetic 5-frame sequence with flicker_k0=0 + made_figure row
         src_base, _ = make_synthetic_moving_scene(32, 48, n_frames=5)

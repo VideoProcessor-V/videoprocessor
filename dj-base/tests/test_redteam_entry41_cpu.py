@@ -27,7 +27,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["ME_DEV"] = "cpu"
 sys.dont_write_bytecode = True
 
-DJ_BASE_ROOT = r"D:\codex\reviews-scratch\dj-base"
+DJ_BASE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DJ_BASE_ROOT not in sys.path:
     sys.path.insert(0, DJ_BASE_ROOT)
 
@@ -51,10 +51,11 @@ from stations.station5_background import run_station5_background
 from stations.station6_drawing import run_station6_drawing
 
 CPU = torch.device("cpu")
-PREFIX_OPT5_PATH = r"D:\codex\reviews-scratch\layers-options\setL_v5c\opt5_rim.py"
-EXPECTED_PATCHED_OPT5_PATH = r"D:\codex\reviews-scratch\dj-base\stations\opt5_rim.py"
-FROZEN_M_PLUG_PATH = r"D:\codex\reviews-scratch\soft\repair\frozen_M\plug.py"
-FLD_DIR = r"D:\codex\reviews-scratch\soft\repair\fld"
+_EXT_FIXTURES_ROOT = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
+PREFIX_OPT5_PATH = os.path.join(_EXT_FIXTURES_ROOT, "layers-options", "setL_v5c", "opt5_rim.py") if _EXT_FIXTURES_ROOT else os.path.join("layers-options", "setL_v5c", "opt5_rim.py")
+EXPECTED_PATCHED_OPT5_PATH = os.path.join(DJ_BASE_ROOT, "stations", "opt5_rim.py")
+FROZEN_M_PLUG_PATH = os.path.join(_EXT_FIXTURES_ROOT, "soft", "repair", "frozen_M", "plug.py") if _EXT_FIXTURES_ROOT else os.path.join("soft", "repair", "frozen_M", "plug.py")
+FLD_DIR = os.path.join(_EXT_FIXTURES_ROOT, "soft", "repair", "fld") if _EXT_FIXTURES_ROOT else os.path.join("soft", "repair", "fld")
 
 
 def _load_readonly_module(unique_name: str, file_path: str) -> Any:

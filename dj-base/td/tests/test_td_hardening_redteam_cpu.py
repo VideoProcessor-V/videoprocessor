@@ -29,7 +29,7 @@ _TD_DIR = os.path.dirname(_TESTS_DIR)
 _TD_PARENT = os.path.dirname(_TD_DIR)
 if _TD_PARENT not in sys.path:
     sys.path.insert(0, _TD_PARENT)
-_DJ_BASE = r"D:\codex\reviews-scratch\dj-base"
+_DJ_BASE = os.environ.get("DJ_BASE_DIR", r"D:\codex\reviews-scratch\dj-base")
 if os.path.isdir(_DJ_BASE) and _DJ_BASE not in sys.path:
     sys.path.insert(0, _DJ_BASE)
 
@@ -116,7 +116,7 @@ from td.t4_detail import run_station_t4_detail
 from td.t5_guards import clear_t5_guards
 
 CPU = torch.device("cpu")
-VPV_BUILD_REPO_ROOT = r"C:\dev\vp-train2-build"
+VPV_BUILD_REPO_ROOT = os.environ.get("VPV_BUILD_REPO_ROOT", r"C:\dev\vp-train2-build")
 
 
 def _read_git_head_prefix(repo_root: str, length: int = 9) -> str:
@@ -2341,6 +2341,9 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
             captured_ft_cols.append(dict(src_cols_arg))
             return {"report_paths": {"md": "mock.md", "csv": "mock.csv", "json": "mock.json"}, "rows": []}
 
+        # C3 is a CLI argument-forwarding unit test (mocks run_vpv_multiframe_grain_split and run_first_table
+        # to verify default CLI wiring without --no-multiframe). Real C++ bridge execution is verified in
+        # test_r02, test_r03, and test_r20.
         with tempfile.TemporaryDirectory(prefix="td_r11_cli_mf_") as cli_dir2:
             with mock.patch(
                 "td.grain_split_bridge.run_vpv_multiframe_grain_split", side_effect=_fake_mf_split
@@ -2937,11 +2940,13 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
 
         p2f = manifest["part_2f_pulse_breathing_prepared"]
         p2f_txt = json.dumps(p2f)
-        for req_tok in ("D:\\\\hfr\\\\breathing", "orig.yuv", "dec24.yuv", "dec32.yuv", "types24.txt", "types32.txt", "mer_smoke", "elf_tango"):
+        breathing_root = os.environ.get("TD_BREATHING_DIR", r"D:\hfr\breathing")
+        breathing_tok = json.dumps(breathing_root)[1:-1]
+        for req_tok in (breathing_tok, "orig.yuv", "dec24.yuv", "dec32.yuv", "types24.txt", "types32.txt", "mer_smoke", "elf_tango"):
             self.assertIn(req_tok, p2f_txt, f"part_2f_pulse_breathing_prepared missing required reference {req_tok}")
 
         for breath_fn in ("orig.yuv", "dec24.yuv", "dec32.yuv", "types24.txt", "types32.txt"):
-            self.assertTrue(os.path.isfile(os.path.join(r"D:\hfr\breathing", breath_fn)))
+            self.assertTrue(os.path.isfile(os.path.join(breathing_root, breath_fn)))
 
         # Verify all referenced local file paths in part_2f exist on disk (including ordinary/poor streams & CSV frame types)
         def _collect_existing_paths(node: Any) -> List[str]:
@@ -3115,6 +3120,30 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
                             self.assertTrue(math.isfinite(float(row_i[k_pat])))
                         else:
                             self.assertIsNone(row_i[k_pat], f"Expected None {k_pat!r} when N/A (<2 keyframes)")
+                    # Row dicts currently carry mean kf_abs_jump_*; direct measure_keyframe_pulsing(...) assertions below check max_abs_jump_pct >= mean_abs_jump_pct unconditionally.
+                    if expect_measured and f"kf_max_abs_jump_{bk}_pct" in row_i and row_i[f"kf_max_abs_jump_{bk}_pct"] is not None:
+                        max_j = float(row_i[f"kf_max_abs_jump_{bk}_pct"])
+                        self.assertTrue(math.isfinite(max_j))
+                        self.assertGreaterEqual(max_j, float(row_i[f"kf_abs_jump_{bk}_pct"]))
+
+        def _assert_kf_md_table(md_text: str, rows_arg: Sequence[Dict[str, Any]]) -> None:
+            self.assertIn("KF Jump", md_text)
+            self.assertIn("KF Abs Jump H/M/L", md_text)
+            self.assertIn("KF Slope", md_text)
+            hdr_lines = [ln for ln in md_text.splitlines() if ln.startswith("| Label |")]
+            self.assertEqual(len(hdr_lines), 1)
+            hdr_cells = [c.strip() for c in hdr_lines[0].strip().strip("|").split("|")]
+            kf_abs_idx = hdr_cells.index("KF Abs Jump H/M/L")
+            for row_i in rows_arg:
+                exp_abs = f"{row_i['kf_abs_jump_H_pct']}/{row_i['kf_abs_jump_M_pct']}/{row_i['kf_abs_jump_L_pct']}"
+                matched = [
+                    ln for ln in md_text.splitlines()
+                    if ln.startswith(f"| {row_i.get('label', '')} |")
+                    and [c.strip() for c in ln.strip().strip("|").split("|")][kf_abs_idx] == exp_abs
+                ]
+                self.assertGreaterEqual(
+                    len(matched), 1, f"Missing KF Abs Jump H/M/L cell {exp_abs!r} in Markdown table for {row_i.get('label')}"
+                )
 
         with tempfile.TemporaryDirectory(prefix="td_r14_h1_") as h1_dir:
             # 1) run_part_a_evaluation: codec=None (<2 KFs) vs codec="libx264" (>=2 KFs, make_sheets=True)
@@ -3159,8 +3188,7 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
                 self.assertTrue(os.path.isfile(str(out_p)), f"Missing keyframe row sheet from Part A: {out_p}")
             with open(res_a_kf["report_paths"]["md"], "r", encoding="utf-8") as fh:
                 md_a = fh.read()
-            self.assertIn("KF Jump", md_a)
-            self.assertIn("KF Slope", md_a)
+            _assert_kf_md_table(md_a, res_a_kf["rows"])
 
             # 2) run_part_b_evaluation: codec=None (<2 KFs) vs codec="libx264" (>=2 KFs, make_sheets=True)
             res_b_nokf = run_part_b_evaluation(
@@ -3204,8 +3232,7 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
                 self.assertTrue(os.path.isfile(str(out_p)), f"Missing keyframe row sheet from Part B: {out_p}")
             with open(res_b_kf["report_paths"]["md"], "r", encoding="utf-8") as fh:
                 md_b = fh.read()
-            self.assertIn("KF Jump", md_b)
-            self.assertIn("KF Slope", md_b)
+            _assert_kf_md_table(md_b, res_b_kf["rows"])
 
             # 3) run_first_table (pure-Python config slice so ZERO cl.exe triggers): <2 KFs vs >=2 KFs + make_sheets=True!
             seq_ft = generate_exact_motion_sequence("slow_part_pixel_pan", height=64, width=96, n_frames=9, seed=5414)
@@ -3253,8 +3280,18 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
                 self.assertTrue(os.path.isfile(str(out_p)), f"Missing keyframe row sheet from first_table: {out_p}")
             with open(res_ft_kf["report_paths"]["md"], "r", encoding="utf-8") as fh:
                 md_ft = fh.read()
-            self.assertIn("KF Jump", md_ft)
-            self.assertIn("KF Slope", md_ft)
+            _assert_kf_md_table(md_ft, res_ft_kf["rows"])
+            from td.metrics_td import measure_keyframe_pulsing
+            kp_ft = measure_keyframe_pulsing(
+                [f.clean_y for f in b_ft_kf.split_frames],
+                keyframe_indices=list(b_ft_kf.keyframe_indices),
+                orig_frames_y=[f[0] for f in b_ft_kf.seq.orig_frames],
+            )
+            for bk in ("H", "M", "L"):
+                max_j = float(kp_ft[bk]["max_abs_jump_pct"])
+                mean_j = float(kp_ft[bk]["mean_abs_jump_pct"])
+                self.assertTrue(math.isfinite(max_j))
+                self.assertGreaterEqual(max_j, mean_j)
 
     # ------------------------------------------------------------------
     # 15. [H2 & H4] Keyframe Pulsing Sign Cancellation / Wipe / Partial GOP / Unreferenced + Flat-Film Steadiness
@@ -4416,6 +4453,10 @@ class TestTdHardeningRedTeamCpu(unittest.TestCase):
         self.assertEqual(int(sp_cut_fade[6].back_frames), 0, "H6: TDG2 cut at frame 6 must reset back_frames == 0!")
         self.assertEqual(int(sp_cut_fade[5].ahead_frames), 0, "H6: TDG2 cut at frame 6 must prevent frame 5 ahead leakage!")
         self.assertGreater(int(sp_uncut[6].back_frames), 0, "H6 negative control: cuts=[] pulls pre-cut back frames at frame 6")
+        self.assertEqual(int(sp_cut_fade[9].back_frames), 0, "F3-01: TDG2 fade at frame 9 must reset back_frames == 0!")
+        self.assertEqual(int(sp_cut_fade[9].ahead_frames), 0, "F3-01: TDG2 fade at frame 9 must reset ahead_frames == 0!")
+        self.assertGreater(int(sp_uncut[9].back_frames), 0, "F3-01 negative control: fading=[] pulls back frames at frame 9")
+        self.assertGreater(int(sp_uncut[9].ahead_frames), 0, "F3-01 negative control: fading=[] pulls ahead frames at frame 9")
         for fi, sp_f in enumerate(sp_cut_fade):
             self.assertEqual(sp_f.law_version, 5)
             self.assertEqual(int(sp_f.nonfinite_pixels), 0, f"H13: non-finite pixels at frame {fi}")

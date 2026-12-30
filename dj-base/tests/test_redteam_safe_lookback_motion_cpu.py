@@ -14,12 +14,13 @@ import os
 import re
 import sys
 import unittest
+from pathlib import Path
 from typing import Dict, List, Tuple
 from unittest import mock
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
-DJ_ROOT = r"D:\codex\reviews-scratch\dj-base"
+DJ_ROOT = str(Path(__file__).resolve().parent.parent)
 if DJ_ROOT not in sys.path:
     sys.path.insert(0, DJ_ROOT)
 
@@ -34,8 +35,9 @@ from stations import station4_thing_motion as st4
 
 CPU = torch.device("cpu")
 
-JOCKEY_PATH = r"D:\codex\reviews-scratch\soft\owner\maps\v5\Jockey_593_0.pt"
-B21_DIR = r"D:\codex\reviews-scratch\soft\stock\own_film\fields"
+_EXT_FIXTURES_ROOT = os.environ.get("DJ_BASE_EXTERNAL_FIXTURES", "").strip()
+JOCKEY_PATH = os.path.join(_EXT_FIXTURES_ROOT, "soft", "owner", "maps", "v5", "Jockey_593_0.pt") if _EXT_FIXTURES_ROOT else os.path.join("soft", "owner", "maps", "v5", "Jockey_593_0.pt")
+B21_DIR = os.path.join(_EXT_FIXTURES_ROOT, "soft", "stock", "own_film", "fields") if _EXT_FIXTURES_ROOT else os.path.join("soft", "stock", "own_film", "fields")
 
 
 # ---------------------------------------------------------------------------
@@ -1746,6 +1748,47 @@ class Test4RealCachedFieldsCPU(unittest.TestCase):
             f"{label}: cleaned smooth in-bounds subset max residual={smooth_clean_max:.4f} >= 0.5 px",
         )
 
+    def test_synthetic_ghost_root_rejected_cpu(self) -> None:
+        """Verify safe_back_lookback triggers cross_seam/is_ghost when probing across a seam
+        into an orientation-reversing fold (det_c <= 0.0), rejects jumping into the fold,
+        and converges cleanly on the contractive plateau."""
+        h, w = 24, 64
+        grid = ops.get_grid(h, w, CPU)
+        t_val = 0.5
+        # 1D x-motion field (pixel centers at x = arange(w) + 0.5):
+        #   - right contractive plateau (x >= 16.5): m_x = 6.0 (det = 1.0 > 0, rho = 0.0 < 1.0).
+        #   - orientation-reversing fold (11.5 <= x < 16.5): linear ramp from 26.0 down to 6.0
+        #     (slope dm_x/dx = -4.0 -> det_c = 1 + 0.5 * (-4.0) = -1.0 <= 0.0).
+        #   - left plateau (x < 11.5): m_x = 26.0.
+        # For near-seam plateau queries (Xh in [17.0, 18.5]), bv=(6.0,0) is contractive and
+        # the initial Newton step (Xh - 3.0) / relaxed FP step (Xh - 2.1) probe directly across
+        # x = 16 into the det_c <= 0.0 fold where ~ops.like(vc_s, bv_safe) holds.
+        m = torch.zeros((2, h, w), dtype=torch.float32, device=CPU)
+        xs = torch.arange(w, dtype=torch.float32, device=CPU) + 0.5
+        mx = torch.clamp(6.0 + 4.0 * (16.5 - xs), min=6.0, max=26.0)
+        m[0, :, :] = mx[None, :]
+        xo, yo, diag = slm.safe_back_lookback(m, t_val, grid, n=8, return_masks=True, compute_diagnostics=True)
+
+        # Near-seam plateau queries MUST trigger discontinuity/ghost detection and refuse the fold.
+        seam_mask = (grid.Xh >= 17.5) & (grid.Xh <= 18.5) & (grid.Yh >= 4.0) & (grid.Yh <= h - 4.0)
+        self.assertGreater(int(seam_mask.sum().item()), 0)
+        self.assertTrue(torch.isfinite(xo[seam_mask]).all() and torch.isfinite(yo[seam_mask]).all())
+        self.assertTrue(
+            bool(diag["discont_mask"][seam_mask].any().item()),
+            "Expected near-seam plateau queries to trigger cross_seam/discont_mask when probing the fold",
+        )
+        self.assertTrue(
+            bool((xo[seam_mask] >= 16.5).all().item()),
+            f"Near-seam pixel jumped into orientation-reversing ghost fold: min_x={float(xo[seam_mask].min().item()):.3f}",
+        )
+
+        # Far-right plateau pixels stay on the contractive branch and converge to Xh - t * 6.0.
+        plat_mask = (grid.Xh >= 22.0) & (grid.Xh <= 48.0) & (grid.Yh >= 4.0) & (grid.Yh <= h - 4.0)
+        self.assertGreater(int(plat_mask.sum().item()), 0)
+        expected_x = grid.Xh[plat_mask] - t_val * 6.0
+        max_err = float((xo[plat_mask] - expected_x).abs().max().item())
+        self.assertLess(max_err, 1e-3, f"Plateau failed to converge to nearby root: max_err={max_err:.6f}")
+
     def test_real_jockey_593_cpu(self) -> None:
         self.assertTrue(os.path.exists(JOCKEY_PATH), f"Missing real cached field: {JOCKEY_PATH}")
         data = torch.load(JOCKEY_PATH, map_location="cpu", weights_only=False)
@@ -1774,27 +1817,18 @@ class Test4RealCachedFieldsCPU(unittest.TestCase):
 # Test 5: AST Lint Check on stations/safe_lookback_motion.py
 # ---------------------------------------------------------------------------
 class Test5ASTLintSafeLookbackModule(unittest.TestCase):
-    FORBIDDEN_CLIPS = ("Jockey", "ReadySetGo", "YachtRide", "crowd_run", "park_joy")
-    FORBIDDEN_PLACE_RE = re.compile(r"(?<![A-Za-z0-9])(?:O(?:0[1-9]|1[0-8])|B(?:0[1-9]|1[0-9]|2[0-6]))(?![A-Za-z0-9])")
-    FORBIDDEN_SIZES = {1080, 1920, 2160, 3840, 1088, 270, 480, 960, 540, 135, 240}
-    FORBIDDEN_IMPORTS = ("opt6_pieces", "opt6b_pieces")
-
     def _scan_source(self, src: str, filename: str) -> List[str]:
-        violations: List[str] = []
-        for clip in self.FORBIDDEN_CLIPS:
-            if re.search(rf"(?<![A-Za-z0-9]){clip}(?![A-Za-z0-9])", src, flags=re.IGNORECASE):
-                violations.append(f"{filename}: forbidden clip name {clip!r}")
-        for m in self.FORBIDDEN_PLACE_RE.finditer(src):
-            violations.append(f"{filename}: forbidden place ID {m.group(0)!r}")
-        for mod_bad in self.FORBIDDEN_IMPORTS:
-            if mod_bad in src:
-                violations.append(f"{filename}: forbidden module reference {mod_bad!r}")
-        tree = ast.parse(src, filename=filename)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-                if not isinstance(node.value, bool) and int(node.value) == node.value and int(node.value) in self.FORBIDDEN_SIZES:
-                    violations.append(f"{filename}:{getattr(node, 'lineno', 0)}: hardcoded size {node.value}")
-        return violations
+        import importlib.util
+        try:
+            from ast_lint_helper import scan_algorithm_source
+        except ImportError:
+            _hp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ast_lint_helper.py")
+            _sp = importlib.util.spec_from_file_location("ast_lint_helper", _hp)
+            assert _sp is not None and _sp.loader is not None
+            _mod = importlib.util.module_from_spec(_sp)
+            _sp.loader.exec_module(_mod)
+            scan_algorithm_source = _mod.scan_algorithm_source
+        return scan_algorithm_source(src, filename)
 
     def test_lint_negative_control(self) -> None:
         bad = 'import opt6_pieces\nCLIP = "Jockey"\nPLACE = "B21"\nW = 1920\n'

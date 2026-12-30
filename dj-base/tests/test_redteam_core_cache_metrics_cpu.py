@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 sys.dont_write_bytecode = True
 
-DJ_BASE_ROOT = r"D:\codex\reviews-scratch\dj-base"
+DJ_BASE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DJ_BASE_ROOT not in sys.path:
     sys.path.insert(0, DJ_BASE_ROOT)
 

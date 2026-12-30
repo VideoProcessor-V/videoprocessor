@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as Fn
 from torch.overrides import TorchFunctionMode
 
-DJ_BASE = r"D:\codex\reviews-scratch\dj-base"
+DJ_BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DJ_BASE not in sys.path:
     sys.path.insert(0, DJ_BASE)
 

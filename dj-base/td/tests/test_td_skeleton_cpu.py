@@ -24,7 +24,7 @@ _TD_DIR = os.path.dirname(_TESTS_DIR)
 _TD_PARENT = os.path.dirname(_TD_DIR)
 if _TD_PARENT not in sys.path:
     sys.path.insert(0, _TD_PARENT)
-_DJ_BASE = r"D:\codex\reviews-scratch\dj-base"
+_DJ_BASE = os.environ.get("DJ_BASE_DIR", r"D:\codex\reviews-scratch\dj-base")
 if os.path.isdir(_DJ_BASE) and _DJ_BASE not in sys.path:
     sys.path.insert(0, _DJ_BASE)
 
@@ -2574,10 +2574,42 @@ class TestTdSkeletonCpu(unittest.TestCase):
                     self.assertTrue(math.isfinite(float(r_bd[f"kf_jump_{bk}_pct"])))
                     self.assertTrue(math.isfinite(float(r_bd[f"kf_abs_jump_{bk}_pct"])))
                     self.assertTrue(math.isfinite(float(r_bd[f"kf_slope_{bk}_pct"])))
+                    # Row dicts currently carry mean kf_abs_jump_*; direct measure_keyframe_pulsing(...) assertions below check max_abs_jump_pct >= mean_abs_jump_pct unconditionally.
+                    if f"kf_max_abs_jump_{bk}_pct" in r_bd and r_bd[f"kf_max_abs_jump_{bk}_pct"] is not None:
+                        max_j = float(r_bd[f"kf_max_abs_jump_{bk}_pct"])
+                        self.assertTrue(math.isfinite(max_j))
+                        self.assertGreaterEqual(max_j, float(r_bd[f"kf_abs_jump_{bk}_pct"]))
+            # Directly verify measure_keyframe_pulsing max_abs_jump_pct contract on the multi-KF banding sequence.
+            from td.metrics_td import measure_keyframe_pulsing
+            kp_bd = measure_keyframe_pulsing(
+                [f.clean_y for f in b_bd.split_frames],
+                keyframe_indices=list(b_bd.keyframe_indices),
+                orig_frames_y=[f[0] for f in b_bd.seq.orig_frames],
+            )
+            for bk in ("H", "M", "L"):
+                max_j = float(kp_bd[bk]["max_abs_jump_pct"])
+                mean_j = float(kp_bd[bk]["mean_abs_jump_pct"])
+                self.assertTrue(math.isfinite(max_j))
+                self.assertGreaterEqual(max_j, mean_j)
             with open(res_bd["report_paths"]["md"], "r", encoding="utf-8") as fh:
                 md_bd_txt = fh.read()
             self.assertIn("KF Jump", md_bd_txt)
+            self.assertIn("KF Abs Jump H/M/L", md_bd_txt)
             self.assertIn("KF Slope", md_bd_txt)
+            bd_hdr_lines = [ln for ln in md_bd_txt.splitlines() if ln.startswith("| Label |")]
+            self.assertEqual(len(bd_hdr_lines), 1)
+            bd_hdr_cells = [c.strip() for c in bd_hdr_lines[0].strip().strip("|").split("|")]
+            kf_abs_idx = bd_hdr_cells.index("KF Abs Jump H/M/L")
+            for r_bd in res_bd["rows"]:
+                exp_abs = f"{r_bd['kf_abs_jump_H_pct']}/{r_bd['kf_abs_jump_M_pct']}/{r_bd['kf_abs_jump_L_pct']}"
+                matched_ln = [
+                    ln for ln in md_bd_txt.splitlines()
+                    if ln.startswith(f"| {r_bd.get('label', '')} |")
+                    and [c.strip() for c in ln.strip().strip("|").split("|")][kf_abs_idx] == exp_abs
+                ]
+                self.assertGreaterEqual(
+                    len(matched_ln), 1, f"Missing KF Abs Jump H/M/L cell {exp_abs!r} in Markdown table for {r_bd.get('label')}"
+                )
             band_sheets = [p for k, p in res_bd["sheet_paths"].items() if k.endswith(":banding")]
             self.assertGreater(len(band_sheets), 0, "Expected automatic banding contact sheets when is_banding=True!")
             for bp in band_sheets:
