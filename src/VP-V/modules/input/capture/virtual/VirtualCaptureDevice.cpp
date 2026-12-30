@@ -289,6 +289,26 @@ VirtualCaptureDevice::VirtualCaptureDevice(const VirtualCaptureConfig& config)
     const uint32_t poolCount = (m_config.ringBufferCount < VirtualCaptureLimits::kMinRingBufferCount)
         ? VirtualCaptureLimits::kMinRingBufferCount
         : m_config.ringBufferCount;
+    if (!IsRingPoolWithinMemoryBudget(poolCount, requiredMaxBytes)) {
+        const uint64_t requestedBytes =
+            (requiredMaxBytes <= ((std::numeric_limits<uint64_t>::max)() / poolCount))
+                ? (static_cast<uint64_t>(poolCount) * static_cast<uint64_t>(requiredMaxBytes))
+                : (std::numeric_limits<uint64_t>::max)();
+        const std::string msg =
+            "ring pool RAM budget exceeded (" +
+            std::to_string(poolCount) + " x " + std::to_string(requiredMaxBytes) +
+            " = " + std::to_string(requestedBytes) + " bytes > cap " +
+            std::to_string(VirtualCaptureLimits::kMaxRingPoolBytes) + " bytes)";
+        ClosePreparedSequence();
+        {
+            std::lock_guard<std::mutex> lock(m_statsMutex);
+            m_lastFailureError = msg;
+        }
+        try {
+            DebugLog::Log("VirtualCaptureDevice: %s", msg.c_str());
+        } catch (...) {}
+        return;
+    }
     try {
         m_heldTracker = std::make_shared<HeldBufferTracker>();
         m_maxSlotBytes = requiredMaxBytes;
@@ -1045,6 +1065,16 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 driftTickRemainder = scaled - static_cast<double>(whole);
                 baseDeliveryQpc += (whole > 0) ? whole : 1;
             }
+            if (injectLate && lateDelayTicks > 0) {
+                // Shift wall-clock delivery baseline by the injected delay while keeping
+                // scheduledCaptureTs stepping strictly by periodTicks so subsequent
+                // non-injected frames stay paced instead of bursting with zero sleep.
+                if (baseDeliveryQpc <= (std::numeric_limits<int64_t>::max)() - lateDelayTicks) {
+                    baseDeliveryQpc += lateDelayTicks;
+                } else {
+                    baseDeliveryQpc = (std::numeric_limits<int64_t>::max)();
+                }
+            }
 
             if (!injectLate && !injectMiss && !injectDrop) {
                 const int64_t wakeQpc = static_cast<int64_t>(m_timingClock.TimingClockNow());
@@ -1135,6 +1165,10 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 std::lock_guard<std::mutex> cbLock(m_callbackMutex);
                 if (!m_stopRequested.load(std::memory_order_acquire) && m_callbackHandler) {
                     m_callbackHandler->OnCaptureDeviceVideoFrame(this, runToken, frame);
+                    // ICaptureDeviceCallback::OnCaptureDeviceVideoFrame returns void, so
+                    // m_capturedCount / delivered= counts callback handoffs to the host, not
+                    // post-ingress-accepted frames. Host !ingressLease rejections are logged
+                    // by CVideoProcessorDlg::OnCaptureDeviceVideoFrame (VideoProcessorDlg.cpp:8447,8470).
                     m_capturedCount.fetch_add(1, std::memory_order_relaxed);
                     delivered = true;
                 }

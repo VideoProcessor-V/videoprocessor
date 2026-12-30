@@ -96,16 +96,20 @@ namespace
 			return;
 		s.presentedSummaryLoggedAny.store(true, std::memory_order_release);
 
-		// Acquire before reading payload fields published before release in CaptureSoakStopSnapshot.
+		// Acquire before reading payload fields published before release in CaptureSoakStopSnapshot
+		// (or cleared before release in OnQueueFlush).
 		const bool haveSnapshot = s.soakStopSnapshotCaptured.load(std::memory_order_acquire);
 		uint64_t droppedTotal = s.soakStopDroppedTotal.load(std::memory_order_relaxed);
 		uint64_t queueDepth = s.soakStopQueueDepth.load(std::memory_order_relaxed);
 		uint64_t sceneRepeats = s.soakStopSceneRepeats.load(std::memory_order_relaxed);
 		if (!haveSnapshot && allowLiveRendererLookup && s.ownerRenderer)
 		{
-			if (const VpvHostAccess::RendererState* const rs = VpvHostStore::FindRenderer(s.ownerRenderer))
+			if (VpvHostAccess::RendererState* const rs = VpvHostStore::FindRenderer(s.ownerRenderer))
 			{
-				VpvHostAccess::RendererState::ReadSoakAtomicCounters(rs->bill, droppedTotal, sceneRepeats);
+				// Safe post-join / non-queue-locked path (RetireOutput runs without m_queueMutex):
+				// refresh all three counters coherently so queueDepth is never left stale after OnQueueFlush.
+				VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
+					rs->bill, droppedTotal, queueDepth, sceneRepeats);
 			}
 		}
 		try

@@ -60,6 +60,10 @@ public:
     ITimingClock* GetTimingClock() override;
     void SetFrameOffsetMs(int offsetMs) override;
     double HardwareLatencyMs() const override;
+    // Counts callback invocations handed off to ICaptureDeviceCallback::OnCaptureDeviceVideoFrame
+    // (which returns void). Host-side ingress rejections (when !ingressLease) are invisible here
+    // and logged separately by CVideoProcessorDlg::OnCaptureDeviceVideoFrame
+    // ("Capture frame ingress rejected" / "Capture frame ingress recovered").
     uint64_t VideoFrameCapturedCount() const override;
     uint64_t VideoFrameMissedCount() const override;
 

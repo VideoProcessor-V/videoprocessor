@@ -336,18 +336,9 @@ public:
         if (m_armed && (m_hasActiveSession || !m_everLogged)) {
             m_everLogged = true;
             try {
-                const std::wstring& logPath =
-                    m_activeOutputPath.empty() ? m_baseOutputPath : m_activeOutputPath;
-                std::string utf8Path;
-                const int n = WideCharToMultiByte(
-                    CP_UTF8, 0, logPath.c_str(), static_cast<int>(logPath.size()),
-                    nullptr, 0, nullptr, nullptr);
-                if (n > 0) {
-                    utf8Path.resize(static_cast<size_t>(n));
-                    WideCharToMultiByte(
-                        CP_UTF8, 0, logPath.c_str(), static_cast<int>(logPath.size()),
-                        &utf8Path[0], n, nullptr, nullptr);
-                }
+                const std::wstring logPath =
+                    m_activeOutputPath.empty() ? SessionOutputPath(m_sessionIndex) : m_activeOutputPath;
+                const std::string utf8Path = WidePathToUtf8(logPath);
                 DebugLog::Log(
                     "SoakV3OutputCapture: closed path=%s frames_captured=%llu errors=%llu session=%u",
                     utf8Path.c_str(),
@@ -360,6 +351,7 @@ public:
             // Reset per-GPU-session state so a device recreate on the same ImplState opens
             // a distinct `.gen<N>` capture file instead of truncating the prior session.
             ++m_sessionIndex;
+            m_activeOutputPath.clear();
             m_framesWritten = 0ull;
             m_errors = 0ull;
             m_hasActiveSession = false;
@@ -452,13 +444,40 @@ private:
         }
     }
 
+    // Session 0 uses baseOutputPath verbatim for backward compatibility with single-session
+    // readers; subsequent GPU sessions on the same ImplState use `<baseOutputPath>.gen<N>`.
+    std::wstring SessionOutputPath(uint32_t sessionIndex) const {
+        return (sessionIndex == 0u)
+            ? m_baseOutputPath
+            : (m_baseOutputPath + L".gen" + std::to_wstring(sessionIndex));
+    }
+
+    static std::string WidePathToUtf8(const std::wstring& path) {
+        if (path.empty()) return {};
+        const int n = WideCharToMultiByte(
+            CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+            nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return {};
+        std::string utf8(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(
+            CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+            &utf8[0], n, nullptr, nullptr);
+        return utf8;
+    }
+
     bool EnsureFileOpen() {
         if (m_file.is_open()) return true;
-        m_activeOutputPath = (m_sessionIndex == 0u)
-            ? m_baseOutputPath
-            : (m_baseOutputPath + L".gen" + std::to_wstring(m_sessionIndex));
+        m_activeOutputPath = SessionOutputPath(m_sessionIndex);
         m_file.open(m_activeOutputPath, std::ios::binary | std::ios::trunc);
-        if (!m_file.is_open()) return false;
+        if (!m_file.is_open()) {
+            try {
+                DebugLog::Log(
+                    "SoakV3OutputCapture: open_failed path=%s session=%u",
+                    WidePathToUtf8(m_activeOutputPath).c_str(),
+                    m_sessionIndex);
+            } catch (...) {}
+            return false;
+        }
         m_hasActiveSession = true;
         SoakCaptureFileHeader hdr{};
         std::memcpy(hdr.magic, "VPVOCAP1", 8u);
@@ -466,7 +485,23 @@ private:
         hdr.headerSize = sizeof(SoakCaptureFileHeader);
         hdr.qpcFrequency = m_qpcFreq;
         m_file.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-        return m_file.good();
+        if (!m_file.good()) {
+            try {
+                m_file.close();
+                DebugLog::Log(
+                    "SoakV3OutputCapture: open_failed path=%s session=%u reason=header_write_failed",
+                    WidePathToUtf8(m_activeOutputPath).c_str(),
+                    m_sessionIndex);
+            } catch (...) {}
+            return false;
+        }
+        try {
+            DebugLog::Log(
+                "SoakV3OutputCapture: opened path=%s session=%u",
+                WidePathToUtf8(m_activeOutputPath).c_str(),
+                m_sessionIndex);
+        } catch (...) {}
+        return true;
     }
 
     bool m_armed = false;

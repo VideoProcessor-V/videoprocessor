@@ -118,9 +118,12 @@ struct VirtualCaptureConfig {
     filesource::RationalRate fps{ 60000, 1001 };
     VirtualPixelFormat pixelFormat = VirtualPixelFormat::BGRA8;
 
-    // Pre-allocated ring buffer pool (enforced in [2, kMaxRingBufferCount]).
-    // Default 48 = Bill's Alpha queue hard_capacity (32) + early upload pool (11) + 5 in-flight
-    // capture frames so 60 Hz playback never exhausts the pool even during shader compile stalls.
+    // Pre-allocated ring buffer pool (enforced in [2, kMaxRingBufferCount] and bounded by
+    // VirtualCaptureLimits::kMaxRingPoolBytes).
+    // Default 48 leaves headroom above typical configured Alpha FIFO capacities
+    // (AlphaQueuePolicy::HardCapacity(configuredQueueSize) returns NormalizeDesiredDepth(configuredQueueSize),
+    // not a fixed constant 32), early-upload staging slots, and in-flight capture frames so
+    // 60 Hz playback avoids pool exhaustion during transient shader compile stalls.
     uint32_t ringBufferCount = 48;
 
     double hwLatencyMs = 4.0;
@@ -174,9 +177,19 @@ struct VirtualCaptureLimits {
     static constexpr double kMaxFpsHz = 120.0;
     // +/-1% oscillator tolerance ceiling (10,000 ppm) so (1 + ppm * 1e-6) stays strictly in [0.99, 1.01].
     static constexpr double kMaxClockDriftPpm = 10000.0;
-    // Derived ring pool upper bound: 64 frames (>1 s at 60 Hz) bounds upfront slot RAM allocation.
+    // Derived ring pool upper bound: 64 frames (>1 s at 60 Hz) bounds upfront slot count.
     static constexpr uint32_t kMinRingBufferCount = 2u;
     static constexpr uint32_t kMaxRingBufferCount = 64u;
+    // Derived upfront ring-pool RAM ceiling: kMaxRingBufferCount (64) frames of 4K UHD
+    // (3840x2160) in the largest packed format (R12B/R12L = 36 bpp = 4.5 B/px):
+    // 64 * ((3840 * 2160 * 36) / 8) = 2,388,787,200 bytes (~2.22 GiB).
+    // Admits every 1080p/4K format up to 64 frames and smaller 8K pools (e.g., 8K BGRA8 x 16 = 2.12 GB),
+    // while deterministically rejecting extreme allocations (e.g., 8K BGRA8 x 48 = 6.37 GB).
+    static constexpr uint32_t kRefUhdWidth = 3840u;
+    static constexpr uint32_t kRefUhdHeight = 2160u;
+    static constexpr uint64_t kMaxRingPoolBytes =
+        static_cast<uint64_t>(kMaxRingBufferCount) *
+        ((static_cast<uint64_t>(kRefUhdWidth) * static_cast<uint64_t>(kRefUhdHeight) * 36ull) / 8ull);
     // Derived metadata text read limit (16 MiB) preventing accidental multi-GB binary file ingestion as config/manifest.
     static constexpr uint64_t kMaxConfigFileBytes = 16ull * 1024ull * 1024ull;
 };
@@ -289,17 +302,34 @@ inline bool IsValidVirtualRate(const filesource::RationalRate& rate) noexcept {
            hz <= VirtualCaptureLimits::kMaxFpsHz;
 }
 
+inline bool IsRingPoolWithinMemoryBudget(uint32_t poolCount, size_t maxSlotBytes) noexcept {
+    if (poolCount == 0u || maxSlotBytes == 0u) return false;
+    return static_cast<uint64_t>(maxSlotBytes) <=
+           (VirtualCaptureLimits::kMaxRingPoolBytes / static_cast<uint64_t>(poolCount));
+}
+
 inline bool IsValidVirtualCaptureConfig(const VirtualCaptureConfig& cfg) noexcept {
     if (!IsValidVirtualDimension(cfg.width, cfg.height, cfg.pixelFormat)) return false;
     if (!IsValidVirtualRate(cfg.fps)) return false;
     if (cfg.ringBufferCount > VirtualCaptureLimits::kMaxRingBufferCount) return false;
+    const size_t primaryBytes = ComputeVirtualFrameBytes(cfg.width, cfg.height, cfg.pixelFormat);
+    if (primaryBytes == 0u) return false;
+    size_t maxFrameBytes = primaryBytes;
     if (cfg.formatSwitchAfterFrames > 0u) {
         const VirtualPixelFormat swFmt = cfg.hasSwitchPixelFormat
             ? cfg.switchPixelFormat
             : cfg.pixelFormat;
         if (!IsValidVirtualDimension(cfg.switchWidth, cfg.switchHeight, swFmt)) return false;
         if (!IsValidVirtualRate(cfg.switchFps)) return false;
+        const size_t switchBytes = ComputeVirtualFrameBytes(cfg.switchWidth, cfg.switchHeight, swFmt);
+        if (switchBytes == 0u) return false;
+        if (switchBytes > maxFrameBytes) maxFrameBytes = switchBytes;
     }
+    const uint32_t effectivePoolCount =
+        (cfg.ringBufferCount < VirtualCaptureLimits::kMinRingBufferCount)
+            ? VirtualCaptureLimits::kMinRingBufferCount
+            : cfg.ringBufferCount;
+    if (!IsRingPoolWithinMemoryBudget(effectivePoolCount, maxFrameBytes)) return false;
     if (!std::isfinite(cfg.hwLatencyMs) || cfg.hwLatencyMs < 0.0) return false;
     if (!std::isfinite(cfg.jitterMs) || cfg.jitterMs < 0.0) return false;
     if (!std::isfinite(cfg.lateDelayMs) || cfg.lateDelayMs < 0.0) return false;
@@ -1186,7 +1216,7 @@ inline bool LoadVirtualCaptureConfigFromEnv(VirtualCaptureConfig& outConfig,
     }
     if (!IsValidVirtualCaptureConfig(cfg)) {
         if (outDiagnostic) {
-            *outDiagnostic = "invalid config values (dimensions/fps/ring_buffer_count/latency/jitter/clock_drift_ppm out of bounds)";
+            *outDiagnostic = "invalid config values (dimensions/fps/ring_buffer_count/ring_pool_ram_budget/latency/jitter/clock_drift_ppm out of bounds)";
         }
         return false;
     }

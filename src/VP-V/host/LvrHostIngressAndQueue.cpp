@@ -442,6 +442,11 @@ void VpvHostAccess::OnQueueFlush(
 	if (!s)
 		return;
 	s->lastBackfilledBypassedAnalysisSeq = 0;
+	// Clear soak stop payload fields strictly BEFORE the release store so acquire
+	// readers seeing soakStopSnapshotCaptured==false never observe stale pre-flush values.
+	s->soakStopDroppedTotal.store(0u, std::memory_order_relaxed);
+	s->soakStopQueueDepth.store(0u, std::memory_order_relaxed);
+	s->soakStopSceneRepeats.store(0u, std::memory_order_relaxed);
 	s->soakStopSnapshotCaptured.store(false, std::memory_order_release);
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
