@@ -901,7 +901,7 @@ namespace VideoProcessorTest
 
 			// Off-render-thread acquire declines visibly as WrongThread.
 			{
-				AcquireStatus bgStatus = AcquireStatus::Hit;
+				AcquireStatus bgStatus = AcquireStatus::Reused;
 				AcquireCause bgCause = AcquireCause::None;
 				Step5CpuThreadJoinGuard guard;
 				guard.thread = std::thread([&]() {

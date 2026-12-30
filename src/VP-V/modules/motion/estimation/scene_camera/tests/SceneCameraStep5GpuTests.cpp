@@ -1750,7 +1750,7 @@ namespace VideoProcessorTest
 				FallbackStatus::Registry reg;
 				Assert::IsTrue(FallbackCatalog::Sync(reg,
 					FallbackCatalog::Engaged("camera_model", eng110.SessionDisabledReason())));
-				const std::string heading = reg.Format();
+				const std::string heading = reg.Heading();
 				Assert::IsTrue(heading.find("camera_model") != std::string::npos && heading.find("11.1") != std::string::npos,
 					L"FallbackStatus heading must include camera_model and FL 11.1 reason");
 				const std::string notice = FallbackPlainText::FormatHeadingNotice("camera_model", heading);
