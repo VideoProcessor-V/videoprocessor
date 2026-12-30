@@ -1109,15 +1109,27 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                 GridFadeFit fadeOutFit;
                 bool fromBase = false;
                 if (run.baseGridValid) {
-                    if (IsFullGrid(activeRect)) {
+        const ActiveCellRect baseFitRect = [&]() -> ActiveCellRect {
+            if (!run.baseBarRectValid)
+                return activeRect;
+            ActiveCellRect r;
+            r.x0 = (std::max)(activeRect.x0, run.baseBarX0);
+            r.y0 = (std::max)(activeRect.y0, run.baseBarY0);
+            r.x1 = (std::min)(activeRect.x1, run.baseBarX1);
+            r.y1 = (std::min)(activeRect.y1, run.baseBarY1);
+            if (r.x1 - r.x0 < 2 * kLocalRadius + 2 || r.y1 - r.y0 < 2 * kLocalRadius + 2)
+                return activeRect;
+            return r;
+        }();
+                    if (IsFullGrid(baseFitRect)) {
                         fadeOutFit = FitGridFade(run.baseCells, cur.cells, kLocalRadius);
                     } else {
                         double baseG[kGridH][kGridW], curG[kGridH][kGridW], bA[kGridH][kGridW], cA[kGridH][kGridW];
                         double bvx = 0.0, bvy = 0.0;
                         LoadGridCodes(run.baseCells, baseG);
                         LoadGridCodes(cur.cells, curG);
-                        AlignGridInRect(baseG, curG, kLocalRadius, activeRect, bA, cA, &bvx, &bvy);
-                        fadeOutFit = FitGridFadeAlignedInRect(bA, cA, bvx, bvy, activeRect);
+                        AlignGridInRect(baseG, curG, kLocalRadius, baseFitRect, bA, cA, &bvx, &bvy);
+                        fadeOutFit = FitGridFadeAlignedInRect(bA, cA, bvx, bvy, baseFitRect);
                     }
                     if (fadeOutFit.valid && fadeOutFit.dir < 0 &&
                         HighlightScalingConsistent(run.baseP99, cur.p99, fadeOutFit.gain, fadeOutFit.black, fadeOutFit.dir))
@@ -1191,21 +1203,35 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                     run.baseMean = prev.mean;
                     run.baseP99 = prev.p99;
                     run.baseGridValid = true;
+                    run.baseBarRectValid = true;
+                    run.baseBarX0 = activeRect.x0; run.baseBarY0 = activeRect.y0; run.baseBarX1 = activeRect.x1; run.baseBarY1 = activeRect.y1;
                     run.midGridValid = false;
                     run.cumVx = 0.0;
                     run.cumVy = 0.0;
                     run.anchorKeep = run.keep;
                 }
                 if (run.baseGridValid) {
-                    if (IsFullGrid(activeRect)) {
+        const ActiveCellRect baseFitRect = [&]() -> ActiveCellRect {
+            if (!run.baseBarRectValid)
+                return activeRect;
+            ActiveCellRect r;
+            r.x0 = (std::max)(activeRect.x0, run.baseBarX0);
+            r.y0 = (std::max)(activeRect.y0, run.baseBarY0);
+            r.x1 = (std::min)(activeRect.x1, run.baseBarX1);
+            r.y1 = (std::min)(activeRect.y1, run.baseBarY1);
+            if (r.x1 - r.x0 < 2 * kLocalRadius + 2 || r.y1 - r.y0 < 2 * kLocalRadius + 2)
+                return activeRect;
+            return r;
+        }();
+                    if (IsFullGrid(baseFitRect)) {
                         blackFit = FitGridFade(run.baseCells, cur.cells, kLocalRadius);
                     } else {
                         double baseG[kGridH][kGridW], curG[kGridH][kGridW], bA[kGridH][kGridW], cA[kGridH][kGridW];
                         double bvx = 0.0, bvy = 0.0;
                         LoadGridCodes(run.baseCells, baseG);
                         LoadGridCodes(cur.cells, curG);
-                        AlignGridInRect(baseG, curG, kLocalRadius, activeRect, bA, cA, &bvx, &bvy);
-                        blackFit = FitGridFadeAlignedInRect(bA, cA, bvx, bvy, activeRect);
+                        AlignGridInRect(baseG, curG, kLocalRadius, baseFitRect, bA, cA, &bvx, &bvy);
+                        blackFit = FitGridFadeAlignedInRect(bA, cA, bvx, bvy, baseFitRect);
                     }
                 }
                 if (!blackFit.valid && spreadPrev > kBlackSpreadP4) {
@@ -1268,6 +1294,7 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             if (hasGrid) {
                 CopyCellsTo16(prev.cells, run.blackBaseCells);
                 run.baseGridValid = false;
+                run.baseBarRectValid = false;
             }
         }
         FadeRunEndAt(run, cur);
@@ -1394,9 +1421,12 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                 run.blackBaseP99 = prev.p99;
                 CopyCellsTo16(prev.cells, run.blackBaseCells);
                 run.baseGridValid = false;
+                run.baseBarRectValid = false;
             } else {
                 CopyCellsTo16(prev.cells, run.baseCells);
                 run.baseGridValid = true;
+                run.baseBarRectValid = true;
+                run.baseBarX0 = activeRect.x0; run.baseBarY0 = activeRect.y0; run.baseBarX1 = activeRect.x1; run.baseBarY1 = activeRect.y1;
             }
             run.cumVx = 0.0;
             run.cumVy = 0.0;
@@ -1409,6 +1439,8 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             run.baseMean = prev.mean;
             run.baseP99 = prev.p99;
             run.baseGridValid = true;
+            run.baseBarRectValid = true;
+            run.baseBarX0 = activeRect.x0; run.baseBarY0 = activeRect.y0; run.baseBarX1 = activeRect.x1; run.baseBarY1 = activeRect.y1;
             run.midGridValid = false;
             run.cumVx = 0.0;
             run.cumVy = 0.0;
@@ -1587,7 +1619,7 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
 
             if (rigidFootprintOk && TryAcceptCumFit(rigidFit))
                 return true;
-            if (!cumFootprintRejected) {
+            if (!cumFootprintRejected && IsFullGrid(activeRect)) {
                 const GridFadeFit mtFit = FitMotionTolerantFade(baseAligned, curBaseAligned, cumFitVx, cumFitVy,
                                                                 nearBlackFall, run.fadePairs >= 1u);
                 if (TryAcceptCumFit(mtFit))
@@ -1606,7 +1638,7 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             const bool adjFootprintRejected = adjValidDir && !adjFootprintOk;
             GridFadeFit adjFit = rigidAdj;
             bool adjOk = adjFootprintOk;
-            if (!adjOk && !adjFootprintRejected) {
+            if (!adjOk && !adjFootprintRejected && IsFullGrid(activeRect)) {
                 adjFit = FitMotionTolerantFade(prevAligned, curAligned, stepVx, stepVy,
                                                nearBlackFall, run.fadePairs >= 1u);
                 adjOk = adjFit.valid && adjFit.dir == run.direction;
@@ -1619,6 +1651,8 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                     run.baseMean = prev.mean;
                     run.baseP99 = prev.p99;
                     run.baseGridValid = true;
+                    run.baseBarRectValid = true;
+                    run.baseBarX0 = activeRect.x0; run.baseBarY0 = activeRect.y0; run.baseBarX1 = activeRect.x1; run.baseBarY1 = activeRect.y1;
                     run.midGridValid = false;
                     run.cumVx = stepVx;
                     run.cumVy = stepVy;

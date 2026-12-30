@@ -497,6 +497,8 @@ bool VpvHostAccess::RendererState::PopFrontWithMetaAndTransitionLocked()
 }
 
 // VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
+namespace VpvHostInternal { void ResetArrivalWalkState(VpvHostAccess::ImplState& s); }
+
 void VpvHostAccess::OnQueueFlush(
 	LibplaceboVideoRenderer& r,
 	uint64_t generation,
@@ -528,7 +530,7 @@ void VpvHostAccess::OnQueueFlush(
 		return;
 	s->hiccupRepairNoticeResetPending.store(true, std::memory_order_release);
 	s->SyncFallback(FallbackCatalog::HiccupRepairUnavailable(false));
-	s->lastBackfilledBypassedAnalysisSeq = 0;
+	VpvHostInternal::ResetArrivalWalkState(*s);
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 	s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
@@ -615,6 +617,22 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 
 namespace VpvHostInternal
 {
+	void ResetArrivalWalkState(VpvHostAccess::ImplState& s)
+	{
+		{
+			std::lock_guard<std::mutex> ewmaLock(s.arrivalWalkEwmaMutex);
+			s.motionWalkEwma = VpQueueTiming::ArrivalWalkEwmaState{};
+			s.ledWalkEwma = VpQueueTiming::ArrivalWalkEwmaState{};
+		}
+		s.motionHandoffMaxMs.store(0.0, std::memory_order_relaxed);
+		s.motionHandoffTotalMs.store(0.0, std::memory_order_relaxed);
+		s.motionHandoffCount.store(0u, std::memory_order_relaxed);
+		s.ledWalkTotalMs.store(0.0, std::memory_order_relaxed);
+		s.ledWalkCount.store(0u, std::memory_order_relaxed);
+		s.lastBackfilledBypassedAnalysisSeq = 0;
+		s.vectorEngine.motionAheadLastBypassedSeq = 0;
+	}
+
 	void ArmRenderSourceTransitionReset(VpvHostAccess::ImplState& s)
 	{
 		{
@@ -632,6 +650,7 @@ namespace VpvHostInternal
 		s.hiccupRepairNoticeResetPending.store(true, std::memory_order_release);
 		s.SyncFallback(FallbackCatalog::HiccupRepairUnavailable(false));
 		s.grainSeparationHost.ForgetHistory(&s);
+		ResetArrivalWalkState(s);
 	}
 }
 
@@ -1362,23 +1381,23 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 	const size_t futureCount = r.m_frameQueue.size() > 1 ? r.m_frameQueue.size() - 1 : 0;
 	if (recordQueueHistogram)
 		s->queuedFutureFrames.store(futureCount, std::memory_order_release);
-	size_t billTarget = 0;
-	{
-		const QueueTargetResolvingScope scope;
-		billTarget = r.PrefillTargetLocked();
-	}
-	const size_t target = ResolveSteadyQueueTarget(
-		&r, billTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize);
-	// Owner 2026-12-25 (F34 point 4 + F8): When the delay hold is active, target IS the whole look-ahead hold
-	// frames remaining after dequeue (never target - 1), except 0-ahead padded holds (hold.targetFrames == 0)
-	// which report 0 look-ahead capacity while QueueTarget stays 1 for CanDequeueLocked.
-	const RendererState::QueueHold curHold = rs.CurrentQueueHold();
-	const int aheadCap = (curHold.active && curHold.targetFrames == 0)
-		? 0
-		: static_cast<int>(VpQueueRules::QueueAheadCapacityForTarget(target, curHold.active, r.m_frameQueueMaxSize));
-	s->queueAheadCapacity.store(aheadCap, std::memory_order_release);
 	if (recordQueueHistogram)
 	{
+		size_t billTarget = 0;
+		{
+			const QueueTargetResolvingScope scope;
+			billTarget = r.PrefillTargetLocked();
+		}
+		const size_t target = ResolveSteadyQueueTarget(
+			&r, billTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize);
+		// Owner 2026-12-25 (F34 point 4 + F8): When the delay hold is active, target IS the whole look-ahead hold
+		// frames remaining after dequeue (never target - 1), except 0-ahead padded holds (hold.targetFrames == 0)
+		// which report 0 look-ahead capacity while QueueTarget stays 1 for CanDequeueLocked.
+		const RendererState::QueueHold curHold = rs.CurrentQueueHold();
+		const int aheadCap = (curHold.active && curHold.targetFrames == 0)
+			? 0
+			: static_cast<int>(VpQueueRules::QueueAheadCapacityForTarget(target, curHold.active, r.m_frameQueueMaxSize));
+		s->queueAheadCapacity.store(aheadCap, std::memory_order_release);
 		s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
 			1,
 			std::memory_order_relaxed);
@@ -1414,7 +1433,6 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 			nextBackfilledBypassedSeq = (std::max)(nextBackfilledBypassedSeq, qf.sourceSequence);
 		}
 	}
-	s->lastBackfilledBypassedAnalysisSeq = nextBackfilledBypassedSeq;
 
 	MotionAhead::CollectQueueAhead(s, r.m_frameQueue, rs.m_motionAheadFrames, recordQueueHistogram);
 	if (r.m_frameQueue.size() >= 2)
@@ -1538,6 +1556,7 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 			rs.m_sourceAheadFrames.back().frame.SourceBufferAddRef();
 		}
 	}
+	s->lastBackfilledBypassedAnalysisSeq = nextBackfilledBypassedSeq;
 	committed = true;
 	}
 	catch (const std::exception& e)
@@ -1633,7 +1652,6 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 
 	if (!rs->m_motionAheadFrames.empty() || s->vectorEngine.MotionFeedPtr() != nullptr)
 	{
-		const size_t motionWalkedCount = rs->m_motionAheadFrames.size();
 		const auto handoffStarted = SteadyClock::now();
 		MotionAhead::AheadView<
 			ImplState,
@@ -1644,11 +1662,12 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			r.m_timingClock,
 			r.m_measuredFrameRate
 		};
-		MotionAhead::RunQueueWalk(aheadView);
+		size_t motionProcessedCount = 0;
+		MotionAhead::RunQueueWalk(aheadView, &motionProcessedCount);
 		for (auto& ahead : rs->m_motionAheadFrames)
 			ahead.frame.SourceBufferRelease();
 		rs->m_motionAheadFrames.clear();
-		if (motionWalkedCount > 0)
+		if (motionProcessedCount > 0)
 		{
 			const double handoffMs =
 				std::chrono::duration<double, std::milli>(SteadyClock::now() - handoffStarted).count();
@@ -1664,7 +1683,7 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 				s->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs,
 				std::memory_order_relaxed);
 			s->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
-			(void)VpQueueTiming::UpdateArrivalWalkEwma(s->motionWalkEwma, motionEpoch, motionWalkedCount, handoffMs);
+			(void)VpQueueTiming::UpdateArrivalWalkEwma(s->motionWalkEwma, motionEpoch, motionProcessedCount, handoffMs);
 		}
 	}
 
@@ -1882,6 +1901,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		s->hdr10PlusResetPending.store(true, std::memory_order_release);
 		s->ledSeekJumpPending.store(true, std::memory_order_release);   // F140: decouple seek restart from resync_event
 		s->grainSeparationHost.ForgetHistory(s.get());
+		VpvHostInternal::ResetArrivalWalkState(*s);
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
 	rs.m_pulldownLiveResetRequested.store(false, std::memory_order_release);
@@ -1918,6 +1938,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		s->hdr10PlusResetPending.store(true, std::memory_order_release);
 		s->ledSeekJumpPending.store(true, std::memory_order_release);   // F140: decouple seek restart from resync_event
 		s->grainSeparationHost.ForgetHistory(s.get());
+		VpvHostInternal::ResetArrivalWalkState(*s);
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
 			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}

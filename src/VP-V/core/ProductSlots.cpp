@@ -10,6 +10,7 @@
 
 namespace VpSkeleton {
 
+// Precondition: must be called only on a freshly constructed SlotSet (before any Claim/Seal).
 void SlotSet::SeedFrom(uint64_t fromSeq)
 {
     if (fromSeq == 0 || fromSeq > kSlotSeqMask - ring_)

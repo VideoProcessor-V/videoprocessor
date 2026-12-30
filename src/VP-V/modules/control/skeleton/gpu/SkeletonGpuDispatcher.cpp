@@ -1049,12 +1049,11 @@ namespace Vpv
 			DrainRetiredTextures();
 			for (Tap& t : m_taps)
 			{
-				t.used = false;
-				t.pinned = false;
 				if (t.tap && m_gpu)
 					pl_tex_destroy(m_gpu, &t.tap);
 				if (t.extended && m_gpu)
 					pl_tex_destroy(m_gpu, &t.extended);
+				t = Tap{};
 			}
 			for (const auto& k : m_kernels)
 				if (m_gpu)
@@ -1116,10 +1115,7 @@ namespace Vpv
 			m_statics.Abandon();
 			for (Tap& t : m_taps)
 			{
-				t.tap = nullptr;
-				t.extended = nullptr;
-				t.used = false;
-				t.pinned = false;
+				t = Tap{};
 			}
 			for (auto& kv : m_products)
 				kv.second.timer = nullptr;
@@ -1228,6 +1224,7 @@ namespace Vpv
 				victim->p13Shift = 0;
 				victim->sourceBits = 0;
 				victim->extendedDone = false;
+				victim->picture = RegionEvidence::Rect{};
 				m_tapError = why;
 				return nullptr;
 			}
@@ -1242,6 +1239,7 @@ namespace Vpv
 			victim->p13Shift = 0;
 			victim->sourceBits = 0;
 			victim->extendedDone = false;
+			victim->picture = RegionEvidence::Rect{};
 			return victim;
 		}
 
@@ -1448,7 +1446,7 @@ namespace Vpv
 			VpLaneProducts::IProductKernel* k = KernelOf(node.id);
 			if (!k)
 				return Fail("no kernel for the product");
-			// F182: guard against stale deferred GPU takeover after a reset / epoch advance.
+			// F182: guard against stale deferred GPU takeover after a reset / epoch advance (0 = unset sentinel).
 			if (job.header != nullptr && job.seq != 0 && job.header->seq != 0 && job.header->seq != job.seq)
 				return Fail("stale takeover stamp");
 			KernelContext c;
@@ -1492,6 +1490,7 @@ namespace Vpv
 					t->p13Shift = 0;
 					t->sourceBits = 0;
 					t->extendedDone = false;
+					t->picture = RegionEvidence::Rect{};
 					t->pinned = true;
 					// G1: build the R16 tap directly on GPU from P13 when present (zero CPU UploadTapRows).
 					if (TryBuildTapFromP13(*t, job.seq, ps.timer))

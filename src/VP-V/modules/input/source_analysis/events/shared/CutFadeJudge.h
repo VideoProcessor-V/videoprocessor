@@ -431,6 +431,8 @@ struct FadeRun {
     uint32_t endPixels = 0;     // the record the run ends at
     uint32_t endMean = 0, endP01 = 0, endP50 = 0, endP99 = 0;
     bool baseGridValid = false;
+    bool baseBarRectValid = false;
+    int baseBarX0 = 0, baseBarY0 = 0, baseBarX1 = kGridW, baseBarY1 = kGridH;
     bool midGridValid = false;
     bool blackOrigin = false;
     uint16_t baseCells[kGridW * kGridH] = {};

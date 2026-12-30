@@ -361,7 +361,7 @@ namespace MotionAhead
 		// VpMotion::VectorEngine), MotionFeed::Pump is the ONE AND ONLY caller of Producer::Submit.
 		// Overloaded via SFINAE so unit-test FakeImpl mocks in LookAheadWalkTests.cpp stay untouched.
 		template <class View>
-		inline auto TryRunThroughMotionFeed(View& view, uint64_t generation, int)
+		inline auto TryRunThroughMotionFeed(View& view, uint64_t generation, size_t* processedCount, int)
 			-> decltype((void)view.impl.vectorEngine.MotionFeedPtr(), bool())
 		{
 			auto& impl = view.impl;
@@ -413,6 +413,8 @@ namespace MotionAhead
 					aheadState.dolbyVisionTunnel);
 				if (!prepared.source.IsValid())
 					break;
+				if (processedCount)
+					++(*processedCount);
 
 				double aheadRateHz = (std::isfinite(ahead.filmHz) && ahead.filmHz > 0.0) ? ahead.filmHz : 0.0;
 				if (!(aheadRateHz > 0.0))
@@ -498,7 +500,7 @@ namespace MotionAhead
 			return true;
 		}
 		template <class View>
-		inline bool TryRunThroughMotionFeed(View&, uint64_t, long)
+		inline bool TryRunThroughMotionFeed(View&, uint64_t, size_t*, long)
 		{
 			return false;
 		}
@@ -585,9 +587,21 @@ namespace MotionAhead
 		// takes it over; inert without extensions. Host = the Impl, as at Begin.
 		// Arrival walks inside WaitForDequeueLocked pass publishLaneLead=false so transient !CanDequeueLocked() depths
 		// (e.g. target-1 waiting for the next source frame to arrive) never overwrite laneLead or trip false skeleton_queue_starve.
-		const size_t queuedAhead = publishLaneLead
-			? impl->queuedFutureFrames.load(std::memory_order_acquire)
-			: (queue.size() > 1 ? queue.size() - 1 : 0);
+		size_t queuedAhead = 0;
+		if (publishLaneLead)
+		{
+			queuedAhead = impl->queuedFutureFrames.load(std::memory_order_acquire);
+		}
+		else
+		{
+			size_t realFrames = 0;
+			for (const auto& qf : queue)
+			{
+				if (!qf.cadenceRepeat)
+					++realFrames;
+			}
+			queuedAhead = realFrames > 1 ? realFrames - 1 : 0;
+		}
 		const int aheadCap = detail::QueueAheadCapacityOf(*impl);
 		const bool allowZeroCap = detail::HasEffectiveLatencyMode<Impl>::value;
 		const size_t cappedLaneAhead = ((aheadCap > 0 || (aheadCap == 0 && allowZeroCap))
@@ -674,7 +688,7 @@ namespace MotionAhead
 	}
 
 	template <class Impl, class Queued, class Clock>
-	void RunQueueWalk(AheadView<Impl, Queued, Clock>& view)
+	void RunQueueWalk(AheadView<Impl, Queued, Clock>& view, size_t* processedCount = nullptr)
 	{
 		Impl& impl = view.impl;
 		try
@@ -683,7 +697,7 @@ namespace MotionAhead
 			// step 1: a gap moves only the epoch, so the ahead pairs after it are kept.
 			const uint64_t generation = impl.motionValidity.StreamGeneration();
 			// Part D1: real VpMotion::VectorEngine routes 100% through MotionFeed::Pump (the ONE Submit caller).
-			if (detail::TryRunThroughMotionFeed(view, generation, 0))
+			if (detail::TryRunThroughMotionFeed(view, generation, processedCount, 0))
 				return;
 			// Owner 2026-10-16: the look-ahead engages once 4 frames are queued ahead (the startup
 			// fill, a refilled queue), disengages with none queued or a broken sequence (a new
@@ -755,6 +769,8 @@ namespace MotionAhead
 				// high-water mark would otherwise pass it and its pairs would never exist (audit 2026-10-16).
 				if (!prepared.source.IsValid())
 					break;
+				if (processedCount)
+					++(*processedCount);
 				// Integration 2026-10-17: also a break when the pair's times are not adjacent
 				// (the dequeue's AdjacentPairTimes rule, with timing_continuity_fixes) or, on the
 				// DV tunnel, when the pair is not trusted (DolbyVisionPairTrusted).

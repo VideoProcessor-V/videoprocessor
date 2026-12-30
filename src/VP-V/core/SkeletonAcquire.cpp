@@ -1392,6 +1392,7 @@ void SkeletonMemo::Clear()
         droppedSeqs_.clear();
         frameSplitForms_.clear();
         mixedPairFallbacks_ = 0;
+        ++epoch_;
         epochAtomic_.fetch_add(1, std::memory_order_release);
         RetireCompletedLocked(drop);
         fillsPerFrame_.clear();   // a new graph measures its own occupancy (r2 MUST-1)

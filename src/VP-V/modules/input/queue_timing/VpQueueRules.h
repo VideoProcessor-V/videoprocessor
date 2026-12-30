@@ -50,7 +50,7 @@ namespace VpQueueRules
 	{
 		if (holdActive)
 		{
-			if (capacity > 1)
+			if (capacity > 0)
 				return (std::min)(target, capacity - 1);
 			return target;
 		}

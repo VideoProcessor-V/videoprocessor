@@ -384,6 +384,8 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 			VpQueueTiming::EvaluateArrivalWalk(walkIn);
 		if (!walkDecision.shouldWalk)
 			return false;
+		const uint64_t prevArrivalWalkedSeq = lastArrivalWalkedSeq;
+		const size_t prevArrivalWalkedReady = lastArrivalWalkedReady;
 		lastArrivalWalkedSeq = newestSeq;
 		lastArrivalWalkedReady = convertedReadyCount;
 		VpvHostAccess::CollectPreviewAheadForArrival(bill);
@@ -407,6 +409,8 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		}
 		ReleasePreviewAheadFrames();
 		m_pendingBypassedAnalysis.Release();
+		lastArrivalWalkedSeq = prevArrivalWalkedSeq;
+		lastArrivalWalkedReady = prevArrivalWalkedReady;
 		return false;
 	};
 	for (;;)
