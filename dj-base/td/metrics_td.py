@@ -1030,10 +1030,27 @@ def measure_keyframe_pulsing(
         ec = cand_e[b_name]
         if orig_e is not None:
             eo = orig_e[b_name]
-            ratios = [(ec[t] / eo[t]) if eo[t] > _EPS_NUM else 1.0 for t in range(n)]
+            flat_ref = any(v <= _EPS_NUM for v in eo)
+            ratios: Optional[List[float]] = None if flat_ref else [ec[t] / eo[t] for t in range(n)]
         else:
             mean_e = sum(ec) / len(ec)
-            ratios = [(ec[t] / mean_e) if mean_e > _EPS_NUM else 1.0 for t in range(n)]
+            flat_ref = mean_e <= _EPS_NUM
+            ratios = None if flat_ref else [ec[t] / mean_e for t in range(n)]
+
+        if flat_ref or ratios is None:
+            out[b_name] = {
+                "status": "undefined (flat ref)",
+                "keyframe_jump_pct": None,
+                "mean_abs_jump_pct": None,
+                "max_abs_jump_pct": None,
+                "detail_wipe_detected": False,
+                "inter_kf_slope_pct_per_frame": None,
+                "per_frame_ratio": None,
+                "n_keyframes_measured": len(interior_kfs),
+                "n_segments": len(seg_bounds),
+                "n_gop_segments": len(seg_bounds),
+            }
+            continue
 
         jumps: List[float] = []
         detail_wipe = False
@@ -1905,7 +1922,7 @@ def build_ten_frame_row_sheet(
 
     for row_label, samples in rows_by_label:
         s10 = list(samples[:10])
-        st = measure_shown_row_steadiness(s10, crop_box) if len(s10) >= 2 else {}
+        st = measure_shown_row_steadiness(s10, crop_box, source_bits=source_bits) if len(s10) >= 2 else {}
         stats_by_row[row_label] = st
 
         rhdr = np.full((24, ROW10_SHEET_W, 3), 42, dtype=np.uint8)
@@ -2100,13 +2117,13 @@ def write_td_report(
         k in r for r in rows for k in ("real_rec_H", "real_rec_M", "real_rec_L", "frames_used", "grain_column")
     )
     has_sep_nb = any("neighbours_used" in r for r in rows)
-    has_kf_pulse = any("kf_jump_H_pct" in r or "kf_slope_H_pct" in r for r in rows)
+    has_kf_pulse = any("kf_jump_H_pct" in r or "kf_slope_H_pct" in r or "kf_abs_jump_H_pct" in r for r in rows)
     if has_per_band:
         extra_hdr = (
             (" Sep Nb |" if has_sep_nb else "")
-            + (" KF Jump H/M/L | KF Slope H/M/L |" if has_kf_pulse else "")
+            + (" KF Jump H/M/L | KF Abs Jump H/M/L | KF Slope H/M/L |" if has_kf_pulse else "")
         )
-        extra_sep = ("---:|" if has_sep_nb else "") + ("---|---|" if has_kf_pulse else "")
+        extra_sep = ("---:|" if has_sep_nb else "") + ("---|---|---|" if has_kf_pulse else "")
         lines.append(
             "| Label | Grain Col | Part | Motion (actual) | Weights | Scene | Split | Frames Used | Chosen Donors | "
             "Real rec (H/M/L) | Inv/Add (H/M/L) | Flicker d1 (H/M/L) | Grain kept % | Edge harm | Occ harm | U MAE | V MAE |"
@@ -2154,11 +2171,16 @@ def write_td_report(
                 st_kf = r.get("kf_pulsing_status")
                 if st_kf and str(st_kf).startswith("N/A"):
                     kf_j_disp = str(st_kf)
+                    kf_aj_disp = str(st_kf)
                     kf_s_disp = str(st_kf)
                 else:
-                    kf_j_disp = f"{r.get('kf_jump_H_pct','-')}/{r.get('kf_jump_M_pct','-')}/{r.get('kf_jump_L_pct','-')}"
-                    kf_s_disp = f"{r.get('kf_slope_H_pct','-')}/{r.get('kf_slope_M_pct','-')}/{r.get('kf_slope_L_pct','-')}"
-                extra_cells += f" {kf_j_disp} | {kf_s_disp} |"
+                    def _kf_cell(k: str) -> str:
+                        val = r.get(k)
+                        return "-" if val is None else str(val)
+                    kf_j_disp = f"{_kf_cell('kf_jump_H_pct')}/{_kf_cell('kf_jump_M_pct')}/{_kf_cell('kf_jump_L_pct')}"
+                    kf_aj_disp = f"{_kf_cell('kf_abs_jump_H_pct')}/{_kf_cell('kf_abs_jump_M_pct')}/{_kf_cell('kf_abs_jump_L_pct')}"
+                    kf_s_disp = f"{_kf_cell('kf_slope_H_pct')}/{_kf_cell('kf_slope_M_pct')}/{_kf_cell('kf_slope_L_pct')}"
+                extra_cells += f" {kf_j_disp} | {kf_aj_disp} | {kf_s_disp} |"
             lines.append(
                 f"| {r.get('label','')} | {r.get('grain_column','-')} | {r.get('part','2a')} | {ms_disp} | "
                 f"{r.get('weight_mode','')} | {r.get('scene_id','')} | {r.get('split','')} | {fu_disp} | {cd_disp} | "

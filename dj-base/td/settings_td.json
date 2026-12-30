@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "description": "Single settings registry for Temporal Detail (TD) Stations T1..T5 inside dj-base (Entries #16-#20). Every switch belongs to EXACTLY ONE station (1..5). Component slots (chooser, carry, band_max, motion_dial, protect, after) sit in fixed order, default OFF, and remain empty unless explicitly marked filled.",
+  "description": "Single settings registry for Temporal Detail (TD) Stations T1..T5 inside dj-base (Entries #16-#20, #37-#38). Every switch belongs to EXACTLY ONE station (1..5). Component slots (chooser, carry, band_max, motion_dial, protect, chroma, pulse, after) sit in fixed order, default OFF, and remain empty unless explicitly marked filled.",
   "slot_order": [
     "chooser",
     "carry",
@@ -397,7 +397,7 @@
       "default": "none",
       "off_value": "none",
       "ablate_in_best": true,
-      "reason": "Entry #20 Slot 6 (strictly behind T4's clean picture, BEFORE present frame's own grain goes back): clean_picture -> clean_picture. 'none' is filled; 'deband' (VP-V VpDebander.h, Change #19) is empty.",
+      "reason": "Entry #20 Slot 8 (strictly behind T4's clean picture, BEFORE present frame's own grain goes back): clean_picture -> clean_picture. 'none' is filled; 'deband' (VP-V VpDebander.h, Change #19) is empty.",
       "state": "in test",
       "test_places": ["t5_slot_after"],
       "result": ""

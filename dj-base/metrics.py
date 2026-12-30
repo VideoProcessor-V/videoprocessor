@@ -101,6 +101,10 @@ def yuv_to_bgr8(Y: torch.Tensor, UV: torch.Tensor, box: Optional[Tuple[int, int,
     """Convert 10-bit (Y, UV) to 8-bit BGR image (matching data.py:rgb and stock.py:see)."""
     U = Fn.interpolate(UV[None].float(), scale_factor=2, mode="bilinear", align_corners=False)[0]
     Yf = Y.float()
+    if Yf.shape[-2:] != U.shape[-2:]:
+        raise ValueError(
+            f"yuv_to_bgr8 requires even Y dims matching 2x UV dims; got Y={tuple(Yf.shape[-2:])}, 2xUV={tuple(U.shape[-2:])}"
+        )
     if box is not None:
         x, y, cw, ch = box
         Yf = Yf[y : y + ch, x : x + cw]
@@ -226,16 +230,28 @@ def score_picture(
 
     h_sum = float(h_err.sum())
     removed = 100.0 * float(1.0 - float(w_err.sum()) / max(h_sum, 1e-6))
-    damaged = 100.0 * float(((pool_b(w_err, 32) - pool_b(h_err, 32)) / 4.0 > 6.0).float().mean())
-    small = 100.0 * float((pool_b(w_err, 8) - pool_b(h_err, 8) > 40.0).float().mean())
+    eh, ew = int(w_err.shape[0]), int(w_err.shape[1])
+    if eh > 0 and ew > 0:
+        b_big = min(32, eh, ew)
+        b_sm = min(8, eh, ew)
+        damaged = 100.0 * float(((pool_b(w_err, b_big) - pool_b(h_err, b_big)) / 4.0 > 6.0).float().mean())
+        small = 100.0 * float((pool_b(w_err, b_sm) - pool_b(h_err, b_sm) > 40.0).float().mean())
+    else:
+        damaged = 0.0
+        small = 0.0
     mv = h_err > 40.0
     held = 100.0 * float((((o - a).abs()[m : H - m, m : W - m] < 4.0) & mv).sum() / mv.sum().clamp(min=1))
 
     soft = soft_tiles_pct(o, t)
-    tile_e = Fn.avg_pool2d((o - t).abs()[None, None], 32)[0, 0].flatten() / 4.0
-    top = tile_e.sort(descending=True).values
-    w1 = float(top[: max(1, len(top) // 100)].mean())
-    w5 = float(top[: max(1, len(top) // 20)].mean())
+    k_tile = min(32, H, W)
+    if k_tile > 0:
+        tile_e = Fn.avg_pool2d((o - t).abs()[None, None], k_tile)[0, 0].flatten() / 4.0
+        top = tile_e.sort(descending=True).values
+        w1 = float(top[: max(1, len(top) // 100)].mean())
+        w5 = float(top[: max(1, len(top) // 20)].mean())
+    else:
+        w1 = 0.0
+        w5 = 0.0
 
     res: Dict[str, float] = {
         "removed_pct": round(removed, 2),
@@ -253,6 +269,8 @@ def score_picture(
         tc = t_uv.float()
         if box is not None:
             x, y, cw, ch = box
+            if (x % 2) or (y % 2) or (cw % 2) or (ch % 2):
+                raise ValueError(f"Chroma score_picture requires even box (x, y, w, h), got {box!r}")
             xh, yh, cwh, chh = x // 2, y // 2, cw // 2, ch // 2
             oc = oc[:, yh : yh + chh, xh : xh + cwh]
             ac = ac[:, yh : yh + chh, xh : xh + cwh]
@@ -269,17 +287,26 @@ def score_picture(
         else:
             c_removed = 0.0 if wc_sum <= 1e-6 else -100.0
         # 16x16 half-res tile == 32x32 4K tile; 4x4 half-res tile == 8x8 4K tile
-        tb_big = min(16, wc_err.shape[0], wc_err.shape[1])
-        tb_sm = min(4, wc_err.shape[0], wc_err.shape[1])
-        c_damaged = 100.0 * float(((pool_b(wc_err, tb_big) - pool_b(hc_err, tb_big)) / 4.0 > 6.0).float().mean())
-        c_small = 100.0 * float((pool_b(wc_err, tb_sm) - pool_b(hc_err, tb_sm) > 40.0).float().mean())
+        ceh, cew = int(wc_err.shape[0]), int(wc_err.shape[1])
+        if ceh > 0 and cew > 0:
+            tb_big = min(16, ceh, cew)
+            tb_sm = min(4, ceh, cew)
+            c_damaged = 100.0 * float(((pool_b(wc_err, tb_big) - pool_b(hc_err, tb_big)) / 4.0 > 6.0).float().mean())
+            c_small = 100.0 * float((pool_b(wc_err, tb_sm) - pool_b(hc_err, tb_sm) > 40.0).float().mean())
+        else:
+            c_damaged = 0.0
+            c_small = 0.0
         c_full_e = (oc - tc).norm(dim=0)
         tb_full = min(16, Hh, Wh)
-        c_tile_e = Fn.avg_pool2d(c_full_e[None, None], tb_full)[0, 0].flatten() / 4.0
-        c_top = c_tile_e.sort(descending=True).values
-        cw1 = float(c_top[: max(1, len(c_top) // 100)].mean())
-        cw5 = float(c_top[: max(1, len(c_top) // 20)].mean())
-        c_mae8 = float(wc_err.mean()) / 4.0
+        if tb_full > 0:
+            c_tile_e = Fn.avg_pool2d(c_full_e[None, None], tb_full)[0, 0].flatten() / 4.0
+            c_top = c_tile_e.sort(descending=True).values
+            cw1 = float(c_top[: max(1, len(c_top) // 100)].mean())
+            cw5 = float(c_top[: max(1, len(c_top) // 20)].mean())
+        else:
+            cw1 = 0.0
+            cw5 = 0.0
+        c_mae8 = float(wc_err.mean()) / 4.0 if ceh > 0 and cew > 0 else 0.0
         res.update(
             {
                 "colour_removed_pct": round(c_removed, 2),
@@ -371,6 +398,8 @@ def compare_area_vs_reference(
         cu, ru, tu = cand_uv.float(), ref_uv.float(), truth_uv.float()
         if box is not None:
             x, y, cw, ch = box
+            if (x % 2) or (y % 2) or (cw % 2) or (ch % 2):
+                raise ValueError(f"Chroma compare_area_vs_reference requires even box (x, y, w, h), got {box!r}")
             xh, yh, cwh, chh = x // 2, y // 2, cw // 2, ch // 2
             cu = cu[:, yh : yh + chh, xh : xh + cwh]
             ru = ru[:, yh : yh + chh, xh : xh + cwh]

@@ -269,6 +269,8 @@ def _chain_uncertainty_cells(
     if have_any and not missing_any:
         out = torch.sqrt(acc_sq)
         return torch.where(any_unknown, torch.full_like(out, -1.0), out)
+    if have_any and missing_any:
+        return torch.full((cells_h, cells_w), -1.0, dtype=torch.float32, device=device)
     if motion_source == "exact":
         return torch.zeros((cells_h, cells_w), dtype=torch.float32, device=device)
     return torch.full((cells_h, cells_w), -1.0, dtype=torch.float32, device=device)

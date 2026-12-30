@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import warnings
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
@@ -204,9 +206,14 @@ def _hash_callable_into(hasher: "hashlib._Hash", name: str, fn: Optional[Callabl
             try:
                 val = cell.cell_contents
             except ValueError:
+                hasher.update(f"c{idx_c}:EMPTY;".encode("utf-8"))
                 continue
             if val is None or torch.is_tensor(val) or isinstance(val, (bool, int, float, str, list, tuple, dict)):
                 _hash_obj_into(hasher, f"c{idx_c}", val)
+            elif callable(val):
+                _hash_callable_into(hasher, f"c{idx_c}", val)
+            else:
+                hasher.update(f"c{idx_c}:{type(val).__qualname__}:{repr(val)};".encode("utf-8"))
     hasher.update(b";")
 
 
@@ -426,7 +433,7 @@ class StageCache:
         self.max_disk_bytes = None if max_disk_bytes is None else int(max_disk_bytes)
         self.code_root = os.path.abspath(code_root) if code_root is not None else os.path.dirname(os.path.abspath(__file__))
         self._mem: "OrderedDict[Tuple[str, int, str], Any]" = OrderedDict()
-        self.stats = {"mem_hits": 0, "disk_hits": 0, "misses": 0, "stores": 0, "disk_evictions": 0}
+        self.stats = {"mem_hits": 0, "disk_hits": 0, "misses": 0, "stores": 0, "disk_evictions": 0, "disk_prune_errors": 0}
         if self.enable_disk:
             os.makedirs(self.cache_dir, exist_ok=True)
 
@@ -595,7 +602,11 @@ class StageCache:
                     st = os.stat(fp)
                     total += st.st_size
                     entries.append((st.st_mtime, st.st_size, fp))
-                except OSError:
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    self.stats["disk_prune_errors"] += 1
+                    warnings.warn(f"StageCache prune stat failed for {fp!r}: {exc}", RuntimeWarning, stacklevel=2)
                     continue
         if total <= self.max_disk_bytes:
             return
@@ -609,7 +620,11 @@ class StageCache:
                 os.remove(fp)
                 total -= sz
                 self.stats["disk_evictions"] += 1
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                self.stats["disk_prune_errors"] += 1
+                warnings.warn(f"StageCache prune remove failed for {fp!r}: {exc}", RuntimeWarning, stacklevel=2)
                 continue
 
     def get(
@@ -681,10 +696,17 @@ class StageCache:
         self._put_mem(mkey, cpu_val)
         if self.enable_disk and int(station) in self.disk_stages:
             p = self._disk_path(case_key, station, short_h)
-            tmp = p + ".tmp"
+            tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
             envelope = {"_dj_cache_v": _CACHE_FORMAT_VERSION, "full_hash": full_h, "value": cpu_val}
-            torch.save(envelope, tmp)
-            os.replace(tmp, p)
+            try:
+                torch.save(envelope, tmp)
+                os.replace(tmp, p)
+            except BaseException:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
             self._prune_disk_if_needed(p)
         self.stats["stores"] += 1
         return short_h

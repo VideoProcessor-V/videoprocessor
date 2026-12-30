@@ -183,11 +183,14 @@ def blur(v: torch.Tensor, w: torch.Tensor, sig: float) -> torch.Tensor:
     w_valid = torch.isfinite(w) & (w > 0) & torch.isfinite(v).all(dim=0)
     if not bool(w_valid.any()):
         return torch.zeros_like(v)
-    w_c = torch.where(w_valid, w, torch.zeros_like(w))
-    vw = torch.where(w_valid[None], v * w_c, torch.zeros_like(v))
+    dtype = v.dtype if v.is_floating_point() else torch.float32
+    v_f = v if v.dtype == dtype else v.to(dtype)
+    w_f = w if w.dtype == dtype else w.to(dtype)
+    w_c = torch.where(w_valid, w_f, torch.zeros_like(w_f))
+    vw = torch.where(w_valid[None], v_f * w_c, torch.zeros_like(v_f))
     dev = v.device
     r = int(2.5 * sig)
-    k = torch.exp(-((torch.arange(-r, r + 1, device=dev) / sig) ** 2) / 2)
+    k = torch.exp(-((torch.arange(-r, r + 1, device=dev, dtype=dtype) / sig) ** 2) / 2)
     k = k / k.sum()
     g = lambda z: Fn.conv2d(
         Fn.conv2d(Fn.pad(z[:, None], (r, r, r, r), mode="replicate"), k[None, None, None]),
@@ -454,7 +457,10 @@ def cam_fit(x: torch.Tensor, y: torch.Tensor, v: torch.Tensor, w: torch.Tensor, 
     b = torch.einsum("kij,ki->j", Bw, v)
     R = torch.eye(B.shape[-1], device=dev) * reg * A.diagonal().mean()
     R[0, 0] = R[3, 3] = 0
-    c = torch.linalg.solve(A + R, b)
+    try:
+        c = torch.linalg.solve(A + R, b)
+    except RuntimeError as exc:
+        raise ValueError("cam_fit: singular or degenerate normal matrix") from exc
     return torch.cat([c, torch.zeros(8 - len(c), device=dev)])
 
 
@@ -555,7 +561,10 @@ def stiff_solve(x: torch.Tensor, y: torch.Tensor, v: torch.Tensor, w: torch.Tens
     b = torch.einsum("kij,ki->j", Bw, v)
     R = torch.eye(4, device=dev) * 1e-6 * A_.diagonal().max()
     R[2, 2] = R[3, 3] = A_[0, 0] * 3e-3
-    return torch.linalg.solve(A_ + R, b)
+    try:
+        return torch.linalg.solve(A_ + R, b)
+    except RuntimeError as exc:
+        raise ValueError("stiff_solve: singular or degenerate normal matrix") from exc
 
 
 def stiff_at(c: torch.Tensor, x: torch.Tensor, y: torch.Tensor, H: int, W: int) -> torch.Tensor:

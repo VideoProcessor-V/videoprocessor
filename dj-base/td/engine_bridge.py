@@ -440,7 +440,10 @@ def _chain_lagrangian_cell_paths(
                 unc_valid &= u_ok
                 unc_sq = np.where(u_ok, unc_sq + np.square(np.where(u_ok, u_samp, 0.0)), unc_sq)
             else:
-                unc_all_present = False
+                raise ValueError(
+                    f"Motion uncertainty grid shape mismatch at frame {p}: "
+                    f"got {u_arr.shape}, expected {(ch, cw)}."
+                )
 
         cur_xh = np.where(hop_fin, cur_xh + np.where(hop_fin, dvx, 0.0), cur_xh)
         cur_yh = np.where(hop_fin, cur_yh + np.where(hop_fin, dvy, 0.0), cur_yh)
@@ -716,6 +719,8 @@ def _parse_engine_status_txt(
         "h_cells_with_seq": 0,
         "effective_fade_frames": 1,
         "enable_donor_ramps": bool(default_enable_ramps),
+        "nonfinite": 0,
+        "clamped": 0,
         "chosen_donors": [],
     }
 
@@ -730,7 +735,7 @@ def _parse_engine_status_txt(
                 k, v = tok.split("=", 1)
                 if k == "plan":
                     parsed["plan"] = v
-                elif k in ("max_back", "max_ahead", "warmup", "detector_records", "h_cells_with_seq", "effective_fade_frames"):
+                elif k in ("max_back", "max_ahead", "warmup", "detector_records", "h_cells_with_seq", "effective_fade_frames", "nonfinite", "clamped"):
                     parsed[k] = int(v)
                 elif k == "enable_donor_ramps":
                     parsed[k] = int(v) != 0
@@ -738,6 +743,10 @@ def _parse_engine_status_txt(
             d = _parse_donor_line(ln, seq_offset)
             if d is not None:
                 parsed["chosen_donors"].append(d)
+    if int(parsed["nonfinite"]) > 0:
+        raise RuntimeError(
+            f"td_engine_bridge --run-unified reported nonfinite={parsed['nonfinite']} pixels (fail-closed)."
+        )
     return parsed
 
 
@@ -774,6 +783,8 @@ def _parse_engine_seq_status_txt(
                 "h_cells_with_seq": 0,
                 "effective_fade_frames": 1,
                 "enable_donor_ramps": bool(default_enable_ramps),
+                "nonfinite": 0,
+                "clamped": 0,
                 "status": "",
                 "chosen_donors": [],
             }
@@ -783,7 +794,7 @@ def _parse_engine_seq_status_txt(
                 k, v = tok.split("=", 1)
                 if k == "plan":
                     cur_entry["plan"] = v
-                elif k in ("donors", "max_back", "max_ahead", "detector_records", "h_cells_with_seq", "effective_fade_frames"):
+                elif k in ("donors", "max_back", "max_ahead", "detector_records", "h_cells_with_seq", "effective_fade_frames", "nonfinite", "clamped"):
                     cur_entry[k] = int(v)
                 elif k in ("processed", "enable_donor_ramps"):
                     cur_entry[k] = int(v) != 0
@@ -799,7 +810,14 @@ def _parse_engine_seq_status_txt(
         raise RuntimeError(
             f"td_engine_bridge --run-unified-seq returned {len(frames)} frame status blocks, expected {expected_frames}."
         )
-    return [frames[i] for i in range(expected_frames)]
+    out_frames = [frames[i] for i in range(expected_frames)]
+    for fr in out_frames:
+        if int(fr["nonfinite"]) > 0:
+            raise RuntimeError(
+                f"td_engine_bridge --run-unified-seq reported nonfinite={fr['nonfinite']} pixels "
+                f"at frame seq_pos={fr['seq_pos']} (fail-closed)."
+            )
+    return out_frames
 
 
 def _parse_engine_switches(switches: Dict[str, Any]) -> Dict[str, Any]:
@@ -946,7 +964,7 @@ def _reattach_present_grain_and_untouched_chroma(
     film_y_t = cur_split.film_y.to(device=device, dtype=torch.float32)
     raw_out_y = (clean_out_y + cur_grain_t).clamp(0.0, peak_code)
     modified_mask = clean_out_y != cur_clean_t
-    out_y = torch.where(modified_mask, raw_out_y, film_y_t.clamp(0.0, peak_code))
+    out_y = torch.where(modified_mask, raw_out_y, film_y_t)
     out_uv = cur_split.film_uv.to(device=device, dtype=torch.float32).clone()
     return out_y, out_uv, clean_out_y
 
@@ -1201,7 +1219,18 @@ def run_vp_td_engine_unchanged(
             raise RuntimeError(
                 f"td_engine_bridge --run-unified failed (rc={proc.returncode}): {proc.stderr}"
             )
-        out_clean = np.fromfile(os.path.join(tmp_dir, "engine_out.bin"), dtype=np.float64).reshape(H4, W4)
+        out_clean = np.fromfile(os.path.join(tmp_dir, "engine_out.bin"), dtype=np.float64)
+        expected_elems = H4 * W4
+        if out_clean.size != expected_elems:
+            raise RuntimeError(
+                f"td_engine_bridge --run-unified output size mismatch: got {out_clean.size}, expected {expected_elems}"
+            )
+        if not np.isfinite(out_clean).all():
+            nf_cnt = int(np.count_nonzero(~np.isfinite(out_clean)))
+            raise RuntimeError(
+                f"td_engine_bridge --run-unified output contains {nf_cnt} non-finite elements (fail-closed)."
+            )
+        out_clean = out_clean.reshape(H4, W4)
         with open(os.path.join(tmp_dir, "engine_status.txt"), "r", encoding="utf-8") as fh:
             status_txt = fh.read().strip()
 
@@ -1533,6 +1562,11 @@ def run_vp_td_engine_sequence(
         if out_clean_all.size != expected_elems:
             raise RuntimeError(
                 f"td_engine_bridge --run-unified-seq output size mismatch: got {out_clean_all.size}, expected {expected_elems}"
+            )
+        if not np.isfinite(out_clean_all).all():
+            nf_cnt = int(np.count_nonzero(~np.isfinite(out_clean_all)))
+            raise RuntimeError(
+                f"td_engine_bridge --run-unified-seq output contains {nf_cnt} non-finite elements (fail-closed)."
             )
         out_clean_all = out_clean_all.reshape(len(frame_records), H4, W4)
 

@@ -176,8 +176,8 @@ def collect_transitive_bridge_sources(
         try:
             with open(cur, "r", encoding="utf-8", errors="ignore") as fh:
                 lines = fh.readlines()
-        except OSError:
-            continue
+        except OSError as exc:
+            raise OSError(f"Failed to read bridge source file {cur!r}: {exc}") from exc
         for ln in lines:
             m = _INCLUDE_RE.match(ln)
             if not m:

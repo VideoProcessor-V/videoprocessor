@@ -177,7 +177,11 @@ namespace
 				{
 					for (int j = 0; j < 3; ++j)
 					{
-						ss >> tok;
+						if (!(ss >> tok))
+						{
+							std::fprintf(stderr, "td_engine_bridge: truncated %s C[%d][%d]\n", cmd.c_str(), i, j);
+							return 2;
+						}
 						C[i][j] = ParseDoubleToken(tok);
 					}
 				}
@@ -186,7 +190,11 @@ namespace
 				{
 					int vetoInt = 0;
 					std::string uS, fbS, grS, capS, tiS, ceS, deS, cdS;
-					ss >> uS >> fbS >> vetoInt >> grS >> capS >> tiS >> ceS >> deS >> cdS;
+					if (!(ss >> uS >> fbS >> vetoInt >> grS >> capS >> tiS >> ceS >> deS >> cdS))
+					{
+						std::fprintf(stderr, "td_engine_bridge: truncated %s donor evidence[%d]\n", cmd.c_str(), k);
+						return 2;
+					}
 					ev[static_cast<size_t>(k)].uncertaintyPx = ParseDoubleToken(uS);
 					ev[static_cast<size_t>(k)].fbErrorPx = ParseDoubleToken(fbS);
 					ev[static_cast<size_t>(k)].veto = vetoInt != 0;
@@ -213,7 +221,11 @@ namespace
 				else
 				{
 					std::string s0, s1, s2, bS;
-					ss >> s0 >> s1 >> s2 >> bS;
+					if (!(ss >> s0 >> s1 >> s2 >> bS))
+					{
+						std::fprintf(stderr, "td_engine_bridge: truncated %s single/blend tokens\n", cmd.c_str());
+						return 2;
+					}
 					const std::array<double, kUnifiedMaxDonors> single = { {
 						ParseDoubleToken(s0), ParseDoubleToken(s1), ParseDoubleToken(s2)
 					} };
@@ -298,6 +310,7 @@ namespace
 		uint64_t copyOfSeq = 0;
 		if (!ReadPod(f, stateRaw) || !ReadPod(f, score) || !ReadPod(f, scoreValid) ||
 			!ReadPod(f, provisional) || !ReadPod(f, exactCopy) || !ReadPod(f, copyKnown) ||
+			scoreValid > 1u || provisional > 1u || exactCopy > 1u || copyKnown > 1u ||
 			!ReadPod(f, copyOfSeq))
 		{
 			return false;
@@ -361,16 +374,28 @@ namespace
 		uint64_t curSeq = 0, nextCutSeq = 0;
 		int32_t numEvidenceFrames = 0, numWarmupFrames = 0;
 		double strength = 0.6;
+		static constexpr int32_t kMaxDim = 16384;
+		static constexpr uint64_t kMaxPixels = 67108864ULL;
+		static constexpr int32_t kMaxFrames = 4096;
 		const bool ok = ReadPod(f, w) && ReadPod(f, h) && ReadPod(f, sourceBits) && ReadPod(f, curSeq) &&
 			ReadPod(f, numDonors) && ReadPod(f, formInt) && ReadPod(f, ruleIdx) && ReadPod(f, strength) &&
 			ReadPod(f, fp32Solver) && ReadPod(f, hModeInt) && ReadPod(f, hasCurGrainVar) && ReadPod(f, hasCurGrainBand) &&
 			ReadPod(f, maxBack) && ReadPod(f, maxAhead) && ReadPod(f, planInt) &&
 			ReadPod(f, enableRamps) && ReadPod(f, isCutAtCur) && ReadPod(f, hasNextCut) && ReadPod(f, nextCutSeq) &&
 			ReadPod(f, numEvidenceFrames) && ReadPod(f, numWarmupFrames);
-		if (!ok || w <= 0 || h <= 0 || sourceBits < 8 || sourceBits > 16 || numDonors < 0 ||
+		if (!ok || w <= 0 || h <= 0 || w > kMaxDim || h > kMaxDim ||
+			static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxPixels ||
+			sourceBits < 8 || sourceBits > 16 || numDonors < 0 || numDonors > kMaxFrames ||
 			formInt < 0 || formInt > 1 || ruleIdx < 0 || ruleIdx > 4 || hModeInt < 0 || hModeInt > 2 ||
-			maxBack < 0 || maxAhead < 0 || planInt < 0 || planInt > 4 ||
-			numEvidenceFrames < 0 || numWarmupFrames < 0)
+			(fp32Solver != 0 && fp32Solver != 1) ||
+			(hasCurGrainVar != 0 && hasCurGrainVar != 1) ||
+			(hasCurGrainBand != 0 && hasCurGrainBand != 1) ||
+			!std::isfinite(strength) ||
+			maxBack < 0 || maxAhead < 0 || maxBack > kMaxFrames || maxAhead > kMaxFrames ||
+			planInt < 0 || planInt > 4 ||
+			enableRamps > 1u || isCutAtCur > 1u || hasNextCut > 1u ||
+			numEvidenceFrames < 0 || numEvidenceFrames > kMaxFrames ||
+			numWarmupFrames < 0 || numWarmupFrames > kMaxFrames)
 		{
 			std::fclose(f);
 			std::fprintf(stderr, "td_engine_bridge: bad TDU4 header or enum out of range\n");
@@ -390,7 +415,8 @@ namespace
 				uint8_t eCut = 0, eFade = 0;
 				if (!ReadPod(f, eSeq) || !ReadPod(f, qScore) || !ReadPod(f, stepMean) ||
 					!ReadPod(f, stepP90) || !ReadPod(f, stepMax) || !ReadPod(f, copyPrev1) ||
-					!ReadPod(f, copyPrev2) || !ReadPod(f, eCut) || !ReadPod(f, eFade))
+					!ReadPod(f, copyPrev2) || !ReadPod(f, eCut) || !ReadPod(f, eFade) ||
+					eCut > 1u || eFade > 1u)
 				{
 					std::fclose(f);
 					std::fprintf(stderr, "td_engine_bridge: truncated evidence frame %d\n", e);
@@ -431,7 +457,7 @@ namespace
 		{
 			WarmupFrame wf;
 			uint8_t wCut = 0;
-			if (!ReadPod(f, wf.seq) || !ReadPod(f, wCut) || !ReadQualityBlock(f, wf.seq, wf.quality))
+			if (!ReadPod(f, wf.seq) || !ReadPod(f, wCut) || wCut > 1u || !ReadQualityBlock(f, wf.seq, wf.quality))
 			{
 				std::fclose(f);
 				std::fprintf(stderr, "td_engine_bridge: truncated warmup frame %d\n", wi);
@@ -456,8 +482,8 @@ namespace
 		}
 
 		const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-		const size_t cellsW = static_cast<size_t>((w + 15) / 16);
-		const size_t cellsH = static_cast<size_t>((h + 15) / 16);
+		const size_t cellsW = (static_cast<size_t>(w) + 15u) / 16u;
+		const size_t cellsH = (static_cast<size_t>(h) + 15u) / 16u;
 		const size_t totalCells = cellsW * cellsH;
 		TdV2Plane curPlane(w, h, 0.0);
 		if (std::fread(curPlane.v.data(), sizeof(double), pixels, f) != pixels)
@@ -510,7 +536,8 @@ namespace
 			const size_t di = static_cast<size_t>(d);
 			uint64_t dSeq = 0;
 			int32_t cw = 0, ch = 0, hasDGvl = 0, hasDGvb = 0;
-			if (!ReadPod(f, dSeq) || !ReadPod(f, cw) || !ReadPod(f, ch) || !ReadPod(f, hasDGvl) || !ReadPod(f, hasDGvb))
+			if (!ReadPod(f, dSeq) || !ReadPod(f, cw) || !ReadPod(f, ch) || !ReadPod(f, hasDGvl) || !ReadPod(f, hasDGvb) ||
+				(hasDGvl != 0 && hasDGvl != 1) || (hasDGvb != 0 && hasDGvb != 1))
 			{
 				std::fclose(f);
 				std::fprintf(stderr, "td_engine_bridge: truncated donor header\n");
@@ -573,7 +600,7 @@ namespace
 			{
 				double vx = 0.0, vy = 0.0, unc = -1.0, fb = -1.0;
 				uint8_t cov = 0;
-				if (!ReadPod(f, vx) || !ReadPod(f, vy) || !ReadPod(f, unc) || !ReadPod(f, fb) || !ReadPod(f, cov))
+				if (!ReadPod(f, vx) || !ReadPod(f, vy) || !ReadPod(f, unc) || !ReadPod(f, fb) || !ReadPod(f, cov) || cov > 1u)
 				{
 					std::fclose(f);
 					std::fprintf(stderr, "td_engine_bridge: truncated path cell\n");
@@ -655,6 +682,12 @@ namespace
 		FillReferenceProducts(in);
 
 		const EngineOutput out = engine.Process(in);
+		if (out.counters.nonFinitePixels > 0)
+		{
+			std::fprintf(stderr, "td_engine_bridge: nonFinitePixels=%llu in RunUnified output (fail-closed)\n",
+				static_cast<unsigned long long>(out.counters.nonFinitePixels));
+			return 2;
+		}
 
 		const std::string outPath = dir + "/engine_out.bin";
 		std::FILE* of = std::fopen(outPath.c_str(), "wb");
@@ -735,15 +768,25 @@ namespace
 		int32_t fp32Solver = 1, hModeInt = 1, maxBack = 8, maxAhead = 6, planInt = 4;
 		uint8_t enableRamps = 1u;
 		int32_t numEvidenceFrames = 0, numSeqFrames = 0;
+		static constexpr int32_t kMaxDim = 16384;
+		static constexpr uint64_t kMaxPixels = 67108864ULL;
+		static constexpr int32_t kMaxFrames = 4096;
 		const bool ok = ReadPod(f, w) && ReadPod(f, h) && ReadPod(f, sourceBits) &&
 			ReadPod(f, formInt) && ReadPod(f, ruleIdx) && ReadPod(f, strength) &&
 			ReadPod(f, fp32Solver) && ReadPod(f, hModeInt) && ReadPod(f, maxBack) &&
 			ReadPod(f, maxAhead) && ReadPod(f, planInt) && ReadPod(f, enableRamps) &&
 			ReadPod(f, numEvidenceFrames) && ReadPod(f, numSeqFrames);
-		if (!ok || w <= 0 || h <= 0 || sourceBits < 8 || sourceBits > 16 ||
+		if (!ok || w <= 0 || h <= 0 || w > kMaxDim || h > kMaxDim ||
+			static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxPixels ||
+			sourceBits < 8 || sourceBits > 16 ||
 			formInt < 0 || formInt > 1 || ruleIdx < 0 || ruleIdx > 4 ||
+			(fp32Solver != 0 && fp32Solver != 1) ||
+			!std::isfinite(strength) ||
 			hModeInt < 0 || hModeInt > 2 || maxBack < 0 || maxAhead < 0 ||
-			planInt < 0 || planInt > 4 || numEvidenceFrames < 0 || numSeqFrames <= 0)
+			maxBack > kMaxFrames || maxAhead > kMaxFrames ||
+			planInt < 0 || planInt > 4 || enableRamps > 1u ||
+			numEvidenceFrames < 0 || numEvidenceFrames > kMaxFrames ||
+			numSeqFrames <= 0 || numSeqFrames > kMaxFrames)
 		{
 			std::fclose(f);
 			std::fprintf(stderr, "td_engine_bridge: bad TDS1 header\n");
@@ -762,7 +805,8 @@ namespace
 				uint8_t eCut = 0, eFade = 0;
 				if (!ReadPod(f, eSeq) || !ReadPod(f, qScore) || !ReadPod(f, stepMean) ||
 					!ReadPod(f, stepP90) || !ReadPod(f, stepMax) || !ReadPod(f, copyPrev1) ||
-					!ReadPod(f, copyPrev2) || !ReadPod(f, eCut) || !ReadPod(f, eFade))
+					!ReadPod(f, copyPrev2) || !ReadPod(f, eCut) || !ReadPod(f, eFade) ||
+					eCut > 1u || eFade > 1u)
 				{
 					std::fclose(f);
 					std::fprintf(stderr, "td_engine_bridge: truncated TDS1 evidence frame %d\n", e);
@@ -809,8 +853,8 @@ namespace
 
 		const PictureForm curForm = (formInt == 1) ? PictureForm::GrainSplit : PictureForm::Raw;
 		const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-		const size_t cellsW = static_cast<size_t>((w + 15) / 16);
-		const size_t cellsH = static_cast<size_t>((h + 15) / 16);
+		const size_t cellsW = (static_cast<size_t>(w) + 15u) / 16u;
+		const size_t cellsH = (static_cast<size_t>(h) + 15u) / 16u;
 		const size_t totalCells = cellsW * cellsH;
 
 		const std::string outPath = dir + "/engine_seq_out.bin";
@@ -841,7 +885,10 @@ namespace
 			int32_t hasCurGrainVar = 0, hasCurGrainBand = 0, numDonors = 0;
 			if (!ReadPod(f, curSeq) || !ReadPod(f, isCutAtCur) || !ReadPod(f, hasNextCut) ||
 				!ReadPod(f, nextCutSeq) || !ReadPod(f, hasCurGrainVar) || !ReadPod(f, hasCurGrainBand) ||
-				!ReadPod(f, numDonors) || numDonors < 0)
+				!ReadPod(f, numDonors) || numDonors < 0 || numDonors > kMaxFrames ||
+				(hasCurGrainVar != 0 && hasCurGrainVar != 1) ||
+				(hasCurGrainBand != 0 && hasCurGrainBand != 1) ||
+				isCutAtCur > 1u || hasNextCut > 1u)
 			{
 				std::fclose(of);
 				std::fclose(f);
@@ -912,7 +959,8 @@ namespace
 				const size_t di = static_cast<size_t>(d);
 				uint64_t dSeq = 0;
 				int32_t cw = 0, ch = 0, hasDGvl = 0, hasDGvb = 0;
-				if (!ReadPod(f, dSeq) || !ReadPod(f, cw) || !ReadPod(f, ch) || !ReadPod(f, hasDGvl) || !ReadPod(f, hasDGvb))
+				if (!ReadPod(f, dSeq) || !ReadPod(f, cw) || !ReadPod(f, ch) || !ReadPod(f, hasDGvl) || !ReadPod(f, hasDGvb) ||
+					(hasDGvl != 0 && hasDGvl != 1) || (hasDGvb != 0 && hasDGvb != 1))
 				{
 					std::fclose(of);
 					std::fclose(f);
@@ -981,7 +1029,7 @@ namespace
 				{
 					double vx = 0.0, vy = 0.0, unc = -1.0, fb = -1.0;
 					uint8_t cov = 0u;
-					if (!ReadPod(f, vx) || !ReadPod(f, vy) || !ReadPod(f, unc) || !ReadPod(f, fb) || !ReadPod(f, cov))
+					if (!ReadPod(f, vx) || !ReadPod(f, vy) || !ReadPod(f, unc) || !ReadPod(f, fb) || !ReadPod(f, cov) || cov > 1u)
 					{
 						std::fclose(of);
 						std::fclose(f);
@@ -1030,6 +1078,14 @@ namespace
 			FillReferenceProducts(in);
 
 			const EngineOutput out = engine.Process(in);
+			if (out.counters.nonFinitePixels > 0)
+			{
+				std::fclose(of);
+				std::fclose(f);
+				std::fprintf(stderr, "td_engine_bridge: nonFinitePixels=%llu at TDS1 frame %d (fail-closed)\n",
+					static_cast<unsigned long long>(out.counters.nonFinitePixels), s);
+				return 2;
+			}
 
 			if (out.y.v.size() != pixels)
 			{

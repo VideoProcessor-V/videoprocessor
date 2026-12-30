@@ -255,17 +255,29 @@ def _compute_kf_pulsing_fields(
             keyframe_indices=local_kfs,
             orig_frames_y=orig_frames_y,
         )
+        def _opt_float(v: Any) -> Optional[float]:
+            return None if v is None else float(v)
+
+        base_status = str(kp.get("status", "measured"))
+        flat_bands = [b for b in ("H", "M", "L") if kp.get(b, {}).get("status") == "undefined (flat ref)"]
+        if len(flat_bands) == 3:
+            kf_status = "undefined (flat ref)"
+        elif flat_bands:
+            kf_status = f"{base_status} (flat ref: {','.join(flat_bands)})"
+        else:
+            kf_status = base_status
+
         fields: Dict[str, Any] = {
-            "kf_pulsing_status": str(kp.get("status", "measured")),
-            "kf_jump_H_pct": float(kp["H"]["keyframe_jump_pct"]),
-            "kf_jump_M_pct": float(kp["M"]["keyframe_jump_pct"]),
-            "kf_jump_L_pct": float(kp["L"]["keyframe_jump_pct"]),
-            "kf_abs_jump_H_pct": float(kp["H"]["mean_abs_jump_pct"]),
-            "kf_abs_jump_M_pct": float(kp["M"]["mean_abs_jump_pct"]),
-            "kf_abs_jump_L_pct": float(kp["L"]["mean_abs_jump_pct"]),
-            "kf_slope_H_pct": float(kp["H"]["inter_kf_slope_pct_per_frame"]),
-            "kf_slope_M_pct": float(kp["M"]["inter_kf_slope_pct_per_frame"]),
-            "kf_slope_L_pct": float(kp["L"]["inter_kf_slope_pct_per_frame"]),
+            "kf_pulsing_status": kf_status,
+            "kf_jump_H_pct": _opt_float(kp["H"]["keyframe_jump_pct"]),
+            "kf_jump_M_pct": _opt_float(kp["M"]["keyframe_jump_pct"]),
+            "kf_jump_L_pct": _opt_float(kp["L"]["keyframe_jump_pct"]),
+            "kf_abs_jump_H_pct": _opt_float(kp["H"]["mean_abs_jump_pct"]),
+            "kf_abs_jump_M_pct": _opt_float(kp["M"]["mean_abs_jump_pct"]),
+            "kf_abs_jump_L_pct": _opt_float(kp["L"]["mean_abs_jump_pct"]),
+            "kf_slope_H_pct": _opt_float(kp["H"]["inter_kf_slope_pct_per_frame"]),
+            "kf_slope_M_pct": _opt_float(kp["M"]["inter_kf_slope_pct_per_frame"]),
+            "kf_slope_L_pct": _opt_float(kp["L"]["inter_kf_slope_pct_per_frame"]),
         }
         return fields, kp, local_kfs
 
@@ -885,7 +897,16 @@ def run_first_table(
                 sep_commit = str(getattr(cur_split, "separator_commit", "") or "")
 
             off_res = pipe.run(src, cur_idx, preset="OFF") if make_sheets else None
-            row_frame_indices = list(range(int(src.lo), min(int(src.hi) + 1, int(src.lo) + 10)))
+            base_kfs_row = _infer_keyframe_indices(keyframe_indices, item=item, bundle=getattr(src, "bundle", None))
+            if base_kfs_row:
+                lo_r, hi_r = int(src.lo), int(src.hi)
+                kf_win = set()
+                for kf_i in base_kfs_row:
+                    for fi_w in range(max(lo_r, int(kf_i) - 8), min(hi_r, int(kf_i) + 8) + 1):
+                        kf_win.add(fi_w)
+                row_frame_indices = sorted(kf_win) if kf_win else list(range(lo_r, min(hi_r + 1, lo_r + 10)))
+            else:
+                row_frame_indices = list(range(int(src.lo), min(int(src.hi) + 1, int(src.lo) + 10)))
 
             for ms_req in motion_sources:
                 ms_s = str(ms_req)
@@ -1904,6 +1925,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             device=dev,
             make_sheets=not args.no_sheets,
             use_cache=not args.no_cache,
+            keyframe_indices=None,
         )
         print(f"[td] First-table report written: {ft_out['report_paths']['md']}", flush=True)
         return 0

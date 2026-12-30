@@ -366,7 +366,12 @@ def compute_td_input_key(
                     f"mode={getattr(sp, 'separator_mode', '')!r}:nb={int(getattr(sp, 'neighbours_used', 0))}:"
                     f"commit={getattr(sp, 'separator_commit', '')!r}:"
                     f"back={int(getattr(sp, 'back_frames', 0))}:ahead={int(getattr(sp, 'ahead_frames', 0))}:"
-                    f"lv={int(getattr(sp, 'law_version', 0))};".encode("utf-8")
+                    f"lv={int(getattr(sp, 'law_version', 0))}:"
+                    f"keff={float(getattr(sp, 'mean_keff', 0.0)):.8g}:"
+                    f"nf={int(getattr(sp, 'nonfinite_pixels', 0))}:"
+                    f"fb={int(getattr(sp, 'fallback_pixels', 0))}:"
+                    f"dr={int(getattr(sp, 'dropped_repeat', 0))}:"
+                    f"psd={float(getattr(sp, 'psd_white', 0.0)):.8g};".encode("utf-8")
                 )
                 _hash_tensor_bytes(h, f"cy_{fi}", sp.clean_y)
                 _hash_tensor_bytes(h, f"cuv_{fi}", sp.clean_uv if sp.clean_uv is not None else sp.film_uv)
@@ -401,6 +406,7 @@ def compute_td_input_key(
         return h.hexdigest()
 
     if st == 3:
+        bc_fn = getattr(source, "brightness_change", None)
         for fi in span_frames:
             sp = source.grain_split(fi)
             if sp is not None:
@@ -408,6 +414,15 @@ def compute_td_input_key(
                 _hash_tensor_bytes(h, f"gvb_{fi}", sp.grain_var_band)
             ce = source.expected_coding_error(fi)
             _hash_tensor_bytes(h, f"ece_{fi}", ce)
+            if callable(bc_fn):
+                try:
+                    bc_val = bc_fn(cur_idx, fi)
+                except TypeError:
+                    bc_val = bc_fn(fi)
+                if bc_val is None:
+                    h.update(f"bc_{fi}=NONE;".encode("utf-8"))
+                else:
+                    _hash_generic_value(h, f"bc_{fi}", bc_val)
         # P1-1: motion_dial + protect_* switches & shared inputs feed BandLimitMap into Station T3!
         h.update(f"md={switches.get('motion_dial', 'none')!r};".encode("utf-8"))
         for pf in PROTECT_FLAGS:
@@ -583,6 +598,27 @@ class TdPipeline:
 
         # ---- Preset ENGINE: unmodified D:\codex\vp-td-engine (1d1b4463) ----
         if eng == "vp_td_engine":
+            unsupported: List[str] = []
+            bm = sw.get("band_max", {"H": 1.0, "M": 1.0, "L": 1.0})
+            if isinstance(bm, dict) and any(float(bm.get(k, 1.0)) != 1.0 for k in ("H", "M", "L")):
+                unsupported.append(f"band_max={bm!r}")
+            if str(sw.get("motion_dial", "none")) != "none":
+                unsupported.append(f"motion_dial={sw.get('motion_dial')!r}")
+            for pf in PROTECT_FLAGS:
+                if bool(sw.get(pf, False)):
+                    unsupported.append(f"{pf}=True")
+            if str(sw.get("chroma", "none")) != "none":
+                unsupported.append(f"chroma={sw.get('chroma')!r}")
+            if str(sw.get("pulse", "none")) != "none":
+                unsupported.append(f"pulse={sw.get('pulse')!r}")
+            if str(sw.get("after", "none")) != "none":
+                unsupported.append(f"after={sw.get('after')!r}")
+            if bool(sw.get("chroma_detail", False)):
+                unsupported.append("chroma_detail=True")
+            if unsupported:
+                raise ValueError(
+                    f"ENGINE preset ('vp_td_engine') does not support active slot overrides: {', '.join(unsupported)}"
+                )
             t0 = time.perf_counter()
             out_y, out_uv, clean_out_y, eng_diag = run_vp_td_engine_unchanged(
                 source=source,

@@ -28,6 +28,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 SLOT_ORDER: Tuple[str, ...] = (
@@ -725,17 +726,60 @@ def slot_registry_fingerprint() -> str:
             h.update(repr(code.co_names).encode("utf-8"))
         closure = getattr(fn, "__closure__", None)
         if closure:
+            def _hash_closure_val(tag: str, val_obj: Any, seen: set) -> None:
+                if val_obj is None:
+                    h.update(f"{tag}=None;".encode("utf-8"))
+                elif torch.is_tensor(val_obj):
+                    tc = val_obj.detach().cpu().contiguous()
+                    h.update(f"{tag}:t:{tc.dtype}:{tuple(tc.shape)}:".encode("utf-8"))
+                    if tc.numel() > 0:
+                        if tc.dtype == torch.bfloat16:
+                            h.update(tc.view(torch.int16).numpy().tobytes())
+                        else:
+                            h.update(tc.numpy().tobytes())
+                elif isinstance(val_obj, np.ndarray):
+                    ac = np.ascontiguousarray(val_obj)
+                    h.update(f"{tag}:nd:{ac.dtype}:{ac.shape}:".encode("utf-8"))
+                    if ac.size > 0:
+                        if ac.dtype == object:
+                            h.update(repr(ac.tolist()).encode("utf-8"))
+                        else:
+                            h.update(ac.tobytes())
+                elif isinstance(val_obj, (bytes, bytearray)):
+                    h.update(f"{tag}:b:{len(val_obj)}:".encode("utf-8"))
+                    h.update(bytes(val_obj))
+                elif isinstance(val_obj, dict):
+                    oid = id(val_obj)
+                    if oid in seen:
+                        h.update(f"{tag}:cycle;".encode("utf-8"))
+                        return
+                    seen.add(oid)
+                    try:
+                        h.update(f"{tag}:d:{len(val_obj)}:".encode("utf-8"))
+                        for dk in sorted(val_obj.keys(), key=repr):
+                            _hash_closure_val(f"{tag}[{dk!r}]", val_obj[dk], seen)
+                    finally:
+                        seen.discard(oid)
+                elif isinstance(val_obj, (list, tuple)):
+                    oid = id(val_obj)
+                    if oid in seen:
+                        h.update(f"{tag}:cycle;".encode("utf-8"))
+                        return
+                    seen.add(oid)
+                    try:
+                        h.update(f"{tag}:{type(val_obj).__name__}:{len(val_obj)}:".encode("utf-8"))
+                        for ei, ev in enumerate(val_obj):
+                            _hash_closure_val(f"{tag}[{ei}]", ev, seen)
+                    finally:
+                        seen.discard(oid)
+                elif isinstance(val_obj, (bool, int, float, str)):
+                    h.update(f"{tag}={val_obj!r};".encode("utf-8"))
+
             for ci, cell in enumerate(closure):
                 try:
                     cval = cell.cell_contents
                 except ValueError:
                     continue
-                if torch.is_tensor(cval):
-                    tc = cval.detach().cpu().contiguous()
-                    h.update(f"c{ci}:{tc.dtype}:{tuple(tc.shape)}:".encode("utf-8"))
-                    if tc.numel() > 0:
-                        h.update(tc.numpy().tobytes())
-                elif isinstance(cval, (bool, int, float, str)):
-                    h.update(f"c{ci}={cval!r};".encode("utf-8"))
+                _hash_closure_val(f"c{ci}", cval, set())
         h.update(b";")
     return h.hexdigest()[:24]

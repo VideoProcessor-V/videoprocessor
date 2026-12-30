@@ -312,15 +312,24 @@ namespace
 		req.pairSource.bwdY.resize(static_cast<size_t>(req.numFlowPairs));
 		req.pairSource.trust.resize(static_cast<size_t>(req.numFlowPairs));
 
+		const bool flowHalfOk = (req.flowW == req.w / 2 || req.flowW == (req.w + 1) / 2) &&
+			(req.flowH == req.h / 2 || req.flowH == (req.h + 1) / 2);
+		if (req.numFlowPairs > 0 && !flowHalfOk)
+		{
+			std::fclose(f);
+			std::fprintf(stderr, "td_grain_split_bridge: flow grid (%d x %d) is not half-res of source (%d x %d)\n",
+				req.flowW, req.flowH, req.w, req.h);
+			return false;
+		}
 		const size_t flowElems = static_cast<size_t>(req.flowW) * static_cast<size_t>(req.flowH);
 		for (int k = 0; k < req.numFlowPairs; ++k)
 		{
 			const size_t ki = static_cast<size_t>(k);
 			uint8_t pres = 0u;
-			if (!ReadPod(f, pres))
+			if (!ReadPod(f, pres) || pres > 1u)
 			{
 				std::fclose(f);
-				std::fprintf(stderr, "td_grain_split_bridge: truncated flow pair flag %d\n", k);
+				std::fprintf(stderr, "td_grain_split_bridge: truncated/invalid flow pair flag %d\n", k);
 				return false;
 			}
 			req.pairSource.present[ki] = pres;

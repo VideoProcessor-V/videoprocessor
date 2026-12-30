@@ -619,7 +619,7 @@ def load_part2b_clip_frames(
             "-loglevel",
             "error",
             "-threads",
-            "2",
+            "1",
             "-i",
             path,
             "-frames:v",
@@ -627,7 +627,13 @@ def load_part2b_clip_frames(
             "-pix_fmt",
             "yuv420p10le",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
             "-f",
@@ -1383,8 +1389,9 @@ def generate_banding_gradient_sequence(
 
 
 def _probe_keyframe_indices_ffprobe(bitstream: str, ffmpeg_exe: str) -> List[int]:
-    """Return 0-based keyframe indices from an encoded bitstream using local `ffprobe.exe`."""
-    ffprobe_exe = os.path.join(os.path.dirname(ffmpeg_exe), "ffprobe.exe")
+    """Return 0-based keyframe indices from an encoded bitstream using local `ffprobe`."""
+    probe_name = "ffprobe.exe" if (os.name == "nt" or ffmpeg_exe.lower().endswith(".exe")) else "ffprobe"
+    ffprobe_exe = os.path.join(os.path.dirname(ffmpeg_exe), probe_name)
     if not os.path.isfile(ffprobe_exe):
         raise FileNotFoundError(f"Local ffprobe missing alongside ffmpeg: {ffprobe_exe}")
     probe = subprocess.run(
@@ -1407,7 +1414,8 @@ def _probe_keyframe_indices_ffprobe(bitstream: str, ffmpeg_exe: str) -> List[int
     if probe.returncode != 0:
         raise RuntimeError(f"ffprobe keyframe inspection failed: {probe.stderr}")
     keyframe_indices: List[int] = []
-    for idx_line, ln in enumerate(probe.stdout.splitlines()):
+    lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
+    for idx_line, ln in enumerate(lines):
         parts = [x.strip() for x in ln.split(",") if x.strip()]
         if parts and parts[0] == "1":
             keyframe_indices.append(idx_line)
@@ -1474,7 +1482,13 @@ def encode_decode_8bit_poor_ffmpeg(
             "-pix_fmt",
             "yuv420p",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
             "-s:v",
@@ -1490,7 +1504,13 @@ def encode_decode_8bit_poor_ffmpeg(
             "-pix_fmt",
             "yuv420p",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
         ]
@@ -1511,7 +1531,7 @@ def encode_decode_8bit_poor_ffmpeg(
         if codec == "libx264":
             # Deterministic VBV rate control requires single-frame threading (threads=1);
             # threads > 1 introduces CPU-scheduling non-determinism under concurrent load.
-            enc_cmd.extend(["-preset", "fast", "-x264-params", f"keyint={eff_gop}:min-keyint={eff_gop}:scenecut=0:threads=1"])
+            enc_cmd.extend(["-preset", "fast", "-x264-params", f"keyint={eff_gop}:min-keyint={eff_gop}:scenecut=0:threads=1:lookahead-threads=1:sliced-threads=0"])
         else:
             enc_cmd.extend(["-preset", "fast", "-x265-params", f"keyint={eff_gop}:min-keyint={eff_gop}:scenecut=0:pools=1:frame-threads=1:log-level=error"])
         enc_cmd.append(bitstream)
@@ -1531,7 +1551,7 @@ def encode_decode_8bit_poor_ffmpeg(
             "-loglevel",
             "error",
             "-threads",
-            "2",
+            "1",
             "-i",
             bitstream,
             "-f",
@@ -1539,7 +1559,13 @@ def encode_decode_8bit_poor_ffmpeg(
             "-pix_fmt",
             "yuv420p",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
             out_yuv,
@@ -1814,7 +1840,13 @@ def encode_decode_yuv420p10_ffmpeg(
             "-pix_fmt",
             "yuv420p10le",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
             "-s:v",
@@ -1830,7 +1862,13 @@ def encode_decode_yuv420p10_ffmpeg(
             "-pix_fmt",
             "yuv420p10le",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
             "-b:v",
@@ -1847,7 +1885,7 @@ def encode_decode_yuv420p10_ffmpeg(
         if codec == "libx264":
             # Deterministic VBV rate control requires single-frame threading (threads=1);
             # threads > 1 introduces CPU-scheduling non-determinism under concurrent load.
-            enc_cmd.extend(["-preset", "fast", "-x264-params", f"keyint={eff_gop}:min-keyint={eff_gop}:scenecut=0:threads=1"])
+            enc_cmd.extend(["-preset", "fast", "-x264-params", f"keyint={eff_gop}:min-keyint={eff_gop}:scenecut=0:threads=1:lookahead-threads=1:sliced-threads=0"])
         else:
             enc_cmd.extend(["-preset", "fast", "-x265-params", f"keyint={eff_gop}:min-keyint={eff_gop}:scenecut=0:pools=1:frame-threads=1:log-level=error"])
         enc_cmd.append(bitstream)
@@ -1867,7 +1905,7 @@ def encode_decode_yuv420p10_ffmpeg(
             "-loglevel",
             "error",
             "-threads",
-            "2",
+            "1",
             "-i",
             bitstream,
             "-f",
@@ -1875,7 +1913,13 @@ def encode_decode_yuv420p10_ffmpeg(
             "-pix_fmt",
             "yuv420p10le",
             "-color_range",
-            "pc",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-chroma_sample_location",
             "topleft",
             out_yuv,

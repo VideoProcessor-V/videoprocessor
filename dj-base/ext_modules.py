@@ -257,10 +257,9 @@ def load_opt6b(H: int, W: int, device: torch.device) -> Any:
         sys.modules["opt1_checks"] = load_opt1()
     try:
         return _load_file_module("dj_ext_opt6b_referee", opt6b_module_path())
-    except BaseException:
+    finally:
         if added_opt1:
             sys.modules.pop("opt1_checks", None)
-        raise
 
 
 def load_opt6_fold(H: int, W: int, device: torch.device) -> Any:
@@ -270,10 +269,9 @@ def load_opt6_fold(H: int, W: int, device: torch.device) -> Any:
         sys.modules["opt1_checks"] = load_opt1()
     try:
         return _load_file_module("dj_ext_opt6_fold", opt6_fold_module_path())
-    except BaseException:
+    finally:
         if added_opt1:
             sys.modules.pop("opt1_checks", None)
-        raise
 
 
 def load_frozen_m_plug() -> Any:
@@ -417,14 +415,32 @@ def _load_frozen_plain_bundle(H: int, W: int, device: torch.device) -> Tuple[Any
     return _FP_BUNDLE_CACHE[key]
 
 
-def _fp_products(fd_m: Any, P: Any, M: Any, N: Any, Kp: Any, I: Any, J: Any, Kn: Any, device: torch.device):
+def _fp_products(
+    fd_m: Any,
+    P: Any,
+    M: Any,
+    N: Any,
+    Kp: Any,
+    I: Any,
+    J: Any,
+    Kn: Any,
+    device: torch.device,
+    *,
+    doubt: Optional[str] = None,
+    lab: Optional[str] = None,
+    lcp: Optional[str] = None,
+):
     """Exact frozen_plain/pair.py:products() using frozen_plain's field module."""
     import torch.nn.functional as Fn
+
+    eff_doubt = os.environ.get("DOUBT", "1") if doubt is None else str(doubt)
+    eff_lab = os.environ.get("LAB", "1") if lab is None else str(lab)
+    eff_lcp = os.environ.get("LCP", "2") if lcp is None else str(lcp)
 
     F, G = M
     sF, sG = fd_m.seen(F, G), fd_m.seen(G, F)
     L = []
-    if os.environ.get("DOUBT", "1") == "1":
+    if eff_doubt == "1":
         d = [torch.zeros_like(sF, dtype=torch.bool)] * 2
         F0, G0 = F, G
         if P:
@@ -465,7 +481,7 @@ def _fp_products(fd_m: Any, P: Any, M: Any, N: Any, Kp: Any, I: Any, J: Any, Kn:
     for o_i, l_i, I_, J_, K_, Q in ((out[0], L[0], I, J, Kp, P), (out[1], L[1], J, I, Kn, N)):
         v, u = fd_m.refill(o_i[0], o_i[2], l_i[4], o_i[4], o_i[1], I_)
         z = torch.where(u, o_i[4].clamp(max=-0.3), o_i[4])
-        L1 = os.environ.get("LAB", "1")
+        L1 = eff_lab
         lb, e = (fd_m.labels if L1 == "5" else fd_m.labels1)(
             I_, J_, K_ if Q else None, v, l_i[3], l_i[4], **(dict(cross=True) if L1 == "x" else {})
         )
@@ -477,7 +493,7 @@ def _fp_products(fd_m: Any, P: Any, M: Any, N: Any, Kp: Any, I: Any, J: Any, Kn:
                 o_i[3],
                 z,
                 None,
-                (fd_m.clean(lb, I_, tuple(map(int, os.environ.get("LCP", "2").split(",")))), e),
+                (fd_m.clean(lb, I_, tuple(map(int, eff_lcp.split(",")))), e),
             ]
         )
     return R_out

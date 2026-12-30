@@ -1661,6 +1661,18 @@ def solve_hungarian(cost_matrix: Sequence[Sequence[float]], forbidden_cost: floa
         for r in range(n_rows)
     ]
 
+    if dim > 64:
+        try:
+            from scipy.optimize import linear_sum_assignment as _lsa
+        except ImportError:
+            _lsa = None
+        if _lsa is not None:
+            row_ind, col_ind = _lsa(np.asarray(clean, dtype=np.float64))
+            for r_i, c_j in zip(row_ind.tolist(), col_ind.tolist()):
+                if 0 <= r_i < n_rows and 0 <= c_j < n_cols and feasible[r_i][c_j]:
+                    out[r_i] = c_j
+            return out
+
     u = [0.0] * (dim + 1)
     v = [0.0] * (dim + 1)
     p = [0] * (dim + 1)
@@ -1723,7 +1735,7 @@ class ThingComponent:
     vy: float
     area: int
     bbox: Tuple[int, int, int, int]  # (y0, x0, y1, x1) exclusive end
-    mask: torch.Tensor               # (H, W) bool on tracker device
+    mask: torch.Tensor               # bbox-cropped (bh, bw) bool on tracker device
 
 
 @dataclass
@@ -1742,7 +1754,7 @@ class ThingTrackState:
     last_seen_frame: int
     hold_frames: int
     scene_epoch: int
-    last_mask: torch.Tensor      # (H, W) bool
+    last_mask: torch.Tensor      # bbox-cropped (bh, bw) bool (or legacy (H, W) bool)
 
 
 @dataclass
@@ -1990,8 +2002,6 @@ def _extract_components(
             crop_np = np.ascontiguousarray(lab_np[y0:y1, x0:x1] == raw_lbl)
             crop_t = torch.from_numpy(crop_np).to(dev)
             vx, vy = _compute_crop_mean_motion(mf, crop_np, crop_t, y0, x0, y1, x1, dev)
-            m = torch.zeros((H, W), dtype=torch.bool, device=dev)
-            m[y0:y1, x0:x1] = crop_t
             comps.append(
                 ThingComponent(
                     comp_idx=len(comps),
@@ -2001,7 +2011,7 @@ def _extract_components(
                     vy=vy,
                     area=area,
                     bbox=(y0, x0, y1, x1),
-                    mask=m,
+                    mask=crop_t,
                 )
             )
         return comps
@@ -2028,8 +2038,6 @@ def _extract_components(
             crop_np = np.ascontiguousarray(lab_np[y0:y1, x0:x1] == raw_lbl)
             crop_t = torch.from_numpy(crop_np).to(dev)
             vx, vy = _compute_crop_mean_motion(mf, crop_np, crop_t, y0, x0, y1, x1, dev)
-            m = torch.zeros((H, W), dtype=torch.bool, device=dev)
-            m[y0:y1, x0:x1] = crop_t
             comps.append(
                 ThingComponent(
                     comp_idx=len(comps),
@@ -2039,7 +2047,7 @@ def _extract_components(
                     vy=vy,
                     area=area,
                     bbox=(y0, x0, y1, x1),
-                    mask=m,
+                    mask=crop_t,
                 )
             )
         return comps
@@ -2073,8 +2081,6 @@ def _extract_components(
         crop_np = np.ascontiguousarray(lab_np[y0:y1, x0:x1] == raw_lbl)
         crop_t = torch.from_numpy(crop_np).to(dev)
         vx, vy = _compute_crop_mean_motion(mf, crop_np, crop_t, y0, x0, y1, x1, dev)
-        m = torch.zeros((H, W), dtype=torch.bool, device=dev)
-        m[y0:y1, x0:x1] = crop_t
         comps.append(
             ThingComponent(
                 comp_idx=len(comps),
@@ -2084,7 +2090,7 @@ def _extract_components(
                 vy=vy,
                 area=area,
                 bbox=(y0, x0, y1, x1),
-                mask=m,
+                mask=crop_t,
             )
         )
     return comps
@@ -2117,7 +2123,7 @@ class ThingIdTracker:
         self._scene_epoch: int = 0
         self._tracks: Dict[int, ThingTrackState] = {}
         # Cache (mask_ref, bbox, area) per track_id to avoid recomputing tight bboxes every frame.
-        self._track_bbox_cache: Dict[int, Tuple[torch.Tensor, Tuple[int, int, int, int], int]] = {}
+        self._track_bbox_cache: Dict[int, Tuple[torch.Tensor, Tuple[int, int, int, int], int, Tuple[int, int]]] = {}
         self._history: List[Tuple[int, int, set]] = []  # (frame_idx, scene_epoch, set_of_seen_ids)
         self._total_splits: int = 0
         self._total_joins: int = 0
@@ -2188,15 +2194,18 @@ class ThingIdTracker:
             dy_i = int(round(dy_f))
             dx_i = int(round(dx_f))
             cm = trk.last_mask.to(dev)
-            if cm.shape != (H, W):
+            cached = self._track_bbox_cache.get(trk.thing_id)
+            if cached is not None and cached[0] is trk.last_mask and cached[3] == (H, W):
+                src_bbox, src_area = cached[1], cached[2]
+                ty0, tx0, ty1, tx1 = src_bbox
+                is_cropped = cm.shape == (ty1 - ty0, tx1 - tx0)
+            elif cm.shape != (H, W):
                 cm = _match_2d_resolution(cm, H, W, mode="nearest")
                 src_bbox, src_area = _tight_bbox_and_area(cm)
+                is_cropped = False
             else:
-                cached = self._track_bbox_cache.get(trk.thing_id)
-                if cached is not None and cached[0] is trk.last_mask:
-                    src_bbox, src_area = cached[1], cached[2]
-                else:
-                    src_bbox, src_area = _tight_bbox_and_area(cm)
+                src_bbox, src_area = _tight_bbox_and_area(cm)
+                is_cropped = False
             if src_bbox is None or src_area == 0:
                 carried_crops.append((None, None, 0))
                 continue
@@ -2208,7 +2217,10 @@ class ThingIdTracker:
             if src_y1 <= src_y0 or src_x1 <= src_x0:
                 carried_crops.append((None, None, 0))
                 continue
-            c_crop = cm[src_y0:src_y1, src_x0:src_x1]
+            if is_cropped:
+                c_crop = cm[src_y0 - ty0 : src_y1 - ty0, src_x0 - tx0 : src_x1 - tx0]
+            else:
+                c_crop = cm[src_y0:src_y1, src_x0:src_x1]
             c_bbox = (src_y0 + dy_i, src_x0 + dx_i, src_y1 + dy_i, src_x1 + dx_i)
             # Only recount pixels if the carried bbox was clipped by the frame edge.
             if src_y0 == ty0 and src_y1 == ty1 and src_x0 == tx0 and src_x1 == tx1:
@@ -2242,7 +2254,7 @@ class ThingIdTracker:
                     ix1 = min(ax1, bx1)
                     if iy1 > iy0 and ix1 > ix0:
                         cm_sub = c_crop[iy0 - ay0 : iy1 - ay0, ix0 - ax0 : ix1 - ax0]
-                        comp_sub = comp.mask[iy0:iy1, ix0:ix1]
+                        comp_sub = comp.mask[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
                         inter = int((cm_sub & comp_sub).sum().item())
                 overlap_mat[i][j] = inter
                 # Exact set identity: |A U B| = |A| + |B| - |A n B| (zero full-frame union allocation).
@@ -2312,7 +2324,7 @@ class ThingIdTracker:
                             cm_dil_sub = _dilate_crop_to_intersection(
                                 c_crop, c_bbox, split_dil_r, iy0, ix0, iy1, ix1
                             )
-                            comp_sub = comp.mask[iy0:iy1, ix0:ix1]
+                            comp_sub = comp.mask[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
                             cov_dil = float(int((cm_dil_sub & comp_sub).sum().item())) / float(max(1, comp.area))
                     cov = cov_dil if cov_dil >= K_SPLIT_DILATED_OVERLAP_MIN else 0.0
                 if cov > best_cov:
@@ -2355,7 +2367,7 @@ class ThingIdTracker:
                 cm_i_dil_sub = _dilate_crop_to_intersection(
                     c_crop_i, c_bbox_i, join_dil_r, iy0, ix0, iy1, ix1
                 )
-                cand_sub = cm_i_dil_sub & comp.mask[iy0:iy1, ix0:ix1]
+                cand_sub = cm_i_dil_sub & comp.mask[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
                 excl_px = int(cand_sub.sum().item())
                 if excl_px > 0:
                     win_i = col_to_row[j]
@@ -2383,7 +2395,7 @@ class ThingIdTracker:
 
         # Assign IDs to current components and build next track table (bbox-cropped writes!).
         next_tracks: Dict[int, ThingTrackState] = {}
-        next_bbox_cache: Dict[int, Tuple[torch.Tensor, Tuple[int, int, int, int], int]] = {}
+        next_bbox_cache: Dict[int, Tuple[torch.Tensor, Tuple[int, int, int, int], int, Tuple[int, int]]] = {}
         id_map = torch.zeros((H, W), dtype=torch.int64, device=dev)
         unsure_mask = torch.zeros((H, W), dtype=torch.bool, device=dev)
         active_ids: List[int] = []
@@ -2419,9 +2431,9 @@ class ThingIdTracker:
                 last_mask=comp.mask,
             )
             next_tracks[tid] = state
-            next_bbox_cache[tid] = (comp.mask, comp.bbox, comp.area)
+            next_bbox_cache[tid] = (comp.mask, comp.bbox, comp.area, (H, W))
             by0, bx0, by1, bx1 = comp.bbox
-            comp_sub = comp.mask[by0:by1, bx0:bx1]
+            comp_sub = comp.mask
             id_map[by0:by1, bx0:bx1].masked_fill_(comp_sub, tid)
             if is_u:
                 unsure_mask[by0:by1, bx0:bx1] |= comp_sub

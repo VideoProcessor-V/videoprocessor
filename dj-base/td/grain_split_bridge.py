@@ -662,6 +662,11 @@ def run_vpv_multiframe_grain_split(
                     f"Multi-frame grain separator returned degraded output at non-cut/non-fade frame {t} "
                     f"(mode={fm['mode']!r}, neighbours_used={fm['neighbours_used']}, reachable={reach_same_epoch})."
                 )
+            elif reach_same_epoch == 1 and int(fm["neighbours_used"]) == 0:
+                raise MissingSharedProductError(
+                    f"Multi-frame grain separator used 0 neighbours at non-cut/non-fade frame {t} "
+                    f"(mode={fm['mode']!r}, neighbours_used={fm['neighbours_used']}, reachable={reach_same_epoch})."
+                )
 
     dev = torch.device(device)
     sep_tag = f"vpv_multiframe_{int(max_back)}back_{int(max_ahead)}ahead"

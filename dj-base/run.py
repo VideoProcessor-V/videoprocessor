@@ -15,6 +15,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import importlib
@@ -527,7 +528,19 @@ def verify_presets_bitexact(device: torch.device, shifts_per_clip: str = "2,4") 
         # 4. Prove preset F == unmodified frozen_plain bit-for-bit across ALL 6 race cut-outs (s<=0.5 & s>0.5)
         with open(os.path.join(fp_root, "KEPT.txt"), encoding="utf-8") as fh_kept:
             kept_str = fh_kept.read().strip()
-        kept_dict = eval(f"dict({kept_str})")
+        _kept_expr = ast.parse(f"dict({kept_str})", mode="eval")
+        if (
+            not isinstance(_kept_expr.body, ast.Call)
+            or not isinstance(_kept_expr.body.func, ast.Name)
+            or _kept_expr.body.func.id != "dict"
+            or _kept_expr.body.args
+        ):
+            raise ValueError(f"Unexpected KEPT.txt syntax: {kept_str!r}")
+        kept_dict = {}
+        for _kw in _kept_expr.body.keywords:
+            if _kw.arg is None:
+                raise ValueError(f"Unexpected **kwargs unpacking in KEPT.txt: {kept_str!r}")
+            kept_dict[_kw.arg] = ast.literal_eval(_kw.value)
 
         with _isolated_module_dir(fp_root):
             FP_Pair = importlib.import_module("pair")

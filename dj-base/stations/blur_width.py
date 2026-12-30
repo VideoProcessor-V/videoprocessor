@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -2501,12 +2501,17 @@ def _compute_blur_width_impl(
                 both_in = in_p & in_m
                 only_p = in_p & (~in_m)
                 only_m = (~in_p) & in_m
+                any_in = both_in | only_p | only_m
                 outer_g = np.where(
                     both_in,
                     0.5 * (gp_o + gm_o),
-                    np.where(only_p, gp_o, np.where(only_m, gm_o, 0.0)),
+                    np.where(only_p, gp_o, np.where(only_m, gm_o, np.inf)),
                 )
-                outer_ratio_all[s_idx] = outer_g / np.maximum(g0_mean, 1e-12)
+                outer_ratio_all[s_idx] = np.where(
+                    any_in,
+                    outer_g / np.maximum(g0_mean, 1e-12),
+                    np.inf,
+                )
 
             # Release cached detection scale arrays immediately after sampling:
             if s_idx in det_cache:

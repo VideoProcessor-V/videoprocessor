@@ -223,5 +223,8 @@
       "none": [],
       "deband": ["grain_split_multiframe", "edge_map"]
     }
+  },
+  "chroma_notes": {
+    "chroma_grid": "Entry #23/#37 untouched-chroma gate: when chroma='none' (default), out_uv MUST pass through film_uv bit-exact (0.0 ULP). Active chroma modes require pre-separated grain_split_chroma_multiframe and operate strictly on the coded chroma_grid before enlargement."
   }
 }

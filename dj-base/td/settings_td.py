@@ -126,8 +126,12 @@ class TdSettingsRegistry:
         if spec.type == "bool":
             if isinstance(val, bool):
                 return val
-            if isinstance(val, (int, float)):
-                return bool(int(val))
+            if isinstance(val, int):
+                if val in (0, 1):
+                    return bool(val)
+                raise ValueError(f"Invalid bool int value {val!r} for TD switch {spec.name!r} (expected 0 or 1)")
+            if isinstance(val, float):
+                raise ValueError(f"Float {val!r} is not valid for bool TD switch {spec.name!r}")
             s = str(val).strip().lower()
             if s in ("1", "true", "yes", "on"):
                 return True

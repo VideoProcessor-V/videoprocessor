@@ -53,7 +53,14 @@ import torch
 import torch.nn.functional as Fn
 import ext_modules
 
-OPT1 = ext_modules.load_opt1()
+_OPT1_MOD = None
+
+
+def _opt1():
+    global _OPT1_MOD
+    if _OPT1_MOD is None:
+        _OPT1_MOD = ext_modules.load_opt1()
+    return _OPT1_MOD
 
 # Physical / geometric constants (derived from contract constants, zero clip-fitting):
 _BBOX_PAD = 14          # >= tol_bt 15x15 half-window (7) + 3-px rim ring + 4-px margin
@@ -206,25 +213,25 @@ def _eval_side_visibility_and_phot_box(
     yn_safe = torch.where(fin_xy, yn, Y_sub)
     ins = fin_xy & (xn_safe >= 1.0) & (xn_safe <= W - 1.0) & (yn_safe >= 1.0) & (yn_safe <= H - 1.0)
     if C_nb is not None and hasattr(C_nb, "bar"):
-        ins = ins & (~OPT1._rd_bool(C_nb.bar, xn_safe, yn_safe))
+        ins = ins & (~_opt1()._rd_bool(C_nb.bar, xn_safe, yn_safe))
 
-    W_nb = OPT1.bil(I_nb, xn_safe, yn_safe)
+    W_nb = _opt1().bil(I_nb, xn_safe, yn_safe)
     fin_img = torch.isfinite(W_nb).all(dim=0) & torch.isfinite(I_sub).all(dim=0)
     ins = ins & fin_img
     I_sub_safe = torch.where(torch.isfinite(I_sub), I_sub, torch.zeros_like(I_sub))
     W_nb_safe = torch.where(torch.isfinite(W_nb), W_nb, I_sub_safe)
     tol_valid = (ins & tol_mask) if tol_mask is not None else ins
-    e_phot = OPT1.tol_bt(W_nb_safe, I_sub_safe, tol_valid, sc)
+    e_phot = _opt1().tol_bt(W_nb_safe, I_sub_safe, tol_valid, sc)
 
     if is_fg_cand:
         if C_nb is not None and vback_nb is not None:
-            fg_nb_raw = OPT1._rd_bool(C_nb.fg, xn_safe, yn_safe)
-            v_ret = OPT1.bil(vback_nb, xn_safe, yn_safe)
+            fg_nb_raw = _opt1()._rd_bool(C_nb.fg, xn_safe, yn_safe)
+            v_ret = _opt1().bil(vback_nb, xn_safe, yn_safe)
             same_fit_ret = (v_ret + V_sub).norm(dim=0) <= (3.0 + 0.05 * V_sub.norm(dim=0))
             P_nb = getattr(C_nb, "P", None)
             vback_raw_nb = getattr(P_nb, "vb" if is_next else "va", None) if P_nb is not None else None
             if vback_raw_nb is not None:
-                v_ret_raw = OPT1.bil(vback_raw_nb.float(), xn_safe, yn_safe)
+                v_ret_raw = _opt1().bil(vback_raw_nb.float(), xn_safe, yn_safe)
                 same_raw_ret = (v_ret_raw + V_sub).norm(dim=0) <= (3.0 + 0.05 * V_sub.norm(dim=0))
             else:
                 same_raw_ret = torch.zeros_like(same_fit_ret)
@@ -236,14 +243,14 @@ def _eval_side_visibility_and_phot_box(
             xp_safe = torch.where(fin_xp, xp, X_sub)
             yp_safe = torch.where(fin_xp, yp, Y_sub)
             in_xp = fin_xp & (xp_safe >= 0.5) & (xp_safe <= W - 0.5) & (yp_safe >= 0.5) & (yp_safe <= H - 0.5)
-            v_fwd_at_xp = OPT1.bil(V_orig_fg_full, xp_safe, yp_safe)
+            v_fwd_at_xp = _opt1().bil(V_orig_fg_full, xp_safe, yp_safe)
             fb_occ = (
                 in_xp
-                & OPT1._rd_bool(C_i.fg, xp_safe, yp_safe)
+                & _opt1()._rd_bool(C_i.fg, xp_safe, yp_safe)
                 & ((v_fwd_at_xp + v_ret).norm(dim=0) <= (3.0 + 0.05 * v_ret.norm(dim=0)))
             )
             own_thing_m = cand_thing_full if cand_thing_full is not None else C_i.fg
-            diff_thing_id = ~OPT1._rd_bool(own_thing_m, xp_safe, yp_safe)
+            diff_thing_id = ~_opt1()._rd_bool(own_thing_m, xp_safe, yp_safe)
             P_own = getattr(C_i, "P", None)
             order_occ_front = _rel_order_in_front_sym(P_own, is_next, X_sub, Y_sub, v_fwd_at_xp, V_sub, H, W)
             order_cand_front = _rel_order_in_front_sym(P_own, is_next, X_sub, Y_sub, V_sub, v_fwd_at_xp, H, W)
@@ -256,11 +263,11 @@ def _eval_side_visibility_and_phot_box(
             cand_phot_bad = torch.isfinite(e_phot) & (e_phot > 3.0 * scale_f) & (e_pt_1x1 > 2.5 * scale_f)
             healthy_xp_claims = torch.zeros_like(ins)
             if healthy_fg_full is not None and bool(cand_phot_bad.any()):
-                I_at_xp = OPT1.bil(I_i, xp_safe.clamp(0.5, W - 0.5), yp_safe.clamp(0.5, H - 0.5))
+                I_at_xp = _opt1().bil(I_i, xp_safe.clamp(0.5, W - 0.5), yp_safe.clamp(0.5, H - 0.5))
                 e_xp_pt = ((W_nb_safe - I_at_xp).abs() * wt).sum(0) / sc_val
                 healthy_xp_claims = (
                     (~diff_thing_id)
-                    & OPT1._rd_bool(healthy_fg_full, xp_safe, yp_safe)
+                    & _opt1()._rd_bool(healthy_fg_full, xp_safe, yp_safe)
                     & (e_xp_pt <= 2.2 * scale_f)
                     & cand_phot_bad
                 )
@@ -319,7 +326,7 @@ def _eval_side_visibility_and_phot_box(
                             vm_v, qx_v, qy_v = vm_t[:, in_qt], qx_safe[in_qt], qy_safe[in_qt]
                             ix_v, iy_v = ix_t[in_qt], iy_t[in_qt]
                             I_src_v = I_i[:, sy_v, sx_v]
-                            I_dst_v = OPT1.bil(I_nb, qx_v[None], qy_v[None])[:, 0, :]
+                            I_dst_v = _opt1().bil(I_nb, qx_v[None], qy_v[None])[:, 0, :]
                             e_splat = ((I_dst_v - I_src_v).abs() * wt[:, :, 0]).sum(0) / sc_val
                             good_sp = e_splat <= 2.2 * scale_f
                             if bool(good_sp.any()):
@@ -377,7 +384,7 @@ def _eval_side_visibility_and_phot_box(
         else:
             occ = torch.zeros_like(ins)
     else:
-        occ = (ins & OPT1._rd_bool(rfg_dil_nb, xn_safe, yn_safe)) if rfg_dil_nb is not None else torch.zeros_like(ins)
+        occ = (ins & _opt1()._rd_bool(rfg_dil_nb, xn_safe, yn_safe)) if rfg_dil_nb is not None else torch.zeros_like(ins)
 
     finite = torch.isfinite(e_phot)
     vis = ins & (~occ) & finite
@@ -554,15 +561,15 @@ def _smooth_local_search_one_side(
                 yn_safe = torch.where(fin_xy, yn, Y_sub)
                 ins = fin_xy & (xn_safe >= 1.0) & (xn_safe <= W - 1.0) & (yn_safe >= 1.0) & (yn_safe <= H - 1.0)
                 if C_nb is not None and hasattr(C_nb, "bar"):
-                    ins = ins & (~OPT1._rd_bool(C_nb.bar, xn_safe, yn_safe))
-                W_nb = OPT1.bil(I_nb, xn_safe, yn_safe)
+                    ins = ins & (~_opt1()._rd_bool(C_nb.bar, xn_safe, yn_safe))
+                W_nb = _opt1().bil(I_nb, xn_safe, yn_safe)
                 fin_img = torch.isfinite(W_nb).all(dim=0) & torch.isfinite(I_sub).all(dim=0)
                 ins_m = ins & fin_img & smooth_mask
                 if not bool(ins_m.any()):
                     continue
                 I_sub_safe = torch.where(torch.isfinite(I_sub), I_sub, torch.zeros_like(I_sub))
                 W_nb_safe = torch.where(torch.isfinite(W_nb), W_nb, I_sub_safe)
-                e_p = OPT1.tol_bt(W_nb_safe, I_sub_safe, ins_m, sc)
+                e_p = _opt1().tol_bt(W_nb_safe, I_sub_safe, ins_m, sc)
                 valid_f = (ins_m & torch.isfinite(e_p)).float()
                 e_clean = torch.where(valid_f > 0.0, e_p, torch.zeros_like(e_p))
                 den5 = Fn.avg_pool2d(valid_f[None, None], 5, 1, 2)[0, 0]
@@ -821,19 +828,19 @@ def _rim_continues_into_target_not_veto_sub(
         xo_out = (x_loc + step_out * nx_c).clamp(0.5, w_s - 0.5)
         yo_out = (y_loc + step_out * ny_c).clamp(0.5, h_s - 0.5)
 
-        lands_out = OPT1._rd_bool(_mx(out_mask, 1), xo_out, yo_out)
+        lands_out = _opt1()._rd_bool(_mx(out_mask, 1), xo_out, yo_out)
         valid_rim = in_mask & lands_out
         if int(valid_rim.sum()) == 0:
             valid_rim = in_mask
 
-        C_in = OPT1.bil(I_sub, xi_in, yi_in)
-        C_out = OPT1.bil(I_sub, xo_out, yo_out)
+        C_in = _opt1().bil(I_sub, xi_in, yi_in)
+        C_out = _opt1().bil(I_sub, xo_out, yo_out)
         d_col = ((C_in - C_out).abs() * wt).sum(0) / sc_val
 
         g_across = (Ix * nx_c + Iy * ny_c).abs() / sc_val
 
-        g_in = OPT1.bil(grad_2, xi_in, yi_in)
-        g_out = OPT1.bil(grad_2, xo_out, yo_out)
+        g_in = _opt1().bil(grad_2, xi_in, yi_in)
+        g_out = _opt1().bil(grad_2, xo_out, yo_out)
         gt_in = (-g_in[0] * ny_c + g_in[1] * nx_c) / sc_val
         gt_out = (-g_out[0] * ny_c + g_out[1] * nx_c) / sc_val
         g_diff = (g_in - g_out).norm(dim=0) / sc_val
@@ -854,11 +861,11 @@ def _rim_continues_into_target_not_veto_sub(
             yi_p = (y_loc - 2.0 * nfy).clamp(0.5, h_s - 0.5)
             xo_p = (x_loc + step_out * nfx).clamp(0.5, w_s - 0.5)
             yo_p = (y_loc + step_out * nfy).clamp(0.5, h_s - 0.5)
-            g_in_f = OPT1.bil(grad_2, xi_p, yi_p)
-            g_out_f = OPT1.bil(grad_2, xo_p, yo_p)
+            g_in_f = _opt1().bil(grad_2, xi_p, yi_p)
+            g_out_f = _opt1().bil(grad_2, xo_p, yo_p)
             gt_if = (-g_in_f[0] * nfy + g_in_f[1] * nfx) / sc_val
             gt_of = (-g_out_f[0] * nfy + g_out_f[1] * nfx) / sc_val
-            clean_inward = ~OPT1._rd_bool(_mx(out_mask, 2), xi_p, yi_p)
+            clean_inward = ~_opt1()._rd_bool(_mx(out_mask, 2), xi_p, yi_p)
             img_edge_cross = (
                 probe_img
                 & clean_inward
@@ -876,8 +883,8 @@ def _rim_continues_into_target_not_veto_sub(
             )
             xi_s = (x_loc - 1.5 * nfx).clamp(0.5, w_s - 0.5)
             yi_s = (y_loc - 1.5 * nfy).clamp(0.5, h_s - 0.5)
-            un_gi = OPT1.bil(un_grad, xi_s, yi_s)
-            un_go = OPT1.bil(un_grad, xo_p, yo_p)
+            un_gi = _opt1().bil(un_grad, xi_s, yi_s)
+            un_go = _opt1().bil(un_grad, xo_p, yo_p)
             ut_if = -un_gi[0] * nfy + un_gi[1] * nfx
             ut_of = -un_go[0] * nfy + un_go[1] * nfx
             aligned_wall = probe_shaft & ((un_gi * un_go).sum(0) >= 0.08)
@@ -1027,7 +1034,7 @@ def _check_rule5_cut_inside_thing_allowed(
             xr = x_l + dv[0]
             yr = y_l + dv[1]
             in_b = (xr >= 0.0) & (xr < w_s) & (yr >= 0.0) & (yr < h_s)
-            ov = pm_clean & in_b & OPT1._rd_bool(_mx(rest_fg, 1), xr, yr)
+            ov = pm_clean & in_b & _opt1()._rd_bool(_mx(rest_fg, 1), xr, yr)
             if float(ov.float().sum()) / max(n_pm, 1) >= 0.15:
                 swept_overlap = True
                 break
@@ -1098,11 +1105,11 @@ def _bridge_passes_inbounds_only(
         ins_f = fin_f & (xf_safe >= 1.0) & (xf_safe <= W - 1.0) & (yf_safe >= 1.0) & (yf_safe <= H - 1.0)
         ins_s = fin_s & (xs_safe >= 1.0) & (xs_safe <= W - 1.0) & (ys_safe >= 1.0) & (ys_safe <= H - 1.0)
         if C_nb is not None and hasattr(C_nb, "bar"):
-            ins_f = ins_f & (~OPT1._rd_bool(C_nb.bar, xf_safe, yf_safe))
-            ins_s = ins_s & (~OPT1._rd_bool(C_nb.bar, xs_safe, ys_safe))
+            ins_f = ins_f & (~_opt1()._rd_bool(C_nb.bar, xf_safe, yf_safe))
+            ins_s = ins_s & (~_opt1()._rd_bool(C_nb.bar, xs_safe, ys_safe))
 
-        Wf = OPT1.bil(I_nb, xf_safe, yf_safe)
-        Ws = OPT1.bil(I_nb, xs_safe, ys_safe)
+        Wf = _opt1().bil(I_nb, xf_safe, yf_safe)
+        Ws = _opt1().bil(I_nb, xs_safe, ys_safe)
         fin_I = torch.isfinite(I_sub).all(dim=0)
         ins_f = ins_f & fin_I & torch.isfinite(Wf).all(dim=0)
         ins_s = ins_s & fin_I & torch.isfinite(Ws).all(dim=0)
@@ -1176,15 +1183,15 @@ def _unpooled_bt_comb_err(I_i, fg_i, ma_i, mb_i, ba_i, bb_i, sc_i, bar_i, nb_nex
     """1-px subpixel Birchfield-Tomasi residual (WITHOUT tol_bt's 5x5 spatial box blur)."""
     H, W = I_i.shape[-2:]
     dev = I_i.device
-    X_h, Y_h = OPT1._grid_half(H, W, dev)
+    X_h, Y_h = _opt1()._grid_half(H, W, dev)
     Va = torch.where(fg_i[None], ma_i, ba_i)
     Vb = torch.where(fg_i[None], mb_i, bb_i)
     wt = torch.tensor([1.0, 0.7, 0.7], device=dev, dtype=I_i.dtype)[:, None, None]
     sc_val = max(float(sc_i), 1e-3)
 
     lo, hi = I_i, I_i
-    for ej, ei in OPT1.N4:
-        Jh = 0.5 * (I_i + OPT1.shift(I_i, ej, ei))
+    for ej, ei in _opt1().N4:
+        Jh = 0.5 * (I_i + _opt1().shift(I_i, ej, ei))
         lo = torch.minimum(lo, Jh)
         hi = torch.maximum(hi, Jh)
 
@@ -1202,21 +1209,21 @@ def _unpooled_bt_comb_err(I_i, fg_i, ma_i, mb_i, ba_i, bb_i, sc_i, bar_i, nb_nex
         yn_safe = torch.where(fin_xy, yn, Y_h)
         ins = fin_xy & (xn_safe >= 0.5) & (xn_safe <= W - 0.5) & (yn_safe >= 0.5) & (yn_safe <= H - 0.5)
         if bar_nb0 is not None:
-            ins = ins & (~OPT1._rd_bool(bar_nb0, xn_safe, yn_safe))
+            ins = ins & (~_opt1()._rd_bool(bar_nb0, xn_safe, yn_safe))
         if fg_nb0 is not None:
-            fg_nb_dil = OPT1._rd_bool(_mx(fg_nb0, 2), xn_safe, yn_safe)
+            fg_nb_dil = _opt1()._rd_bool(_mx(fg_nb0, 2), xn_safe, yn_safe)
             unocc_bg = ins & (~fg_nb_dil)
             if vback_nb is not None:
-                fg_nb_raw = OPT1._rd_bool(fg_nb0, xn_safe, yn_safe)
-                v_ret = OPT1.bil(vback_nb, xn_safe, yn_safe)
+                fg_nb_raw = _opt1()._rd_bool(fg_nb0, xn_safe, yn_safe)
+                v_ret = _opt1().bil(vback_nb, xn_safe, yn_safe)
                 same_obj = (v_ret + V_ij).norm(dim=0) <= (3.0 + 0.05 * V_ij.norm(dim=0))
                 xp, yp = xn_safe + v_ret[0], yn_safe + v_ret[1]
                 fin_xp = torch.isfinite(xp) & torch.isfinite(yp)
                 xp_safe = torch.where(fin_xp, xp, X_h)
                 yp_safe = torch.where(fin_xp, yp, Y_h)
                 in_xp = fin_xp & (xp_safe >= 0.5) & (xp_safe <= W - 0.5) & (yp_safe >= 0.5) & (yp_safe <= H - 0.5)
-                v_fwd_at_xp = OPT1.bil(V_fg_ij, xp_safe, yp_safe)
-                fb_occ = in_xp & OPT1._rd_bool(fg_i, xp_safe, yp_safe) & ((v_fwd_at_xp + v_ret).norm(dim=0) <= (3.0 + 0.05 * v_ret.norm(dim=0)))
+                v_fwd_at_xp = _opt1().bil(V_fg_ij, xp_safe, yp_safe)
+                fb_occ = in_xp & _opt1()._rd_bool(fg_i, xp_safe, yp_safe) & ((v_fwd_at_xp + v_ret).norm(dim=0) <= (3.0 + 0.05 * v_ret.norm(dim=0)))
                 unocc_fg = ins & (~(fg_nb_raw & (~same_obj) & fb_occ))
             else:
                 unocc_fg = ins
@@ -1224,7 +1231,7 @@ def _unpooled_bt_comb_err(I_i, fg_i, ma_i, mb_i, ba_i, bb_i, sc_i, bar_i, nb_nex
         else:
             unocc = ins
         unocc = unocc & (~bar_i)
-        W_nb = OPT1.bil(I_nb, xn_safe, yn_safe)
+        W_nb = _opt1().bil(I_nb, xn_safe, yn_safe)
         fin_img = torch.isfinite(W_nb).all(dim=0) & torch.isfinite(I_i).all(dim=0)
         unocc = unocc & fin_img
         I_i_safe = torch.where(torch.isfinite(I_i), I_i, torch.zeros_like(I_i))
@@ -1256,7 +1263,7 @@ def _refine_one_cut_6b(
     I_i = C_orig.I
     H, W = I_i.shape[-2:]
     dev = I_i.device
-    X_h, Y_h = OPT1._grid_half(H, W, dev)
+    X_h, Y_h = _opt1()._grid_half(H, W, dev)
     bar_i = getattr(C_orig, "bar", torch.zeros((H, W), dtype=torch.bool, device=dev))
     fg_next = C_next.fg if C_next is not None else None
     fg_prev = C_prev.fg if C_prev is not None else None
@@ -1286,7 +1293,7 @@ def _refine_one_cut_6b(
         o_smooth,
     )
 
-    min_err, any_avail = OPT1.eval_check_a_map(
+    min_err, any_avail = _opt1().eval_check_a_map(
         I_i, C_orig.fg, C_orig.ma, C_orig.mb, ba_smooth, bb_smooth, C_orig.sc, bar_i,
         C_orig.nb[0], C_orig.nb[1], fg_next, fg_prev, bar_next, bar_prev,
         vback_next=vback_next, vback_prev=vback_prev,
@@ -1928,13 +1935,13 @@ def _project_pid_map_to_shown_cpu(pid_h, C_cut, t_shift):
     if not bool((pid_h > 0).any()):
         return None
     dev = pid_h.device
-    X_h, Y_h = OPT1._grid_half(H, W, dev)
+    X_h, Y_h = _opt1()._grid_half(H, W, dev)
     v_fg = C_cut.ma if t_shift >= 0.0 else C_cut.mb
     v_bg = C_cut.ba if t_shift >= 0.0 else C_cut.bb
     t_abs = abs(float(t_shift))
 
-    xf, yf = OPT1._back_half(v_fg, t_abs, X_h, Y_h)
-    xb, yb = OPT1._back_half(v_bg, t_abs, X_h, Y_h)
+    xf, yf = _opt1()._back_half(v_fg, t_abs, X_h, Y_h)
+    xb, yb = _opt1()._back_half(v_bg, t_abs, X_h, Y_h)
     fin_f = torch.isfinite(xf) & torch.isfinite(yf)
     fin_b = torch.isfinite(xb) & torch.isfinite(yb)
     xf_safe = torch.where(fin_f, xf, X_h)
@@ -1954,6 +1961,10 @@ def _project_pid_map_to_shown_cpu(pid_h, C_cut, t_shift):
     out_h = torch.where(pid_from_fg > 0, pid_from_fg, pid_from_bg)
     if not bool((out_h > 0).any()):
         return None
+    out_h = out_h.clamp(min=0)
+    max_pid = int(out_h.max().item())
+    if max_pid > 32767:
+        raise OverflowError(f"_project_pid_map_to_shown_cpu: max_pid={max_pid} exceeds int16 range (32767)")
     return _u2(out_h.to(torch.int16)).detach().cpu()
 
 
@@ -2011,9 +2022,9 @@ def apply_opt6b(V, k, s, P, Q, F4, o_base, opts, cut_fn, fill_fn, blur_fn, calm_
     grp_summary = summarize_opt6b_records(all_recs, do_borrow=do_borrow)
 
     cuts_ov = {k: P_new, k + 1: Q_new}
-    mark_unres4 = OPT1._project_frame_marks_to_shown(unres_A, unres_B, P_new, Q_new, s, None, None)
-    mark_borrow4 = OPT1._project_frame_marks_to_shown(bunres_A, bunres_B, P_new, Q_new, s, None, None)
-    mark_fixed4 = OPT1._project_frame_marks_to_shown(sc_A | fg_A, sc_B | fg_B, P_new, Q_new, s, None, None)
+    mark_unres4 = _opt1()._project_frame_marks_to_shown(unres_A, unres_B, P_new, Q_new, s, None, None)
+    mark_borrow4 = _opt1()._project_frame_marks_to_shown(bunres_A, bunres_B, P_new, Q_new, s, None, None)
+    mark_fixed4 = _opt1()._project_frame_marks_to_shown(sc_A | fg_A, sc_B | fg_B, P_new, Q_new, s, None, None)
 
     old_A_cpu = _project_pid_map_to_shown_cpu(pid_A, P, float(s))
     new_A_cpu = _project_pid_map_to_shown_cpu(pid_A, P_new, float(s))

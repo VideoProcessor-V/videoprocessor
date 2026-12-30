@@ -3145,6 +3145,28 @@ def _separate_two_layers_4frame(
     L1 = L1 - w2 * init_excess
     L2 = L2 - w1 * init_excess
 
+    # Release large initialization intermediates before allocating CG normal-equation vectors
+    del (
+        frames_mean_fallback,
+        A_vsum,
+        A_vcnt,
+        B_vsum,
+        B_vcnt,
+        A_mean,
+        B_mean,
+        A_stack,
+        B_stack,
+        L1_min,
+        L1_med,
+        L2_min,
+        L2_med,
+        init_excess,
+        aligned_A,
+        aligned_B,
+        valid_A,
+        valid_B,
+    )
+
     reg_1 = reg_smooth / (2.0 * w1)
     reg_2 = reg_smooth / (2.0 * w2)
 
@@ -3220,6 +3242,10 @@ def _separate_two_layers_4frame(
         p1 = r1 + beta * p1
         p2 = r2 + beta * p2
         rs_old = rs_new
+
+    del a1, a2, r1, r2, p1, p2, rhs1, rhs2, adj_coords_1, adj_coords_2, _apply_normal
+    if "ap1" in locals():
+        del ap1, ap2
 
     # 3. Compute multi-frame linear-unmixing residual RMS per pixel in float64 (overflow-safe)
     wt = _channel_weights(C, dev).double()
@@ -3557,6 +3583,20 @@ def draw_see_through(
     L2 = L2_0
     L1_s = (1.0 - s) * L1_s_from0 + s * L1_s_from1
     L2_s = (1.0 - s) * L2_s_from0 + s * L2_s_from1
+    del (
+        x1_from0,
+        y1_from0,
+        x2_from0,
+        y2_from0,
+        x1_from1,
+        y1_from1,
+        x2_from1,
+        y2_from1,
+        L1_s_from0,
+        L2_s_from0,
+        L1_s_from1,
+        L2_s_from1,
+    )
     recon_rms = 0.5 * (recon_rms_0 + recon_rms_1)
     raw_sum = L1_s + L2_s
     sep_nonfinite = (~torch.isfinite(raw_sum).all(dim=0)) | (~torch.isfinite(recon_rms))

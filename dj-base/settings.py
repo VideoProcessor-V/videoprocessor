@@ -162,7 +162,9 @@ class SettingsRegistry:
             if isinstance(val, bool):
                 return val
             if isinstance(val, (int, float)):
-                return bool(int(val))
+                if val in (0, 1):
+                    return bool(val)
+                raise ValueError(f"Invalid numeric bool value {val!r} for switch {spec.name}; expected 0 or 1")
             s = str(val).strip().lower()
             if s in ("1", "true", "yes", "on"):
                 return True

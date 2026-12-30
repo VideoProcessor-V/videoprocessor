@@ -215,11 +215,13 @@ def _decode_video_frame(path: str, frame_idx: int, *, crop_letterbox: bool = Fal
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open video: {path}")
-    cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_idx))
-    ok, bgr = cap.read()
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS))
-    cap.release()
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_idx))
+        ok, bgr = cap.read()
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+    finally:
+        cap.release()
     if not ok or bgr is None:
         raise RuntimeError(f"Failed to read frame {frame_idx} from {path}")
 

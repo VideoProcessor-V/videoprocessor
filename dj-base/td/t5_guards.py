@@ -200,7 +200,7 @@ def compute_active_band_limits(
                 else {}
             )
             if pf == "protect_focus" and "blur_width" in sh_p:
-                validate_blur_width_cells(sh_p["blur_width"])
+                validate_blur_width_cells(sh_p["blur_width"], expected_shape=((H4 + 15) // 16, (W4 + 15) // 16))
             p_ctx = ProtectContext(
                 cur_idx=int(cur_idx),
                 flag_name=pf,
@@ -396,7 +396,9 @@ def run_station_t5_guards(
             w_b = t3_out.weights_band.to(device=dev, dtype=torch.float32)
             d_b = t3_out.diff_bands.to(device=dev, dtype=torch.float32)
             delta_bands_y = torch.where(w_b != 0.0, w_b * (-d_b), torch.zeros_like(w_b)).sum(dim=1)
-            delta_bands_y = torch.where(torch.isfinite(delta_bands_y), delta_bands_y, torch.zeros_like(delta_bands_y))
+            nf_db = int((~torch.isfinite(delta_bands_y)).sum().item())
+            if nf_db > 0:
+                raise ValueError(f"Station T5 delta_bands_y contains {nf_db} non-finite elements at frame {cur_idx}.")
         else:
             delta_bands_y = torch.zeros((3, H4, W4), dtype=torch.float32, device=dev)
 
@@ -405,13 +407,17 @@ def run_station_t5_guards(
             eff_cap = cap.clone()
             eff_cap[2].zero_()
         scaled_delta_y = (eff_cap * delta_bands_y).sum(dim=0)
-        scaled_delta_y = torch.where(torch.isfinite(scaled_delta_y), scaled_delta_y, torch.zeros_like(scaled_delta_y))
+        nf_sdy = int((~torch.isfinite(scaled_delta_y)).sum().item())
+        if nf_sdy > 0:
+            raise ValueError(f"Station T5 scaled_delta_y contains {nf_sdy} non-finite elements at frame {cur_idx}.")
         clean_y = cur_clean_y + scaled_delta_y
 
         H_uv, W_uv = int(cur_clean_uv.shape[-2]), int(cur_clean_uv.shape[-1])
         cap_uv = eff_cap[0, ::2, ::2][:H_uv, :W_uv]
         scaled_delta_uv = cap_uv[None] * t4_out.detail_delta_uv.to(device=dev, dtype=torch.float32)
-        scaled_delta_uv = torch.where(torch.isfinite(scaled_delta_uv), scaled_delta_uv, torch.zeros_like(scaled_delta_uv))
+        nf_sduv = int((~torch.isfinite(scaled_delta_uv)).sum().item())
+        if nf_sduv > 0:
+            raise ValueError(f"Station T5 scaled_delta_uv contains {nf_sduv} non-finite elements at frame {cur_idx}.")
         clean_uv = cur_clean_uv + scaled_delta_uv
 
     # ---- Clean-Picture Post Slots: `pulse` (Entry #38) and `after` (Entry #20) — strictly BEFORE grain! ----

@@ -31,10 +31,6 @@ from td.inputs_td import (
     assert_not_single_frame_grain_split,
 )
 
-# Derived fp32 round-trip tolerance for (clean + (film - clean)) across 10/12-bit code range [0, 4095]:
-# 1 ULP at 4095 is 2^-12 (~2.44e-4); 1e-3 (~4 ULP at 12-bit) distinguishes rounding from intentional edits.
-_FP32_FILM_RECON_TOL: float = 1e-3
-
 
 def run_station_t4_detail(
     source: TdFrameSource,
@@ -112,9 +108,13 @@ def run_station_t4_detail(
         nz = w_band != 0.0
         terms = torch.where(nz, w_band * (-d_band), torch.zeros_like(w_band))
         delta_bands_y = terms.sum(dim=1)  # (3, 2H, 2W) [0=L, 1=M, 2=H]
-        delta_bands_y = torch.where(torch.isfinite(delta_bands_y), delta_bands_y, torch.zeros_like(delta_bands_y))
+        nf_db = int((~torch.isfinite(delta_bands_y)).sum().item())
+        if nf_db > 0:
+            raise ValueError(f"Station T4 delta_bands_y contains {nf_db} non-finite elements at frame {cur_idx}.")
         delta_y = terms.sum(dim=(0, 1))
-        delta_y = torch.where(torch.isfinite(delta_y), delta_y, torch.zeros_like(delta_y))
+        nf_dy = int((~torch.isfinite(delta_y)).sum().item())
+        if nf_dy > 0:
+            raise ValueError(f"Station T4 delta_y contains {nf_dy} non-finite elements at frame {cur_idx}.")
         clean_out_y = cur_clean_y + delta_y
     else:
         delta_bands_y = torch.zeros((3,) + tuple(cur_clean_y.shape), dtype=torch.float32, device=device)
@@ -135,7 +135,9 @@ def run_station_t4_detail(
             d_uv = d.chroma_clean.to(device=device, dtype=torch.float32)
             diff_uv = d_uv - cur_clean_uv
             delta_uv = delta_uv + torch.where(nz_k[None], wk[None] * diff_uv, torch.zeros_like(diff_uv))
-        delta_uv = torch.where(torch.isfinite(delta_uv), delta_uv, torch.zeros_like(delta_uv))
+        nf_duv = int((~torch.isfinite(delta_uv)).sum().item())
+        if nf_duv > 0:
+            raise ValueError(f"Station T4 delta_uv contains {nf_duv} non-finite elements at frame {cur_idx}.")
         clean_out_uv = cur_clean_uv + delta_uv
     else:
         delta_uv = torch.zeros_like(cur_clean_uv)
@@ -143,17 +145,15 @@ def run_station_t4_detail(
 
     # Unconditionally re-attach present frame's own pre-separated grain (Owner Change #12:
     # complete film frame output BEFORE any de-judder warp; zero private separation).
-    # M8: Clamp continuously across delta==0 -> delta!=0 (no asymmetric boundary step near [0, peak])
-    # while preserving film_y/film_uv bit-for-bit (0.0 ULP vs OFF) whenever it matches within fp32 rounding.
+    # Pass through unmodified BTB/WTW pixels without clamping when ~changed_y / ~changed_uv.
     raw_out_y = clean_out_y + cur_grain_y
     clamped_out_y = raw_out_y.clamp(0.0, peak_code)
     changed_y = delta_y != 0.0
     film_y_t = cur_split.film_y.to(device=device, dtype=torch.float32) if cur_split.film_y is not None else None
     if film_y_t is not None and film_y_t.shape == raw_out_y.shape:
-        use_film_y = (~changed_y) & (torch.abs(film_y_t - clamped_out_y) <= _FP32_FILM_RECON_TOL)
-        out_y = torch.where(use_film_y, film_y_t, clamped_out_y)
+        out_y = torch.where(~changed_y, film_y_t, clamped_out_y)
     else:
-        out_y = clamped_out_y
+        out_y = torch.where(~changed_y, raw_out_y, clamped_out_y)
 
     film_uv_t = cur_split.film_uv.to(device=device, dtype=torch.float32) if cur_split.film_uv is not None else None
     if (not chroma_detail) or (not detail_apply) or (K == 0):
@@ -164,10 +164,9 @@ def run_station_t4_detail(
         clamped_out_uv = raw_out_uv.clamp(0.0, peak_code)
         changed_uv = delta_uv != 0.0
         if film_uv_t is not None and film_uv_t.shape == raw_out_uv.shape:
-            use_film_uv = (~changed_uv) & (torch.abs(film_uv_t - clamped_out_uv) <= _FP32_FILM_RECON_TOL)
-            out_uv = torch.where(use_film_uv, film_uv_t, clamped_out_uv)
+            out_uv = torch.where(~changed_uv, film_uv_t, clamped_out_uv)
         else:
-            out_uv = clamped_out_uv
+            out_uv = torch.where(~changed_uv, raw_out_uv, clamped_out_uv)
 
     return T4DetailOutput(
         cur_idx=cur_idx,

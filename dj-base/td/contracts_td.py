@@ -216,6 +216,11 @@ def load_grain_split_files(
     fallback_pixels = int(meta.get("fallback_pixels", 0))
     dropped_repeat = bool(meta.get("dropped_repeat", False))
     psd_white = bool(meta.get("psd_white", False))
+    if nonfinite_pixels != 0:
+        raise MissingSharedProductError(
+            f"Shared grain-separator manifest for frame {frame_idx} reports nonfinite_pixels={nonfinite_pixels} "
+            "(must be 0)."
+        )
     if neighbours_used < 0 or back_frames < 0 or ahead_frames < 0:
         raise MissingSharedProductError(
             f"Shared grain-separator manifest for frame {frame_idx} has negative frame counts "
@@ -232,6 +237,11 @@ def load_grain_split_files(
                 f"Missing required shared separator file {key!r} for frame {frame_idx}: {fp}"
             )
         arr = np.load(fp).astype(np.float32, copy=False)
+        if not np.isfinite(arr).all():
+            nf_cnt = int(np.count_nonzero(~np.isfinite(arr)))
+            raise MissingSharedProductError(
+                f"Shared separator file {key!r} for frame {frame_idx} contains {nf_cnt} non-finite elements: {fp}"
+            )
         files[key] = fp
         return torch.from_numpy(np.ascontiguousarray(arr)).to(device)
 
@@ -240,6 +250,11 @@ def load_grain_split_files(
         if not os.path.isfile(fp):
             return None
         arr = np.load(fp).astype(np.float32, copy=False)
+        if not np.isfinite(arr).all():
+            nf_cnt = int(np.count_nonzero(~np.isfinite(arr)))
+            raise MissingSharedProductError(
+                f"Shared separator file {key!r} for frame {frame_idx} contains {nf_cnt} non-finite elements: {fp}"
+            )
         files[key] = fp
         return torch.from_numpy(np.ascontiguousarray(arr)).to(device)
 

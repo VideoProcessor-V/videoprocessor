@@ -109,6 +109,10 @@ def _build_shared_input_contracts(path: str = TD_INPUTS_CONTRACT_PATH) -> Tuple[
     for slot_name, mapping in raw["slot_required_inputs"].items():
         slot_req[str(slot_name)] = {}
         for sw_val, req_list in mapping.items():
+            if not isinstance(req_list, list):
+                raise TypeError(
+                    f"Slot {slot_name!r}={sw_val!r} must map to a list of shared-input keys, got {type(req_list).__name__}"
+                )
             req_tup = tuple(str(x) for x in req_list)
             for rk in req_tup:
                 if rk not in specs:
@@ -182,11 +186,7 @@ def assert_multiframe_grain_split(
             f"(separator_tag={split.separator_tag!r}, split_law={getattr(split, 'split_law', '')!r}); "
             "known-grain files belong strictly in the side column."
         )
-    is_mf = (
-        law_low == VPV_MULTIFRAME_SPLIT_LAW_TAG.lower()
-        or "vpv_multiframe" in tag_low
-        or "multi_frame_8back_4ahead" in tag_low
-    )
+    is_mf = law_low == VPV_MULTIFRAME_SPLIT_LAW_TAG.lower()
     if not is_mf:
         raise MissingSharedProductError(
             f"MAIN column requires shared product 'grain_split_multiframe' from {VPV_MULTIFRAME_SEPARATOR_NAME} "
@@ -226,10 +226,10 @@ def assert_multiframe_grain_split(
             f"Shared product 'grain_split_multiframe' for frame {split.frame_idx} reports neighbours_used={nb_used} "
             "(must be > 0 to prove multi-frame temporal separation, not a relabeled single-frame/known split)."
         )
-    if (back_f + ahead_f) > 0 and nb_used > (back_f + ahead_f):
+    if (back_f + ahead_f) <= 0 or nb_used > (back_f + ahead_f):
         raise MissingSharedProductError(
             f"Shared product 'grain_split_multiframe' for frame {split.frame_idx} reports inconsistent "
-            f"neighbours_used={nb_used} > back_frames({back_f}) + ahead_frames({ahead_f}) (M15)."
+            f"neighbours_used={nb_used} vs back_frames({back_f}) + ahead_frames({ahead_f}) (M15)."
         )
 
 
@@ -277,7 +277,7 @@ def assert_multiframe_chroma_grain_split(
     nb_used = int(getattr(split, "neighbours_used", 0))
     back_f = int(getattr(split, "back_frames", 0))
     ahead_f = int(getattr(split, "ahead_frames", 0))
-    if back_f < 0 or ahead_f < 0 or nb_used <= 0 or ((back_f + ahead_f) > 0 and nb_used > (back_f + ahead_f)):
+    if back_f < 0 or ahead_f < 0 or nb_used <= 0 or (back_f + ahead_f) <= 0 or nb_used > (back_f + ahead_f):
         raise MissingSharedProductError(
             f"Entry #37 chroma split for frame {frame_idx} requires valid multi-frame counts "
             f"(got neighbours_used={nb_used}, back_frames={back_f}, ahead_frames={ahead_f})."
@@ -494,7 +494,13 @@ def required_inputs_for_switches(
     return reqs
 
 
-def get_source_shared_input(source: Any, product_key: str, cur_idx: int) -> Any:
+def get_source_shared_input(
+    source: Any,
+    product_key: str,
+    cur_idx: int,
+    *,
+    motion_source: Optional[str] = None,
+) -> Any:
     """Read a declared shared input product from `source` (returns None if absent, NEVER recomputes)."""
     if product_key not in SHARED_INPUT_CONTRACTS:
         raise KeyError(f"Unknown shared input product key: {product_key!r}")
@@ -551,9 +557,10 @@ def get_source_shared_input(source: Any, product_key: str, cur_idx: int) -> Any:
         if callable(mu_fn):
             lo = int(getattr(source, "lo", cur_idx))
             hi = int(getattr(source, "hi", cur_idx))
+            probes = (str(motion_source),) if motion_source is not None else ("exact", "ours", "raw_nvidia")
             for cand_k in (int(cur_idx), int(cur_idx) - 1):
                 if lo <= cand_k < hi:
-                    for ms_probe in ("exact", "ours", "raw_nvidia"):
+                    for ms_probe in probes:
                         try:
                             u = mu_fn(cand_k, ms_probe)
                             if u is not None:
@@ -580,10 +587,13 @@ def validate_slot_shared_inputs(
     and which active slot required it. Returns a dict of loaded shared inputs when all are present.
     """
     loaded: Dict[str, Any] = {}
+    ms_opt = switches.get("motion_source")
+    ms_arg = str(ms_opt) if ms_opt is not None else None
+    exp_blur_shape: Optional[Tuple[int, int]] = None
     for slot_name, active_val, pk in required_inputs_for_switches(switches, slot_filter=slot_filter):
         if pk in loaded:
             continue
-        val = get_source_shared_input(source, pk, int(cur_idx))
+        val = get_source_shared_input(source, pk, int(cur_idx), motion_source=ms_arg)
         if val is None:
             spec = SHARED_INPUT_CONTRACTS[pk]
             raise MissingSharedProductError(
@@ -592,7 +602,17 @@ def validate_slot_shared_inputs(
                 f"TD never computes {pk!r} privately; test producer: {spec.test_producer}."
             )
         if pk == "blur_width":
-            validate_blur_width_cells(val)
+            if exp_blur_shape is None:
+                gs_fn = getattr(source, "grain_split", None)
+                if callable(gs_fn):
+                    try:
+                        sp_ref = gs_fn(int(cur_idx))
+                    except Exception:
+                        sp_ref = None
+                    if sp_ref is not None and getattr(sp_ref, "clean_y", None) is not None:
+                        H4_r, W4_r = int(sp_ref.clean_y.shape[-2]), int(sp_ref.clean_y.shape[-1])
+                        exp_blur_shape = ((H4_r + 15) // 16, (W4_r + 15) // 16)
+            validate_blur_width_cells(val, expected_shape=exp_blur_shape)
         loaded[pk] = val
     return loaded
 
