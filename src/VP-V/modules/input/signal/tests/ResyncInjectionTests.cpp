@@ -36,6 +36,7 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceAdapter.h>
+#include <VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.h>
 #include <VP-V/modules/motion/estimation/tests/CameraLinkTestSupport.h>
 
 #include <atomic>
@@ -813,9 +814,9 @@ namespace Tests
 		TEST_METHOD(MotionRecordAbsentSeekOff) { RecordRun(Kind::Seek, false); }   // C2a-F S2
 		TEST_METHOD(MotionRecordAbsentGapOff) { RecordRun(Kind::Gap, false); }    // C2a-F S2
 
-		// MUST 1 (e): A3, FieldEra changes (FULL at the seal, gap at once) and CameraGuidanceAdapter::OnDiscontinuity.
-		// Owner 28 Dec 2026 camera spec (CAMERA-BUILD-SPEC-2 s2): CameraExtension no longer starts the retired legacy
-		// CameraGuidanceAdapter (AdapterOf == nullptr), while FieldEra still advances on FULL/Gap and stays flat on steady frames.
+		// MUST 1 (e): A3, FieldEra changes (FULL at the seal, gap at once), retired CameraExtension::AdapterOf == nullptr,
+		// and the new VpSceneCamera::SceneCameraEngine + VectorEngine::SceneCameraOf forget history and invalidate stored
+		// camera records on every Full / Gap era transition while keeping steady-era state untouched (Owner 28 Dec 2026 spec).
 		TEST_METHOD(GuidanceAdapterForgetsAtEveryEraChange)
 		{
 			CamRig rig;
@@ -823,14 +824,125 @@ namespace Tests
 				rig.Frame(s);
 			Assert::IsTrue(VpMotion::VectorEngine::ResyncBoundFor(&rig.r), L"the host's engine is bound");
 			Assert::IsNull(rig.ext.AdapterOf(&rig.r), L"owner 28 Dec 2026 camera spec: retired legacy camera never starts an adapter");
+
+			// Bind a CPU IMatcherView to rig.real so VectorEngine::SceneCameraOf exercises real era/validity gating,
+			// alongside a real CPU VpSceneCamera::SceneCameraEngine(nullptr) (zero D3D11 device needed).
+			struct CpuSceneCameraMatcherView : VpMotion::IMatcherView
+			{
+				VpSceneCamera::SceneCameraRecord stored{};
+				pl_tex LiveField() const override { return nullptr; }
+				uint64_t LiveFieldFrom() const override { return 0; }
+				bool MatcherGlobalFromEngine() const override { return false; }
+				bool SceneCameraOf(uint64_t toSeq, uint64_t /*streamEra*/, VpSceneCamera::SceneCameraRecord& out) const override
+				{
+					if (stored.valid && stored.toFrame == static_cast<int64_t>(toSeq))
+					{
+						out = stored;
+						return true;
+					}
+					out = VpSceneCamera::SceneCameraRecord{};
+					return false;
+				}
+			} matcherView;
+			struct MatcherBindGuard
+			{
+				VpMotion::VectorEngine& eng;
+				explicit MatcherBindGuard(VpMotion::VectorEngine& e, const VpMotion::IMatcherView* v) : eng(e) { eng.BindMatcher(v); }
+				~MatcherBindGuard() { eng.BindMatcher(nullptr); }
+			} bindGuard(rig.real, &matcherView);
+
+			Assert::IsTrue(VpSceneCamera::PrecompileAllSceneCameraShaders(), L"CPU HLSL precompile for SceneCameraEngine");
+			VpSceneCamera::SceneCameraEngine sceneCam(nullptr);
+
+			MotionAhead::Flow validFlow;
+			validFlow.halfW = VpSceneCamera::kHalfWidth;
+			validFlow.halfH = VpSceneCamera::kHalfHeight;
+			validFlow.gridW = VpSceneCamera::kNvofCols;
+			validFlow.gridH = VpSceneCamera::kNvofRows;
+			validFlow.forward.assign(static_cast<size_t>(VpSceneCamera::kNvofCellCount) * 2u, int16_t(32));
+			validFlow.backward.assign(static_cast<size_t>(VpSceneCamera::kNvofCellCount) * 2u, int16_t(-32));
+			const size_t halfBytes = static_cast<size_t>(VpSceneCamera::kHalfWidth) * static_cast<size_t>(VpSceneCamera::kHalfHeight);
+			validFlow.lumaFrom = std::make_shared<const std::vector<uint8_t>>(halfBytes, uint8_t(64));
+			validFlow.lumaTo = std::make_shared<const std::vector<uint8_t>>(halfBytes, uint8_t(96));
+
+			auto makePairIn = [&validFlow](uint64_t fromSeq, uint64_t toSeq, uint64_t streamEra) {
+				VpSceneCamera::PairInput in{};
+				in.fromSeq = fromSeq;
+				in.toSeq = toSeq;
+				in.streamEra = streamEra;
+				in.outerWidth = 1920;
+				in.outerHeight = 1080;
+				in.searchWidth = 1920;
+				in.searchHeight = 1080;
+				in.filmRateHz = 24.0;
+				in.opticalFlowEnabled = true;
+				in.flow = &validFlow;
+				return in;
+			};
+
 			const uint64_t era = rig.real.FieldEra();
+			matcherView.stored.fromFrame = 5;
+			matcherView.stored.toFrame = 6;
+			matcherView.stored.streamEra = era;
+			matcherView.stored.valid = true;
+
+			VpSceneCamera::PairInput preFullIn = makePairIn(5, 6, era);
+			preFullIn.u7Cut = true;
+			Assert::IsTrue(sceneCam.PrepareForPair(preFullIn) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: waiting after a cut"), sceneCam.StatusText(),
+				L"precondition: SceneCameraEngine holds prior era state before FULL resync");
+
+			VpSceneCamera::SceneCameraRecord served{};
+			Assert::IsTrue(rig.real.SceneCameraOf(6, served) && served.valid,
+				L"negative control: same-era SceneCameraRecord for pair (5, 6) is served before FULL resync");
+			(void)rig.real.motionResyncReaders.TakeHistory(); // clear any baseline mark before frame 7
+
+			// 1. FULL resync at frame 7: advances FieldEra, fires motion-history reset -> ForgetHistory("waiting"),
+			//    and VectorEngine::SceneCameraOf refuses the pre-resync record.
 			rig.Frame(7, true, Kind::Full);
 			Assert::AreEqual(era + 1, rig.real.FieldEra(), L"FULL advances FieldEra once");
+			const VpMotionResync::HistoryPending fullHist = rig.real.motionResyncReaders.TakeHistory();
+			Assert::IsTrue(fullHist.changed, L"FULL fires motion-history reset reader");
+			if (fullHist.changed)
+				sceneCam.ForgetHistory("waiting");
+			Assert::AreEqual(std::string("none: waiting"), sceneCam.StatusText(),
+				L"FULL history reset clears SceneCameraEngine status back to 'none: waiting'");
+			Assert::IsFalse(rig.real.SceneCameraOf(6, served),
+				L"FULL era move refuses pre-resync SceneCameraRecord in VectorEngine::SceneCameraOf");
+
+			// 2. Steady frame 8 (negative control: no epoch move): FieldEra unchanged, no history reset,
+			//    SceneCameraEngine retains state, and era+1 SceneCameraRecord continues serving.
+			VpSceneCamera::PairInput steadyIn = makePairIn(7, 8, era + 1);
+			steadyIn.u7Fade = true;
+			Assert::IsTrue(sceneCam.PrepareForPair(steadyIn) == VpSceneCamera::PrepareResult::Silent);
+			Assert::AreEqual(std::string("none: off during a fade"), sceneCam.StatusText());
+
+			matcherView.stored.fromFrame = 7;
+			matcherView.stored.toFrame = 8;
+			matcherView.stored.streamEra = era + 1;
+			matcherView.stored.valid = true;
+
 			rig.Frame(8);
 			Assert::AreEqual(era + 1, rig.real.FieldEra(), L"no epoch move: FieldEra unchanged");
+			Assert::IsFalse(rig.real.motionResyncReaders.TakeHistory().changed,
+				L"negative control: steady frame 8 fires no history reset");
+			Assert::AreEqual(std::string("none: off during a fade"), sceneCam.StatusText(),
+				L"negative control: steady frame 8 leaves SceneCameraEngine state untouched");
+			Assert::IsTrue(rig.real.SceneCameraOf(8, served) && served.valid,
+				L"negative control: steady frame 8 in era+1 serves SceneCameraRecord");
+
+			// 3. Gap discontinuity before frame 9: moves FieldEra immediately, refuses pre-gap record,
+			//    and SceneCameraEngine::PrepareForPair across the gap clears history back to "none: waiting".
 			Assert::IsTrue(VpMotion::VectorEngine::RequestInvalidationFor(&rig.r, MVCause::Gap, "missed frames"));
 			rig.Frame(9);
 			Assert::AreEqual(era + 2, rig.real.FieldEra(), L"a gap moves FieldEra too");
+			Assert::IsFalse(rig.real.SceneCameraOf(8, served),
+				L"Gap era move immediately refuses pre-gap SceneCameraRecord in VectorEngine::SceneCameraOf");
+			const VpSceneCamera::PairInput gapIn = makePairIn(7, 9, rig.real.FieldEra());
+			Assert::IsTrue(sceneCam.PrepareForPair(gapIn) == VpSceneCamera::PrepareResult::Silent);
+			Assert::IsFalse(sceneCam.SessionDisabled(), L"CPU gap PrepareForPair must stay active (not session-disabled)");
+			Assert::AreEqual(std::string("none: waiting"), sceneCam.StatusText(),
+				L"Gap discontinuity in PrepareForPair clears SceneCameraEngine history back to 'none: waiting'");
 		}
 
 		// MUST 2: an era with no vector engine is shown in the Lines events and the Fallbacks ("resync_motion: ").

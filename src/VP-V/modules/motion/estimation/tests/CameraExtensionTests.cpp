@@ -659,7 +659,9 @@ namespace CameraExtensionTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PostRebuildCameraLinkCoreReceivesSameEraIndicatorResetAndTimingHooks)
 		{
-			// Standalone CameraLinkCore::RegisterReader contract in the same Indicator era (negative control + positive delivery),
+			// Host-state-style forwarding reader registered ONCE before the Indicator's first SealAndObserve
+			// (Indicator::AddReader setup contract, CameraLinkCore.h:161-165), forwarding to an active
+			// std::shared_ptr<CameraLink::CameraLinkCore> across same-era core teardown & rebuild (negative control + positive delivery),
 			// while verifying retired CameraExtension never builds a legacy core (owner 28 Dec 2026 camera spec s2).
 			VideoProcessorTest::CameraLinkTest::Rig p7Rig;
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
@@ -670,24 +672,78 @@ namespace CameraExtensionTestsNs
 
 			VpIndicator::Indicator ind(7, 64);
 			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
-			{
-				std::unique_ptr<CameraLink::CameraLinkCore> first(new CameraLink::CameraLinkCore(store));
-				Assert::IsTrue(first->RegisterReader(ind) >= 0);
-				ind.SealAndObserve(1);
-			}
-			ind.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
-			ind.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
-			ind.SealAndObserve(2);
+			std::mutex activeCoreMutex;
+			std::shared_ptr<CameraLink::CameraLinkCore> activeCore;
 
-			std::unique_ptr<CameraLink::CameraLinkCore> rebuiltCore(new CameraLink::CameraLinkCore(store));
-			Assert::IsTrue(rebuiltCore->RegisterReader(ind) >= 0);
+			CameraLink::CameraReaderHooks hooks;
+			hooks.reset = [&activeCoreMutex, &activeCore]() {
+				std::shared_ptr<CameraLink::CameraLinkCore> cur;
+				{
+					std::lock_guard<std::mutex> lock(activeCoreMutex);
+					cur = activeCore;
+				}
+				if (cur)
+					cur->OnIndicatorReset();
+			};
+			hooks.relatchTiming = [&activeCoreMutex, &activeCore]() {
+				std::shared_ptr<CameraLink::CameraLinkCore> cur;
+				{
+					std::lock_guard<std::mutex> lock(activeCoreMutex);
+					cur = activeCore;
+				}
+				if (cur)
+					cur->OnIndicatorRelatchTiming();
+			};
+			Assert::IsTrue(CameraLink::RegisterCameraReader(ind, "camera-fit-host-forwarder", std::move(hooks)) >= 0,
+				L"host-state forwarding reader must register before first SealAndObserve");
+
 			CameraLink::CameraLinkSettings detCfg;
 			detCfg.p7Wanted = true;
 			detCfg.deterministic = true;
+
+			// First core in Indicator era 7: receives Frame 1 and an initial kFull/kTiming advance, then is destroyed.
+			{
+				auto first = std::make_shared<CameraLink::CameraLinkCore>(store);
+				first->OnSettings(detCfg);
+				first->SetFieldSources(p7Rig.FieldSource(), VpSkeleton::LaneLeaseSource());
+				first->AttachGraph(p7Rig.table.get(), p7Rig.bytes.get(), p7Rig.indicator.get());
+				Assert::IsNotNull(first->Producer(), L"first CameraLinkCore must own a CameraFitProducer");
+				{
+					std::lock_guard<std::mutex> lock(activeCoreMutex);
+					activeCore = first;
+				}
+
+				const uint64_t firstReset0 = first->Producer()->ResetGen();
+				const uint64_t firstTiming0 = first->Producer()->TimingGen();
+				ind.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 1);
+				ind.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 1);
+				ind.SealAndObserve(1);
+				Assert::AreEqual(firstReset0 + 1u, first->Producer()->ResetGen(), L"first core must receive Frame 1 kFull reset");
+				Assert::AreEqual(firstTiming0 + 1u, first->Producer()->TimingGen(), L"first core must receive Frame 1 kTiming relatch");
+
+				{
+					std::lock_guard<std::mutex> lock(activeCoreMutex);
+					activeCore.reset();
+				}
+				first->DetachGraph();
+			}
+
+			// Advance kFull/kTiming on Frame 2 while no core is bound (must be a safe no-op with 0 rejected readers).
+			ind.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
+			ind.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
+			ind.SealAndObserve(2);
+			Assert::AreEqual(0u, ind.RejectedReaders(), L"no late/rejected readers across core teardown");
+
+			// Rebuild CameraLinkCore in the SAME Indicator era 7 and bind the forwarding pointer to rebuiltCore.
+			auto rebuiltCore = std::make_shared<CameraLink::CameraLinkCore>(store);
 			rebuiltCore->OnSettings(detCfg);
 			rebuiltCore->SetFieldSources(p7Rig.FieldSource(), VpSkeleton::LaneLeaseSource());
 			rebuiltCore->AttachGraph(p7Rig.table.get(), p7Rig.bytes.get(), p7Rig.indicator.get());
 			Assert::IsNotNull(rebuiltCore->Producer(), L"rebuilt CameraLinkCore with attached P7 graph must own a CameraFitProducer");
+			{
+				std::lock_guard<std::mutex> lock(activeCoreMutex);
+				activeCore = rebuiltCore;
+			}
 
 			ind.SealAndObserve(3);
 			const uint64_t baseResetGen = rebuiltCore->Producer()->ResetGen();
@@ -709,6 +765,12 @@ namespace CameraExtensionTestsNs
 				L"rebuilt CameraLinkCore must receive kFull OnIndicatorReset hook in same Indicator era");
 			Assert::AreEqual(baseTimingGen + 1u, rebuiltCore->Producer()->TimingGen(),
 				L"rebuilt CameraLinkCore must receive kTiming OnIndicatorRelatchTiming hook in same Indicator era");
+			Assert::AreEqual(0u, ind.RejectedReaders(), L"same-era forwarding reader must never trigger RejectedReaders");
+
+			{
+				std::lock_guard<std::mutex> lock(activeCoreMutex);
+				activeCore.reset();
+			}
 			rebuiltCore->DetachGraph();
 		}
 	};

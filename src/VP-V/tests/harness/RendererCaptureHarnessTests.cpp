@@ -403,7 +403,8 @@ namespace
 		std::string ledStatus;   // the crash state's LED drive line (GetLedDriveStatus)
 		std::string fallbacksStatus;   // r6 fix 7: "Fallbacks engaged: ..." (GetFallbacksStatus)
 		std::string sourceStatus;   // the crash state's source resolution line (Stage 12)
-		std::string skeletonStatus;   // VpvCalls::GetModuleStatus(extension, "skeleton", ...)
+		std::string skeletonStatus;   // VpvCalls::GetModuleStatus(extension, "vp", ...) skeleton=... line
+		std::string cameraStatus;     // VpvCalls::GetModuleStatus(extension, "vp", ...) camera=... value (empty when absent)
 		std::string captureMetadata;   // the rendered-output capture's JSON sidecar (plan->captureAtSeconds)
 		// test/dv-synthetic 2026-10-24: every capture's sidecar, in completion order (plan->captureTimes).
 		std::vector<std::string> captureMetadataList;
@@ -1837,6 +1838,22 @@ namespace
 					result.skeletonStatus = skEnd == std::string::npos
 						? vpStatus.substr(skAt)
 						: vpStatus.substr(skAt, skEnd - skAt);
+				}
+				size_t camAt = std::string::npos;
+				if (vpStatus.compare(0, 7, "camera=") == 0)
+					camAt = 7;
+				else
+				{
+					const size_t nlCam = vpStatus.find("\ncamera=");
+					if (nlCam != std::string::npos)
+						camAt = nlCam + 8;
+				}
+				if (camAt != std::string::npos)
+				{
+					const size_t camEnd = vpStatus.find('\n', camAt);
+					result.cameraStatus = camEnd == std::string::npos
+						? vpStatus.substr(camAt)
+						: vpStatus.substr(camAt, camEnd - camAt);
 				}
 			}
 			status.Empty();
@@ -13214,6 +13231,312 @@ namespace Tests
 			Assert::AreEqual(0, CountLogged(r, "Motion feed: created"), L"T13: Original mode must NEVER construct MotionFeed");
 			Assert::IsFalse(r.Logged("motion feed:"), L"T13: Original mode must emit no motion feed status");
 			Assert::IsFalse(r.Logged("Motion ahead: engaged"), L"T13: Original mode must not engage VP-V motion ahead");
+		}
+
+		// P0-2 (CAMERA-BUILD-SPEC-2 Step 2 & Step 5): 4K v210 (3840x2160) and 4K Dolby Vision tunnel (3840x2160 R210)
+		// at 24000/1001 fps with dejudder_strength: 0.25 and capture_upload: early comparing camera_model: off vs camera_model: on.
+		// Proves zero second NVOF camera session, >= 80% NVIDIA ahead pairs used on all 4 legs, non-degraded pairs-in-time
+		// share with camera_model: on, and Camera: status line active when ON and absent when OFF.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SceneCameraOnVsOff4kV210AndDvTunnelPairsInTimeParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SceneCameraOnVsOff4kV210AndDvTunnelPairsInTimeParity)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("SceneCameraOnVsOff4kV210AndDvTunnelPairsInTimeParity")) return;
+
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessQueueCapacity = 16;
+
+			auto extractCameraStatus = [](const std::string& vpStatus) -> std::string {
+				size_t at = std::string::npos;
+				if (vpStatus.compare(0, 7, "camera=") == 0)
+					at = 7;
+				else
+				{
+					const size_t nl = vpStatus.find("\ncamera=");
+					if (nl != std::string::npos)
+						at = nl + 8;
+				}
+				if (at == std::string::npos)
+					return std::string();
+				const size_t end = vpStatus.find('\n', at);
+				return end == std::string::npos ? vpStatus.substr(at) : vpStatus.substr(at, end - at);
+			};
+
+			struct LegOutcome
+			{
+				AheadPairMetrics metrics;
+				int renderTimeNvofFallbacks = 0;
+				uint64_t droppedFrames = 0;
+				bool sawCameraStatus = false;
+				bool sawCameraActiveOn = false;
+				std::string lastCameraStatus;
+				std::wstring tail;
+			};
+
+			// Build one deterministic 2D aperiodic-in-Y, 128 px-periodic-in-X multi-scale texture (exact
+			// wrap across the 16-frame pool at 8 px/frame shift == 128 px at 4K, 4 px/frame at 1080p,
+			// 2 px/frame at 960x540 half-res). Avoids the default 1D vertical bars in FillV210 /
+			// BuildPreRenderedDvTunnelFrames which trigger spec s9's known straight-edge aperture limit.
+			constexpr int kPoolFrames = 16;
+			constexpr int kShiftPx = 8;
+			constexpr int kPeriodX = kPoolFrames * kShiftPx; // 128 px (exact wrap, divisible by 16/32/64)
+			auto hash01 = [](uint32_t x, uint32_t y, uint32_t seed) -> float {
+				uint32_t h = x * 0x27d4eb2du ^ y * 0x165667b1u ^ seed * 0x9e3779b9u;
+				h ^= h >> 15;
+				h *= 0x85ebca6bu;
+				h ^= h >> 13;
+				h *= 0xc2b2ae35u;
+				h ^= h >> 16;
+				return static_cast<float>(h & 0x00ffffffu) / static_cast<float>(0x01000000u);
+			};
+			auto smoothNoiseOctave = [&](int x, int y, int cellX, int cellY, uint32_t seed) -> float {
+				const int nx = kPeriodX / cellX;
+				const int gx0 = (x / cellX) % nx;
+				const int gx1 = (gx0 + 1) % nx;
+				const int gy0 = y / cellY;
+				const int gy1 = gy0 + 1;
+				const float tx = static_cast<float>(x % cellX) / static_cast<float>(cellX);
+				const float ty = static_cast<float>(y % cellY) / static_cast<float>(cellY);
+				const float sx = tx * tx * (3.0f - 2.0f * tx);
+				const float sy = ty * ty * (3.0f - 2.0f * ty);
+				const float c00 = hash01(static_cast<uint32_t>(gx0), static_cast<uint32_t>(gy0), seed);
+				const float c10 = hash01(static_cast<uint32_t>(gx1), static_cast<uint32_t>(gy0), seed);
+				const float c01 = hash01(static_cast<uint32_t>(gx0), static_cast<uint32_t>(gy1), seed);
+				const float c11 = hash01(static_cast<uint32_t>(gx1), static_cast<uint32_t>(gy1), seed);
+				const float top = c00 + (c10 - c00) * sx;
+				const float bot = c01 + (c11 - c01) * sx;
+				return top + (bot - top) * sy;
+			};
+			std::vector<float> baseTile(static_cast<size_t>(kPeriodX) * 2160u);
+			for (int y = 0; y < 2160; ++y)
+			{
+				for (int x = 0; x < kPeriodX; ++x)
+				{
+					const float o1 = smoothNoiseOctave(x, y, 16, 16, 1u);
+					const float o2 = smoothNoiseOctave(x, y, 32, 32, 2u);
+					const float o3 = smoothNoiseOctave(x, y, 64, 64, 3u);
+					const float t = 0.55f * o1 + 0.30f * o2 + 0.15f * o3;
+					baseTile[static_cast<size_t>(y) * kPeriodX + static_cast<size_t>(x)] = t;
+				}
+			}
+			std::vector<uint16_t> v210LumaPicture(static_cast<size_t>(3840) * 2160u);
+			for (int y = 0; y < 2160; ++y)
+			{
+				const size_t rowBase = static_cast<size_t>(y) * 3840u;
+				const size_t tileRow = static_cast<size_t>(y) * kPeriodX;
+				for (int x = 0; x < 3840; ++x)
+				{
+					const float t = baseTile[tileRow + static_cast<size_t>(x & (kPeriodX - 1))];
+					v210LumaPicture[rowBase + static_cast<size_t>(x)] = static_cast<uint16_t>(100.0f + t * 800.0f);
+				}
+			}
+			auto buildTexturedDvPool = [&]() -> std::vector<std::vector<BYTE>> {
+				std::vector<std::vector<BYTE>> frames;
+				frames.reserve(kPoolFrames);
+				const auto dmPackets = Tests::DvSender::Packetize(Tests::DvSender::DmBody());
+				for (size_t f = 0; f < static_cast<size_t>(kPoolFrames); ++f)
+				{
+					Tests::DvSender::SenderPicture pic(false, 3840u, 2160u);
+					const int shift = static_cast<int>(f) * kShiftPx;
+					for (int y = 0; y < 2160; ++y)
+					{
+						const size_t rowBase = static_cast<size_t>(y) * 3840u;
+						const size_t tileRow = static_cast<size_t>(y) * kPeriodX;
+						for (int x = 0; x < 3840; ++x)
+						{
+							const float t = baseTile[tileRow + static_cast<size_t>((x + shift) & (kPeriodX - 1))];
+							const size_t idx = rowBase + static_cast<size_t>(x);
+							pic.intensity[idx] = static_cast<uint16_t>(400.0f + t * 3200.0f);
+							pic.chroma[idx] = 2048u;
+							pic.Pack(idx);
+						}
+					}
+					pic.Embed(dmPackets);
+					frames.push_back(std::move(pic.input));
+				}
+				return frames;
+			};
+
+			auto runLeg = [&](const char* label, bool dv, bool cameraOn) -> LegOutcome {
+				LegOutcome out;
+				const std::wstring wLabel = HarnessWide(label);
+				const VideoFrameEncoding enc = dv ? VideoFrameEncoding::R210 : VideoFrameEncoding::V210;
+				const std::string extra = std::string("dejudder_strength: 0.25\ncapture_upload: early\n[vpv.camera]\ncamera_model: ")
+					+ (cameraOn ? "on\n" : "off\n");
+
+				const std::vector<std::vector<BYTE>> dvPool = dv
+					? buildTexturedDvPool()
+					: std::vector<std::vector<BYTE>>();
+
+				// Pre-warm this exact (format, camera_model) MotionWarmup::Contract key until the first real
+				// motion estimate runs ("De-judder: motion estimated") and persists its VpWarmCacheMarker to
+				// vp-harness-shader-cache (~0.3 s on a warm cache hit; up to 30 s on a cold shader cache),
+				// so background shader compilation never holds MotionEstimateHeld() during the timed 28 s leg.
+				{
+					g_harnessWidth = 3840;
+					g_harnessHeight = 2160;
+					g_harnessQueueCapacity = 16;
+					g_harnessDelayBudgetMs = 200;
+					g_harnessDolbyVision = dv;
+					g_harnessDvFrames = dvPool;
+					if (dv)
+					{
+						g_harnessLumaPicture.clear();
+						g_harnessLumaShift = 0;
+					}
+					else
+					{
+						g_harnessLumaPicture = v210LumaPicture;
+						g_harnessLumaShift = kShiftPx;
+					}
+					FramePlan warm;
+					warm.rateNumerator = 24000;
+					warm.rateDenominator = 1001;
+					warm.preRenderCount = kPoolFrames;
+					const RunResult warmRes = Run(enc, "gpu", 30.0, true, extra, false, &warm,
+						"De-judder: motion estimated", 0.25);
+					g_harnessDelayBudgetMs = 0;
+					g_harnessDolbyVision = false;
+					g_harnessDvFrames.clear();
+					g_harnessLumaPicture.clear();
+					g_harnessLumaShift = 0;
+					char warmMsg[256];
+					std::snprintf(warmMsg, sizeof(warmMsg), "P0-2 pre-warm [%s]: stopSeen=%.2f s\n",
+						label, warmRes.stopSeenSeconds);
+					Logger::WriteMessage(warmMsg);
+					Assert::IsTrue(warmRes.stopSeenSeconds >= 0.0,
+						(wLabel + L": pre-warm did not reach 'De-judder: motion estimated' within 30 s\n" + warmRes.Tail()).c_str());
+				}
+
+				g_harnessWidth = 3840;
+				g_harnessHeight = 2160;
+				g_harnessQueueCapacity = 16;
+				g_harnessDelayBudgetMs = 200;
+				g_harnessDolbyVision = dv;
+				g_harnessDvFrames = dvPool;
+				if (dv)
+				{
+					g_harnessLumaPicture.clear();
+					g_harnessLumaShift = 0;
+				}
+				else
+				{
+					g_harnessLumaPicture = v210LumaPicture;
+					g_harnessLumaShift = kShiftPx;
+				}
+
+				auto noteCameraLine = [&](const std::string& cam) {
+					if (cam.empty())
+						return;
+					out.sawCameraStatus = true;
+					out.lastCameraStatus = cam;
+					if (cam.compare(0, 3, "on,") == 0)
+						out.sawCameraActiveOn = true;
+				};
+
+				double lastPollSec = 11.0;
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.preRenderCount = kPoolFrames;
+				plan.enforceSourceOnTime = true;
+				// Leave 0..14 s completely untouched during startup/queue-fill, then sample sparingly every 3 s.
+				plan.tick = [&](IVideoRenderer& rend, double elapsedSec) {
+					if (elapsedSec < 14.0 || elapsedSec - lastPollSec < 3.0)
+						return;
+					lastPollSec = elapsedSec;
+					CString modSt;
+					if (VpvCalls::GetModuleStatus(&rend, "vp", modSt))
+						noteCameraLine(extractCameraStatus(CStringA(modSt).GetString()));
+				};
+
+				const RunResult r = Run(enc, "gpu", 28.0, true, extra, false, &plan);
+
+				g_harnessDelayBudgetMs = 0;
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+				g_harnessLumaPicture.clear();
+				g_harnessLumaShift = 0;
+
+				noteCameraLine(r.cameraStatus);
+				out.tail = r.Tail();
+				out.metrics = ParseAheadPairMetrics(r);
+				out.renderTimeNvofFallbacks =
+					CountLogged(r, "De-judder motion: optical-flow engine (computed on demand") +
+					CountLogged(r, "De-judder motion: block searches (no optical-flow pair computed ahead)");
+				out.droppedFrames = r.trend.empty() ? 0ull : r.trend.back().dropped;
+
+				char summary[640];
+				std::snprintf(summary, sizeof(summary),
+					"P0-2 [%s]: used=%llu missed=%llu share=%.1f%% (total %llu/%llu) renderTimeFallbacks=%d dropped=%llu camera=\"%s\" fallbacks=\"%s\"\n",
+					label,
+					out.metrics.taken,
+					out.metrics.missed,
+					out.metrics.shareUsedPct(),
+					out.metrics.totalTaken,
+					out.metrics.totalTaken + out.metrics.totalMissed,
+					out.renderTimeNvofFallbacks,
+					static_cast<unsigned long long>(out.droppedFrames),
+					out.lastCameraStatus.empty() ? "(absent)" : out.lastCameraStatus.c_str(),
+					r.fallbacksStatus.c_str());
+				Logger::WriteMessage(summary);
+
+				AssertSourceKeptTime(r, wLabel.c_str());
+				Assert::IsTrue(r.presented, (wLabel + L": must present live frames\n" + r.Tail()).c_str());
+				Assert::AreEqual(0, CountLogged(r, "the camera fit's own optical-flow session"),
+					(wLabel + L": Step 2 must NEVER open a second NVOF camera session\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("nvof camera session") == std::string::npos,
+					(wLabel + L": 'nvof camera session' fallback must never engage\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("camera_model") == std::string::npos,
+					(wLabel + L": camera_model session-disabled fallback must not engage\n" + r.Tail()).c_str());
+				Assert::IsTrue(out.metrics.taken + out.metrics.missed > 0 && out.metrics.shareUsedPct() >= 80.0,
+					(wLabel + L": requires >= 80% NVIDIA ahead pairs used in time: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
+
+				if (cameraOn)
+				{
+					Assert::IsTrue(out.sawCameraStatus,
+						(wLabel + L": Camera: status line must be present when camera_model: on: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
+					Assert::IsTrue(out.sawCameraActiveOn,
+						(wLabel + L": Camera: status line must reach active 'on, solid ...' state when camera_model: on: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
+				}
+				else
+				{
+					Assert::IsFalse(out.sawCameraStatus,
+						(wLabel + L": Camera: status line must be absent when camera_model: off: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
+				}
+				return out;
+			};
+
+			struct FormatCase { const char* formatName; bool dv; };
+			const FormatCase formats[] = {
+				{ "4K v210",      false },
+				{ "4K DV tunnel", true  },
+			};
+			for (const FormatCase& fc : formats)
+			{
+				const std::string offLabel = std::string(fc.formatName) + " camera_model=off";
+				const std::string onLabel = std::string(fc.formatName) + " camera_model=on";
+				const LegOutcome off = runLeg(offLabel.c_str(), fc.dv, false);
+				const LegOutcome on = runLeg(onLabel.c_str(), fc.dv, true);
+
+				char cmp[384];
+				std::snprintf(cmp, sizeof(cmp),
+					"P0-2 Parity [%s]: OFF=%.1f%% (%llu/%llu, drops=%llu) vs ON=%.1f%% (%llu/%llu, drops=%llu) camera=\"%s\"\n",
+					fc.formatName,
+					off.metrics.shareUsedPct(), off.metrics.taken, off.metrics.taken + off.metrics.missed,
+					static_cast<unsigned long long>(off.droppedFrames),
+					on.metrics.shareUsedPct(), on.metrics.taken, on.metrics.taken + on.metrics.missed,
+					static_cast<unsigned long long>(on.droppedFrames),
+					on.lastCameraStatus.c_str());
+				Logger::WriteMessage(cmp);
+
+				Assert::IsTrue(on.metrics.shareUsedPct() >= off.metrics.shareUsedPct() - 5.0,
+					(HarnessWide(fc.formatName) + L": camera_model=on pairs-in-time share must not degrade vs camera_model=off: " +
+						HarnessWide(cmp) + L"\nOFF tail:\n" + off.tail + L"\nON tail:\n" + on.tail).c_str());
+			}
 		}
 	};
 }

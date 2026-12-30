@@ -12,8 +12,8 @@
 #define NOMINMAX
 #endif
 
-#include "CardCameraRunner.h"
-#include "CardCameraShaderSource.h"
+#include <VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.h>
+#include <VP-V/modules/motion/estimation/scene_camera/CardCameraShaderSource.h>
 
 #include <VP-V/core/VramUsers.h>
 

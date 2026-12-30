@@ -216,18 +216,20 @@ namespace
 			"OD-01 negative control: decklink.ycbcr_12bit_capture must persist to vpv.cfg");
 	}
 
-	// OD-02 / CT-09 / A13: [vpv.camera] camera_ahead_fit has a single control (vpv.expert.camera_ahead_fit),
-	// writes nothing when untouched, saves "on", reloads checked, disabled on Original pathway.
+	// OD-02 / CT-09 / A13 (updated per CAMERA-BUILD-SPEC-2 s2.5, Owner 28 Dec 2026):
+	// [vpv.camera] camera_ahead_fit is retired ("no longer used"): single control vpv.expert.camera_ahead_fit
+	// (no duplicate vpv.camera.camera_ahead_fit), disabled on BOTH VP-V and Original pathways with "no longer used"
+	// in label & tooltip, writes nothing when untouched, and preserves an existing camera_ahead_fit = on untouched.
 	void testOd02CameraAheadFitInDeveloperCardSyncsAndRespectsOriginalPathway()
 	{
+		// 1. Unset camera_ahead_fit on VP-V pathway: single control, unchecked, disabled with "no longer used"
+		//    in checkbox text / form label / tooltip, clean on open, and writes nothing on open/save.
 		QTemporaryDir dir;
 		const QString hostPath = writePair(dir,
 			"[general]\nrenderer: VP Renderer\n",
 			"[vpv]\npipeline_original_pathway: off\n");
 		const QString vpvPath = vpvPathFor(hostPath);
 
-		// 1. Default unchecked, single control (vpv.expert.camera_ahead_fit; no duplicate vpv.camera.camera_ahead_fit),
-		// clean on open, saves "on".
 		{
 			ConfigEditorWindow window(hostPath, 0, true);
 			QDialog& dlg = openVpv(window);
@@ -235,42 +237,109 @@ namespace
 			require(dlg.findChild<QCheckBox*>(QStringLiteral("vpv.camera.camera_ahead_fit")) == nullptr,
 				"CT-09/A13: duplicate vpv.camera.camera_ahead_fit must stay removed (one control per key)");
 			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
+			auto* faceDetect = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.face_detect"));
+			auto* cameraModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
 
-			require(!expertAhead->isChecked(), "OD-02: expert.camera_ahead_fit must default unchecked");
-			require(expertAhead->isEnabled(), "OD-02 negative control: expert.camera_ahead_fit must be enabled on VP-V pathway");
-			require(!vpvApply(dlg)->isEnabled(), "OD-02: untouched camera_ahead_fit must not mark dialog dirty");
+			// Same-dialog negative controls: active VP-V controls on Expert and Motion > Main ARE enabled on VP-V pathway.
+			require(faceDetect->isEnabled(),
+				"OD-02 negative control: sibling vpv.expert.face_detect must be enabled on VP-V pathway");
+			require(cameraModel->isEnabled() && cameraModel->isChecked(),
+				"OD-02 negative control: active vpv.camera.camera_model must be enabled and default checked on VP-V pathway");
+
+			require(!expertAhead->isChecked(), "OD-02: unset expert.camera_ahead_fit must display unchecked");
+			require(!expertAhead->isEnabled(),
+				"OD-02 (CAMERA-BUILD-SPEC-2 s2.5): retired expert.camera_ahead_fit must be disabled on VP-V pathway");
+			require(expertAhead->text().contains(QStringLiteral("no longer used"), Qt::CaseInsensitive),
+				"OD-02: expert.camera_ahead_fit checkbox text must state 'no longer used'");
+			require(formLabelTextFor(expertAhead).contains(QStringLiteral("no longer used"), Qt::CaseInsensitive),
+				"OD-02: expert.camera_ahead_fit form label must state 'no longer used'");
+			require(expertAhead->toolTip().contains(QStringLiteral("no longer used"), Qt::CaseInsensitive),
+				"OD-02: expert.camera_ahead_fit tooltip must state 'no longer used'");
+
+			require(!vpvApply(dlg)->isEnabled(), "OD-02: untouched dialog must open clean");
+			saveVpv(dlg);
 			require(configValue(vpvPath, "vpv.camera", "camera_ahead_fit") == "(unset)",
-				"OD-02: untouched camera_ahead_fit must not write anything to vpv.cfg");
+				"OD-02: untouched open/save must write nothing for camera_ahead_fit to vpv.cfg");
 
-			expertAhead->setChecked(true);
+			// Saving an unrelated VP-V edit also writes nothing for unset camera_ahead_fit.
+			faceDetect->setChecked(true);
 			QCoreApplication::processEvents();
 			saveVpv(dlg);
 		}
 
-		require(configValue(vpvPath, "vpv.camera", "camera_ahead_fit") == "on",
-			"OD-02: saving checked camera_ahead_fit must write 'on' under [vpv.camera]");
+		require(configValue(vpvPath, "vpv.camera", "camera_ahead_fit") == "(unset)",
+			"OD-02: saving an unrelated VP-V edit must still leave unset camera_ahead_fit unwritten");
+		require(configValue(vpvPath, "vpv.skeleton", "face_detect") == "on",
+			"OD-02 sanity check: unrelated face_detect edit persisted cleanly");
 
-		// 2. Reopen on VP-V pathway -> reloads checked & enabled.
+		// 2. Existing camera_ahead_fit = on in vpv.cfg on VP-V pathway: displays checked & disabled ("no longer used"),
+		//    and is preserved untouched across open, unrelated save, and reopen.
+		QTemporaryDir preSetDir;
+		const QString preSetHostPath = writePair(preSetDir,
+			"[general]\nrenderer: VP Renderer\n",
+			"[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_ahead_fit: on\n");
+		const QString preSetVpvPath = vpvPathFor(preSetHostPath);
+
 		{
-			ConfigEditorWindow window(hostPath, 0, true);
+			ConfigEditorWindow window(preSetHostPath, 0, true);
 			QDialog& dlg = openVpv(window);
 			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
-			require(expertAhead->isChecked(), "OD-02: expert.camera_ahead_fit must reload checked");
-			require(expertAhead->isEnabled(), "OD-02: expert.camera_ahead_fit stays enabled on VP-V pathway");
+			auto* faceDetect = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.face_detect"));
+
+			require(expertAhead->isChecked(),
+				"OD-02: existing camera_ahead_fit=on must display checked while retired");
+			require(!expertAhead->isEnabled(),
+				"OD-02: existing camera_ahead_fit=on must remain disabled on VP-V pathway");
+			require(expertAhead->toolTip().contains(QStringLiteral("no longer used"), Qt::CaseInsensitive),
+				"OD-02: existing camera_ahead_fit=on tooltip must state 'no longer used'");
+			require(!vpvApply(dlg)->isEnabled(),
+				"OD-02: opening existing camera_ahead_fit=on must not mark dialog dirty");
+
+			// Save clean, then save with an unrelated edit, verifying camera_ahead_fit=on is preserved untouched.
+			saveVpv(dlg);
+			require(configValue(preSetVpvPath, "vpv.camera", "camera_ahead_fit") == "on",
+				"OD-02: clean open/save must preserve existing camera_ahead_fit=on in vpv.cfg");
+
+			faceDetect->setChecked(true);
+			QCoreApplication::processEvents();
+			saveVpv(dlg);
 		}
 
-		// 3. Original pathway -> disabled.
+		require(configValue(preSetVpvPath, "vpv.camera", "camera_ahead_fit") == "on",
+			"OD-02: saving an unrelated edit must preserve existing camera_ahead_fit=on untouched in vpv.cfg");
+
+		// Reopen and verify preserved camera_ahead_fit=on reloads checked & disabled.
+		{
+			ConfigEditorWindow window(preSetHostPath, 0, true);
+			QDialog& dlg = openVpv(window);
+			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
+			require(expertAhead->isChecked(), "OD-02: preserved camera_ahead_fit=on must reload checked on reopen");
+			require(!expertAhead->isEnabled(), "OD-02: preserved camera_ahead_fit=on must stay disabled on reopen");
+		}
+
+		// 3. Original pathway: also disabled with "no longer used" tooltip, and preserves existing camera_ahead_fit=on.
 		QTemporaryDir origDir;
 		const QString origHostPath = writePair(origDir,
 			"[general]\nrenderer: VP Renderer\n",
-			"[vpv]\npipeline_original_pathway: on\n");
+			"[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_ahead_fit: on\n");
+		const QString origVpvPath = vpvPathFor(origHostPath);
 		{
 			ConfigEditorWindow window(origHostPath, 0, true);
 			QDialog& dlg = openVpv(window);
 			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
+			auto* faceDetect = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.face_detect"));
+			require(!faceDetect->isEnabled(),
+				"OD-02: sibling vpv.expert.face_detect is disabled on Original pathway");
 			require(!expertAhead->isEnabled(),
 				"OD-02: vpv.expert.camera_ahead_fit must be disabled on Original pathway");
+			require(expertAhead->isChecked(),
+				"OD-02: existing camera_ahead_fit=on still displays checked on Original pathway");
+			require(expertAhead->toolTip().contains(QStringLiteral("no longer used"), Qt::CaseInsensitive),
+				"OD-02: vpv.expert.camera_ahead_fit tooltip must state 'no longer used' on Original pathway");
+			saveVpv(dlg);
 		}
+		require(configValue(origVpvPath, "vpv.camera", "camera_ahead_fit") == "on",
+			"OD-02: Original pathway open/save must preserve existing camera_ahead_fit=on untouched");
 	}
 
 	// OD-05 = B: "Rebuilds renderer" pre-apply banner for fbo_float32 & dejudder_warp_stage;

@@ -76,7 +76,6 @@ namespace PrivateTextureScanTestsNs
 		{ "src/VP-V/modules/motion/estimation/global_model/PhotometricRefineGpu.cpp", "D3D11 photometric refine staging texture" },
 		{ "src/VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.cpp", "camera label GPU texture" },
 		{ "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp", "motion warp/flow textures" },
-		{ "src/VP-V/modules/motion/estimation/scene_camera/CardCameraRunner.cpp", "scene camera D3D11_1 verification runner textures (owner 28 Dec 2026 camera spec)" },
 		{ "src/VP-V/modules/motion/estimation/scene_camera/SceneCameraEngine.cpp", "scene camera D3D11_1 compute working and staging textures (owner 28 Dec 2026 camera spec)" },
 		{ "src/VP-V/modules/output/calibration_lut/CalibrationLutHost.cpp", "persistent calibration 3D LUT texture" },
 		{ "src/VP-V/modules/output/calibration_lut/CalibrationLutStage.cpp", "persistent calibration LUT stage texture" },

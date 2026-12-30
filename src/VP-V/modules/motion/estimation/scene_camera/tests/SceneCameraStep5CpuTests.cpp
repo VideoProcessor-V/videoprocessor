@@ -58,6 +58,9 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
+#include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
@@ -899,21 +902,34 @@ namespace VideoProcessorTest
 			Assert::IsTrue(rAfterCut.cause == AcquireCause::OwnerDeclined);
 			Assert::IsTrue(memo.LastCause(kSceneCamera).find("no valid camera record") != std::string::npos);
 
-			// Off-render-thread acquire declines visibly as WrongThread.
+			// Off-render-thread acquire declines visibly as WrongThread on a fresh un-cached sequence
+			// even when the engine WOULD have served a valid camera record (never hitting a cached OwnerDeclined).
 			{
+				fakeEngine.servedSeq = 102;
+				fakeEngine.serveValid = true;
+				const int callsBeforeBg = fakeEngine.sceneCameraCalls.load();
 				AcquireStatus bgStatus = AcquireStatus::Reused;
 				AcquireCause bgCause = AcquireCause::None;
 				Step5CpuThreadJoinGuard guard;
 				guard.thread = std::thread([&]() {
 					VpSceneCamera::SceneCameraRecord bgRec;
 					AcquireResult bgRes;
-					(void)VpMotion::AcquireSceneCamera(memo, 101, bgRec, &bgRes);
+					(void)VpMotion::AcquireSceneCamera(memo, 102, bgRec, &bgRes);
 					bgStatus = bgRes.status;
 					bgCause = bgRes.cause;
 				});
 				guard.thread.join();
 				Assert::IsTrue(bgStatus == AcquireStatus::Unavailable && bgCause == AcquireCause::WrongThread,
 					L"off-render-thread kSceneCamera Acquire must decline with WrongThread");
+				Assert::AreEqual(callsBeforeBg, fakeEngine.sceneCameraCalls.load(),
+					L"WrongThread rejection must occur before invoking owner fill SceneCameraOf");
+
+				// Positive control on the render thread: exact same un-cached seq 102 succeeds immediately.
+				AcquireResult rRender102;
+				Assert::IsTrue(VpMotion::AcquireSceneCamera(memo, 102, got, &rRender102),
+					L"positive control: render-thread AcquireSceneCamera(102) must succeed");
+				Assert::IsTrue(rRender102.status == AcquireStatus::FilledAtRead);
+				Assert::AreEqual(callsBeforeBg + 1, fakeEngine.sceneCameraCalls.load());
 			}
 
 			// Absent engine declines visibly.
@@ -1119,6 +1135,414 @@ namespace VideoProcessorTest
 					L"Contract MakeKey must distinguish sceneCamera on vs off");
 				Assert::AreNotEqual(VpMotionWarmup::Signature(cOff), VpMotionWarmup::Signature(cOn),
 					L"Contract Signature must distinguish sceneCamera on vs off");
+			}
+		}
+
+		// 7. P0-1 Red-Team proof for BLOCKER-2 (unreadable/corrupted vpv.cfg must force camera_model=off
+		//    on the live host, never inherit default ON) and BLOCKER-2b (invalid [vpv.camera] camera_model
+		//    must be warning-only so live reload from off -> sideways resolves to ON with visible warning).
+		BEGIN_TEST_METHOD_ATTRIBUTE(P0_1_UnreadableVpvCfgAndInvalidLiveReload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P0_1_UnreadableVpvCfgAndInvalidLiveReload)
+		{
+			const std::string billText = SettingsTestSupport::Base();
+			const std::string cleanVpv = "[vpv]\npipeline_original_pathway: off\n";
+			const std::string origVpv = "[vpv]\npipeline_original_pathway: on\n";
+			const std::string validOffVpv = "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model: off\n";
+			const std::string badLine = "not_a_valid_line_without_colon";
+			const std::string malformedVpv = "[vpv]\npipeline_original_pathway: off\n" + badLine + "\n";
+			const std::string sidewaysVpv = "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model: sideways\n";
+
+			// BLOCKER-2 (direct settings loader): ReadBase + ReadGlobal + PostLoad on a corrupted
+			// sibling vpv.cfg must force sceneCameraModel == false and record pipelineSettingsProblems.
+			{
+				SettingsTestSupport::ScopedSplitConfigDir corruptDirect("vpv_cam_p01_direct", billText, malformedVpv);
+				ConfigFile hostCfg;
+				Assert::IsTrue(hostCfg.Load(corruptDirect.hostPath, ConfigFile::ReadPolicy::Fresh),
+					L"pure-Bill host VideoProcessor.cfg must load");
+				VpvRenderer::Fields s;
+				VpvRendererSettings::ReadBase(hostCfg, s);
+				Assert::IsFalse(s.sceneCameraModel,
+					L"BLOCKER-2: ReadBase on corrupted sibling vpv.cfg must force sceneCameraModel == false");
+				VpvRendererSettings::ReadGlobal(hostCfg, s);
+				Assert::IsFalse(s.sceneCameraModel,
+					L"BLOCKER-2: ReadGlobal on corrupted sibling vpv.cfg must force sceneCameraModel == false");
+				(void)VpvRendererSettings::PostLoad(s, false, nullptr);
+				Assert::IsFalse(s.sceneCameraModel,
+					L"BLOCKER-2: PostLoad on corrupted sibling vpv.cfg must keep sceneCameraModel == false");
+				Assert::IsFalse(s.pipelineSettingsProblems.empty(),
+					L"BLOCKER-2: corrupted sibling vpv.cfg must populate pipelineSettingsProblems");
+			}
+
+			// BLOCKER-2b (direct runtime schema validator): invalid [vpv.camera] camera_model must NOT
+			// hard-reject the sidecar; it must pass with a warning-only issue mentioning 'sideways'.
+			{
+				Step5CpuTempCfgFile invalidCamCfg(sidewaysVpv);
+				const ConfigFile rawInvalid = invalidCamCfg.LoadOrFail();
+				ConfigFile cleanedInvalid;
+				std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
+				Assert::IsTrue(
+					Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawInvalid, cleanedInvalid, issues),
+					L"BLOCKER-2b: invalid [vpv.camera] camera_model must be accepted as warning-only (not hard-rejected)");
+				bool sawSidewaysWarning = false;
+				for (const Vpv::Schema::RuntimeConfigIssue& issue : issues)
+				{
+					Assert::IsTrue(issue.isWarningOnly,
+						L"BLOCKER-2b: invalid [vpv.camera] camera_model must emit warning-only issues (never fatal live-reload errors)");
+					if (issue.reason.find("sideways") != std::string::npos)
+						sawSidewaysWarning = true;
+				}
+				Assert::IsTrue(sawSidewaysWarning,
+					L"BLOCKER-2b: warning-only issue must visibly mention 'sideways'");
+			}
+
+			// Real shipping VideoProcessorVPRenderer.dll evaluation.
+			// Note: VideoProcessorLibplaceboSettingsDumpForTest reports pipelineOriginalPathway and
+			// pipelineSettingsProblems; VideoProcessorLibplaceboDescribeSettingsForTest reports camera_model.
+			SettingsTestSupport::Renderer renderer;
+			Assert::IsTrue(renderer.Ready(), L"Build VideoProcessorVPRenderer.dll before this test");
+
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE dllMod = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			Assert::IsNotNull(dllMod, L"LoadLibraryExA VideoProcessorVPRenderer.dll");
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dllMod };
+			using ExportFn = int(__cdecl*)(const char*, char*, int);
+			auto dumpFn = reinterpret_cast<ExportFn>(GetProcAddress(dllMod, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			auto descFn = reinterpret_cast<ExportFn>(GetProcAddress(dllMod, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			Assert::IsNotNull(dumpFn, L"VideoProcessorLibplaceboSettingsDumpForTest export must exist");
+			Assert::IsNotNull(descFn, L"VideoProcessorLibplaceboDescribeSettingsForTest export must exist");
+
+			auto callExport = [](ExportFn fn, const std::string& hostPath) -> std::string {
+				std::vector<char> buf(1u << 20, '\0');
+				const int n = fn(hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, L"DLL settings export must succeed");
+				std::string text(buf.data());
+				text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+				return text;
+			};
+			auto evalIsolated = [&](const char* prefix, const std::string& vpvCfgText,
+				std::string& outDump, std::string& outDesc) {
+				SettingsTestSupport::ScopedSplitConfigDir dumpPair(prefix, billText, vpvCfgText);
+				outDump = callExport(dumpFn, dumpPair.hostPath);
+				SettingsTestSupport::ScopedSplitConfigDir descPair(prefix, billText, vpvCfgText);
+				outDesc = callExport(descFn, descPair.hostPath);
+			};
+
+			// Negative control 1: clean VP-V vpv.cfg without camera_model -> VP-V, camera_model=on, no problems.
+			{
+				std::string dump, desc;
+				evalIsolated("vpv_cam_p01_clean", cleanVpv, dump, desc);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"negative control: clean VP-V vpv.cfg must stay on VP-V");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(desc, "camera_model"),
+					L"negative control: clean VP-V vpv.cfg without camera_model must default to camera_model=on");
+				Assert::IsTrue(SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems").empty(),
+					L"negative control: clean VP-V vpv.cfg must report empty pipelineSettingsProblems");
+			}
+
+			// Negative control 2: explicit Original pathway -> Original, camera_model=off.
+			{
+				std::string dump, desc;
+				evalIsolated("vpv_cam_p01_orig", origVpv, dump, desc);
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"negative control: explicit pipeline_original_pathway: on must yield 1");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(desc, "camera_model"),
+					L"negative control: Original pathway must force camera_model=off");
+			}
+
+			// Negative control 3: valid [vpv.camera] camera_model: off -> camera_model=off, no problems.
+			{
+				std::string dump, desc;
+				evalIsolated("vpv_cam_p01_off", validOffVpv, dump, desc);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"negative control: valid camera_model=off stays on VP-V");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(desc, "camera_model"),
+					L"negative control: valid [vpv.camera] camera_model: off must resolve to camera_model=off");
+				Assert::IsTrue(SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems").empty(),
+					L"negative control: valid [vpv.camera] camera_model: off must report empty pipelineSettingsProblems");
+			}
+
+			// BLOCKER-2 (real DLL): corrupted/unreadable vpv.cfg MUST stay on VP-V, report non-empty
+			// pipelineSettingsProblems naming the bad line, AND force camera_model=off.
+			{
+				std::string dump, desc;
+				evalIsolated("vpv_cam_p01_corrupt", malformedVpv, dump, desc);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"BLOCKER-2: corrupted vpv.cfg MUST stay on VP-V (never drop to Original)");
+				const std::string problems = SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems");
+				Assert::IsFalse(problems.empty(),
+					L"BLOCKER-2: corrupted vpv.cfg MUST report non-empty pipelineSettingsProblems");
+				Assert::IsTrue(problems.find(badLine) != std::string::npos,
+					L"BLOCKER-2: pipelineSettingsProblems must include the corrupted line text");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(desc, "camera_model"),
+					L"BLOCKER-2: corrupted/unreadable vpv.cfg MUST force camera_model=off (never inherit default on)");
+			}
+
+			// BLOCKER-2b (real DLL, fresh startup): camera_model: sideways -> camera_model=on + visible 'sideways'.
+			{
+				std::string dump, desc;
+				evalIsolated("vpv_cam_p01_sideways", sidewaysVpv, dump, desc);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"BLOCKER-2b: invalid camera_model on startup must stay on VP-V");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(desc, "camera_model"),
+					L"BLOCKER-2b: invalid camera_model: sideways must resolve to camera_model=on (default on)");
+				const std::string problems = SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems");
+				Assert::IsTrue(problems.find("sideways") != std::string::npos,
+					L"BLOCKER-2b: pipelineSettingsProblems must visibly mention 'sideways'");
+			}
+
+			// BLOCKER-2b (real DLL, live reload off -> sideways on the SAME hostPath):
+			// Must NOT reject the reload and retain stale camera_model=off; must resolve to camera_model=on
+			// and visibly surface 'sideways' in pipelineSettingsProblems.
+			{
+				SettingsTestSupport::ScopedSplitConfigDir livePair("vpv_cam_p01_reload", billText, validOffVpv);
+				const std::string initialDump = callExport(dumpFn, livePair.hostPath);
+				const std::string initialDesc = callExport(descFn, livePair.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(initialDump, "pipelineOriginalPathway"));
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(initialDesc, "camera_model"),
+					L"live-reload precondition: initial camera_model: off must be active and cached");
+				Assert::IsTrue(SettingsTestSupport::DescribeValue(initialDump, "pipelineSettingsProblems").empty());
+
+				// Overwrite sibling vpv.cfg in place with invalid camera_model: sideways.
+				{
+					std::ofstream out(livePair.vpvPath, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"failed to overwrite sibling vpv.cfg for live reload");
+					out << sidewaysVpv;
+				}
+				const std::string reloadDesc = callExport(descFn, livePair.hostPath);
+				const std::string reloadDump = callExport(dumpFn, livePair.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(reloadDump, "pipelineOriginalPathway"),
+					L"BLOCKER-2b: live reload to camera_model: sideways must stay on VP-V");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(reloadDesc, "camera_model"),
+					L"BLOCKER-2b: live reload off -> sideways must resolve camera_model=on (never retain stale off)");
+				const std::string reloadProblems = SettingsTestSupport::DescribeValue(reloadDump, "pipelineSettingsProblems");
+				Assert::IsTrue(reloadProblems.find("sideways") != std::string::npos,
+					L"BLOCKER-2b: live reload pipelineSettingsProblems must visibly mention 'sideways'");
+			}
+		}
+
+		// 8. P0-2 CPU 1:1 NVOF Pair Execution Proof across N unique sequential film pairs:
+		//    (a) camera_model = off (SetSceneCameraLumaWanted(false), disableLegacyCameraStream = true) -> exact N NVOF pair runs, 0 camera session, null lumaFrom/lumaTo.
+		//    (b) camera_model = on  (SetSceneCameraLumaWanted(true),  disableLegacyCameraStream = true) -> exact N NVOF pair runs (1:1, NEVER 2*N), 0 camera session, Flow::camera == nullptr, valid shared lumaFrom/lumaTo on every Flow.
+		//    (c) Same-input negative control (disableLegacyCameraStream = false, legacy dual-session enabled) -> enables CameraConsumes and opens the second legacy camera NVOF session on the exact same inputs.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P0_2_ExactOneToOneNvofPairExecutionCameraOnVsOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P0_2_ExactOneToOneNvofPairExecutionCameraOnVsOff)
+		{
+			static constexpr size_t kPairCount = 6u;
+			static constexpr size_t kFrameCount = kPairCount + 1u;
+
+			std::vector<VpvAnalysisLumaSource> frames;
+			frames.reserve(kFrameCount);
+			for (size_t i = 0; i < kFrameCount; ++i)
+				frames.push_back(Step5CpuMakeP010Frame(1920, 1080, static_cast<uint16_t>(128u + i * 96u)));
+
+			struct SequenceOutcome
+			{
+				int frameJobs = 0;
+				int pairExecutions = 0;
+				int hintedPairExecutions = 0;
+				bool sceneCameraLumaWanted = false;
+				bool cameraConsumes = false;
+				MotionAhead::CameraSessionState cameraSession = MotionAhead::CameraSessionState::NotWanted;
+				MotionAhead::Producer::HintsState hintsShown{};
+				MotionAhead::Producer::Stats stats{};
+				std::vector<MotionAhead::FlowPtr> flows;
+			};
+
+			auto runSequence = [&frames](bool cameraModelOn, bool disableLegacyCameraStream) -> SequenceOutcome {
+				SequenceOutcome out;
+				VpMotion::VectorEngine engine;
+				auto producer = std::make_shared<MotionAhead::Producer>();
+				producer->SetLead(static_cast<int>(kFrameCount + 2u));
+				engine.PublishProducer(producer);
+				engine.SetCameraFitWanted(true); // adversarial legacy want present on all 3 legs
+
+				std::atomic<int> frameJobs{ 0 };
+				std::atomic<int> pairExecs{ 0 };
+				std::atomic<int> hintedExecs{ 0 };
+				auto testEngine = std::make_shared<MotionAhead::Producer::TestEngine>();
+				testEngine->job = [&frameJobs](uint64_t, uint64_t) {
+					frameJobs.fetch_add(1, std::memory_order_relaxed);
+					return true;
+				};
+				testEngine->onPairContinuous = [&pairExecs, &hintedExecs](uint64_t, bool continuous) {
+					pairExecs.fetch_add(1, std::memory_order_relaxed);
+					if (continuous)
+						hintedExecs.fetch_add(1, std::memory_order_relaxed);
+				};
+				Assert::IsTrue(producer->StartForTest(testEngine), L"Producer::StartForTest failed");
+
+				VectorDemand::Input in;
+				in.enabled = true;
+				in.slotsRun = true;
+				in.queueAheadCapacity = static_cast<int>(kPairCount);
+				in.wants[static_cast<int>(VectorDemand::Consumer::CameraFit)] = true;
+				in.wants[static_cast<int>(VectorDemand::Consumer::DejudderExtras)] = true;
+				in.synthesisRunsProducer = true;
+
+				VpMotion::VectorEngine::UpdateFacts facts;
+				facts.vectorDemandSetting = true;
+				facts.opticalFlow = true;
+				facts.sceneCameraModel = cameraModelOn;
+				facts.disableLegacyCameraStream = disableLegacyCameraStream;
+
+				Step5CpuFakeVectorHost host;
+				engine.UpdateVectorEngine(in, facts, host);
+
+				out.sceneCameraLumaWanted = producer->SceneCameraLumaWanted();
+				out.cameraConsumes = producer->CameraConsumes();
+				out.cameraSession = producer->CameraSession();
+				out.hintsShown = producer->HintsShown();
+
+				for (size_t i = 0; i < kFrameCount; ++i)
+					producer->Submit(static_cast<uint64_t>(i + 1u), 1u, frames[i], false);
+
+				out.flows.resize(kPairCount);
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				for (size_t p = 0; p < kPairCount; ++p)
+				{
+					const uint64_t fromSeq = static_cast<uint64_t>(p + 1u);
+					const uint64_t toSeq = static_cast<uint64_t>(p + 2u);
+					while (std::chrono::steady_clock::now() < deadline)
+					{
+						out.flows[p] = producer->Take(fromSeq, toSeq);
+						if (out.flows[p])
+							break;
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+				}
+
+				producer->Stop();
+				out.frameJobs = frameJobs.load(std::memory_order_relaxed);
+				out.pairExecutions = pairExecs.load(std::memory_order_relaxed);
+				out.hintedPairExecutions = hintedExecs.load(std::memory_order_relaxed);
+				out.stats = producer->GetStats();
+				return out;
+			};
+
+			// (a) camera_model = off (SetSceneCameraLumaWanted(false), disableLegacyCameraStream = true):
+			//     exact N = 6 NVOF pair executions (1:1), zero camera session, zero lumaFrom/lumaTo.
+			const SequenceOutcome off = runSequence(false, true);
+			Assert::IsFalse(off.sceneCameraLumaWanted, L"camera_model=off: SceneCameraLumaWanted must be false");
+			Assert::IsFalse(off.cameraConsumes, L"camera_model=off: CameraConsumes must be false");
+			Assert::IsTrue(off.cameraSession == MotionAhead::CameraSessionState::NotWanted,
+				L"camera_model=off: legacy camera NVOF session must stay NotWanted (0 opens)");
+			Assert::IsFalse(off.hintsShown.cameraActive, L"camera_model=off: camera stream must be inactive");
+			Assert::AreEqual(static_cast<int>(kFrameCount), off.frameJobs, L"camera_model=off: exact N+1 frame jobs");
+			Assert::AreEqual(static_cast<int>(kPairCount), off.pairExecutions, L"camera_model=off: exact 1:1 N NVOF pair executions");
+			Assert::AreEqual(static_cast<int>(kPairCount - 1u), off.hintedPairExecutions,
+				L"camera_model=off: shared stream temporal hints remain active after first pair");
+			Assert::AreEqual(static_cast<unsigned long long>(kPairCount), off.stats.pairs, L"camera_model=off: stats.pairs == N");
+			Assert::AreEqual(0ull, off.stats.dropped, L"camera_model=off: 0 dropped jobs");
+			Assert::AreEqual(0ull, off.stats.cameraPairs, L"camera_model=off: 0 camera-session pairs");
+			for (size_t p = 0; p < kPairCount; ++p)
+			{
+				Assert::IsNotNull(off.flows[p].get(), L"camera_model=off: every sequential pair must be published");
+				Assert::IsNull(off.flows[p]->camera.get(), L"camera_model=off: Flow::camera must be nullptr");
+				Assert::IsNull(off.flows[p]->lumaFrom.get(), L"camera_model=off: lumaFrom must be nullptr");
+				Assert::IsNull(off.flows[p]->lumaTo.get(), L"camera_model=off: lumaTo must be nullptr");
+				Assert::IsFalse(VpSceneCamera::FlowHasSceneCameraInputs(off.flows[p].get()));
+			}
+
+			// (b) camera_model = on (SetSceneCameraLumaWanted(true), disableLegacyCameraStream = true):
+			//     exact N = 6 NVOF pair executions (1:1, NEVER 2*N = 12), 0 camera session, Flow::camera == nullptr,
+			//     and valid shared 960x540 8-bit lumaFrom/lumaTo attached on every Flow.
+			const SequenceOutcome on = runSequence(true, true);
+			Assert::IsTrue(on.sceneCameraLumaWanted, L"camera_model=on: SceneCameraLumaWanted must be true");
+			Assert::IsFalse(on.cameraConsumes, L"camera_model=on: CameraConsumes must stay false");
+			Assert::IsTrue(on.cameraSession == MotionAhead::CameraSessionState::NotWanted,
+				L"camera_model=on: legacy camera NVOF session must stay NotWanted (0 opens)");
+			Assert::IsFalse(on.hintsShown.cameraActive, L"camera_model=on: legacy camera stream must stay inactive");
+			Assert::AreEqual(static_cast<int>(kFrameCount), on.frameJobs, L"camera_model=on: exact N+1 frame jobs");
+			Assert::AreEqual(static_cast<int>(kPairCount), on.pairExecutions,
+				L"P0-2: camera_model=on must execute exact 1:1 N NVOF pairs (never 2*N)");
+			Assert::AreEqual(off.pairExecutions, on.pairExecutions,
+				L"P0-2: camera_model=on NVOF pair execution count must match camera_model=off 1:1");
+			Assert::AreEqual(static_cast<int>(kPairCount - 1u), on.hintedPairExecutions,
+				L"P0-2: camera_model=on must keep shared temporal hints undisturbed");
+			Assert::AreEqual(static_cast<unsigned long long>(kPairCount), on.stats.pairs, L"camera_model=on: stats.pairs == N");
+			Assert::AreEqual(0ull, on.stats.dropped, L"camera_model=on: 0 dropped jobs");
+			Assert::AreEqual(0ull, on.stats.cameraPairs, L"camera_model=on: 0 camera-session pairs");
+			for (size_t p = 0; p < kPairCount; ++p)
+			{
+				Assert::IsNotNull(on.flows[p].get(), L"camera_model=on: every sequential pair must be published");
+				Assert::IsNull(on.flows[p]->camera.get(), L"P0-2: Flow::camera must remain nullptr when camera_model=on");
+				Assert::IsTrue(VpSceneCamera::FlowHasSceneCameraInputs(on.flows[p].get()),
+					L"P0-2: every shared Flow must carry valid 960x540 8-bit lumaFrom/lumaTo and 240x135 S10.5 vectors");
+				Assert::IsTrue((*on.flows[p]->lumaFrom)[0] < (*on.flows[p]->lumaTo)[0],
+					L"P0-2: lumaFrom and lumaTo must carry distinct ascending frame luma values");
+				if (p > 0)
+				{
+					Assert::IsTrue(*on.flows[p - 1u]->lumaTo == *on.flows[p]->lumaFrom,
+						L"P0-2: consecutive pairs must share exact frame N half-luma plane (lumaTo[p-1] == lumaFrom[p])");
+				}
+			}
+
+			// (c) Same-input negative control (disableLegacyCameraStream = false, legacy dual-session enabled):
+			//     on the exact same frames and VectorDemand::Input, enabling the legacy dual-stream branch sets
+			//     CameraConsumes(true) and opens the second camera NVOF session (and engages nvof_camera_session on failure).
+			const SequenceOutcome legacyDual = runSequence(true, false);
+			Assert::IsTrue(legacyDual.cameraConsumes,
+				L"negative control: disableLegacyCameraStream=false must enable Producer::CameraConsumes()");
+			Assert::IsTrue(legacyDual.cameraSession == MotionAhead::CameraSessionState::Open,
+				L"negative control: disableLegacyCameraStream=false must open the second legacy camera NVOF session");
+			Assert::IsTrue(legacyDual.hintsShown.cameraActive &&
+				legacyDual.hintsShown.camera == MotionAhead::CameraSessionState::Open,
+				L"negative control: HintsShown must report active Open second camera session when legacy dual-stream is enabled");
+			Assert::AreEqual(static_cast<int>(kPairCount), legacyDual.pairExecutions);
+
+			// Forced-open failure contrast on the same real VectorEngine + Producer seam:
+			// legacy dual-stream engages nvof_camera_session, whereas disableLegacyCameraStream=true (Step 2) never touches it.
+			{
+				VpMotion::VectorEngine contrastEngine;
+				auto contrastProducer = std::make_shared<MotionAhead::Producer>();
+				contrastEngine.PublishProducer(contrastProducer);
+				contrastEngine.SetCameraFitWanted(true);
+				Assert::IsTrue(contrastProducer->StartForTest(std::make_shared<MotionAhead::Producer::TestEngine>()));
+				contrastProducer->FailCameraSessionOpenForTest(true);
+
+				VectorDemand::Input in;
+				in.enabled = true;
+				in.slotsRun = true;
+				in.queueAheadCapacity = 4;
+				in.wants[static_cast<int>(VectorDemand::Consumer::CameraFit)] = true;
+				in.wants[static_cast<int>(VectorDemand::Consumer::DejudderExtras)] = true;
+				in.synthesisRunsProducer = true;
+
+				VpMotion::VectorEngine::UpdateFacts facts;
+				facts.vectorDemandSetting = true;
+				facts.opticalFlow = true;
+				facts.sceneCameraModel = true;
+				facts.disableLegacyCameraStream = true;
+
+				Step5CpuFakeVectorHost step2Host;
+				contrastEngine.UpdateVectorEngine(in, facts, step2Host);
+				Assert::IsTrue(contrastProducer->CameraSession() == MotionAhead::CameraSessionState::NotWanted,
+					L"Step 2 (disableLegacyCameraStream=true) never attempts camera session open even under FailCameraSessionOpenForTest");
+				for (const FallbackCatalog::Decision& d : step2Host.fallbacks)
+				{
+					Assert::IsFalse(d.id == "nvof camera session" && d.engaged,
+						L"Step 2 must never engage 'nvof camera session' fallback");
+				}
+
+				facts.disableLegacyCameraStream = false;
+				Step5CpuFakeVectorHost legacyHost;
+				contrastEngine.UpdateVectorEngine(in, facts, legacyHost);
+				Assert::IsTrue(contrastProducer->CameraSession() == MotionAhead::CameraSessionState::Failed,
+					L"negative control: legacy dual-stream attempts camera session open and hits forced Failed state");
+				bool engagedCameraSessionFallback = false;
+				for (const FallbackCatalog::Decision& d : legacyHost.fallbacks)
+				{
+					if (d.id == "nvof camera session" && d.engaged)
+						engagedCameraSessionFallback = true;
+				}
+				Assert::IsTrue(engagedCameraSessionFallback,
+					L"negative control: legacy dual-stream failure must engage 'nvof camera session' fallback");
+				contrastProducer->Stop();
 			}
 		}
 	};
