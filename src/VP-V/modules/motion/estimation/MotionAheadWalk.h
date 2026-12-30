@@ -570,7 +570,7 @@ namespace MotionAhead
 	// not the R5 CollectAhead hook: its QueueView is opaque; the lane-lead feed below raises that phase with the count only). The producer is read through one std::atomic_load
 	// copy (the same object the renderer's vectorEngine.LoopProducer() returns).
 	template <class Impl, class Queue, class Frames>
-	void CollectQueueAhead(Impl* impl, const Queue& queue, Frames& motionAheadFrames)
+	void CollectQueueAhead(Impl* impl, const Queue& queue, Frames& motionAheadFrames, bool publishLaneLead = true)
 	{
 		// Optical flow ahead (docs/VP-nvof-ahead.md): the current frame and up to the
 		// depth after it, each once (only frames already queued: an empty or short
@@ -583,13 +583,18 @@ namespace MotionAhead
 		// Minimal test hosts without queueAheadCapacity stay uncapped (SkeletonModule caps only to its ring-slot budget). Fed every pass,
 		// before the producer check: the lane lead does not depend on the motion producer. The phase is first-wins and the skeleton never
 		// takes it over; inert without extensions. Host = the Impl, as at Begin.
-		const size_t queuedAhead = impl->queuedFutureFrames.load(std::memory_order_acquire);
+		// Arrival walks inside WaitForDequeueLocked pass publishLaneLead=false so transient !CanDequeueLocked() depths
+		// (e.g. target-1 waiting for the next source frame to arrive) never overwrite laneLead or trip false skeleton_queue_starve.
+		const size_t queuedAhead = publishLaneLead
+			? impl->queuedFutureFrames.load(std::memory_order_acquire)
+			: (queue.size() > 1 ? queue.size() - 1 : 0);
 		const int aheadCap = detail::QueueAheadCapacityOf(*impl);
 		const bool allowZeroCap = detail::HasEffectiveLatencyMode<Impl>::value;
 		const size_t cappedLaneAhead = ((aheadCap > 0 || (aheadCap == 0 && allowZeroCap))
 			&& queuedAhead > static_cast<size_t>(aheadCap))
 			? static_cast<size_t>(aheadCap)
 			: queuedAhead;
+		if (publishLaneLead)
 		{
 			RendererExtension::QueueView laneView;
 			laneView.size = cappedLaneAhead;

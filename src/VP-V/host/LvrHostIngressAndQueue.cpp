@@ -1360,7 +1360,8 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 	if (!s)
 		return;
 	const size_t futureCount = r.m_frameQueue.size() > 1 ? r.m_frameQueue.size() - 1 : 0;
-	s->queuedFutureFrames.store(futureCount, std::memory_order_release);
+	if (recordQueueHistogram)
+		s->queuedFutureFrames.store(futureCount, std::memory_order_release);
 	size_t billTarget = 0;
 	{
 		const QueueTargetResolvingScope scope;
@@ -1415,7 +1416,7 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 	}
 	s->lastBackfilledBypassedAnalysisSeq = nextBackfilledBypassedSeq;
 
-	MotionAhead::CollectQueueAhead(s, r.m_frameQueue, rs.m_motionAheadFrames);
+	MotionAhead::CollectQueueAhead(s, r.m_frameQueue, rs.m_motionAheadFrames, recordQueueHistogram);
 	if (r.m_frameQueue.size() >= 2)
 	{
 		const auto producer = std::atomic_load(&s->vectorEngine.motionProducer);
