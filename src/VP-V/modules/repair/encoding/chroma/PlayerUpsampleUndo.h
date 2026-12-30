@@ -578,7 +578,8 @@ namespace Vpv
 			SourceGeometry::PlayerChromaFilter filter,
 			SourceGeometry::ChromaSitingKind siting,
 			const ActiveRect& activeChromaRect,
-			PlaneBufferF32& outDelivered)
+                        PlaneBufferF32& outDelivered,
+                        bool isBt2020Pq = false)
 		{
 			outDelivered.width = dstW;
 			outDelivered.height = dstH;
@@ -588,7 +589,7 @@ namespace Vpv
 				return;
 
 			double shiftX = 0.0, shiftY = 0.0;
-			detail::CanonicalShiftLumaPx(siting, shiftX, shiftY);
+                        detail::CanonicalShiftLumaPx(siting, shiftX, shiftY, isBt2020Pq);
 			const int cxLo = (std::max)(0, (std::min)(activeChromaRect.left, coded.width));
 			const int cxHi = (activeChromaRect.right > cxLo) ? (std::min)(activeChromaRect.right, coded.width) : coded.width;
 			const int cyLo = (std::max)(0, (std::min)(activeChromaRect.top, coded.height));
@@ -912,17 +913,19 @@ namespace Vpv
 			// CR-3d: keep delivered colour on any cell failing the round-trip truth check.
 			if (reverted > 0)
 			{
-				const double fx = static_cast<double>(dxW) / static_cast<double>(cxW);
-				const double fy = static_cast<double>(dyH) / static_cast<double>(cyH);
 				for (int y = dyLo; y < dyHi; ++y)
 				{
-					const int cy = (std::max)(cyLo, (std::min)(cyHi - 1, cyLo + static_cast<int>(std::floor((static_cast<double>(y - dyLo) + 0.5) / fy))));
+                                        const double lumaY = (static_cast<double>(y) + 0.5) * dstFactorY - 0.5;
+                                        const double uyPos = (lumaY + 0.5 - shiftY) / srcFactorY - 0.5 - static_cast<double>(cyLo);
+                                        const int cy = (std::max)(cyLo, (std::min)(cyHi - 1, cyLo + static_cast<int>(std::floor(uyPos + 0.5))));
 					for (int x = dxLo; x < dxHi; ++x)
 					{
 						const size_t maskIdx = static_cast<size_t>(y) * static_cast<size_t>(dW) + static_cast<size_t>(x);
 						if (res.revertedMask[maskIdx] != 0u)
 						{
-							const int cx = (std::max)(cxLo, (std::min)(cxHi - 1, cxLo + static_cast<int>(std::floor((static_cast<double>(x - dxLo) + 0.5) / fx))));
+                                                        const double lumaX = (static_cast<double>(x) + 0.5) * dstFactorX - 0.5;
+                                                        const double uxPos = (lumaX + 0.5 - shiftX) / srcFactorX - 0.5 - static_cast<double>(cxLo);
+                                                        const int cx = (std::max)(cxLo, (std::min)(cxHi - 1, cxLo + static_cast<int>(std::floor(uxPos + 0.5))));
 							codedCb.At(cx, cy) = deliveredCb.At(x, y);
 							codedCr.At(cx, cy) = deliveredCr.At(x, y);
 						}

@@ -16,7 +16,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -38,18 +41,32 @@ namespace SteadyChroma
 			constexpr double kHorizLo10 = Spec::kHorizLo10;
 			constexpr double kHorizSpan10 = Spec::kHorizSpan10;
 
-			// Shared GLSL helpers: kernels (K4, HERM, CUB, LIN), finite guard, and B3/B5/B7 constants.
-			const char* const kCommonGlsl = R"GLSL(
-const float SC_PI = 3.14159265358979323846;
-const float SC_MID = 512.0;
-const float SC_K4_BETA = 5.0;
-const float SC_K4_RAD = 4.0;
-
+                        // Shared GLSL helpers: kernels (K4, HERM, CUB, LIN), finite guards, and B3/B5/B7 constants.
+                        // F4-08: Spec constants injected directly from SteadyChroma::Spec (single source of truth).
+                        const std::string& CommonGlsl()
+                        {
+                                static const std::string kCommon = []() {
+                                        std::ostringstream os;
+                                        os.imbue(std::locale::classic());
+                                        os << std::defaultfloat << std::setprecision(9);
+                                        os << "const float SC_PI = 3.14159265358979323846;\n";
+                                        os << "const float SC_MID = " << Spec::kMidCode10 << ";\n";
+                                        os << "const float SC_K4_BETA = " << Spec::kK4Beta << ";\n";
+                                        os << "const float SC_K4_RAD = " << static_cast<double>(Spec::kK4Radius) << ";\n";
+                                        os << "const float SC_EPS = " << Spec::kEps << ";\n";
+                                        os << "const float SC_REG = " << Spec::kReg << ";\n";
+                                        os << "const float SC_SOFT = " << Spec::kSoft << ";\n";
+                                        os << "const float SC_ROOM = " << Spec::kRoom << ";\n";
+                                        os << "const float SC_FLOOR = " << Spec::kFloor << ";\n";
+                                        os << R"GLSL(
 bool sc_bad(float x) {
     return (floatBitsToUint(x) & 0x7fffffffu) >= 0x7f800000u;
 }
 float sc_fin(float x) {
     return sc_bad(x) ? 0.0 : x;
+}
+float sc_fin_c(float x) {
+    return sc_bad(x) ? SC_MID : x;
 }
 float sc_i0(float x) {
     float t = 0.25 * x * x;
@@ -96,6 +113,10 @@ float sc_b7w(int j) {
     return 20.0 / 64.0;
 }
 )GLSL";
+                                        return os.str();
+                                }();
+                                return kCommon;
+                        }
 
 			// Raw chroma reader matching ChromaCflGpu.cpp (supports 2-plane semi-planar or 3-plane planar with any CB/CR order).
 			std::string RawChromaReader(bool sameTex, int cbComp, int crComp)
@@ -157,7 +178,7 @@ if (j.x < sc_csize.x && j.y < sc_csize.y) {
         yl = (denom != 0.0) ? (acc / denom) : 0.0;
     }
     vec2 cc = sc_craw(j + sc_corg);
-    vec3 outv = vec3(sc_fin(cc.x), sc_fin(cc.y), sc_fin(yl));
+    vec3 outv = vec3(sc_fin_c(cc.x), sc_fin_c(cc.y), sc_fin(yl));
     imageStore(o_cyl, j, vec4(outv * sc_cyl_pack, 0.0));
 }
 )GLSL";
@@ -310,7 +331,7 @@ for (uint idx = li; idx < 144u; idx += 256u) {
     }
     vec2 cw = myc7 - my7 * mc7;
     float vw = max(0.0, myy7 - my7 * my7);
-    vec2 w = cw / max(vw + 4.0, 1e-12);
+    vec2 w = cw / max(vw + SC_EPS, 1e-12);
     float dn = vn + sc_pull;
     vec2 ra = (dn > 0.0) ? ((cn + sc_pull * w) / dn) : vec2(0.0);
     sh_ra2[ty][tx] = vec2(sc_fin(ra.x), sc_fin(ra.y));
@@ -456,8 +477,8 @@ if (li < 16u) {
     } else if (sc_m_mode == 2) {
         mv = vec2(1.0);
     } else {
-        float rB = sc_fin(acc.x / max(acc.y + 1.0, 1e-12));
-        float rR = sc_fin(acc.z / max(acc.w + 1.0, 1e-12));
+        float rB = sc_fin(acc.x / max(acc.y + SC_REG, 1e-12));
+        float rR = sc_fin(acc.z / max(acc.w + SC_REG, 1e-12));
         vec2 rc = clamp(vec2(rB, rR), vec2(0.0), vec2(1.0));
         mv = rc * sqrt(rc);
     }
@@ -523,7 +544,7 @@ for (uint idx = li; idx < 324u; idx += 256u) {
     }
     vec2 cw = myc7 - my7 * mc7;
     float vw = max(0.0, myy7 - my7 * my7);
-    vec2 w = cw / max(vw + 4.0, 1e-12);
+    vec2 w = cw / max(vw + SC_EPS, 1e-12);
     float dn = vn + sc_pull;
     vec2 ra = (dn > 0.0) ? ((cn + sc_pull * w) / dn) : vec2(0.0);
     sh_a[ty][tx] = vec2(sc_fin(ra.x), sc_fin(ra.y));
@@ -701,11 +722,11 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
         float Y = texelFetch(ysrc, p, 0).x * sc_to10_l;
         vec2 b = bk.xy;
         vec2 q = clamp(b, lo, hi);
-        b = q + 0.3 * (b - q);
-        vec2 z = 0.25 * (hi - lo) + vec2(1.0);
+        b = q + SC_SOFT * (b - q);
+        vec2 z = SC_ROOM * (hi - lo) + vec2(SC_FLOOR);
         vec2 pred = b + ma * (Y - bk.z);
         out10 = clamp(pred, lo - z, hi + z);
-        out10 = vec2(sc_fin(out10.x), sc_fin(out10.y));
+        out10 = vec2(sc_fin_c(out10.x), sc_fin_c(out10.y));
     } else {
         // Bar pixel: clamp K4 taps strictly to the bar's own side (never pull from active picture).
         int xlo = 0, xhi = sc_psize.x - 1, ylo = 0, yhi = sc_psize.y - 1;
@@ -737,8 +758,8 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
             acc += wy[ky] * row;
         }
         float d = wsx * wsy;
-        out10 = (d != 0.0) ? (acc / d) : vec2(0.0);
-        out10 = vec2(sc_fin(out10.x), sc_fin(out10.y));
+        out10 = (d != 0.0) ? (acc / d) : vec2(SC_MID);
+        out10 = vec2(sc_fin_c(out10.x), sc_fin_c(out10.y));
     }
     imageStore(o_up, p, vec4(out10 * sc_out_pack, 0.0, 0.0));
 }
@@ -806,10 +827,11 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 			m_impl = nullptr;
 		}
 
-		uint64_t Module::TextureBytes(int W, int H, int cw, int ch, bool tempsInArena, bool floatIntermediates)
+                uint64_t Module::TextureBytes(int W, int H, int cw, int ch, bool tempsInArena, bool floatIntermediates, int rw)
 		{
 			if (W <= 0 || H <= 0 || cw <= 0 || ch <= 0)
 				return 0;
+                        const uint64_t horizW = static_cast<uint64_t>(rw > 0 ? rw : W);
 			const uint64_t outBpp = floatIntermediates ? 8u : 4u; // rg16 = 4 B, rg32f = 8 B
 			uint64_t bytes = static_cast<uint64_t>(W) * static_cast<uint64_t>(H) * outBpp;
 			if (!tempsInArena)
@@ -822,7 +844,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 				bytes += tw * th * 16u;                                              // nd (rgba32f)
 				bytes += cpx * 8u;                                                   // ma (rg32f)
 				bytes += cpx * rgbaBpp;                                              // lohi
-				bytes += static_cast<uint64_t>(W) * static_cast<uint64_t>(ch) * rgbaBpp; // horiz
+                                bytes += horizW * static_cast<uint64_t>(ch) * rgbaBpp;               // horiz
 			}
 			return bytes;
 		}
@@ -868,7 +890,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 		}
 
 		VpSkeleton::VramUser Module::DeclaredUser(uint16_t userId, int W, int H, int cw, int ch,
-			bool tempsInArena, bool floatIntermediates)
+                        bool tempsInArena, bool floatIntermediates, int rw)
 		{
 			VpSkeleton::VramUser u;
 			u.id = userId;
@@ -878,7 +900,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 			u.tier = VpSkeleton::Tier::T1;
 			u.shedOrder = 0;
 			u.lossless = false;
-			u.levels.push_back(TextureBytes(W, H, cw, ch, tempsInArena, floatIntermediates));
+                        u.levels.push_back(TextureBytes(W, H, cw, ch, tempsInArena, floatIntermediates, rw));
 			u.levelText.push_back(nullptr);
 			u.levels.push_back(0);
 			u.levelText.push_back("off: BasicChroma (Lanczos 3) or libplacebo chroma upscale runs");
@@ -944,6 +966,10 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 			}
 			if (cw > W || ch > H || cw < 1 || ch < 1)
 				return fail("the chroma plane is larger than the luma plane");
+                        if (!IsValidColorDepth(params.colorDepth))
+                                return fail("unsupported color depth");
+                        if (params.isInterlaced)
+                                return fail("interlaced input is not supported (progressive only)");
 
 			// Stated siting when present; release fallback otherwise (left for SDR, top-left for BT.2020 PQ).
 			double shiftX = cbPlane->shift_x;
@@ -957,9 +983,13 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 			m_stats.effectiveShiftX = shiftX;
 			m_stats.effectiveShiftY = shiftY;
 
-			const double fx = ChromaUpscale::SubsamplingScale(W, cw);
-			const double fyRaw = ChromaUpscale::SubsamplingScale(H, ch);
-			const int fy = VerticalFactor(H, ch);
+                        const bool okFx2 = (W >= 2) && ((cw == (W + 1) / 2) || (cw == W / 2));
+                        const bool okFy1or2 = (ch == H) || ((H >= 2) && ((ch == (H + 1) / 2) || (ch == H / 2)));
+                        if (!okFx2 || !okFy1or2)
+                                return fail("unsupported subsampling factor (only 4:2:0 and 4:2:2 supported)");
+                        const double fx = 2.0;
+                        const double fyRaw = (ch == H) ? 1.0 : 2.0;
+                        const int fy = (ch == H) ? 1 : 2;
 			const ActiveRect r = params.active.Resolve(W, H);
 			const ChromaUpscale::Rect cRect = ChromaUpscale::ChromaRect(r, fx, fyRaw, cw, ch, shiftX, shiftY, W, H);
 			const int rw = r.Width(), rh = r.Height();
@@ -1015,14 +1045,14 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 			// Optional VramUsers declaration (only when host supplied a registered governor ID).
 			if (params.vramUserId != 0)
 			{
-				const uint64_t held = TextureBytes(W, H, pcw, pch, useArena, useFloat);
+                                const uint64_t held = TextureBytes(W, H, pcw, pch, useArena, useFloat, rw);
 				if (held != m.declaredBytes || m.declaredUserId != params.vramUserId)
 				{
 					if (m.declaredUserId != 0 && m.declaredUserId != params.vramUserId)
 						VpSkeleton::VramUsers::Instance().Withdraw(this, m.declaredUserId);
 					VpSkeleton::VramUsers::Instance().MarkActive(this, params.vramUserId, true);
 					VpSkeleton::VramUsers::Instance().Declare(this,
-						DeclaredUser(params.vramUserId, W, H, pcw, pch, useArena, useFloat), held);
+                                                DeclaredUser(params.vramUserId, W, H, pcw, pch, useArena, useFloat, rw), held);
 					m.declaredUserId = params.vramUserId;
 					m.declaredBytes = held;
 				}
@@ -1065,7 +1095,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 			const double depthScale = DepthTo10BitScale(params.colorDepth);
 			const float uTo10L = static_cast<float>(depthScale / cuL);
 			const float uTo10C = static_cast<float>(depthScale / cuC);
-			const float uOutPack = static_cast<float>(cuL / depthScale);
+                        const float uOutPack = static_cast<float>(cuC / depthScale);
 
 			// 16-bit UNORM packing for cyl/lohi and horiz (identity for float32 sources).
 			const float uCylPack = useFloat ? 1.0f : static_cast<float>(kCode10ToCylUnorm);
@@ -1101,7 +1131,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 
 			// --- Pass 1: CYL (pcw x pch) ---
 			{
-				const std::string hdr = std::string(kCommonGlsl) + rawChroma;
+                                const std::string hdr = CommonGlsl() + rawChroma;
 				std::vector<pl_shader_desc> d;
 				d.push_back(Sampled("ysrc", luma));
 				d.push_back(Sampled("csrc0", cbTex));
@@ -1125,7 +1155,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 
 			// --- Pass 2: ND (tw x th, dispatched as 16x16 chroma workgroups = 2x2 tiles each) ---
 			{
-				const std::string hdr = std::string(kCommonGlsl) + kNdHeader;
+                                const std::string hdr = CommonGlsl() + kNdHeader;
 				const pl_shader_desc d[2] = { Sampled("t_cyl", cylTex), Storage("o_nd", ndTex) };
 				const pl_shader_var v[] = {
 					{ pl_var_ivec2("sc_csize"), uCsize, true },
@@ -1143,7 +1173,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 
 			// --- Pass 3: MA + LOHI (pcw x pch) ---
 			{
-				const std::string hdr = std::string(kCommonGlsl) + kMaLhCleanHeader;
+                                const std::string hdr = CommonGlsl() + kMaLhCleanHeader;
 				const pl_shader_desc d[4] = {
 					Sampled("t_cyl", cylTex),
 					Sampled("t_nd", ndTex),
@@ -1165,7 +1195,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 
 			// --- Pass 4: HORIZ (rw x pch) ---
 			{
-				const std::string hdr = std::string(kCommonGlsl) + kHorizHeader;
+                                const std::string hdr = CommonGlsl() + kHorizHeader;
 				const pl_shader_desc d[2] = { Sampled("t_cyl", cylTex), Storage("o_h", horizTex) };
 				const pl_shader_var v[] = {
 					{ pl_var_ivec2("sc_csize"), uCsize, true },
@@ -1183,7 +1213,7 @@ if (p.x < sc_size.x && p.y < sc_size.y) {
 
 			// --- Pass 5: UP (W x H) ---
 			{
-				const std::string hdr = std::string(kCommonGlsl) + rawChroma + kUpHeader;
+                                const std::string hdr = CommonGlsl() + rawChroma + kUpHeader;
 				std::vector<pl_shader_desc> d;
 				d.push_back(Sampled("ysrc", luma));
 				d.push_back(Sampled("t_h", horizTex));

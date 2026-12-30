@@ -47,6 +47,8 @@ namespace SteadyChroma
 			// True when the stream/container explicitly stated chroma siting (read from source.planes[1..].shift_x/y).
 			// False applies the ENLARGE-02/release fallback: left (-0.5, 0.0) for SDR, top-left (-0.5, -0.5) for BT.2020 PQ.
 			bool hasExplicitSiting = true;
+                        // True for interlaced / field-encoded inputs (rejected cleanly: STEADY is progressive-only).
+                        bool isInterlaced = false;
 			// Optional VramUsers governor ID registered by the host (0 = do not call VramUsers::Declare).
 			uint16_t vramUserId = 0;
 			// Optional shared scratch arena (render thread). Non-null: all 5 intermediate textures come from the arena.
@@ -90,10 +92,10 @@ namespace SteadyChroma
 			const Stats& LastStats() const { return m_stats; }
 
 			// Memory footprint helpers for VRAM budgeting and arena planning.
-			static uint64_t TextureBytes(int W, int H, int cw, int ch, bool tempsInArena = false, bool floatIntermediates = false);
+                        static uint64_t TextureBytes(int W, int H, int cw, int ch, bool tempsInArena = false, bool floatIntermediates = false, int rw = 0);
 			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int W, int H, int cw, int ch, bool floatIntermediates = false);
 			static VpSkeleton::VramUser DeclaredUser(uint16_t userId, int W, int H, int cw, int ch,
-				bool tempsInArena = false, bool floatIntermediates = false);
+                                bool tempsInArena = false, bool floatIntermediates = false, int rw = 0);
 
 		private:
 			struct Impl;

@@ -4,8 +4,14 @@
   "unit": "repair",
   "order": 70,
   "status": "partial",
-  "code_location": "none (placeholder)",
-  "live_files": [],
+  "code_location": "src/VP-V/modules/repair/encoding/chroma/",
+  "live_files": [
+    "src/VP-V/modules/repair/encoding/chroma/ChromaRepairModule.h",
+    "src/VP-V/modules/repair/encoding/chroma/ChromaRepairModule.cpp",
+    "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndo.h",
+    "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndoGpu.h",
+    "src/VP-V/modules/repair/encoding/chroma/PlayerUpsampleUndoGpu.cpp"
+  ],
   "components": {
     "files": {
       "required": [],

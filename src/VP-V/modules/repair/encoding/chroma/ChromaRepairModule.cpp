@@ -175,12 +175,12 @@ namespace Vpv
 			out.status.lawName = law_->Name();
 			out.status.enlargerName = settings.originalPathway ? "bill-original" : EnlargerName(settings.upscaleMode);
 
-			auto finishPassThrough = [&](const std::string& reason, UndoStatus uStatus) -> ChromaRepairOutput {
+                        auto finishPassThrough = [&](const std::string& reason, UndoStatus uStatus, bool isFallback) -> ChromaRepairOutput {
 				CopyPlaneBitExact(inCb, out.cb);
 				CopyPlaneBitExact(inCr, out.cr);
 				out.deltaMap.assign(inCb.data.size(), 0.0f);
 				out.status.undoStatus = uStatus;
-				out.status.fallbackEngaged = true;
+                                out.status.fallbackEngaged = isFallback;
 				out.status.fallbackReason = reason;
 				out.status.costMs = ElapsedMs(t0, std::chrono::steady_clock::now());
 				if (spy_) spy_(out.status);
@@ -188,17 +188,17 @@ namespace Vpv
 			};
 
 			if (settings.originalPathway)
-				return finishPassThrough("original-pathway-active", UndoStatus::FallbackDisabled);
+                                return finishPassThrough("original-pathway-active", UndoStatus::FallbackDisabled, false);
 			if (settings.repairMode == ChromaRepairMode::Off && settings.upscaleMode == ChromaUpscaleMode::Off)
-				return finishPassThrough("disabled-by-config", UndoStatus::FallbackDisabled);
+                                return finishPassThrough("disabled-by-config", UndoStatus::FallbackDisabled, false);
 			if (undoParams.chain.deliveredSubsampling == SourceGeometry::ChromaSubsampling::Rgb)
-				return finishPassThrough("rgb-input-noop", UndoStatus::FallbackDisabled);
+                                return finishPassThrough("rgb-input-noop", UndoStatus::FallbackDisabled, false);
 			if (undoParams.chain.isDolbyVisionTunnel)
-				return finishPassThrough("dovi-pt-tunnel-bypass", UndoStatus::FallbackDolbyVisionTunnel);
+                                return finishPassThrough("dovi-pt-tunnel-bypass", UndoStatus::FallbackDolbyVisionTunnel, true);
 
 			const uint8_t bits = undoParams.chain.deliveredBitDepth;
 			if (bits != 8 && bits != 10 && bits != 12)
-				return finishPassThrough("unsupported-bit-depth", UndoStatus::FallbackInvalidInput);
+                                return finishPassThrough("unsupported-bit-depth", UndoStatus::FallbackInvalidInput, true);
 
 			PlaneBufferF32 stageCb, stageCr;
 			if (settings.repairMode == ChromaRepairMode::Baseline)

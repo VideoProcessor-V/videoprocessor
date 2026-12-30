@@ -170,6 +170,11 @@ namespace EntranceSegment
 		std::string lastEnlarger = "off";
 		std::string fallbackLogged;
 		bool fallbackEngaged = false;
+                bool repairFallbackEngaged = false;
+                std::string repairFallbackLogged;
+                std::string lastUndoLogLine;
+                uint64_t lastWarnCall = 0;
+                std::string lastRepairFallback;
 		bool gpuAllocated = false;
 	};
 
@@ -237,6 +242,13 @@ namespace EntranceSegment
 			host.ReleaseFallback("chroma upscale");
 			chroma->fallbackEngaged = false;
 		}
+                if (chroma->repairFallbackEngaged)
+                {
+                        host.ReleaseFallback("chroma repair");
+                        chroma->repairFallbackEngaged = false;
+                }
+                chroma->repairFallbackLogged.clear();
+                chroma->lastRepairFallback.clear();
 		chroma->fallbackLogged.clear();
 		chroma->gpuAllocated = false;
 		chroma->lastEnlarger = "off";
@@ -647,8 +659,18 @@ namespace EntranceSegment
 		// Unconditionally mix tdHost->EpochSignature() matching RingKeyFor() so entranceCache
 		// invalidates whenever TD transitions (including Off <-> Shadow where slot is Placeholder).
 		key.Add(b.tdHost ? b.tdHost->EpochSignature() : 0ull);
-		key.Add(b.chromaUpscaleVp ? *b.chromaUpscaleVp : std::string("off"));
+                const std::string chromaUpMode = b.chromaUpscaleVp ? *b.chromaUpscaleVp : std::string("off");
+                key.Add(chromaUpMode);
 		key.Add(b.chromaRepair ? *b.chromaRepair : std::string("off"));
+                key.Add((b.hasExplicitChromaSiting && *b.hasExplicitChromaSiting) ? 1 : 0);
+                if ((chromaUpMode == "steady" || chromaUpMode == "lanczos3") &&
+                        !(rebaseFactor() < 1.0 || rebaseFactorX() < 1.0))
+                {
+                        key.Add(static_cast<double>(rebaseActivePicturePx.x0))
+                                .Add(static_cast<double>(rebaseActivePicturePx.y0))
+                                .Add(static_cast<double>(rebaseActivePicturePx.x1))
+                                .Add(static_cast<double>(rebaseActivePicturePx.y1));
+                }
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
 			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
@@ -701,7 +723,7 @@ namespace EntranceSegment
 			host.ReleaseFallback("4K route");
 			route4k->fallbackEngaged = false;
 		}
-		if (b.bypassLibplaceboChromaShift)
+                if (run.path == Path::Main && b.bypassLibplaceboChromaShift)
 			*b.bypassLibplaceboChromaShift = false;
 		if (run.path == Path::Main && chroma && chroma->fallbackEngaged && !slots().Runs(Id::ScalingChromaUpscale))
 		{
@@ -710,6 +732,13 @@ namespace EntranceSegment
 			chroma->fallbackEngaged = false;
 			chroma->lastEnlarger = "off";
 		}
+                if (run.path == Path::Main && chroma && chroma->repairFallbackEngaged && !slots().Runs(Id::RepairEncoding))
+                {
+                        host.ReleaseFallback("chroma repair");
+                        chroma->repairFallbackEngaged = false;
+                        chroma->repairFallbackLogged.clear();
+                        chroma->lastRepairFallback.clear();
+                }
 		for (Id id : slots().ActiveEntrance())
 		{
 			const int span = host.BeginStageSpan(PipelineSlots::Get(id).name);   // efficiency timers T2 (WP-5)
@@ -751,6 +780,13 @@ namespace EntranceSegment
 		// W23-NX-S1-H2 + W6-CARBON HIGH-02: free Route4k VRAM immediately when disabled/bypassed, except during an active rebase crossfade.
 		if (route4k && route4k->gpuAllocated && !CrossfadeRebaseActive() && (!route4k->hasPlan || !route4k->planned.shouldRun || !slots().Runs(Id::ScalingRoute4k)) && host.Gpu())
 			ReleaseRoute4kGpu();
+                // F2-06: free STEADY/BasicChroma GPU textures eagerly when slot 120 is disabled, "off", or Original pathway is active.
+                if (chroma && chroma->gpuAllocated)
+                {
+                        const bool chromaOff = !b.chromaUpscaleVp || *b.chromaUpscaleVp == "off";
+                        if ((slots().OriginalPathway() || !slots().Runs(Id::ScalingChromaUpscale) || chromaOff) && host.Gpu())
+                                ReleaseChromaGpu(host.Gpu());
+                }
 		// B3: a picture drawn as itself is A's processed picture, kept (owned) in the ring.
 		const bool once = cacheable && Once();
 		auto syncBypassFromFrame = [&](const pl_frame& f) {
@@ -879,6 +915,8 @@ namespace EntranceSegment
 			switch (id)
 			{
 			case Id::ScalingRebase: break;
+                        case Id::RepairEncoding: break; // log-only metadata/policy pass (no cross-frame pixel state)
+                        case Id::ScalingChromaUpscale: break; // stateless per-frame chroma upscale
 			case Id::RepairDeband: if (debandThreshold() > 0.0) return false; break;
 			case Id::RepairTextureRestore: if (detailPulseRuns() || textureRestoreRuns()) return false; break;
 			case Id::ScalingRoute4k:
@@ -939,6 +977,17 @@ namespace EntranceSegment
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
 		key.Add(b.tdHost ? b.tdHost->EpochSignature() : 0ull);
+                const std::string chromaUpMode = b.chromaUpscaleVp ? *b.chromaUpscaleVp : std::string("off");
+                key.Add(chromaUpMode);
+                key.Add(b.chromaRepair ? *b.chromaRepair : std::string("off"));
+                key.Add((b.hasExplicitChromaSiting && *b.hasExplicitChromaSiting) ? 1 : 0);
+                if ((chromaUpMode == "steady" || chromaUpMode == "lanczos3") && !(fy < 1.0 || fx < 1.0))
+                {
+                        key.Add(static_cast<double>(rebaseActivePicturePx.x0))
+                                .Add(static_cast<double>(rebaseActivePicturePx.y0))
+                                .Add(static_cast<double>(rebaseActivePicturePx.x1))
+                                .Add(static_cast<double>(rebaseActivePicturePx.y1));
+                }
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
 			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
@@ -2592,6 +2641,17 @@ namespace EntranceSegment
 			else
 				up.chain.deliveredSubsampling = SourceGeometry::ChromaSubsampling::Yuv420;
 		}
+                if (b.hasExplicitChromaSiting && *b.hasExplicitChromaSiting && frame.num_planes >= 2 && frame.planes[1].texture)
+                {
+                        const float sx = frame.planes[1].shift_x;
+                        const float sy = frame.planes[1].shift_y;
+                        if (std::fabs(sx) < 1e-4f && std::fabs(sy) < 1e-4f)
+                                up.chain.statedSiting = SourceGeometry::ChromaSitingKind::Center;
+                        else if (sx < -0.25f && sy < -0.25f)
+                                up.chain.statedSiting = SourceGeometry::ChromaSitingKind::TopLeft;
+                        else if (sx < -0.25f && std::fabs(sy) < 1e-4f)
+                                up.chain.statedSiting = SourceGeometry::ChromaSitingKind::Left;
+                }
 		// Keep native grid until dwell worker confirms player-enlarged with unique filter+siting match.
 		up.chain.gridState = SourceGeometry::ChromaGridState::Native;
 
@@ -2599,7 +2659,41 @@ namespace EntranceSegment
 		const Vpv::Chroma::ChromaRepairSettings rs =
 			Vpv::Chroma::ParseChromaRepairSettings(*b.chromaRepair, upMode, false);
 		++chroma->repairCalls;
-		(void)chroma->repairMod.ProcessFrame(metaPlane, metaPlane, metaPlane, nullptr, 0.0f, up, rs);
+                const Vpv::Chroma::ChromaRepairOutput repairOut =
+                        chroma->repairMod.ProcessFrame(metaPlane, metaPlane, metaPlane, nullptr, 0.0f, up, rs);
+                if (!repairOut.undoLogLine.empty())
+                {
+                        if (repairOut.undoLogLine != chroma->lastUndoLogLine)
+                        {
+                                chroma->lastUndoLogLine = repairOut.undoLogLine;
+                                DebugLog::Log("%s", repairOut.undoLogLine.c_str());
+                        }
+                }
+                if (repairOut.status.lumaSitingMismatchWarn)
+                {
+                        if (chroma->lastWarnCall == 0 || chroma->repairCalls - chroma->lastWarnCall >= 120)
+                        {
+                                chroma->lastWarnCall = chroma->repairCalls;
+                                DebugLog::Log("ChromaRepair: luma-inferred siting disagrees with stated/default siting (warn only)");
+                        }
+                }
+                if (repairOut.status.fallbackEngaged && !repairOut.status.fallbackReason.empty())
+                {
+                        if (!chroma->repairFallbackEngaged || repairOut.status.fallbackReason != chroma->lastRepairFallback)
+                        {
+                                chroma->repairFallbackEngaged = true;
+                                chroma->repairFallbackLogged = repairOut.status.fallbackReason;
+                                chroma->lastRepairFallback = repairOut.status.fallbackReason;
+                                host.EngageFallback("chroma repair", repairOut.status.fallbackReason);
+                        }
+                }
+                else if (!repairOut.status.fallbackEngaged && chroma->repairFallbackEngaged)
+                {
+                        host.ReleaseFallback("chroma repair");
+                        chroma->repairFallbackEngaged = false;
+                        chroma->repairFallbackLogged.clear();
+                        chroma->lastRepairFallback.clear();
+                }
 	}
 
 	// Slot 120 (2026-12-26 RELEASE): ONE colour enlargement.
@@ -2608,10 +2702,10 @@ namespace EntranceSegment
 	//   - "off" / Original pathway:     no pass, libplacebo runs its configured chroma_upscaler.
 	// On success, outputs full-size CbCr with shift_x = shift_y = 0 and sets *b.bypassLibplaceboChromaShift = true
 	// so libplacebo does NOT enlarge colour a second time.
-	void Segment::ChromaUpscale(StageRun& /*run*/, pl_frame& frame)
+        void Segment::ChromaUpscale(StageRun& run, pl_frame& frame)
 	{
 		auto setBypassShift = [&](bool v) {
-			if (b.bypassLibplaceboChromaShift)
+                        if (run.path == Path::Main && b.bypassLibplaceboChromaShift)
 				*b.bypassLibplaceboChromaShift = v;
 		};
 		auto engageChromaFallback = [&](const std::string& text) {

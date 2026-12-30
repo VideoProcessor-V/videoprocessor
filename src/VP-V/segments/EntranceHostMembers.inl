@@ -568,12 +568,19 @@ bool VpvHostAccess::DrawFrame(
 	applyContrastRecoveryWarmup(frame);
 	// 2026-12-26 RELEASE: suppress libplacebo CfL subsampled chroma shift when slot 120 already delivered
 	// full-size zero-shift chroma, and explicitly zero any stale chroma_offset_x/y on active hooks.
-	if (s.bypassLibplaceboChromaShift)
+        if (s.bypassLibplaceboChromaShift && !s.pipelineSlots.OriginalPathway())
 	{
-		for (const pl_hook* hook : s.frameHooks)
+                const bool skipX = ChromaUpscale::RuleSetsCflParam(s.shaderSelection.requested, "chroma_offset_x");
+                const bool skipY = ChromaUpscale::RuleSetsCflParam(s.shaderSelection.requested, "chroma_offset_y");
+                if (!skipX || !skipY)
 		{
-			CustomHookChain::SetHookParameter(hook, "chroma_offset_x", 0.0);
-			CustomHookChain::SetHookParameter(hook, "chroma_offset_y", 0.0);
+                        for (const pl_hook* hook : s.frameHooks)
+                        {
+                                if (!skipX)
+                                        CustomHookChain::SetHookParameter(hook, "chroma_offset_x", 0.0);
+                                if (!skipY)
+                                        CustomHookChain::SetHookParameter(hook, "chroma_offset_y", 0.0);
+                        }
 		}
 	}
 	else

@@ -32,6 +32,11 @@ namespace SteadyChroma
 			return std::isfinite(v) ? v : 0.0;
 		}
 
+                inline double FiniteOrMid(double v)
+                {
+                        return std::isfinite(v) ? v : Spec::kMidCode10;
+                }
+
 		using KernelFn = double (*)(double);
 
 		// Separable 1D resample matching ref_enlarge2.py::resample exactly.
@@ -145,16 +150,16 @@ namespace SteadyChroma
 			return (denom != 0.0) ? (acc / denom) : 0.0;
 		}
 
-		Plane Shrink(const Plane& src, double sx, double sy, int fy, KernelFn kernel, double rad)
+                Plane Shrink(const Plane& src, double sx, double sy, int fy, KernelFn kernel, double rad, int targetW = 0, int targetH = 0)
 		{
-			const int ow = (src.w + 1) / 2;
+                        const int ow = (targetW > 0) ? targetW : ((src.w + 1) / 2);
 			std::vector<double> cx(static_cast<size_t>(ow));
 			for (int i = 0; i < ow; ++i)
 				cx[static_cast<size_t>(i)] = static_cast<double>(i) * 2.0 + sx;
 			Plane tmp = ResampleX(src, cx, kernel, 2.0, rad);
 			if (fy == 1)
 				return tmp;
-			const int oh = (src.h + 1) / 2;
+                        const int oh = (targetH > 0) ? targetH : ((src.h + 1) / 2);
 			std::vector<double> cy(static_cast<size_t>(oh));
 			for (int j = 0; j < oh; ++j)
 				cy[static_cast<size_t>(j)] = static_cast<double>(j) * 2.0 + sy;
@@ -431,10 +436,27 @@ namespace SteadyChroma
 			res.status = "steady chroma: chroma plane larger than luma";
 			return res;
 		}
+                if (!IsValidColorDepth(colorDepth))
+                {
+                        res.status = "steady chroma: unsupported color depth";
+                        return res;
+                }
+                if (overrides.isInterlaced)
+                {
+                        res.status = "steady chroma: interlaced input not supported (progressive only)";
+                        return res;
+                }
 
-		const double fx = ChromaUpscale::SubsamplingScale(W, cw);
-		const double fyRaw = ChromaUpscale::SubsamplingScale(H, ch);
-		const int fy = VerticalFactor(H, ch);
+                const bool okFx2 = (W >= 2) && ((cw == (W + 1) / 2) || (cw == W / 2));
+                const bool okFy1or2 = (ch == H) || ((H >= 2) && ((ch == (H + 1) / 2) || (ch == H / 2)));
+                if (!okFx2 || !okFy1or2)
+                {
+                        res.status = "steady chroma: unsupported subsampling factor (only 4:2:0 and 4:2:2 supported)";
+                        return res;
+                }
+                const double fx = 2.0;
+                const double fyRaw = (ch == H) ? 1.0 : 2.0;
+                const int fy = (ch == H) ? 1 : 2;
 		const ActiveRect r = activeRect.Resolve(W, H);
 		const ChromaUpscale::Rect cr = ChromaUpscale::ChromaRect(r, fx, fyRaw, cw, ch, shiftX, shiftY, W, H);
 		const int rw = r.Width(), rh = r.Height();
@@ -453,7 +475,7 @@ namespace SteadyChroma
 		const Plane cbCrop = Crop(Cb, cr.x0, cr.y0, pcw, pch, to10);
 		const Plane crCrop = Crop(Cr, cr.x0, cr.y0, pcw, pch, to10);
 
-		const Plane yl = Shrink(yCrop, sxLocal, syLocal, fy, KernelHerm, 1.0);
+                const Plane yl = Shrink(yCrop, sxLocal, syLocal, fy, KernelHerm, 1.0, pcw, pch);
 		const Plane ylUp = Enlarge(yl, rh, rw, sxLocal, syLocal, fy, KernelK4, static_cast<double>(Spec::kK4Radius));
 
 		auto runChannel = [&](const Plane& cPlane) -> Plane {
@@ -476,7 +498,7 @@ namespace SteadyChroma
 				const double b = q + Spec::kSoft * (bRaw.v[i] - q);
 				const double z = Spec::kRoom * (hv - lv) + Spec::kFloor;
 				const double pred = b + aUp.v[i] * (yCrop.v[i] - ylUp.v[i]);
-				o.v[i] = FiniteOrZero(ClampVal(pred, lv - z, hv + z)) * from10;
+                                o.v[i] = FiniteOrMid(ClampVal(pred, lv - z, hv + z)) * from10;
 			}
 			return o;
 		};
@@ -505,8 +527,10 @@ namespace SteadyChroma
 					else if (y >= r.bottom) ylo = (std::min)(cr.y1, ch - 1);
 					const double uPlane = (static_cast<double>(x) + 0.5 - shiftX) / fx - 0.5;
 					const double vPlane = (static_cast<double>(y) + 0.5 - shiftY) / fyRaw - 0.5;
-					res.cb.at(x, y) = ResampleClamped2D(Cb, uPlane, vPlane, xlo, xhi, ylo, yhi, KernelK4, Spec::kK4Radius);
-					res.cr.at(x, y) = ResampleClamped2D(Cr, uPlane, vPlane, xlo, xhi, ylo, yhi, KernelK4, Spec::kK4Radius);
+                                        const double bCb = ResampleClamped2D(Cb, uPlane, vPlane, xlo, xhi, ylo, yhi, KernelK4, Spec::kK4Radius);
+                                        const double bCr = ResampleClamped2D(Cr, uPlane, vPlane, xlo, xhi, ylo, yhi, KernelK4, Spec::kK4Radius);
+                                        res.cb.at(x, y) = std::isfinite(bCb) ? bCb : (Spec::kMidCode10 * from10);
+                                        res.cr.at(x, y) = std::isfinite(bCr) ? bCr : (Spec::kMidCode10 * from10);
 				}
 			}
 		}

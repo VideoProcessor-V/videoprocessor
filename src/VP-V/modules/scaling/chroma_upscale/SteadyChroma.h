@@ -60,6 +60,7 @@ namespace SteadyChroma
 		bool forceMZero = false;
 		bool forceMOne = false;
 		double pull = Spec::kPull;
+                bool isInterlaced = false;
 	};
 
 	struct Result
@@ -68,10 +69,16 @@ namespace SteadyChroma
 		std::string status;  // "ok", "4:4:4: nothing to upsample", or the failure reason
 	};
 
+        // True when `colorDepth` is a supported signal bit depth in [1, 16].
+        inline bool IsValidColorDepth(int colorDepth)
+        {
+                return colorDepth >= 1 && colorDepth <= 16;
+        }
+
 	// Scale factor converting a signal code at `colorDepth` to the 10-bit internal scale (8 -> 4.0, 10 -> 1.0, 12 -> 0.25).
 	inline double DepthTo10BitScale(int colorDepth)
 	{
-		const int safeBits = (colorDepth >= 1 && colorDepth <= 16) ? colorDepth : 10;
+                const int safeBits = IsValidColorDepth(colorDepth) ? colorDepth : 10;
 		return std::ldexp(1.0, 10 - safeBits);
 	}
 

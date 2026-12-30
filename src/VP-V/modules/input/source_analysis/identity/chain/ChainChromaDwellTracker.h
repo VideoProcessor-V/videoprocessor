@@ -58,6 +58,10 @@ namespace SourceIdentity
 			bool isDolbyVisionTunnel = false;
 			bool isBt2020Pq = false;
 			SourceGeometry::ChromaSitingKind statedSiting = SourceGeometry::ChromaSitingKind::Unknown;
+                        // Optional geometry/color metadata for source-change resets (0 = unspecified).
+                        int width = 0;
+                        int height = 0;
+                        uint32_t colorSpaceId = 0;
 
 			// Raw whole-picture estimator outputs (from ChainChromaEstimator):
 			bool upsampledCandidate = false;
@@ -101,6 +105,9 @@ namespace SourceIdentity
 				votesTopLeft_ = 0;
 				lastFilter_ = SourceGeometry::PlayerChromaFilter::Unknown;
 				lastOrigin_ = SourceGeometry::ChromaSubsampling::Yuv420;
+                                lastWidth_ = 0;
+                                lastHeight_ = 0;
+                                lastColorSpaceId_ = 0;
 				hasDeliveredFact_ = false;
 			}
 
@@ -166,6 +173,10 @@ namespace SourceIdentity
 				if (cfg_.logOnlyDefault)
 					reasons |= SourceGeometry::kChromaReasonLogOnlyMode;
 
+                                const bool geomChanged =
+                                        (lastWidth_ > 0 && obs.width > 0 && obs.width != lastWidth_) ||
+                                        (lastHeight_ > 0 && obs.height > 0 && obs.height != lastHeight_) ||
+                                        (lastColorSpaceId_ != 0 && obs.colorSpaceId != 0 && obs.colorSpaceId != lastColorSpaceId_);
 				const bool sourceChanged =
 					hasDeliveredFact_ &&
 					(obs.deliveredSubsampling != state_.deliveredSubsampling ||
@@ -173,7 +184,8 @@ namespace SourceIdentity
 					 obs.deliveredFullRange != state_.deliveredFullRange ||
 					 obs.isDolbyVisionTunnel != state_.isDolbyVisionTunnel ||
 					 obs.isBt2020Pq != state_.isBt2020Pq ||
-					 obs.statedSiting != state_.statedSiting);
+                                         obs.statedSiting != state_.statedSiting ||
+                                         geomChanged);
 				if (sourceChanged)
 				{
 					Reset(SourceGeometry::kChromaReasonDiscontinuityReset);
@@ -188,6 +200,9 @@ namespace SourceIdentity
 				state_.isBt2020Pq = obs.isBt2020Pq;
 				state_.statedSiting = obs.statedSiting;
 				state_.logOnly = cfg_.logOnlyDefault;
+                                if (obs.width > 0) lastWidth_ = obs.width;
+                                if (obs.height > 0) lastHeight_ = obs.height;
+                                if (obs.colorSpaceId != 0) lastColorSpaceId_ = obs.colorSpaceId;
 				hasDeliveredFact_ = true;
 
 				if (obs.deliveredBitDepth == 8)
@@ -249,7 +264,9 @@ namespace SourceIdentity
 				}
 
 				++totalDwellFrames_;
-				state_.dwellFrames = totalDwellFrames_;
+                                state_.dwellFrames = (totalDwellFrames_ > 0xFFFFu)
+                                        ? static_cast<uint16_t>(0xFFFFu)
+                                        : static_cast<uint16_t>(totalDwellFrames_);
 
 				// Whole-picture multi-frame luma-siting voting: WARN ONLY, NEVER switches effectiveSitingForUndo!
 				if (obs.sitingMargin >= cfg_.sitingMarginMin)
@@ -265,8 +282,8 @@ namespace SourceIdentity
 				}
 
 				SourceGeometry::ChromaSitingKind lumaWinner = SourceGeometry::ChromaSitingKind::Unknown;
-				const uint16_t maxVotes = (std::max)(votesLeft_, (std::max)(votesCenter_, votesTopLeft_));
-				const uint16_t totalVotes = static_cast<uint16_t>(votesLeft_ + votesCenter_ + votesTopLeft_);
+                                const uint32_t maxVotes = (std::max)(votesLeft_, (std::max)(votesCenter_, votesTopLeft_));
+                                const uint32_t totalVotes = votesLeft_ + votesCenter_ + votesTopLeft_;
 				if (maxVotes >= cfg_.sitingMinVotes && totalVotes > 0)
 				{
 					int ties = 0;
@@ -364,6 +381,10 @@ namespace SourceIdentity
 			{
 				confirmStreak_ = 0;
 				releaseStreak_ = 0;
+                                totalDwellFrames_ = 0;
+                                votesLeft_ = 0;
+                                votesCenter_ = 0;
+                                votesTopLeft_ = 0;
 				state_.gridState = SourceGeometry::ChromaGridState::Native;
 				state_.estimatedCodedSubsampling = state_.deliveredSubsampling;
 				state_.estimatedPlayerFilter = SourceGeometry::PlayerChromaFilter::Unknown;
@@ -371,18 +392,22 @@ namespace SourceIdentity
 				state_.effectiveSitingForUndo = SourceGeometry::ResolveChromaSiting(state_.statedSiting, state_.isBt2020Pq);
 				state_.confidence = 0.0f;
 				state_.sitingConfidence = 0.0f;
+                                state_.dwellFrames = 0;
 			}
 
 			ChromaDwellConfig cfg_;
 			SourceGeometry::ChromaChainRecord state_;
 			uint16_t confirmStreak_ = 0;
 			uint16_t releaseStreak_ = 0;
-			uint16_t totalDwellFrames_ = 0;
-			uint16_t votesLeft_ = 0;
-			uint16_t votesCenter_ = 0;
-			uint16_t votesTopLeft_ = 0;
+                        uint32_t totalDwellFrames_ = 0;
+                        uint32_t votesLeft_ = 0;
+                        uint32_t votesCenter_ = 0;
+                        uint32_t votesTopLeft_ = 0;
 			SourceGeometry::PlayerChromaFilter lastFilter_ = SourceGeometry::PlayerChromaFilter::Unknown;
 			SourceGeometry::ChromaSubsampling lastOrigin_ = SourceGeometry::ChromaSubsampling::Yuv420;
+                        int lastWidth_ = 0;
+                        int lastHeight_ = 0;
+                        uint32_t lastColorSpaceId_ = 0;
 			bool hasDeliveredFact_ = false;
 		};
 	} // namespace Chain
