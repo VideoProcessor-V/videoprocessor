@@ -1216,16 +1216,16 @@ namespace
 
 			const size_t slot = static_cast<size_t>(logicalTick) % ringCount;
 			std::vector<BYTE>& slotBuf = ring[slot];
-			FrameAction action;
-			if (opt.onFrame)
-			{
-				action = opt.onFrame(f, *handle.renderer, handle.extension, slotBuf);
-			}
-			else if (!framePool.empty())
+			if (!framePool.empty())
 			{
 				const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
 				const size_t copyBytes = (std::min)(src.size(), slotBuf.size());
 				std::memcpy(slotBuf.data(), src.data(), copyBytes);
+			}
+			FrameAction action;
+			if (opt.onFrame)
+			{
+				action = opt.onFrame(f, *handle.renderer, handle.extension, slotBuf);
 			}
 
 			if (action.resetBefore)

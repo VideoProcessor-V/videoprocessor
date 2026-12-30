@@ -419,14 +419,24 @@ namespace VideoProcessorTest
 			Assert::IsTrue(route(analyzed, cpu, picture.input, counter++, L"locked").result ==
 				VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE, L"the sender picture locks");
 			int blackAt = -1;
-			for (int lost = 0; lost < 60 && blackAt < 0; ++lost)
+			int dmLostAt = -1;
+			for (int lost = 0; lost < 60 && dmLostAt < 0; ++lost)
 			{
 				const Routed r = route(analyzed, cpu, damaged.input, counter++, L"DM lost");
-				if (r.result == VpvDolbyVisionTunnelFormatter::FrameResult::BLACK)
+				if (r.result == VpvDolbyVisionTunnelFormatter::FrameResult::BLACK && blackAt < 0)
 					blackAt = lost;
+				Assert::IsTrue(r.result == VpvDolbyVisionTunnelFormatter::FrameResult::BLACK,
+					L"every header-less frame after DV lock must immediately return BLACK on both GPU and CPU");
+				const auto md = analyzed.GetDolbyVisionTunnelMetadata();
+				Assert::IsTrue(md.requiresBlackFrame && !md.allowSdrFallback,
+					L"header-less frame after DV lock must require black and block SDR fallback");
+				if (!md.valid)
+					dmLostAt = lost;
 			}
-			Logger::WriteMessage(("DM loss: black after " + std::to_string(blackAt + 1) + " damaged frame(s)\n").c_str());
-			Assert::IsTrue(blackAt >= 0, L"a lasting DM loss reaches black within the loss limit");
+			Logger::WriteMessage(("DM loss: immediate black at frame " + std::to_string(blackAt + 1) +
+				", DM cleared after " + std::to_string(dmLostAt + 1) + " damaged frame(s)\n").c_str());
+			Assert::AreEqual(0, blackAt, L"header-less frame after DV lock must turn BLACK on the first damaged frame");
+			Assert::IsTrue(dmLostAt > 0, L"retained DM clears cleanly at the loss limit");
 			Assert::IsFalse(analyzed.GetDolbyVisionTunnelMetadata().valid || analyzed.GetDolbyVisionTunnelMetadata().allowSdrFallback,
 				L"after DV lock a lost DM is neither trusted nor allowed the SDR passthrough (the packed pixels)");
 			// Still lost: stays BLACK.

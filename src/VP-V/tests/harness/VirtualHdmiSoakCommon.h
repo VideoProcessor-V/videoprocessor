@@ -2247,15 +2247,15 @@ namespace SoakCommon
 
 			const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
 			std::vector<BYTE>& slotBuf = ring[slot];
+			if (!framePool.empty())
+			{
+				const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
+				std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+			}
 			FrameAction action;
 			if (opt.onFrame)
 			{
 				action = opt.onFrame(f, handle, state, slotBuf);
-			}
-			else if (!framePool.empty())
-			{
-				const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
-				std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 			}
 
 			if (handle.lastSentStamp > lastSentStamp)

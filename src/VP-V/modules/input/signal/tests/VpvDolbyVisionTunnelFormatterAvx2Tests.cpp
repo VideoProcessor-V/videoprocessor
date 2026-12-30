@@ -799,13 +799,13 @@ namespace Tests
 			Assert::IsFalse(lockedMd.allowSdrFallback, L"F82 locked Cue 2 precondition: locked DV blocks SDR fallback");
 
 			// 2. Feed header-less tunnel black across > 2 s (61 source pictures > 48-frame SDR exit window):
-			//    Frame 2 is still inside the 24-frame DM packet-loss retention window (AnalyzeFrame returns PICTURE
-			//    with reusedPreviousDm=true while GetVpvDolbyVisionMetadata() sets requiresBlackFrame=true and
-			//    blocks SDR fallback); by frame 62 (> 24 frames lost), expired DM returns BLACK while Cue 2 holds
-			//    requiresBlackFrame and blocks SDR exit as long as m_tunnelConfirmed is true.
-			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
+			//    Frame 2 is still inside the 24-frame DM packet-loss retention window, so DM stays valid with
+			//    reusedPreviousDm=true while AnalyzeFrame returns BLACK (aligned with requiresBlackFrame=true
+			//    and blocking SDR fallback); by frame 62 (> 24 frames lost), expired DM clears md.valid while
+			//    Cue 2 holds requiresBlackFrame and blocks SDR exit as long as m_tunnelConfirmed is true.
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
 				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 2u, 0, nullptr))),
-				L"F82 locked Cue 2: header-less frame 2 inside 24-frame DM retention window returns PICTURE");
+				L"F82 locked Cue 2: header-less frame 2 inside 24-frame DM retention window must return BLACK");
 			const VpvDolbyVisionMetadata frame2Md = fmt.GetVpvDolbyVisionMetadata();
 			Assert::IsTrue(frame2Md.valid,
 				L"F82 locked Cue 2: frame 2 inside 24-frame retention window keeps retained DM valid");
@@ -1020,6 +1020,152 @@ namespace Tests
 				L"M6 Episode 2: released non-DV frame returns BLACK from AnalyzeFrame");
 			Assert::IsTrue(fmt.GetVpvDolbyVisionMetadata().allowSdrFallback,
 				L"M6 Episode 2: re-armed 0-based episode must release cleanly again at holdLimit - 1");
+		}
+
+		// CPU/GPU parity on header-less frames inside the 24-frame DM retention window after DV lock:
+		// Both AnalyzeFrame (GPU path) and FormatVideoFrame (CPU path) must immediately return BLACK /
+		// zeroed output (never unpacking header-less pixels while requiresBlackFrame == true), while
+		// retaining valid DM metadata. Negative control: a CRC-valid no_md header on the exact same
+		// locked formatters still returns PICTURE and unpacks real non-zero pixels.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LockedHeaderlessFrameWithinDmRetentionWindowReturnsBlackAndZeroesCpuOutput)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LockedHeaderlessFrameWithinDmRetentionWindowReturnsBlackAndZeroesCpuOutput)
+		{
+			auto crc32 = [](const uint8_t* data, size_t length) -> uint32_t {
+				uint32_t crc = 0xFFFFFFFFu;
+				for (size_t i = 0; i < length; ++i)
+				{
+					crc ^= static_cast<uint32_t>(data[i]) << 24;
+					for (int b = 0; b < 8; ++b)
+						crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04C11DB7u) : (crc << 1);
+				}
+				return ~crc;
+			};
+			auto put16 = [](std::vector<uint8_t>& buf, size_t at, uint16_t v) {
+				buf[at] = static_cast<uint8_t>(v >> 8);
+				buf[at + 1] = static_cast<uint8_t>(v & 0xFFu);
+			};
+			auto put32 = [](uint8_t* p, uint32_t v) {
+				p[0] = static_cast<uint8_t>(v >> 24);
+				p[1] = static_cast<uint8_t>(v >> 16);
+				p[2] = static_cast<uint8_t>(v >> 8);
+				p[3] = static_cast<uint8_t>(v);
+			};
+
+			constexpr uint32_t kW = 130u, kH = 128u;
+			VideoStateComPtr st = DvAvx2TestNs::MakeTunnelState(VideoFrameEncoding::R210, kW, kH);
+			const uint32_t stride = st->BytesPerRow();
+
+			std::vector<uint8_t> dm(71, 0);
+			dm[1] = 1;
+			const int16_t nl[] = { 8192, -4096, 2048, 0, 8192, -2048, 512, 256, 8192 };
+			const uint16_t lin[] = { 16384, 0, 0, 0, 8192, 0, 0, 0, 4096 };
+			for (size_t i = 0; i < 9; ++i)
+			{
+				put16(dm, 2 + i * 2, static_cast<uint16_t>(nl[i]));
+				put16(dm, 32 + i * 2, lin[i]);
+			}
+			dm[60] = 12; dm[61] = 2; dm[62] = 1; dm[63] = 1;
+			put16(dm, 64, 62); put16(dm, 66, 3696);
+			dm[70] = 0;
+
+			auto packFrameWithPacket = [&](const std::array<uint8_t, 128>& pkt, bool embedPacket) {
+				std::vector<uint16_t> yPlane(size_t(kW) * kH), cPlane(size_t(kW) * kH);
+				for (size_t i = 0; i < yPlane.size(); ++i)
+				{
+					yPlane[i] = static_cast<uint16_t>(512u + (i & 2047u));
+					cPlane[i] = static_cast<uint16_t>(1024u + ((i * 73u + 31u) & 2047u));
+				}
+				if (embedPacket)
+				{
+					for (size_t copy = 0; copy < 3u; ++copy)
+						for (size_t bit = 0; bit < 1024u; ++bit)
+						{
+							const size_t px = copy * 1024u + bit;
+							const unsigned mbit = (pkt[bit / 8u] >> (7u - bit % 8u)) & 1u;
+							unsigned par = 0u;
+							for (unsigned b = 0; b < 12u; ++b)
+							{
+								par ^= (yPlane[px] >> b) & 1u;
+								if (b != 0u) par ^= (cPlane[px] >> b) & 1u;
+							}
+							cPlane[px] = static_cast<uint16_t>((cPlane[px] / 2u) * 2u + (mbit ^ par));
+						}
+				}
+				std::vector<BYTE> buf(st->BytesPerFrame(), 0);
+				for (size_t i = 0; i < yPlane.size(); ++i)
+				{
+					const uint8_t r8 = static_cast<uint8_t>(cPlane[i] / 16u);
+					const uint8_t g8 = static_cast<uint8_t>(yPlane[i] / 16u);
+					const uint8_t b8 = static_cast<uint8_t>((cPlane[i] % 16u) * 16u + (yPlane[i] % 16u));
+					BYTE* dst = buf.data() + (i / kW) * stride + (i % kW) * 4u;
+					DvAvx2TestNs::PackPixel(dst, VideoFrameEncoding::R210, true, r8, g8, b8);
+				}
+				return buf;
+			};
+
+			std::array<uint8_t, 128> dmPkt{};
+			dmPkt[0] = 0u;
+			dmPkt[1] = static_cast<uint8_t>((3u << 4) | 3u);
+			dmPkt[3] = static_cast<uint8_t>(dm.size() >> 8);
+			dmPkt[4] = static_cast<uint8_t>(dm.size());
+			std::copy_n(dm.data(), dm.size(), dmPkt.data() + 5u);
+			put32(dmPkt.data() + 124, crc32(dmPkt.data(), 124));
+
+			std::array<uint8_t, 128> noMdPkt{};
+			noMdPkt[0] = 1u; // CRC-valid header with no_md=1 (healthy transport reusing active DM)
+			noMdPkt[1] = static_cast<uint8_t>((3u << 4) | 3u);
+			put32(noMdPkt.data() + 124, crc32(noMdPkt.data(), 124));
+
+			std::vector<BYTE> validDv = packFrameWithPacket(dmPkt, true);
+			std::vector<BYTE> headerlessNonZero = packFrameWithPacket(dmPkt, false);
+			std::vector<BYTE> validNoMd = packFrameWithPacket(noMdPkt, true);
+
+			VpvDolbyVisionTunnelFormatter gpuFmt, cpuFmt;
+			gpuFmt.OnVideoState(st);
+			cpuFmt.OnVideoState(st);
+
+			// 1. Lock both formatters on frame 1 (valid DM header).
+			std::vector<BYTE> cpuOut(static_cast<size_t>(cpuFmt.GetOutFrameSize()), 0xCDu);
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
+				static_cast<int>(gpuFmt.AnalyzeFrame(VideoFrame(validDv.data(), 1u, 0, nullptr))));
+			Assert::IsTrue(cpuFmt.FormatVideoFrame(VideoFrame(validDv.data(), 1u, 0, nullptr), cpuOut.data()));
+			Assert::IsTrue(std::any_of(cpuOut.begin(), cpuOut.end(), [](BYTE b) { return b != 0u; }),
+				L"Precondition: valid locked DV frame unpacks non-zero pixels on CPU");
+
+			// 2. Frame 2: header-less frame carrying non-zero pixels inside the 24-frame DM hold.
+			//    Both GPU AnalyzeFrame and CPU FormatVideoFrame MUST produce BLACK / all-zero bytes.
+			std::fill(cpuOut.begin(), cpuOut.end(), 0xCDu);
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+				static_cast<int>(gpuFmt.AnalyzeFrame(VideoFrame(headerlessNonZero.data(), 2u, 0, nullptr))),
+				L"Header-less frame after DV lock must return FrameResult::BLACK immediately");
+			Assert::IsTrue(cpuFmt.FormatVideoFrame(VideoFrame(headerlessNonZero.data(), 2u, 0, nullptr), cpuOut.data()),
+				L"CPU FormatVideoFrame must succeed with zeroed output on header-less locked frame");
+			const bool cpuAllZero = std::all_of(cpuOut.begin(), cpuOut.end(), [](BYTE b) { return b == 0u; });
+			Assert::IsTrue(cpuAllZero,
+				L"CPU FormatVideoFrame must zero output (never unpack header-less pixels while requiresBlackFrame is true)");
+			const VpvDolbyVisionMetadata gpuMd2 = gpuFmt.GetVpvDolbyVisionMetadata();
+			const VpvDolbyVisionMetadata cpuMd2 = cpuFmt.GetVpvDolbyVisionMetadata();
+			Assert::IsTrue(gpuMd2.valid && cpuMd2.valid, L"DM stays valid inside 24-frame retention window");
+			Assert::IsTrue(gpuMd2.reusedPreviousDm && cpuMd2.reusedPreviousDm, L"reusedPreviousDm must be true");
+			Assert::IsTrue(gpuMd2.requiresBlackFrame && cpuMd2.requiresBlackFrame, L"requiresBlackFrame must be true");
+			Assert::IsFalse(gpuMd2.allowSdrFallback || cpuMd2.allowSdrFallback, L"SDR fallback must stay blocked");
+
+			// 3. Negative control on the exact same locked formatters: a CRC-valid no_md header
+			//    reuses DM WITHOUT requiresBlackFrame, so both paths still return PICTURE and unpack pixels.
+			std::fill(cpuOut.begin(), cpuOut.end(), 0u);
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
+				static_cast<int>(gpuFmt.AnalyzeFrame(VideoFrame(validNoMd.data(), 3u, 0, nullptr))),
+				L"Negative control: valid no_md header must still return FrameResult::PICTURE");
+			Assert::IsTrue(cpuFmt.FormatVideoFrame(VideoFrame(validNoMd.data(), 3u, 0, nullptr), cpuOut.data()));
+			Assert::IsTrue(std::any_of(cpuOut.begin(), cpuOut.end(), [](BYTE b) { return b != 0u; }),
+				L"Negative control: valid no_md header must unpack non-zero pixels on CPU");
+			const VpvDolbyVisionMetadata gpuMd3 = gpuFmt.GetVpvDolbyVisionMetadata();
+			const VpvDolbyVisionMetadata cpuMd3 = cpuFmt.GetVpvDolbyVisionMetadata();
+			Assert::IsTrue(gpuMd3.valid && cpuMd3.valid);
+			Assert::IsFalse(gpuMd3.requiresBlackFrame || cpuMd3.requiresBlackFrame,
+				L"Negative control: valid no_md header must not set requiresBlackFrame");
 		}
 	};
 }
