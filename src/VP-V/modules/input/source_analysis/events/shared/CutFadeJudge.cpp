@@ -2657,15 +2657,6 @@ static GridFadeFit FitGridFadeGuardedMasked(const Grid& ref, const Grid& cur, in
     return fit;
 }
 
-static GridFadeFit FitGridFadeMasked(const Grid& ref, const Grid& cur, int searchRadius)
-{
-    const ActiveCellRect rect = UnionActiveCells(ref, cur);
-    double refA[kGridH][kGridW], curA[kGridH][kGridW];
-    double vx = 0.0, vy = 0.0;
-    AlignGridInRect(ref.g, cur.g, searchRadius, rect, refA, curA, &vx, &vy);
-    return FitGridFadeAlignedInRect(refA, curA, vx, vy, rect);
-}
-
 bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
     PairEventsResolver resolver, void* resolverCtx)
 {
@@ -2695,8 +2686,8 @@ bool CutTracker::IsExpandingFadeStep(const Entry& cur, const Entry& next,
     const uint32_t spreadNext = next.rec.p99 > next.rec.p01 ? next.rec.p99 - next.rec.p01 : 0u;
     if (!(spreadNext > spreadCur))
         return false;
-    if (next.scored && next.score.S >= kSameStructure && next.score.A > 1.0 + double(kFadeScaleEps))
-        return true;
+    // BH1-2: mirror IsCollapsingFadeStep (F39) by removing the unmasked ScorePair shortcut so
+    // expanding fade steps require the S1/F1 bar-masked affine fade law (or PairEventsOf fallback).
     if (cur.grid.valid && next.grid.valid)
     {
         const double s = StructureCorrelation(cur.grid, next.grid);
@@ -3057,7 +3048,9 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
                     if (k->grid.g[y][x] - prev->grid.g[y][x] < -kFadeCellStepEps)
                         ++darkened;
             if (darkened == 0 && !(ahead->scored && ahead->score.G == 0.0)) {
-                const GridFadeFit aheadFit = FitGridFadeMasked(k->grid, ahead->grid, kShiftRadius);
+                // BH1-3: use guarded bar-masked affine fit matching IsCollapsingFadeStep/IsExpandingFadeStep
+                // and collapse-to-black so spurious motion shifts cannot corrupt emergence-from-black fits.
+                const GridFadeFit aheadFit = FitGridFadeGuardedMasked(k->grid, ahead->grid, kShiftRadius);
                 // Duration-invariant emergence ratio from black (linear 2.0, BT.709 1.366, half-frame phase 1.258):
                 // require gain >= 1 + 1/kFadeMaxDiv (1.25) so hard cuts into dim shots with gentle +5..15% lighting rise stay cuts.
                 if (aheadFit.valid && aheadFit.dir > 0 && aheadFit.gain >= 1.0 + 1.0 / double(kFadeMaxDiv)) {

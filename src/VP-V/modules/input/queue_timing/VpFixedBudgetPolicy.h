@@ -217,6 +217,36 @@ namespace VpQueueTiming
 		return out;
 	}
 
+	// BH1-6: bounded EWMA update for arrival-walk timing margin (alpha derived from
+	// DelayBudget::kDesignDepth = 4). Resets on epoch (format/mode/depth) change and ignores
+	// no-op walks (processedFrames == 0) and non-finite/negative samples.
+	struct ArrivalWalkEwmaState
+	{
+		double ms = 0.0;
+		bool valid = false;
+		uint64_t epoch = 0;
+	};
+
+	inline bool UpdateArrivalWalkEwma(
+		ArrivalWalkEwmaState& state,
+		uint64_t epoch,
+		size_t processedFrames,
+		double sampleMs) noexcept
+	{
+		if (processedFrames == 0 || !std::isfinite(sampleMs) || sampleMs < 0.0)
+			return false;
+		constexpr double kAlpha = 1.0 / static_cast<double>(DelayBudget::kDesignDepth);
+		if (!state.valid || state.epoch != epoch)
+		{
+			state.ms = sampleMs;
+			state.epoch = epoch;
+			state.valid = true;
+			return true;
+		}
+		state.ms = state.ms + kAlpha * (sampleMs - state.ms);
+		return true;
+	}
+
 	// D-S5 (F45): bounded cut-or-1s deferral gate for non-stall held-backlog drops.
 	// Single timer owner (driftDropCutWaitStartQpc) when the timed delay hold is active; never blocks.
 	struct HeldBacklogCutHideOutcome

@@ -591,11 +591,12 @@ namespace MotionAhead
 				}
 				else
 				{
+					// BH1-1: QueueEvent::Gap with f.seq <= 0 (including OverflowGap and gapBefore on
+					// the dequeued frame N) fires before OnTaken(N) pops N. Latch pendingForceBreak_
+					// unconditionally so OnTaken(N) cannot discard forceBreakBefore and allow a bogus
+					// flow pair across the gap on N+1.
 					prevKnown_ = false;
-					if (!entries_.empty())
-						entries_.front().forceBreakBefore = true;
-					else
-						pendingForceBreak_ = true;
+					pendingForceBreak_ = true;
 				}
 				break;
 			default:

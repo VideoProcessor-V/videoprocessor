@@ -645,7 +645,10 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 			self.earlyOpenFailedAsync,
 			self.earlyOpenSyncFallbackNeeded,
 			[&self]() { VpvDrainEarlyUploadWorker(&self); },
-			[&self]() { self.earlyUpload->Close(); },
+			[&self]() {
+				self.earlyUpload->Close();
+				VpvCloseEarlyUploadVram(self);
+			},
 			[&self](const std::string& why) {
 				self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
 			},

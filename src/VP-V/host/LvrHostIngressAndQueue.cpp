@@ -1632,6 +1632,7 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 
 	if (!rs->m_motionAheadFrames.empty() || s->vectorEngine.MotionFeedPtr() != nullptr)
 	{
+		const size_t motionWalkedCount = rs->m_motionAheadFrames.size();
 		const auto handoffStarted = SteadyClock::now();
 		MotionAhead::AheadView<
 			ImplState,
@@ -1646,14 +1647,31 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 		for (auto& ahead : rs->m_motionAheadFrames)
 			ahead.frame.SourceBufferRelease();
 		rs->m_motionAheadFrames.clear();
-		const double handoffMs =
-			std::chrono::duration<double, std::milli>(SteadyClock::now() - handoffStarted).count();
-		s->motionHandoffMaxMs = (std::max)(
-			s->motionHandoffMaxMs.load(std::memory_order_relaxed),
-			handoffMs);
-		s->motionHandoffTotalMs =
-			s->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs;
-		s->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
+		if (motionWalkedCount > 0)
+		{
+			const double handoffMs =
+				std::chrono::duration<double, std::milli>(SteadyClock::now() - handoffStarted).count();
+			s->motionHandoffMaxMs = (std::max)(
+				s->motionHandoffMaxMs.load(std::memory_order_relaxed),
+				handoffMs);
+			s->motionHandoffTotalMs =
+				s->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs;
+			s->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
+			const uint64_t motionEpoch =
+				(s->publishedFrameGeneration.load(std::memory_order_acquire) << 4) ^
+				static_cast<uint64_t>(s->EffectiveLatencyMode());
+			VpQueueTiming::ArrivalWalkEwmaState ewma{
+				s->motionWalkEwmaMs.load(std::memory_order_relaxed),
+				s->motionWalkEwmaValid.load(std::memory_order_relaxed),
+				s->motionWalkEwmaEpoch.load(std::memory_order_relaxed)
+			};
+			if (VpQueueTiming::UpdateArrivalWalkEwma(ewma, motionEpoch, motionWalkedCount, handoffMs))
+			{
+				s->motionWalkEwmaMs.store(ewma.ms, std::memory_order_relaxed);
+				s->motionWalkEwmaEpoch.store(ewma.epoch, std::memory_order_relaxed);
+				s->motionWalkEwmaValid.store(ewma.valid, std::memory_order_relaxed);
+			}
+		}
 	}
 
 	if (!rs->m_sourceAheadFrames.empty())
@@ -1683,6 +1701,7 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 	{
 		const auto ledWalkStarted = SteadyClock::now();
 		const size_t wantedFuture = s->dynamicDrive.WantedLookaheadFrames();
+		size_t ledProcessedFrames = 0;
 		if (wantedFuture == 0)
 		{
 			s->dynamicDrive.RunLookaheadWalk(nullptr, 0u, 0u);
@@ -1765,15 +1784,33 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 					walkEntries[i].activePicture.bottom = arrivalRect.bottom;
 				}
 				walkEntries[i].luma = &preparedFrames[i].source;
+				++ledProcessedFrames;
 			}
 			(void)s->dynamicDrive.RunLookaheadWalk(walkEntries.data(), walkEntries.size(), 0u);
 		}
-		const double ledWalkMs =
-			std::chrono::duration<double, std::milli>(SteadyClock::now() - ledWalkStarted).count();
-		s->ledWalkTotalMs.store(
-			s->ledWalkTotalMs.load(std::memory_order_relaxed) + ledWalkMs,
-			std::memory_order_relaxed);
-		s->ledWalkCount.fetch_add(1, std::memory_order_relaxed);
+		if (wantedFuture > 0 && ledProcessedFrames > 0)
+		{
+			const double ledWalkMs =
+				std::chrono::duration<double, std::milli>(SteadyClock::now() - ledWalkStarted).count();
+			s->ledWalkTotalMs.store(
+				s->ledWalkTotalMs.load(std::memory_order_relaxed) + ledWalkMs,
+				std::memory_order_relaxed);
+			s->ledWalkCount.fetch_add(1, std::memory_order_relaxed);
+			const uint64_t ledEpoch =
+				(s->publishedFrameGeneration.load(std::memory_order_acquire) << 8) ^
+				static_cast<uint64_t>(wantedFuture & 0xFFu);
+			VpQueueTiming::ArrivalWalkEwmaState ewma{
+				s->ledWalkEwmaMs.load(std::memory_order_relaxed),
+				s->ledWalkEwmaValid.load(std::memory_order_relaxed),
+				s->ledWalkEwmaEpoch.load(std::memory_order_relaxed)
+			};
+			if (VpQueueTiming::UpdateArrivalWalkEwma(ewma, ledEpoch, ledProcessedFrames, ledWalkMs))
+			{
+				s->ledWalkEwmaMs.store(ewma.ms, std::memory_order_relaxed);
+				s->ledWalkEwmaEpoch.store(ewma.epoch, std::memory_order_relaxed);
+				s->ledWalkEwmaValid.store(ewma.valid, std::memory_order_relaxed);
+			}
+		}
 	}
 	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark
 	}

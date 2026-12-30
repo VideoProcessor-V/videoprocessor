@@ -213,6 +213,8 @@ namespace EarlyUploadPolicy
 		SyncFallbackFn&& syncFallback,
 		OnAsyncFailureFn&& onAsyncFailure)
 	{
+		if (decision.early)
+			return false;
 		earlyOpenAllowed.store(false, std::memory_order_release);
 		drainWorker();
 		earlyOpenPending.store(false, std::memory_order_release);

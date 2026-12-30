@@ -938,6 +938,13 @@ struct VpvHostAccess::ImplState
 	// F20 S4: measured Dynamic Drive look-ahead walk time included in arrival-walk margin guard.
 	std::atomic<double> ledWalkTotalMs{ 0.0 };
 	std::atomic<unsigned long long> ledWalkCount{ 0 };
+	// BH1-6: bounded EWMA arrival-walk costs (reset on format/mode/depth epoch change; skips no-op walks).
+	std::atomic<double> motionWalkEwmaMs{ 0.0 };
+	std::atomic<bool> motionWalkEwmaValid{ false };
+	std::atomic<uint64_t> motionWalkEwmaEpoch{ 0 };
+	std::atomic<double> ledWalkEwmaMs{ 0.0 };
+	std::atomic<bool> ledWalkEwmaValid{ false };
+	std::atomic<uint64_t> ledWalkEwmaEpoch{ 0 };
 	uint64_t& motionInvalidations = vectorEngine.motionInvalidations;
 	VpMotion::EstimateState<ConvertedPayload> vectorEstimate{ vectorEngine };
 	pl_tex (&dejudderNextTextures)[2] = vectorEstimate.dejudderNextTextures;
