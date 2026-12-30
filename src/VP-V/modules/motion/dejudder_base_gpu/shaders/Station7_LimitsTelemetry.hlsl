@@ -31,7 +31,7 @@ cbuffer Station7Params : register(b0) {
     uint gWaterHoldFilm;   // 1 when opt3_water_alone is active in hold_film mode
     uint gWC;              // cell grid width (W / 4)
     uint gHC;              // cell grid height (H / 4)
-    uint gPad0;
+    uint gRepHasUnMarkMask; // bit0..3 set when slot rep_flags carries explicit rep.un_mark (suppress kBitRepUnScene fallback)
     uint gPad1;
 };
 
@@ -376,7 +376,11 @@ void CSReduceUnsureCounters(uint3 id : SV_DispatchThreadID, uint gidx : SV_Group
                 }
                 if ((gRepValidMask & (1u << slot)) != 0u) {
                     uint rf = LoadSlotRepFlags(slot, srcHalf);
-                    if ((rf & (kBitRepUnMark | kBitRepUnScene)) != 0u) {
+                    if ((gRepHasUnMarkMask & (1u << slot)) != 0u) {
+                        if ((rf & kBitRepUnMark) != 0u) {
+                            repairedUnknown = true;
+                        }
+                    } else if ((rf & kBitRepUnScene) != 0u) {
                         repairedUnknown = true;
                     }
                 }

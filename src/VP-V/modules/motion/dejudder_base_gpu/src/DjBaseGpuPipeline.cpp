@@ -194,7 +194,7 @@ struct alignas(16) CbStation7 {
     uint32_t useOpt2, hasL12Bar, availMask, hasAgreeBad;
     int32_t barBox4[4];
     uint32_t useRepaired, repValidMask, cellTrustMask, waterHoldFilm;
-    uint32_t WC, HC, pad0, pad1;
+    uint32_t WC, HC, repHasUnMarkMask, pad1;
 };
 static_assert(sizeof(CbStation7) == 80, "CbStation7 must be 80 bytes (5x 16-byte vectors)");
 
@@ -300,6 +300,7 @@ struct DjBaseGpuPipeline::Impl {
     std::array<Tex2DRes, 4> doubtFlags;
     std::array<Tex2DRes, 4> repFlags;
     std::array<bool, 4> repFlagsValid{ false, false, false, false };
+    std::array<bool, 4> repHasUnMark{ false, false, false, false };
     bool lastBgAgreeRan = false;
 
     // 2-slot active pair {A=0, B=1} buffers (fg4_pre needs ONLY 2 slots!).
@@ -1669,6 +1670,7 @@ struct DjBaseGpuPipeline::Impl {
             doubtFlags[i].Reset();
             repFlags[i].Reset();
             repFlagsValid[i] = false;
+            repHasUnMark[i] = false;
             agreeSamples[i].Reset();
         }
         lastBgAgreeRan = false;
@@ -2178,6 +2180,8 @@ bool DjBaseGpuPipeline::UploadSourceFrame(
     impl_->cellValid[ring_slot] = false;
     impl_->cellFValid[ring_slot] = false;
     impl_->cellGValid[ring_slot] = false;
+    impl_->repFlagsValid[ring_slot] = false;
+    impl_->repHasUnMark[ring_slot] = false;
 
     // Build half-res YUV I_half (standalone stand-in for skeleton product kP1HalfLuma)
     // and accumulate A1_HalfFrame GPU timestamp cleanly into pendingHalfFrameMs.
@@ -2272,12 +2276,15 @@ bool DjBaseGpuPipeline::UploadDjPackFrame(
         if (!uploadOpt("rep_flags", &impl_->repFlags[ring_slot], true)) {
             impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
             impl_->repFlagsValid[ring_slot] = false;
+            impl_->repHasUnMark[ring_slot] = false;
             return false;
         }
         impl_->repFlagsValid[ring_slot] = true;
+        impl_->repHasUnMark[ring_slot] = (pack.header.flags_ext & DjPackFlagsExt::kHasRepUnMark) != 0u;
     } else {
         impl_->ctx->ClearUnorderedAccessViewUint(impl_->repFlags[ring_slot].uav.Get(), zero4);
         impl_->repFlagsValid[ring_slot] = false;
+        impl_->repHasUnMark[ring_slot] = false;
     }
 
     if (pair_slot >= 0) {
@@ -2682,9 +2689,13 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     const int32_t boundSlots[4] = { s0, s1, s2, s3 };
 
     uint32_t repValidMask = 0u;
+    uint32_t repHasUnMarkMask = 0u;
     for (uint32_t c = 0u; c < 4u; ++c) {
         if (((availMask & (1u << c)) != 0u) && impl_->repFlagsValid[boundSlots[c]]) {
             repValidMask |= (1u << c);
+            if (impl_->repHasUnMark[boundSlots[c]]) {
+                repHasUnMarkMask |= (1u << c);
+            }
         }
     }
     uint32_t cellTrustMask = 0u;
@@ -2712,6 +2723,7 @@ bool DjBaseGpuPipeline::RunStageB(const StageBInputs& inputs, std::string* out_e
     cb7.waterHoldFilm = (impl_->sw.opt3_water_alone && inputs.has_water && inputs.water_hold_film) ? 1u : 0u;
     cb7.WC = impl_->WC;
     cb7.HC = impl_->HC;
+    cb7.repHasUnMarkMask = repHasUnMarkMask;
 
     if (cb7.useOpt2 != 0u || cb7.hasL12Bar != 0u) {
         impl_->MarkPassStart(GpuPassId::B4_BarClampLock);

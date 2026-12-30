@@ -57,6 +57,7 @@ FLAG_LOW_OTHER_MOTION = 1 << 6
 FLAG_EXT_WATER_HOLD_FILM = 1 << 0
 FLAG_EXT_HAS_REPAIRED_A = 1 << 1
 FLAG_EXT_HAS_REPAIRED_B = 1 << 2
+FLAG_EXT_HAS_REP_UN_MARK = 1 << 3
 
 # DjSwitchDepMask bits matching DjPackFormat.h.
 DEP_TIME_TOLERANCE_MS = 1 << 0
@@ -671,6 +672,8 @@ def export_pair_from_dj_base(
                 flags_ext |= FLAG_EXT_HAS_REPAIRED_A
             if rep.b is not None:
                 flags_ext |= FLAG_EXT_HAS_REPAIRED_B
+            if rep.un_mark is not None:
+                flags_ext |= FLAG_EXT_HAS_REP_UN_MARK
             on_a = rep.a[1].detach().cpu().numpy().astype(bool) if rep.a is not None else np.zeros((H, W), dtype=bool)
             on_b = rep.b[1].detach().cpu().numpy().astype(bool) if rep.b is not None else np.zeros((H, W), dtype=bool)
             va_r = rep.a[0].detach().cpu().float().numpy() if rep.a is not None else np.zeros((2, H, W), dtype=np.float32)

@@ -47,6 +47,7 @@ namespace DjPackFlagsExt {
 constexpr uint32_t kWaterModeHoldFilm = 1u << 0;
 constexpr uint32_t kHasRepairedA = 1u << 1; // rep.a is populated independently of rep.b
 constexpr uint32_t kHasRepairedB = 1u << 2; // rep.b is populated independently of rep.a
+constexpr uint32_t kHasRepUnMark = 1u << 3; // rep_flags bit 4 (kUnMark) holds explicit rep.un_mark; suppress kUnScene fallback when set
 } // namespace DjPackFlagsExt
 
 // DjPairHeader::flags bits.
