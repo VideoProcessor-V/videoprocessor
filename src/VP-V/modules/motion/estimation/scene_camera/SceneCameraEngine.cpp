@@ -447,6 +447,7 @@ namespace VpSceneCamera
 			uint64_t toSeq = 0;
 			uint64_t streamEra = 0;
 			uint64_t clearEpoch = 0;
+			uint64_t statusSeq = 0;
 			bool expectedActive = false;
 			bool correctionApplied = false;
 		};
@@ -1376,7 +1377,7 @@ namespace VpSceneCamera
 			if (device == nullptr)
 			{
 				++stage.globalEpoch;
-				stage.externalInFlightTokens.clear();
+				// BH3-3: do NOT erase externalInFlightTokens here; let only each job's RAII InFlightGuard release its own token.
 				stage.legacyExternalInFlight.clear();
 				for (auto& entry : stage.staged)
 				{
@@ -1388,7 +1389,7 @@ namespace VpSceneCamera
 			else
 			{
 				++stage.deviceEpochs[device];
-				stage.externalInFlightTokens.erase(device);
+				// BH3-3: do NOT erase externalInFlightTokens[device] while a worker job may still be running.
 				stage.legacyExternalInFlight.erase(device);
 				const auto it = stage.staged.find(device);
 				if (it != stage.staged.end())
@@ -1458,6 +1459,9 @@ namespace VpSceneCamera
 		bool lastEraValid = false;
 		bool lastFieldModified = false;
 		bool lastPairActive = false;
+		CorrectionMode lastExecutedCorrectionMode = CorrectionMode::CameraRule;
+		TrustOption lastExecutedTrustOption = TrustOption::A_KeepMatcher;
+		ActiveBlockRect lastExecutedActiveRect{};
 		CropHysteresisState cropState{};
 		uint64_t clearEpoch = 1;
 		int lastFitPairIndex = -1;
@@ -1484,6 +1488,7 @@ namespace VpSceneCamera
 		size_t recordWriteIdx = 0;
 		std::array<SkippedUnknownEntry, kRecordRingSize> skippedUnknownSeqs{};
 		size_t skippedUnknownWriteIdx = 0;
+		uint64_t statusSeq = 0;
 		std::string statusText = "none: waiting";
 		std::atomic<bool> sessionDisabled{ false };
 		std::string sessionDisabledReason;
@@ -1541,6 +1546,7 @@ namespace VpSceneCamera
 			std::lock_guard<std::mutex> lock(stateMutex);
 			if (sessionDisabled.load(std::memory_order_acquire))
 				return;
+			++statusSeq;
 			if (reason && reason[0])
 				statusText = std::string("none: ") + reason;
 			else
@@ -1646,6 +1652,7 @@ namespace VpSceneCamera
 			allocatedBytes = 0;
 			lastFieldModified = false;
 			lastPairActive = false;
+			lastExecutedActiveRect = ActiveBlockRect{};
 			lastFromSeq = 0;
 			lastToSeq = 0;
 			lastPrepareMs = 0.0;
@@ -1853,6 +1860,14 @@ namespace VpSceneCamera
 				ready = true;
 				gpuResetPending = false;
 				UpdateVramDeclaration();
+				// BH3-2: if a background prebuild finished while StepSpreadInit was running, drop the
+				// unused ~27 MB staged bundle immediately outside stage.mutex so VRAM is never doubled.
+				if (device)
+				{
+					std::unique_ptr<PrebuiltDeviceResources> unusedStaged =
+						TakePrebuiltSceneCameraDeviceResources(device.Get());
+					unusedStaged.reset();
+				}
 				return true;
 			}
 			err = "invalid spread init resource index";
@@ -1956,7 +1971,17 @@ namespace VpSceneCamera
 			if (sessionDisabled.load(std::memory_order_acquire))
 				return false;
 			if (ready && gpu == activeGpu)
+			{
+				// BH3-2: if a background prebuild completed after StepSpreadInit became ready,
+				// release the orphaned staged bundle outside stage.mutex to prevent ~27 MB double VRAM.
+				if (device && HasPrebuiltSceneCameraDeviceResources(device.Get()))
+				{
+					std::unique_ptr<PrebuiltDeviceResources> unusedStaged =
+						TakePrebuiltSceneCameraDeviceResources(device.Get());
+					unusedStaged.reset();
+				}
 				return true;
+			}
 			if ((ready || spreadActive) && gpu != activeGpu)
 				ReleaseResources();
 			gpu = activeGpu;
@@ -2315,7 +2340,9 @@ namespace VpSceneCamera
 						++silentCounts.activePairs;
 					else if (slot.expectedActive)
 						++silentCounts.tooFewSolidBlocks;
-					if (!sessionDisabled.load(std::memory_order_acquire))
+					// BH3-4: never let a delayed async readback clobber a newer silent status
+					// (such as "scene verdict unknown" or "warming up") set after EnqueueReadback.
+					if (!sessionDisabled.load(std::memory_order_acquire) && slot.statusSeq == statusSeq)
 					{
 						if (rec.valid)
 							statusText = FormatStatusLine(true, rec, std::string());
@@ -2366,6 +2393,10 @@ namespace VpSceneCamera
 			slot.toSeq = toSeq;
 			slot.streamEra = streamEra;
 			slot.clearEpoch = clearEpoch;
+			{
+				std::lock_guard<std::mutex> lock(stateMutex);
+				slot.statusSeq = statusSeq;
+			}
 			slot.expectedActive = expectedActive;
 			slot.correctionApplied = correctionApplied;
 		}
@@ -2395,6 +2426,7 @@ namespace VpSceneCamera
 		im.lastToSeq = 0;
 		im.lastFieldModified = false;
 		im.lastPairActive = false;
+		im.lastExecutedActiveRect = ActiveBlockRect{};
 		im.cropState = CropHysteresisState{};
 		im.lumaTracker.Reset();
 		im.gpuResetPending = true;
@@ -2517,16 +2549,6 @@ namespace VpSceneCamera
 			return finish(PrepareResult::Silent);
 		}
 
-		// Spec Section 5: Same pair estimated twice -> reuse stored result, never advance memory twice.
-		if (im.ready &&
-			in.fromSeq != 0 && in.toSeq != 0 &&
-			in.fromSeq == im.lastFromSeq && in.toSeq == im.lastToSeq &&
-			im.lastEraValid && in.streamEra == im.lastEra)
-		{
-			im.IncrementSilentReason(&SilentReasonCounts::samePairReused);
-			return finish(PrepareResult::ReuseSamePair);
-		}
-
 		// Spec Section 7: New era -> clear.
 		if (im.lastEraValid && in.streamEra != im.lastEra)
 		{
@@ -2609,7 +2631,9 @@ namespace VpSceneCamera
 			return finish(PrepareResult::Silent);
 		}
 
-		// Spec Section 7: Missing or late NVIDIA pair -> silent, clear, no replacement fit.
+		// Spec Section 7 + BH3-5: Missing or late NVIDIA pair -> silent, clear, no replacement fit.
+		// Distinguish a flow that arrived on time without shared half-luma (e.g. walk transition frame)
+		// from a genuinely missing/late NVIDIA optical-flow pair.
 		if (!FlowHasSceneCameraInputs(in.flow))
 		{
 			if (!in.opticalFlowEnabled)
@@ -2617,12 +2641,44 @@ namespace VpSceneCamera
 				im.IncrementSilentReason(&SilentReasonCounts::noOpticalFlow);
 				ForgetHistory("needs NVIDIA motion");
 			}
+			else if (in.flow != nullptr && !in.flow->forward.empty() && !in.flow->backward.empty())
+			{
+				im.IncrementSilentReason(&SilentReasonCounts::cameraLumaPending);
+				ForgetHistory("camera luma pending");
+			}
 			else
 			{
 				im.IncrementSilentReason(&SilentReasonCounts::motionLate);
 				ForgetHistory("motion late");
 			}
 			return finish(PrepareResult::Silent);
+		}
+
+		// Spec Section 7 + Entry #40 Should-Fix 5 + M-20/M-21: Resolve effective picture-area status.
+		const PairPictureStatus effectivePicStatus =
+			(in.pictureStatus != PairPictureStatus::Unknown)
+				? in.pictureStatus
+				: ((in.pictureRect[2] > in.pictureRect[0] && in.pictureRect[3] > in.pictureRect[1])
+					? PairPictureStatus::Known
+					: PairPictureStatus::Unknown);
+
+		// Spec Section 5 + BH3-1: Same pair estimated twice -> reuse stored result ONLY AFTER verifying
+		// era, size, rate, estSplit, u7Known/u7Cut/u7Fade, flow inputs, correctionMode, trustOption, and crop rect.
+		if (im.ready &&
+			in.fromSeq != 0 && in.toSeq != 0 &&
+			in.fromSeq == im.lastFromSeq && in.toSeq == im.lastToSeq &&
+			im.lastEraValid && in.streamEra == im.lastEra &&
+			im.correctionMode == im.lastExecutedCorrectionMode &&
+			im.trustOption == im.lastExecutedTrustOption)
+		{
+			CropHysteresisState probeCrop = im.cropState;
+			bool probeCleared = false;
+			const bool probeNonEmpty = UpdateCropWithHysteresis(probeCrop, in.pictureRect, effectivePicStatus, probeCleared);
+			if (probeNonEmpty && !probeCleared && probeCrop.activeRect == im.lastExecutedActiveRect)
+			{
+				im.IncrementSilentReason(&SilentReasonCounts::samePairReused);
+				return finish(PrepareResult::ReuseSamePair);
+			}
 		}
 
 		// Spec Section 7 + M-02: Gap pair or discontinuity -> clear.
@@ -2642,12 +2698,6 @@ namespace VpSceneCamera
 		}
 
 		// Spec Section 7 + Entry #40 Should-Fix 5 + M-20/M-21: Active picture area with half-block hysteresis (8 px at 1080p).
-		const PairPictureStatus effectivePicStatus =
-			(in.pictureStatus != PairPictureStatus::Unknown)
-				? in.pictureStatus
-				: ((in.pictureRect[2] > in.pictureRect[0] && in.pictureRect[3] > in.pictureRect[1])
-					? PairPictureStatus::Known
-					: PairPictureStatus::Unknown);
 		bool cropClearedHistory = false;
 		const bool cropNonEmpty = UpdateCropWithHysteresis(im.cropState, in.pictureRect, effectivePicStatus, cropClearedHistory);
 		if (cropClearedHistory)
@@ -2965,6 +3015,9 @@ namespace VpSceneCamera
 		im.lastEraValid = true;
 		im.lastFieldModified = historyReady && (mode == CorrectionMode::CameraRule);
 		im.lastPairActive = historyReady && (mode == CorrectionMode::CameraRule);
+		im.lastExecutedCorrectionMode = mode;
+		im.lastExecutedTrustOption = trust;
+		im.lastExecutedActiveRect = im.cropState.activeRect;
 
 		out.fieldModified = im.lastFieldModified;
 		out.auxValid = true;

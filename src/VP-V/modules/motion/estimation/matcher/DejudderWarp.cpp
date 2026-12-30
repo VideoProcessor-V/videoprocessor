@@ -6560,7 +6560,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				const VpSceneCamera::TimingTelemetry tt = sceneCameraEngine->GetTimingTelemetry();
 				DebugLog::Log(
 					"SceneCamera: summary total=%llu active=%llu silent(warm=%llu repeat=%llu u7Unknown=%llu cut=%llu fade=%llu "
-					"size=%llu rate=%llu split=%llu noFlow=%llu late=%llu gap=%llu emptyCrop=%llu fewBlocks=%llu disabled=%llu) "
+					"size=%llu rate=%llu split=%llu noFlow=%llu late=%llu lumaPending=%llu gap=%llu emptyCrop=%llu fewBlocks=%llu disabled=%llu) "
 					"reused=%llu init(prebuilt=%llu spread=%llu drawShaders=%llu drawMB=%.2f maxInitMs=%.2f maxStepMs=%.2f)",
 					static_cast<unsigned long long>(sc.totalPairs),
 					static_cast<unsigned long long>(sc.activePairs),
@@ -6574,6 +6574,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					static_cast<unsigned long long>(sc.estSplit),
 					static_cast<unsigned long long>(sc.noOpticalFlow),
 					static_cast<unsigned long long>(sc.motionLate),
+					static_cast<unsigned long long>(sc.cameraLumaPending),
 					static_cast<unsigned long long>(sc.gap),
 					static_cast<unsigned long long>(sc.emptyPictureArea),
 					static_cast<unsigned long long>(sc.tooFewSolidBlocks),

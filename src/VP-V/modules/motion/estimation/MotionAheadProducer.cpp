@@ -2600,6 +2600,7 @@ namespace MotionAhead
 			publishGate.SetGeneration(rq.generation);
 			slot->SetGeneration(rq.generation);
 			havePrevious = false;
+			previousLuma.reset();
 			testPrevLuma.clear();
 			testPrevHalfW = testPrevHalfH = 0;
 			lumaRing.ClearGenerationsOtherThan(rq.generation);   // a new generation: no frame of the old one stays
@@ -2668,6 +2669,10 @@ namespace MotionAhead
 			answer(Status::Ready);
 			return true;
 		}
+		const bool wantSharedLuma = SceneCameraLumaWanted();
+		const bool wantLuma = cameraOpen || wantSharedLuma;
+		const size_t expectedLumaBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+		bool haveRequestFromLuma = false;
 		if (mode != Mode::Chain)
 		{
 			int fw = 0, fh = 0;
@@ -2676,6 +2681,19 @@ namespace MotionAhead
 				engineRan = false;        // nothing ran: leaves the failure count alone
 				answer(Status::Failed);   // the two frames are not one size: no pair
 				return true;
+			}
+			haveRequestFromLuma = (requestLumaBuffer.size() == expectedLumaBytes);
+		}
+		else if (wantLuma && (!previousLuma || previousLuma->size() != expectedLumaBytes))
+		{
+			// BH3-5: when sceneCameraLumaWanted (or cameraOpen) flips false -> true mid-chain,
+			// previousLuma is still absent; re-read rq.from into requestLumaBuffer so this Mode::Chain
+			// on-demand pair carries lumaFrom/lumaTo instead of dropping both planes.
+			int fw = 0, fh = 0;
+			if (LumaAtTarget(rq.from, rq.lumaFrom, requestLumaBuffer, fw, fh, "motion_ahead_request") &&
+				fw == w && fh == h && requestLumaBuffer.size() == expectedLumaBytes)
+			{
+				haveRequestFromLuma = true;
 			}
 		}
 		ID3D11Texture2D* texFrom = nullptr;
@@ -2774,21 +2792,18 @@ namespace MotionAhead
 		}
 		if (cameraRan && mode != Mode::OffChain && rq.Adjacent())
 			NoteCameraRan(rq.to, rq.generation);
-		// D3 #8: capture the pair's luma planes before advancing previousLuma so R3 photometric refinement
-		// receives lumaFrom / lumaTo on on-demand camera pairs (matching Process()).
+		// D3 #8 + BH3-5: capture the pair's luma planes before advancing previousLuma so R3 photometric refinement
+		// and the scene camera receive lumaFrom / lumaTo on on-demand pairs (including Mode::Chain toggle transitions).
 		using Luma8 = std::vector<uint8_t>; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
-		const size_t expectedLumaBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
 		std::shared_ptr<const Luma8> reqLumaFrom;
 		std::shared_ptr<const Luma8> reqLumaTo;
-		const bool wantSharedLuma = SceneCameraLumaWanted();
-		const bool wantLuma = cameraOpen || wantSharedLuma;
 		if (wantLuma && ok && setIdx != Pipeline::StagingRing<kStagingSets>::kNoSlot)
 		{
 			if (lumaBuffer.size() == expectedLumaBytes)
 				reqLumaTo = std::make_shared<const Luma8>(lumaBuffer);
-			if (mode == Mode::Chain)
+			if (mode == Mode::Chain && previousLuma && previousLuma->size() == expectedLumaBytes)
 				reqLumaFrom = previousLuma;
-			else if (requestLumaBuffer.size() == expectedLumaBytes)
+			else if (haveRequestFromLuma && requestLumaBuffer.size() == expectedLumaBytes)
 				reqLumaFrom = std::make_shared<const Luma8>(requestLumaBuffer);
 		}
 		// W23-NEON-H2: only advance the chain (and update previousLuma) when SubmitPairAsync succeeded;
@@ -3308,12 +3323,14 @@ namespace MotionAhead
 			slot->SetGeneration(job.generation);
 			publishGate.SetGeneration(job.generation);
 			havePrevious = false;
+			previousLuma.reset();
 			testPrevLuma.clear();
 			testPrevHalfW = testPrevHalfH = 0;
 		}
 		if (job.breakBefore)
 		{
 			havePrevious = false;
+			previousLuma.reset();
 			testPrevLuma.clear();
 			testPrevHalfW = testPrevHalfH = 0;
 		}

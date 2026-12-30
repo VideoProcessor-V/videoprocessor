@@ -520,6 +520,7 @@ namespace VpSceneCamera
 		uint64_t estSplit = 0;
 		uint64_t noOpticalFlow = 0;
 		uint64_t motionLate = 0;
+		uint64_t cameraLumaPending = 0;
 		uint64_t gap = 0;
 		uint64_t emptyPictureArea = 0;
 		uint64_t tooFewSolidBlocks = 0;
