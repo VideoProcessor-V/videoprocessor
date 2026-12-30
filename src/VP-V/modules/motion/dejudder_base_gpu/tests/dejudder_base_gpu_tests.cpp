@@ -888,7 +888,7 @@ struct LegacyAdded1055Clock {
         double quick_in = 0.01,
         double px_in = 0.5,
         int32_t most = 12,
-        double near = 2.5e-3,
+        double near_tol = 2.5e-3,
         double tolerance_ms = 4.0)
         : film_hz(f_hz), display_hz(d_hz), quick(quick_in), px(px_in), tol_ms(tolerance_ms) {
         if (film_hz > 0.0 && display_hz > 0.0) {
@@ -896,7 +896,7 @@ struct LegacyAdded1055Clock {
             const double r = 1.0 / ideal;
             for (int32_t q = 1; q <= most; ++q) {
                 const int32_t num = static_cast<int32_t>(std::llround(r * static_cast<double>(q)));
-                if (num > 0 && std::fabs((static_cast<double>(num) / static_cast<double>(q)) / r - 1.0) < near) {
+                if (num > 0 && std::fabs((static_cast<double>(num) / static_cast<double>(q)) / r - 1.0) < near_tol) {
                     has_grid = true;
                     grid_num = num;
                     break;
