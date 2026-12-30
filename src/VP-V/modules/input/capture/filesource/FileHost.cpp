@@ -177,6 +177,7 @@ namespace FileSource
 					ToLog(ParentDirectory(path)).c_str(), GetLastError());
 		}
 		std::shared_ptr<const UnifiedProfileRuntime::Snapshot> snapshot;
+		std::string sidecarWarning;
 		bool initialized = false;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
@@ -197,8 +198,11 @@ namespace FileSource
 				else
 				{
 					// M1/F6 (Owner 2026-12-24): corrupt/unreadable sibling vpv.cfg stays on VP-V pathway with VP-V defaults
-					DebugLog::Log("File host: sidecar vpv.cfg rejected; staying on VP-V pathway with defaults: %s",
-						sidecarError.empty() ? "failed to load vpv.cfg" : sidecarError.c_str());
+					const std::string sidecarPath = ToLog(Vpv::SidecarConfig::ResolveVpvConfigPathW(path));
+					const std::string reason = sidecarError.empty() ? "failed to load vpv.cfg" : sidecarError;
+					sidecarWarning = "sidecar vpv.cfg rejected; pathway=vp-v; fallback=defaults; file=" +
+						sidecarPath + "; reason=" + reason;
+					DebugLog::Log("File host: %s", sidecarWarning.c_str());
 					settings = FileHostSettings();
 					ApplyPluginFlavorSettings(config, settings);
 					settings.originalPathway = false;
@@ -212,8 +216,19 @@ namespace FileSource
 					snapshot = runtime.GetSnapshot();
 			}
 		}
-		DebugLog::Log("File host: configuration %s (%s)", ToLog(path).c_str(),
-			initialized ? "profiles resolved, rules see source=file" : error.c_str());
+		if (!sidecarWarning.empty())
+		{
+			if (initialized)
+				error = sidecarWarning;
+			else if (error.empty())
+				error = sidecarWarning;
+			else
+				error += "; " + sidecarWarning;
+		}
+		DebugLog::Log("File host: configuration %s (%s%s%s)", ToLog(path).c_str(),
+			initialized ? "profiles resolved, rules see source=file" : error.c_str(),
+			(initialized && !sidecarWarning.empty()) ? "; " : "",
+			(initialized && !sidecarWarning.empty()) ? sidecarWarning.c_str() : "");
 		if (change != INVALID_HANDLE_VALUE)
 		{
 			stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -320,7 +335,10 @@ namespace FileSource
 			std::string sidecarError;
 			if (!Vpv::SidecarConfig::LoadEffective(config, vpvConfig, nullptr, &sidecarError))
 			{
-				error = sidecarError.empty() ? "cannot read sibling vpv.cfg" : sidecarError;
+				const std::string sidecarPath = ToLog(Vpv::SidecarConfig::ResolveVpvConfigPathW(configPath));
+				const std::string reason = sidecarError.empty() ? "cannot read sibling vpv.cfg" : sidecarError;
+				error = "sidecar vpv.cfg rejected; action=keep_last_config; file=" +
+					sidecarPath + "; reason=" + reason;
 				DebugLog::Log("File host: reload of %s failed (%s); keeping the last configuration",
 					ToLog(configPath).c_str(), error.c_str());
 				return false;

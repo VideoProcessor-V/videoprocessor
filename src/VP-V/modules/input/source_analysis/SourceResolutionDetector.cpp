@@ -1879,14 +1879,17 @@ namespace SourceResolution
 				}
 			}
 		}
-		window.push_back({ seconds, ratio, shot, step, ratio < 1.0 ? DetailAbove(frame, ratio) : std::numeric_limits<double>::infinity() });
-		evidence += step;
+		const double detail = ratio < 1.0 ? DetailAbove(frame, ratio) : std::numeric_limits<double>::infinity();
 		// Detail above the declared cutoff: raise to native at once (bias to native).
-		// F36: for a non-native raise (< nativeAbove), require 2 agreeing higher readings before holding it.
+		// F36: for a non-native raise (< nativeAbove), require 2 agreeing higher readings (or a 3rd
+		// consecutive higher non-native reading when values alternate) before confirming it, and do
+		// not push unconfirmed spikes into window/evidence before confirmation.
 		if (ratio > declared + settings.tolerance)
 		{
 			if (ratio >= settings.nativeAbove)
 			{
+				window.push_back({ seconds, ratio, shot, step, detail });
+				evidence += step;
 				declared = ratio;
 				renditionMode = false;
 				declaredByRendition = false;
@@ -1896,6 +1899,8 @@ namespace SourceResolution
 			}
 			if (raiseAgreeCount > 0 && std::fabs(ratio - raisePendingRatio) <= settings.tolerance)
 			{
+				window.push_back({ seconds, ratio, shot, step, detail });
+				evidence += step;
 				declared = (std::max)(declared, (std::min)(ratio, raisePendingRatio));
 				renditionMode = false;
 				declaredByRendition = false;
@@ -1903,10 +1908,29 @@ namespace SourceResolution
 				raisePendingRatio = 0.0;
 				return;
 			}
-			raisePendingRatio = ratio;
-			raiseAgreeCount = 1;
+			if (raiseAgreeCount >= 2)
+			{
+				// Alternating higher non-native readings (e.g. 0.67 -> 0.75 -> 0.80): 3 consecutive
+				// readings above declared + tolerance confirm the conservative lower bound without stalling.
+				const double confirmed = (std::max)(declared, (std::min)(ratio, raisePendingRatio));
+				window.push_back({ seconds, confirmed, shot, step, detail });
+				evidence += step;
+				declared = confirmed;
+				renditionMode = false;
+				declaredByRendition = false;
+				raiseAgreeCount = 0;
+				raisePendingRatio = 0.0;
+				return;
+			}
+			if (raiseAgreeCount == 0)
+				raisePendingRatio = ratio;
+			else
+				raisePendingRatio = (std::min)(raisePendingRatio, ratio);
+			++raiseAgreeCount;
 			return;
 		}
+		window.push_back({ seconds, ratio, shot, step, detail });
+		evidence += step;
 		raiseAgreeCount = 0;
 		raisePendingRatio = 0.0;
 		// F12: after a rendition change, time only (a mid-shot switch has no shots).

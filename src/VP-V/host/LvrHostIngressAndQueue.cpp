@@ -29,6 +29,7 @@
 #include <VP-V/modules/control/renderer/VpvRenderer.h>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <new>
 #include <VP-V/modules/input/capture/EarlyUploadWorkerQueue.h>
@@ -327,11 +328,15 @@ namespace
 			entry.seq = queued.sourceSequence;
 			entry.generation = s->motionValidity.StreamGeneration();
 			entry.source = preparedSource;
-			VideoFrame refFrame = queued.frame;
-			refFrame.SourceBufferAddRef();
-			entry.frameKeepAlive = std::shared_ptr<const void>(
-				reinterpret_cast<const void*>(1),
-				[refFrame](const void*) mutable { refFrame.SourceBufferRelease(); });
+			struct FrameKeepAlive
+			{
+				VideoFrame frame;
+				explicit FrameKeepAlive(const VideoFrame& f) : frame(f) { frame.SourceBufferAddRef(); }
+				FrameKeepAlive(const FrameKeepAlive&) = delete;
+				FrameKeepAlive& operator=(const FrameKeepAlive&) = delete;
+				~FrameKeepAlive() noexcept { frame.SourceBufferRelease(); }
+			};
+			entry.frameKeepAlive = std::make_shared<FrameKeepAlive>(queued.frame);
 
 			double frameTime = 0.0;
 			LARGE_INTEGER qpcFreq{};
@@ -1470,6 +1475,8 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 	{
 		size_t nonRepeatValidCount = 0;
 		size_t nonRepeatGapCount = 0;
+		uint32_t commonGapFrames = 0;
+		bool uniformSubRateGap = true;
 		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 		{
 			const auto& q = r.m_frameQueue[index];
@@ -1477,13 +1484,33 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 				continue;
 			++nonRepeatValidCount;
 			const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
-			if (metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore)
-				++nonRepeatGapCount;
+			if (metaIt == rs.m_queueFlight.frameMeta.end() || !metaIt->second.gapBefore)
+			{
+				uniformSubRateGap = false;
+				continue;
+			}
+			const auto& m = metaIt->second;
+			const bool isMissedFrameGap = m.gapFrames > 0u &&
+				m.gapCause != nullptr &&
+				std::strcmp(m.gapCause, "missed frames") == 0;
+			if (!isMissedFrameGap)
+			{
+				uniformSubRateGap = false;
+				continue;
+			}
+			if (commonGapFrames == 0u)
+				commonGapFrames = m.gapFrames;
+			else if (m.gapFrames != commonGapFrames)
+				uniformSubRateGap = false;
+			++nonRepeatGapCount;
 		}
-		// Steady sub-rate capture (e.g. 6/12 fps delivered inside a 24p signal mode) stamps gapBefore on
-		// every consecutive queued frame; treat that steady cadence as a new-run anchor rather than an
-		// un-bumped epoch boundary, while keeping isolated transient gaps and real discontinuities strict.
-		steadySubRateStream = (nonRepeatValidCount >= 2u && nonRepeatGapCount == nonRepeatValidCount);
+		// Steady sub-rate capture (e.g. 6/12 fps delivered inside a 24p signal mode) stamps uniform
+		// gapFrames > 0 with gapCause == "missed frames" on every consecutive queued frame.
+		// Require >= 3 consecutive non-repeat frames so 2 consecutive real overflow/glitch gaps on a
+		// shallow 2-frame queue (or mismatched gapFrames / gapCause) never suppress epoch boundaries.
+		steadySubRateStream = (uniformSubRateGap &&
+			nonRepeatValidCount >= 3u &&
+			nonRepeatGapCount == nonRepeatValidCount);
 		VideoStateComPtr prevState = rs.m_motionLastState;
 		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 		{

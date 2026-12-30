@@ -641,6 +641,8 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		self.earlyOpenAllowed.store(false, std::memory_order_release);
 		VpvDrainEarlyUploadWorker(&self);
 		self.earlyOpenPending.store(false, std::memory_order_release);
+		self.earlyOpenFailedAsync.store(false, std::memory_order_release);
+		self.earlyOpenSyncFallbackNeeded.store(false, std::memory_order_release);
 		self.earlyUpload->Close();
 		const std::string why = decision.FallbackReason();
 		if (!why.empty())

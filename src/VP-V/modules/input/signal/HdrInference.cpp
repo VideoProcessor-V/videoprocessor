@@ -371,7 +371,7 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 			m_hdrRecoveryShotCounted = false;
 			m_hdrRecoveryShots = 0;
 		}
-		else if (hdrEvidence)
+		else if (hdrEvidence && !picture.cut)
 		{
 			m_hdrRecoveryEvidenceMs += dt;
 		}
@@ -401,7 +401,7 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 		m_shotCounted = false;
 	}
 
-	if (picture.activePicture && picture.sdrEvidence)
+	if (picture.activePicture && picture.sdrEvidence && !picture.cut)
 		m_shotEvidenceMs += dt;
 
 	if (!m_shotCounted && m_shotEvidenceMs >= m_options.shotEvidenceMs)

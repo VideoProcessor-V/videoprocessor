@@ -2323,7 +2323,7 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 		mod->Start();
 		// Trigger awaiting neutral redraw (simulating lastFrameNeutral=false at the moment idle fired).
 		mod->NoteLastFrameNeutral(false);
-		(void)mod->BeginFrameAt(1, 0.0, 24.0);
+		(void)mod->BeginFrameAt(1, 0.0, 24.0); // GENERAL-REF: synthetic LED idle-restore test export fixture rate
 		clock->Advance(1500.0);
 		for (int i = 0; i < 200 && !mod->IdleRestoreAwaitingNeutralRedraw(); ++i)
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -2372,7 +2372,7 @@ VideoProcessorLibplaceboNeutralIdleScriptGainOneForTest(void* outVoid, size_t ou
 
 		// Case 2 (negative control): non-neutral frame with invalid/missing pre-comp picture must NOT clear or present.
 		mod->NoteLastFrameNeutral(false);
-		(void)mod->BeginFrameAt(2, 100.0, 24.0);
+		(void)mod->BeginFrameAt(2, 100.0, 24.0); // GENERAL-REF: synthetic LED idle-restore test export fixture rate
 		clock->Advance(1500.0);
 		for (int i = 0; i < 200 && !mod->IdleRestoreAwaitingNeutralRedraw(); ++i)
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -2894,7 +2894,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		auto renderMain = [&](pl_tex yTex, uint64_t seq) -> std::vector<float>
 		{
 			s.adaptiveDownscale.SetAllowResidualStore(true);
-			s.adaptiveDownscale.SetFrame(adSt, seq, 1.0f / 24.0f);
+			s.adaptiveDownscale.SetFrame(adSt, seq, 1.0f / 24.0f); // GENERAL-REF: synthetic dejudder-extra test export fixture frame period
 			s.adaptiveDownscale.SetUpscale(adUp);
 			s.adaptiveDownscale.SetMotion(adMotion);
 			pl_frame src = makeYuvFrame(yTex);
@@ -2953,7 +2953,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		ef.callbackQpc = nowLi.QuadPart - (qpc / 100);
 		ef.mainCallQpc = nowLi.QuadPart - ((qpc * 2) / 1000);
 		ef.swapEndQpc = nowLi.QuadPart;
-		ef.captureRateHz = 24.0;
+		ef.captureRateHz = 24.0; // GENERAL-REF: synthetic dejudder-extra test export fixture rate
 		ef.workMs = 2.0;
 		ef.renderMs = 1.0;
 		ef.nextFrameArrived = &nextArrived;
@@ -2961,7 +2961,7 @@ VideoProcessorLibplaceboDejudderExtraResidualGuardForTest(void* outVoid, size_t 
 		s.openLoopDisplayConfigHz = 48.0;
 		s.openLoopCandidatesTick = GetTickCount64();
 		s.adaptiveDownscale.SetAllowResidualStore(true);
-		s.adaptiveDownscale.SetFrame(adSt, 1u, 1.0f / 24.0f);
+		s.adaptiveDownscale.SetFrame(adSt, 1u, 1.0f / 24.0f); // GENERAL-REF: synthetic dejudder-extra test export fixture frame period
 		s.adaptiveDownscale.SetUpscale(adUp);
 		s.adaptiveDownscale.SetMotion(adMotion);
 		(void)VpvLvrHelpers::PresentDejudderExtrasImpl(s, ef);

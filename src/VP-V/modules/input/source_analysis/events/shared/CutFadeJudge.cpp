@@ -2096,6 +2096,431 @@ EventSignals CutTracker::PairEventsOf(const Entry& prev, const Entry& cur,
     return e;
 }
 
+static bool IsFullGrid(const ActiveCellRect& r)
+{
+    return r.x0 == 0 && r.y0 == 0 && r.x1 == kGridW && r.y1 == kGridH;
+}
+
+static double SampleHoistedClampedInRect(const double g[kGridH][kGridW], int y, int x,
+                                         const HoistedBilinear& hb, const ActiveCellRect& rect)
+{
+    const int y0 = (std::min)(rect.y1 - 1, (std::max)(rect.y0, y + hb.oy0));
+    const int x0 = (std::min)(rect.x1 - 1, (std::max)(rect.x0, x + hb.ox0));
+    if (hb.exactInt)
+        return g[y0][x0];
+    const int y1 = (std::min)(rect.y1 - 1, (std::max)(rect.y0, y + hb.oy1));
+    const int x1 = (std::min)(rect.x1 - 1, (std::max)(rect.x0, x + hb.ox1));
+    return hb.w00 * g[y0][x0] + hb.w01 * g[y0][x1]
+         + hb.w10 * g[y1][x0] + hb.w11 * g[y1][x1];
+}
+
+static bool BackgroundIsStationaryAtZeroShiftInRect(const double ref[kGridH][kGridW],
+                                                    const double cur[kGridH][kGridW],
+                                                    const ActiveCellRect& rect)
+{
+    const int y0 = rect.y0 + kLocalRadius;
+    const int y1 = rect.y1 - kLocalRadius;
+    const int x0 = rect.x0 + kLocalRadius;
+    const int x1 = rect.x1 - kLocalRadius;
+    if (y1 <= y0 || x1 <= x0)
+        return false;
+    double minCell = double(kFadeNoBlack);
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double m = (std::min)(ref[y][x], cur[y][x]);
+            if (m < minCell)
+                minCell = m;
+        }
+    int unshiftedLit = 0, stationaryLit = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            if ((std::max)(ref[y][x], cur[y][x]) > minCell + double(kFadeMinSpread)) {
+                ++unshiftedLit;
+                if (std::fabs(cur[y][x] - ref[y][x]) <= kFadeCellStepEps)
+                    ++stationaryLit;
+            }
+        }
+    return unshiftedLit > 0 && double(stationaryLit) >= kFadeSpatialCoverage * double(unshiftedLit);
+}
+
+static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW],
+                            int searchRadius, const ActiveCellRect& rect,
+                            double refAligned[kGridH][kGridW], double curAligned[kGridH][kGridW],
+                            double* outVx, double* outVy)
+{
+    if (IsFullGrid(rect)) {
+        AlignGrid(ref, cur, searchRadius, refAligned, curAligned, outVx, outVy);
+        return;
+    }
+    constexpr int R = kLocalRadius;
+    const int y0 = rect.y0 + R;
+    const int y1 = rect.y1 - R;
+    const int x0 = rect.x0 + R;
+    const int x1 = rect.x1 - R;
+    const int nInt = (y1 - y0) * (x1 - x0);
+    if (nInt <= 0) {
+        if (outVx) *outVx = 0.0;
+        if (outVy) *outVy = 0.0;
+        return;
+    }
+    const double kN = double(nInt);
+    const int rad = (std::min)(searchRadius, R);
+
+    double sySum = 0.0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            sySum += cur[y][x];
+    const double my = sySum / kN;
+    double curCentered[kGridH][kGridW];
+    double syy = 0.0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double dy = cur[y][x] - my;
+            curCentered[y][x] = dy;
+            syy += dy * dy;
+        }
+
+    auto evalShift = [&](int sy, int sx, double* outA, double* outC, double* outSxx, double* outCorr) {
+        double sxSum = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                sxSum += ref[y + sy][x + sx];
+        const double mx = sxSum / kN;
+        double sxx = 0.0, sxy = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double dx = ref[y + sy][x + sx] - mx;
+                sxx += dx * dx;
+                sxy += dx * curCentered[y][x];
+            }
+        const double a = sxx > 1e-6 ? sxy / sxx : 0.0;
+        const double c = my - a * mx;
+        const double den = std::sqrt((sxx > 0.0 ? sxx : 0.0) * (syy > 0.0 ? syy : 0.0));
+        *outA = a;
+        *outC = c;
+        *outSxx = sxx;
+        *outCorr = den > 1e-12 ? sxy / den : 0.0;
+    };
+
+    auto evalEFade = [&](int sy, int sx, double a, double c) -> double {
+        double ef = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                ef += std::fabs(cur[y][x] - (a * ref[y + sy][x + sx] + c));
+        return ef / kN;
+    };
+
+    double a0 = 0.0, c0 = 0.0, sxx0 = 0.0, corr0 = 0.0;
+    evalShift(0, 0, &a0, &c0, &sxx0, &corr0);
+    const double eFade0 = evalEFade(0, 0, a0, c0);
+
+    int bestSy = 0, bestSx = 0;
+    double bestA = a0, bestC = c0, bestSxx = sxx0, bestCorr = corr0, bestEFade = eFade0;
+    if (sxx0 > 1e-6) {
+        for (int sy = -rad; sy <= rad; ++sy)
+            for (int sx = -rad; sx <= rad; ++sx) {
+                if (sy == 0 && sx == 0)
+                    continue;
+                double a = 0.0, c = 0.0, sxx = 0.0, corr = 0.0;
+                evalShift(sy, sx, &a, &c, &sxx, &corr);
+                if (sxx <= 1e-6 || !(corr > bestCorr))
+                    continue;
+                const double eFade = evalEFade(sy, sx, a, c);
+                if (eFade < eFade0 - kFadeCellStepEps || eFade < kFadeResidualReduction * eFade0 ||
+                    (1.0 - corr) < kFadeResidualReduction * (1.0 - corr0)) {
+                    bestCorr = corr;
+                    bestSy = sy;
+                    bestSx = sx;
+                    bestA = a;
+                    bestC = c;
+                    bestSxx = sxx;
+                    bestEFade = eFade;
+                }
+            }
+    }
+
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            refAligned[y][x] = ref[y + bestSy][x + bestSx];
+            curAligned[y][x] = cur[y][x];
+        }
+
+    double fx = 0.0, fy = 0.0;
+    double curA = bestA, curC = bestC, curSxx = bestSxx, curEFade = bestEFade, curCorr = bestCorr;
+    double candRef[kGridH][kGridW], candCur[kGridH][kGridW];
+    constexpr int kAlignMaxIters = 4;
+    for (int iter = 0; iter < kAlignMaxIters; ++iter) {
+        const double a = curA;
+        const double c = curC;
+        if (curSxx <= 1e-6 || !(a > 1e-6))
+            break;
+        const double hfy = 0.5 * fy;
+        const double hfx = 0.5 * fx;
+        const HoistedBilinear hbRefXp = MakeHoistedBilinear(double(bestSy) + hfy, double(bestSx) + hfx + 0.5);
+        const HoistedBilinear hbRefXm = MakeHoistedBilinear(double(bestSy) + hfy, double(bestSx) + hfx - 0.5);
+        const HoistedBilinear hbRefYp = MakeHoistedBilinear(double(bestSy) + hfy + 0.5, double(bestSx) + hfx);
+        const HoistedBilinear hbRefYm = MakeHoistedBilinear(double(bestSy) + hfy - 0.5, double(bestSx) + hfx);
+        const HoistedBilinear hbCurXp = MakeHoistedBilinear(-hfy, -hfx + 0.5);
+        const HoistedBilinear hbCurXm = MakeHoistedBilinear(-hfy, -hfx - 0.5);
+        const HoistedBilinear hbCurYp = MakeHoistedBilinear(-hfy + 0.5, -hfx);
+        const HoistedBilinear hbCurYm = MakeHoistedBilinear(-hfy - 0.5, -hfx);
+
+        double jxArr[kGridH][kGridW], jyArr[kGridH][kGridW];
+        double sumJx = 0.0, sumJy = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double rgx = SampleHoistedClampedInRect(ref, y, x, hbRefXp, rect) - SampleHoistedClampedInRect(ref, y, x, hbRefXm, rect);
+                const double rgy = SampleHoistedClampedInRect(ref, y, x, hbRefYp, rect) - SampleHoistedClampedInRect(ref, y, x, hbRefYm, rect);
+                const double cgx = SampleHoistedClampedInRect(cur, y, x, hbCurXp, rect) - SampleHoistedClampedInRect(cur, y, x, hbCurXm, rect);
+                const double cgy = SampleHoistedClampedInRect(cur, y, x, hbCurYp, rect) - SampleHoistedClampedInRect(cur, y, x, hbCurYm, rect);
+                const double jx = 0.5 * (a * rgx + cgx);
+                const double jy = 0.5 * (a * rgy + cgy);
+                jxArr[y][x] = jx;
+                jyArr[y][x] = jy;
+                sumJx += jx;
+                sumJy += jy;
+            }
+        const double meanJx = sumJx / kN;
+        const double meanJy = sumJy / kN;
+
+        double h11 = 0.0, h12 = 0.0, h22 = 0.0, b1 = 0.0, b2 = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double jx = jxArr[y][x] - meanJx;
+                const double jy = jyArr[y][x] - meanJy;
+                const double res = curAligned[y][x] - (a * refAligned[y][x] + c);
+                h11 += jx * jx;
+                h12 += jx * jy;
+                h22 += jy * jy;
+                b1 += jx * res;
+                b2 += jy * res;
+            }
+
+        double du = 0.0, dv = 0.0;
+        const double trace = h11 + h22;
+        const double det = h11 * h22 - h12 * h12;
+        if (det > 1e-6 * trace * trace && trace > 1e-6) {
+            du = (h22 * b1 - h12 * b2) / det;
+            dv = (h11 * b2 - h12 * b1) / det;
+        } else if (h11 > 1e-6 && h11 >= h22) {
+            du = b1 / h11;
+        } else if (h22 > 1e-6) {
+            dv = b2 / h22;
+        } else {
+            break;
+        }
+
+        const double minFx = (std::max)(-double(R) - double(bestSx), -0.5);
+        const double maxFx = (std::min)(double(R) - double(bestSx), 0.5);
+        const double minFy = (std::max)(-double(R) - double(bestSy), -0.5);
+        const double maxFy = (std::min)(double(R) - double(bestSy), 0.5);
+        const double nfx = (std::min)(maxFx, (std::max)(minFx, fx + du));
+        const double nfy = (std::min)(maxFy, (std::max)(minFy, fy + dv));
+        if (std::fabs(nfx - fx) < 1e-4 && std::fabs(nfy - fy) < 1e-4)
+            break;
+
+        const double nhfy = 0.5 * nfy;
+        const double nhfx = 0.5 * nfx;
+        const HoistedBilinear hbRef = MakeHoistedBilinear(double(bestSy) + nhfy, double(bestSx) + nhfx);
+        const HoistedBilinear hbCur = MakeHoistedBilinear(-nhfy, -nhfx);
+        double sxSum = 0.0, sySum2 = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double rv = SampleHoistedClampedInRect(ref, y, x, hbRef, rect);
+                const double cv = SampleHoistedClampedInRect(cur, y, x, hbCur, rect);
+                candRef[y][x] = rv;
+                candCur[y][x] = cv;
+                sxSum += rv;
+                sySum2 += cv;
+            }
+        const double nmx = sxSum / kN;
+        const double nmy = sySum2 / kN;
+        double nsxx = 0.0, nsyy = 0.0, nsxy = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double dx = candRef[y][x] - nmx;
+                const double dy = candCur[y][x] - nmy;
+                nsxx += dx * dx;
+                nsyy += dy * dy;
+                nsxy += dx * dy;
+            }
+        const double na = nsxx > 1e-6 ? nsxy / nsxx : 0.0;
+        const double nc = nmy - na * nmx;
+        const double nden = std::sqrt((nsxx > 0.0 ? nsxx : 0.0) * (nsyy > 0.0 ? nsyy : 0.0));
+        const double ncorr = nden > 1e-12 ? nsxy / nden : 0.0;
+        double nef = 0.0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                nef += std::fabs(candCur[y][x] - (na * candRef[y][x] + nc));
+        const double newEFade = nef / kN;
+
+        const bool improved = (curEFade > kFadeCellStepEps)
+            ? (newEFade < curEFade)
+            : (newEFade < kFadeResidualReduction * curEFade ||
+               (newEFade < curEFade && (1.0 - ncorr) < kFadeResidualReduction * (1.0 - curCorr)));
+        if (!improved)
+            break;
+
+        fx = nfx;
+        fy = nfy;
+        curA = na;
+        curC = nc;
+        curSxx = nsxx;
+        curEFade = newEFade;
+        curCorr = ncorr;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                refAligned[y][x] = candRef[y][x];
+                curAligned[y][x] = candCur[y][x];
+            }
+    }
+
+    if (outVx) *outVx = double(bestSx) + fx;
+    if (outVy) *outVy = double(bestSy) + fy;
+}
+
+static void AlignGridGuardedInRect(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW],
+                                   int searchRadius, const ActiveCellRect& rect,
+                                   double refAligned[kGridH][kGridW], double curAligned[kGridH][kGridW],
+                                   double* outVx, double* outVy)
+{
+    if (IsFullGrid(rect)) {
+        AlignGridGuarded(ref, cur, searchRadius, refAligned, curAligned, outVx, outVy);
+        return;
+    }
+    if (BackgroundIsStationaryAtZeroShiftInRect(ref, cur, rect)) {
+        const int y0 = rect.y0 + kLocalRadius;
+        const int y1 = rect.y1 - kLocalRadius;
+        const int x0 = rect.x0 + kLocalRadius;
+        const int x1 = rect.x1 - kLocalRadius;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                refAligned[y][x] = ref[y][x];
+                curAligned[y][x] = cur[y][x];
+            }
+        if (outVx) *outVx = 0.0;
+        if (outVy) *outVy = 0.0;
+        return;
+    }
+    AlignGridInRect(ref, cur, searchRadius, rect, refAligned, curAligned, outVx, outVy);
+}
+
+static GridFadeFit FitGridFadeAlignedInRect(const double refAligned[kGridH][kGridW],
+                                            const double curAligned[kGridH][kGridW],
+                                            double vx, double vy,
+                                            const ActiveCellRect& rect)
+{
+    if (IsFullGrid(rect))
+        return FitGridFadeAligned(refAligned, curAligned, vx, vy);
+    const int y0 = rect.y0 + kLocalRadius;
+    const int y1 = rect.y1 - kLocalRadius;
+    const int x0 = rect.x0 + kLocalRadius;
+    const int x1 = rect.x1 - kLocalRadius;
+    const int nInt = (y1 - y0) * (x1 - x0);
+    GridFadeFit fit;
+    fit.vx = vx;
+    fit.vy = vy;
+    if (nInt <= 0)
+        return fit;
+    const double kN = double(nInt);
+
+    double sx = 0.0, sy = 0.0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            sx += refAligned[y][x];
+            sy += curAligned[y][x];
+        }
+    const double mx = sx / kN;
+    const double my = sy / kN;
+    double sxx = 0.0, sxy = 0.0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double dx = refAligned[y][x] - mx;
+            sxx += dx * dx;
+            sxy += dx * (curAligned[y][x] - my);
+        }
+    if (sxx <= 1e-6)
+        return fit;
+
+    const double A = sxy / sxx;
+    const double c = my - A * mx;
+    fit.gain = A;
+    if (!(A > 0.0) || std::fabs(1.0 - A) <= kFadeRunMinGain)
+        return fit;
+
+    const double b = c / (1.0 - A);
+    fit.black = b;
+    if (!(b > double(kFadeMinBlack) && b < double(kFadeMaxBlack)) || !(mx > b && my > b))
+        return fit;
+
+    double minCell = double(kFadeNoBlack);
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double m = (std::min)(refAligned[y][x], curAligned[y][x]);
+            if (m < minCell)
+                minCell = m;
+        }
+    const double litFloor = (std::max)(b, minCell);
+    const int dir = A > 1.0 ? 1 : -1;
+    fit.dir = dir;
+    double sumIdSq = 0.0, sumFadeSq = 0.0;
+    int litCells = 0, sameSign = 0, oppSign = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            if ((std::max)(refAligned[y][x], curAligned[y][x]) > litFloor + double(kFadeMinSpread)) {
+                ++litCells;
+                const double delta = curAligned[y][x] - refAligned[y][x];
+                const double res = curAligned[y][x] - (A * refAligned[y][x] + c);
+                sumIdSq += delta * delta;
+                sumFadeSq += res * res;
+                if (double(dir) * delta > kFadeCellStepEps)
+                    ++sameSign;
+                else if (-double(dir) * delta > kFadeCellStepEps)
+                    ++oppSign;
+            }
+        }
+    fit.litCells = litCells;
+    fit.sameSign = sameSign;
+    fit.oppSign = oppSign;
+    if (litCells <= 0)
+        return fit;
+
+    const double vId = sumIdSq / double(litCells);
+    const double vFade = sumFadeSq / double(litCells);
+    fit.eId = std::sqrt(vId);
+    fit.eFade = std::sqrt(vFade);
+    if (!(fit.eId > kFadeCellStepEps && vFade < kFadeResidualReduction * vId))
+        return fit;
+    if (double(sameSign) < kFadeSpatialConsensus * double(sameSign + oppSign))
+        return fit;
+    if (double(sameSign) < kFadeSpatialCoverage * double(litCells))
+        return fit;
+
+    fit.valid = true;
+    return fit;
+}
+
+static GridFadeFit FitGridFadeGuardedMasked(const Grid& ref, const Grid& cur, int searchRadius)
+{
+    const ActiveCellRect rect = UnionActiveCells(ref, cur);
+    double refA[kGridH][kGridW], curA[kGridH][kGridW];
+    double vx = 0.0, vy = 0.0;
+    AlignGridGuardedInRect(ref.g, cur.g, searchRadius, rect, refA, curA, &vx, &vy);
+    GridFadeFit fit = FitGridFadeAlignedInRect(refA, curA, vx, vy, rect);
+    if (!fit.valid && (vx != 0.0 || vy != 0.0))
+        fit = FitGridFadeAlignedInRect(ref.g, cur.g, 0.0, 0.0, rect);
+    return fit;
+}
+
+static GridFadeFit FitGridFadeMasked(const Grid& ref, const Grid& cur, int searchRadius)
+{
+    const ActiveCellRect rect = UnionActiveCells(ref, cur);
+    double refA[kGridH][kGridW], curA[kGridH][kGridW];
+    double vx = 0.0, vy = 0.0;
+    AlignGridInRect(ref.g, cur.g, searchRadius, rect, refA, curA, &vx, &vy);
+    return FitGridFadeAlignedInRect(refA, curA, vx, vy, rect);
+}
+
 bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
     PairEventsResolver resolver, void* resolverCtx)
 {
@@ -2105,16 +2530,11 @@ bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
     const uint32_t spreadCur = cur.rec.p99 > cur.rec.p01 ? cur.rec.p99 - cur.rec.p01 : 0u;
     if (!(spreadCur < spreadPrev))
         return false;
-    // F39: require the strict 576-cell affine fade law rather than accepting any contrast-losing pan
-    // with matching structure correlation and gain < 1 - kFadeScaleEps.
+    // F39: require the strict affine fade law over active picture cells (S1/F1 bar-masked) rather than
+    // accepting any contrast-losing pan with matching structure correlation and gain < 1 - kFadeScaleEps.
     if (prev.grid.valid && cur.grid.valid)
     {
-        double prevA[kGridH][kGridW], curA[kGridH][kGridW];
-        double vx = 0.0, vy = 0.0;
-        AlignGridGuarded(prev.grid.g, cur.grid.g, kShiftRadius, prevA, curA, &vx, &vy);
-        GridFadeFit fit = FitGridFadeAligned(prevA, curA, vx, vy);
-        if (!fit.valid && (vx != 0.0 || vy != 0.0))
-            fit = FitGridFadeAligned(prev.grid.g, cur.grid.g, 0.0, 0.0);
+        const GridFadeFit fit = FitGridFadeGuardedMasked(prev.grid, cur.grid, kShiftRadius);
         if (fit.valid && fit.dir < 0 && fit.gain < 1.0 - double(kFadeScaleEps))
             return true;
     }
@@ -2137,12 +2557,7 @@ bool CutTracker::IsExpandingFadeStep(const Entry& cur, const Entry& next,
         const double s = StructureCorrelation(cur.grid, next.grid);
         if (s >= kSameStructure)
         {
-            double curA[kGridH][kGridW], nextA[kGridH][kGridW];
-            double vx = 0.0, vy = 0.0;
-            AlignGridGuarded(cur.grid.g, next.grid.g, kShiftRadius, curA, nextA, &vx, &vy);
-            GridFadeFit fit = FitGridFadeAligned(curA, nextA, vx, vy);
-            if (!fit.valid && (vx != 0.0 || vy != 0.0))
-                fit = FitGridFadeAligned(cur.grid.g, next.grid.g, 0.0, 0.0);
+            const GridFadeFit fit = FitGridFadeGuardedMasked(cur.grid, next.grid, kShiftRadius);
             if (fit.valid && fit.dir > 0 && fit.gain > 1.0 + double(kFadeScaleEps))
                 return true;
         }
@@ -2178,7 +2593,8 @@ CutVerdict CutTracker::PushWithLookahead(uint64_t seq, const SourceStats::Record
     const SourceStats::Record* extraAhead, int extraAheadCount,
     const EventSignals* precomputedPairEvents,
     PairEventsResolver pairResolver,
-    void* pairResolverCtx)
+    void* pairResolverCtx,
+    const uint64_t* extraAheadSeqs)
 {
     Entry next;
     next.seq = seq;
@@ -2203,8 +2619,13 @@ CutVerdict CutTracker::PushWithLookahead(uint64_t seq, const SourceStats::Record
             if (extraAhead != nullptr && extraAheadCount > 0) {
                 const int clamped = extraAheadCount < 2 ? extraAheadCount : 2;
                 for (int m = 0; m < clamped; ++m) {
+                    const uint64_t expectedSeq = seq + uint64_t(m + 1);
+                    if (expectedSeq <= seq)
+                        break;
+                    if (extraAheadSeqs != nullptr && extraAheadSeqs[m] != expectedSeq)
+                        break;
                     Entry& ex = extraEntries[extraCount];
-                    ex.seq = seq + uint64_t(m + 1);
+                    ex.seq = expectedSeq;
                     GridOf(extraAhead[m], &ex.grid);
                     ex.rec = extraAhead[m];
                     ex.blank = BlankOf(extraAhead[m]);
@@ -2431,18 +2852,22 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
     if (k->flat) {
         const uint32_t spreadPrevP4 = prev->rec.p99 > prev->rec.p01 ? prev->rec.p99 - prev->rec.p01 : 0u;
         if (!prev->flat || spreadPrevP4 > kBlackSpreadP4) {
+            const ActiveCellRect cr = UnionActiveCells(prev->grid, k->grid);
+            const int cArea = (cr.y1 - cr.y0) * (cr.x1 - cr.x0);
             double prevMean = 0.0, kMean = 0.0;
-            for (int y = 0; y < kGridH; ++y)
-                for (int x = 0; x < kGridW; ++x) {
+            for (int y = cr.y0; y < cr.y1; ++y)
+                for (int x = cr.x0; x < cr.x1; ++x) {
                     prevMean += prev->grid.g[y][x];
                     kMean += k->grid.g[y][x];
                 }
-            prevMean /= double(kGridH * kGridW);
-            kMean /= double(kGridH * kGridW);
+            if (cArea > 0) {
+                prevMean /= double(cArea);
+                kMean /= double(cArea);
+            }
             if (kMean < double(kFadeMaxBlack) && kMean < prevMean && (prevMean - kMean) < double(kFadeMaxStepCodes)) {
                 int brightened = 0;
-                for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
-                    for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x)
+                for (int y = cr.y0 + kLocalRadius; y < cr.y1 - kLocalRadius; ++y)
+                    for (int x = cr.x0 + kLocalRadius; x < cr.x1 - kLocalRadius; ++x)
                         if (k->grid.g[y][x] - prev->grid.g[y][x] > kFadeCellStepEps)
                             ++brightened;
                 if (brightened == 0) {
@@ -2451,12 +2876,7 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
                             return false;
                         if (curE->scored && curE->score.G == 0.0)
                             return false;
-                        double refA[kGridH][kGridW], curA[kGridH][kGridW];
-                        double vx = 0.0, vy = 0.0;
-                        AlignGridGuarded(refE->grid.g, curE->grid.g, kShiftRadius, refA, curA, &vx, &vy);
-                        GridFadeFit fit = FitGridFadeAligned(refA, curA, vx, vy);
-                        if (!fit.valid && (vx != 0.0 || vy != 0.0))
-                            fit = FitGridFadeAligned(refE->grid.g, curE->grid.g, 0.0, 0.0);
+                        const GridFadeFit fit = FitGridFadeGuardedMasked(refE->grid, curE->grid, kShiftRadius);
                         return fit.valid && fit.dir < 0 &&
                             fit.gain <= 1.0 / (1.0 + 1.0 / double(kFadeMaxDiv));
                     };
@@ -2471,24 +2891,28 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
     }
     // Emergence of a genuine brightening fade-in from flat dark/black: prev is flat dark (< kFadeMaxBlack),
     // prev -> k brightens monotonically within a single-frame fade step (< kFadeMaxStepCodes) with zero interior
-    // cells darkening > kFadeCellStepEps, and k -> ahead is a verified 576-cell affine brightening fade.
+    // cells darkening > kFadeCellStepEps, and k -> ahead is a verified affine brightening fade over active cells.
     if (prev->flat && ahead != nullptr && ahead->grid.valid) {
+        const ActiveCellRect er = UnionActiveCells(prev->grid, k->grid);
+        const int eArea = (er.y1 - er.y0) * (er.x1 - er.x0);
         double prevMean = 0.0, kMean = 0.0;
-        for (int y = 0; y < kGridH; ++y)
-            for (int x = 0; x < kGridW; ++x) {
+        for (int y = er.y0; y < er.y1; ++y)
+            for (int x = er.x0; x < er.x1; ++x) {
                 prevMean += prev->grid.g[y][x];
                 kMean += k->grid.g[y][x];
             }
-        prevMean /= double(kGridH * kGridW);
-        kMean /= double(kGridH * kGridW);
+        if (eArea > 0) {
+            prevMean /= double(eArea);
+            kMean /= double(eArea);
+        }
         if (prevMean < double(kFadeMaxBlack) && kMean > prevMean && (kMean - prevMean) < double(kFadeMaxStepCodes)) {
             int darkened = 0;
-            for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
-                for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x)
+            for (int y = er.y0 + kLocalRadius; y < er.y1 - kLocalRadius; ++y)
+                for (int x = er.x0 + kLocalRadius; x < er.x1 - kLocalRadius; ++x)
                     if (k->grid.g[y][x] - prev->grid.g[y][x] < -kFadeCellStepEps)
                         ++darkened;
             if (darkened == 0 && !(ahead->scored && ahead->score.G == 0.0)) {
-                const GridFadeFit aheadFit = FitGridFadeGrid(k->grid.g, ahead->grid.g, kShiftRadius);
+                const GridFadeFit aheadFit = FitGridFadeMasked(k->grid, ahead->grid, kShiftRadius);
                 // Duration-invariant emergence ratio from black (linear 2.0, BT.709 1.366, half-frame phase 1.258):
                 // require gain >= 1 + 1/kFadeMaxDiv (1.25) so hard cuts into dim shots with gentle +5..15% lighting rise stay cuts.
                 if (aheadFit.valid && aheadFit.dir > 0 && aheadFit.gain >= 1.0 + 1.0 / double(kFadeMaxDiv)) {
@@ -2521,6 +2945,9 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
         const int n = extraAheadCount < 2 ? extraAheadCount : 2;
         for (int m = 0; m < n; ++m) {
             const Entry& fut = extraAhead[m];
+            const uint64_t expectedSeq = k->seq + uint64_t(m + 2);
+            if (expectedSeq <= k->seq || fut.seq != expectedSeq)
+                break;
             if (fut.grid.valid && !fut.flat && StructureCorrelation(ref->grid, fut.grid) >= kSameStructure)
                 return true;
         }

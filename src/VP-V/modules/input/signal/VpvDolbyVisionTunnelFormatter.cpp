@@ -1487,6 +1487,16 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 	bool currentLooksLikeTunnel = rawLooksLikeTunnel;
 	if (!m_tunnelConfirmed)
 	{
+		if (counter < m_unconfirmedTunnelStartCounter)
+		{
+			// Counter moved backwards (stream loop / source reset without OnVideoState):
+			// re-arm the pre-lock hold state so a released SDR passthrough does not stick.
+			m_unconfirmedTunnelHold = false;
+			m_unconfirmedTunnelStartCounter = 0;
+			m_unconfirmedTunnelPictures = 0;
+			m_unconfirmedNonTunnelPictures = 0;
+			m_unconfirmedTunnelReleased = false;
+		}
 		if (!rawLooksLikeTunnel)
 		{
 			m_unconfirmedTunnelHold = false;
@@ -1505,11 +1515,16 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		else
 		{
 			m_unconfirmedNonTunnelPictures = 0;
-			if (!m_unconfirmedTunnelHold || counter < m_unconfirmedTunnelStartCounter)
+			if (!m_unconfirmedTunnelHold)
 			{
 				m_unconfirmedTunnelHold = true;
 				m_unconfirmedTunnelStartCounter = counter;
 				m_unconfirmedTunnelPictures = 0;
+				DebugLog::Log("Dolby Vision RGB tunnel: pre-lock hold outputting black for unconfirmed tunnel-like content (counter=%llu, hold limit=%llu pictures / %.2f s at %.3f Hz) until a CRC-valid header arrives",
+					static_cast<unsigned long long>(counter),
+					static_cast<unsigned long long>(m_unconfirmedHoldFrames),
+					static_cast<double>(m_unconfirmedHoldFrames) / m_frameRate,
+					m_frameRate);
 			}
 			++m_unconfirmedTunnelPictures;
 			const uint64_t counterSpan = counter - m_unconfirmedTunnelStartCounter + 1;

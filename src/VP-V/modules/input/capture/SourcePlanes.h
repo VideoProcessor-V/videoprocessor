@@ -124,6 +124,8 @@ namespace Vpv
 			static constexpr const char* kUnit = "input/capture (queue + early upload)";   // the catalog's P13 owner (ProductCatalog.h)
 			static constexpr size_t kMaxOffers = 4;   // frames one render frame may offer (A, B and two spare)
 			static constexpr size_t kMaxStageOffers = 8;   // stage pictures one render frame may offer (main + re-renders)
+			// Generation sentinel for matcher-uploaded P13 offers (must equal VpMotion::VectorEngine::kMatcherOfferGeneration).
+			static constexpr int64_t kMatcherOfferGeneration = -1;
 			// The variant axes of P13: the plane of a source frame, or a stage picture (stage, size, ordinal).
 			static constexpr uint32_t kAxes = VpSkeleton::VariantKey::kAxisPlane | VpSkeleton::VariantKey::kAxisStage
 				| VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisParam1;
@@ -421,6 +423,10 @@ namespace Vpv
 				if (!h)
 					return false;
 				std::lock_guard<std::mutex> lock(h->m);
+				// Reject stale non-matcher generations so KeepOfferedForSlot never pins an old render generation.
+				if (generation != kMatcherOfferGeneration &&
+					(generation < 0 || (h->lastGeneration != 0 && generation != h->lastGeneration)))
+					return false;
 				for (const std::shared_ptr<const SourcePlaneSet>& o : h->offers)
 				{
 					if (!o || o->seq != seq || o->generation != generation)

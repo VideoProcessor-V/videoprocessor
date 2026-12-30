@@ -1534,6 +1534,7 @@ if (tile < int(tiles) && g.y < ts) {
 			const std::string evidence = chainEst->EvidenceStatusText();
 			if (evidence != "evidence: off")
 				t += " | " + evidence;
+			t += " | " + SourceIdentity::Chain::StatusDetail::ChromaOriginStatusText();
 			std::string notice;
 			while (chainEst->TakeNotice(notice))   // one-time notices: the log, and the status line for 30 s
 			{
@@ -3151,6 +3152,9 @@ if (tile < int(tiles) && g.y < ts) {
 				suspiciousReason = "coding_unavailable";
 			if (!suspiciousReason.empty())
 			{
+				// Any config change (disable/re-enable, dir switch, env-dir revert) clears dedup so the new sink sees it.
+				if (suspiciousConfigGen.load(std::memory_order_acquire) != workerSuspiciousConfigGen)
+					lastSuspiciousReason.clear();
 				// Hardening: save only on change so persistent conditions (e.g. coding_unavailable) emit one file, not one per frame.
 				// Do NOT latch lastSuspiciousReason here; only latch after SaveBundle(...) succeeds below.
 				if (suspiciousReason != lastSuspiciousReason)
@@ -3204,10 +3208,12 @@ if (tile < int(tiles) && g.y < ts) {
 					if (!pendingOn)
 					{
 						suspiciousClipSaver.SetEnabled(false);
+						lastSuspiciousReason.clear();
 					}
 					else if (pendingDir != suspiciousClipsDir || !suspiciousClipSaver.Enabled())
 					{
 						suspiciousClipsDir = pendingDir;
+						lastSuspiciousReason.clear();
 						SourceIdentity::Diag::SuspiciousClipSettings cfg;
 						cfg.enabled = true;
 						cfg.localDir = pendingDir;
@@ -3239,14 +3245,16 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::SetSaveSuspiciousClips(bool enabled, const std::string& localDir)
 	{
 		const bool effective = enabled && !originalPathway.load(std::memory_order_acquire);
-		// Hardening: lock-free fast path on the per-frame render-thread call when nothing changed.
-		if (localDir.empty() && effective == saveSuspiciousClipsApplied.load(std::memory_order_acquire))
+		// Hardening: lock-free fast path on the per-frame render-thread call when off and already off.
+		// When effective is true and localDir is empty, always re-resolve env dir so clearing a prior explicit dir reverts cleanly.
+		if (!effective && !saveSuspiciousClipsApplied.load(std::memory_order_acquire))
 			return;
 		if (!effective)
 		{
 			{
 				std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
 				suspiciousClipsPendingEnabled = false;
+				suspiciousClipsPendingDir.clear();
 				suspiciousConfigGen.fetch_add(1u, std::memory_order_acq_rel);
 			}
 			saveSuspiciousClipsRequested.store(false, std::memory_order_release);

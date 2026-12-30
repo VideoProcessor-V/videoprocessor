@@ -266,7 +266,7 @@ namespace VpQueueTiming
 		if (recovered)
 		{
 			d.trigger = heldBacklog ? Trigger::HeldBacklog :
-				c.renderCycleMs >= VpQueueRules::RenderStallThresholdMs(c.captureRateHz) ? Trigger::RenderStall : Trigger::StaleAge;
+				c.renderCycleMs >= VpQueueRules::RenderStallThresholdMs(queueRateHz) ? Trigger::RenderStall : Trigger::StaleAge;
 			d.maxDrop = heldBacklog ? heldDrop : (std::numeric_limits<size_t>::max)();
 			d.restartsTiming = !heldBacklog;
 		}

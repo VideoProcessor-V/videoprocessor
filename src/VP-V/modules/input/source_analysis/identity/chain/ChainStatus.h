@@ -283,6 +283,7 @@ namespace SourceIdentity
 			}
 			if (!in.evidenceText.empty())
 				t += "  " + in.evidenceText + "\n";
+			t += "  " + ChromaOriginStatusText() + "\n";
 			return t;
 		}
 	}

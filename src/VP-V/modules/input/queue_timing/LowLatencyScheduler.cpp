@@ -83,6 +83,7 @@ namespace LowLatency
 		lastTargetVsyncTimeSeconds_ = 0.0;
 		phaseResidualRefreshes_ = 0.0;
 		lastVsyncIndex_ = 0;
+		lastVsyncDelta_ = 0;
 	}
 
 	void LowLatencyScheduler::Reset()
@@ -241,6 +242,7 @@ namespace LowLatency
 			lastTargetVsyncTimeSeconds_ = a.vsync0;
 			phaseResidualRefreshes_ = a.phi0;
 			lastVsyncIndex_ = 0;
+			lastVsyncDelta_ = 1;
 
 			slipPolicy_.NoteFrameEvaluated();
 
@@ -307,6 +309,7 @@ namespace LowLatency
 				lastTargetVsyncTimeSeconds_ = targetTime;
 				phaseResidualRefreshes_ = phi;
 				lastVsyncIndex_ = idx;
+				lastVsyncDelta_ = 1;
 				slipPolicy_.NoteFrameEvaluated();
 
 				out.anchored = true;
@@ -358,6 +361,7 @@ namespace LowLatency
 					segmentResidualSeconds_ = residualSeconds;
 					segmentPeriodSeconds_ = tDisp;
 					phaseResidualRefreshes_ = residualSeconds / tDisp;
+					lastVsyncDelta_ = 0;
 				}
 
 				// F180: derive the nominal vsync cadence step for slower-than-display sources so normal
@@ -413,6 +417,7 @@ namespace LowLatency
 					lastTargetVsyncTimeSeconds_ = nextTarget;
 					phaseResidualRefreshes_ = phiAfter;
 					lastVsyncIndex_ = nextIndex;
+					lastVsyncDelta_ = vsyncDelta;
 
 					out.anchored = false;
 					out.targetVsyncIndex = nextIndex;
@@ -450,11 +455,13 @@ namespace LowLatency
 					segmentResidualSeconds_ = phiAfter * tDisp;
 					segmentPeriodSeconds_ = tDisp;
 
+					const int64_t prevVsyncDelta = lastVsyncDelta_;
 					lastSourceTimeSeconds_ = in.sourceTimeSeconds;
 					lastIdealDisplayTimeSeconds_ = nextIdeal;
 					lastTargetVsyncTimeSeconds_ = nextTarget;
 					phaseResidualRefreshes_ = phiAfter;
 					lastVsyncIndex_ = nextIndex;
+					lastVsyncDelta_ = vsyncDelta;
 
 					out.anchored = false;
 					out.targetVsyncIndex = nextIndex;
@@ -472,10 +479,34 @@ namespace LowLatency
 					const int64_t maxNominalStep = (!nearIntegerCadence && rateRatio >= (1.0 + kHalfRefreshBoundary))
 						? static_cast<int64_t>(std::ceil(rateRatio - 1e-9))
 						: nominalStep;
+					// For near-half-integer fractional pulldown (e.g. 23.976->60 ratio=2.5025, nominal alternating
+					// 3:2 steps of {2, 3}), drift above N + 0.5 forces two consecutive maxNominalStep holds (a 3-3
+					// adjustment every ~200 frames). Surface and count that 1-refresh cadence slip while keeping
+					// repeatPriorVsyncs = 0 because vsyncDelta already holds the scheduled 3-refresh pulldown step.
+					const int64_t baseFloorStep = static_cast<int64_t>(std::floor(rateRatio));
+					const double halfExcess = rateRatio - (static_cast<double>(baseFloorStep) + kHalfRefreshBoundary);
+					const bool fractionalPulldownRepeatSlip = !nearIntegerCadence &&
+						baseFloorStep >= 1 &&
+						halfExcess > kPeriodRebaseRelativeEps &&
+						halfExcess < kSlipHysteresisRefreshes &&
+						vsyncDelta == maxNominalStep &&
+						prevVsyncDelta == maxNominalStep;
 					if (vsyncDelta <= maxNominalStep)
 					{
 						out.repeatPriorVsyncs = 0;
-						slipPolicy_.NoteFrameEvaluated();
+						if (fractionalPulldownRepeatSlip)
+						{
+							out.slip = slipPolicy_.Record(
+								SlipAction::Repeat,
+								SlipReason::SourceSlowerThanDisplay,
+								1u,
+								phi1to1);
+							out.diagnosticNote = FormatSlipReason(slipPolicy_.Counters());
+						}
+						else
+						{
+							slipPolicy_.NoteFrameEvaluated();
+						}
 					}
 					else
 					{
@@ -502,6 +533,7 @@ namespace LowLatency
 					lastTargetVsyncTimeSeconds_ = nextTarget;
 					phaseResidualRefreshes_ = phi1to1;
 					lastVsyncIndex_ = nextIndex;
+					lastVsyncDelta_ = nominalStep;
 
 					out.anchored = false;
 					out.targetVsyncIndex = nextIndex;

@@ -290,13 +290,16 @@ public:
         void* pairResolverCtx = nullptr);
     // S3 (F38): multi-frame look-ahead variant where extraAhead[0..extraAheadCount-1] hold upcoming
     // contiguous frames (seq+1, seq+2; up to 2 extra frames covering 2-frame and 3-frame flashes).
+    // When extraAheadSeqs is non-null, entry m is accepted only when extraAheadSeqs[m] == seq + (m + 1),
+    // stopping at the first gap so non-contiguous lookahead drops never silently cross a missing frame.
     // When available, suppresses BOTH flash entry and flash return; strictly causal 1-frame Push()
     // suppresses the flash-return cut once the return frame arrives.
     CutVerdict PushWithLookahead(uint64_t seq, const SourceStats::Record& rec,
         const SourceStats::Record* extraAhead, int extraAheadCount,
         const EventSignals* precomputedPairEvents = nullptr,
         PairEventsResolver pairResolver = nullptr,
-        void* pairResolverCtx = nullptr);
+        void* pairResolverCtx = nullptr,
+        const uint64_t* extraAheadSeqs = nullptr);
     CutVerdict Provisional(PairEventsResolver pairResolver = nullptr,
         void* pairResolverCtx = nullptr);
     uint64_t FadeBoundariesCompleted() const { return fadeBoundariesCompleted_; }

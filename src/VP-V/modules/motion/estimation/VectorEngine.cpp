@@ -318,7 +318,7 @@ namespace VpMotion
 						r.cause = VpSkeleton::AcquireCause::FrameReleased;
 						return r;
 					},
-					VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift,
+					VpFrameAnalysis::P1AcquireSource::kStreamExactTapMsbShift,
 					[memoHost](uint64_t seq, const VpvAnalysisLumaSource& src) {
 						Vpv::FrameAnalysis::OfferP1CpuSource(memoHost, seq, src);
 					}));

@@ -151,6 +151,7 @@ namespace LowLatency
 		double lastTargetVsyncTimeSeconds_ = 0.0;
 		double phaseResidualRefreshes_ = 0.0;
 		int64_t lastVsyncIndex_ = 0;
+		int64_t lastVsyncDelta_ = 0;
 		uint64_t resyncs_ = 0;
 		std::atomic<uint32_t> pendingDeferredDrops_{ 0u };
 		SlipPolicy slipPolicy_;

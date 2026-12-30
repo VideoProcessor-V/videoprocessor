@@ -311,18 +311,25 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		ImplState* const impl = implHold.get();
 		if (!impl || impl->pipelineSlots.OriginalPathway())
 			return false;
+		const auto producer = std::atomic_load(&impl->vectorEngine.motionProducer);
+		const bool motionRunning = producer && producer->Running();
+		const bool ledWanted = impl->dynamicDrive.WantedLookaheadFrames() > 0;
+		if (!motionRunning && !ledWanted)
+			return false;
 		if (requireMargin)
 		{
-			const unsigned long long walkCount =
-				impl->motionHandoffCount.load(std::memory_order_relaxed);
-			const double meanMotionMs = walkCount > 0
+			const unsigned long long walkCount = motionRunning
+				? impl->motionHandoffCount.load(std::memory_order_relaxed)
+				: 0;
+			const double meanMotionMs = (motionRunning && walkCount > 0)
 				? (impl->motionHandoffTotalMs.load(std::memory_order_relaxed) /
 					static_cast<double>(walkCount))
 				: 0.0;
-			// F20 S4: include measured Dynamic Drive look-ahead walk time in arrival-walk margin.
-			const unsigned long long ledCount =
-				impl->ledWalkCount.load(std::memory_order_relaxed);
-			const double meanLedMs = ledCount > 0
+			// F20 S4: include measured Dynamic Drive look-ahead walk time only when LED look-ahead is wanted.
+			const unsigned long long ledCount = ledWanted
+				? impl->ledWalkCount.load(std::memory_order_relaxed)
+				: 0;
+			const double meanLedMs = (ledWanted && ledCount > 0)
 				? (impl->ledWalkTotalMs.load(std::memory_order_relaxed) /
 					static_cast<double>(ledCount))
 				: 0.0;
@@ -333,11 +340,6 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 			if (!VpQueueTiming::ArrivalWalkHasTimeMargin(timeLeftMicros, totalMeanWalkMs, totalSamples))
 				return false;
 		}
-		const auto producer = std::atomic_load(&impl->vectorEngine.motionProducer);
-		const bool motionRunning = producer && producer->Running();
-		const bool ledWanted = impl->dynamicDrive.WantedLookaheadFrames() > 0;
-		if (!motionRunning && !ledWanted)
-			return false;
 		uint64_t newestSeq = 0;
 		size_t convertedReadyCount = 0;
 		for (const auto& qf : m_frameQueue)
@@ -351,12 +353,17 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 			if (qf.converted != nullptr)
 				++convertedReadyCount;
 		}
-		const uint64_t lastSubmitted = motionRunning ? producer->LastSubmitted() : newestSeq;
-		const bool shouldWalk = requireMargin
+		const bool motionShouldWalk = motionRunning && (requireMargin
 			? VpQueueRules::ShouldTriggerArrivalMotionWalk(
-				newestSeq, lastSubmitted, convertedReadyCount,
+				newestSeq, producer->LastSubmitted(), convertedReadyCount,
 				lastArrivalWalkedSeq, lastArrivalWalkedReady)
-			: (newestSeq > lastArrivalWalkedSeq || convertedReadyCount > lastArrivalWalkedReady);
+			: (newestSeq > lastArrivalWalkedSeq || convertedReadyCount > lastArrivalWalkedReady));
+		const bool ledShouldWalk = ledWanted && (requireMargin
+			? VpQueueRules::ShouldTriggerArrivalMotionWalk(
+				newestSeq, 0u, convertedReadyCount,
+				lastArrivalWalkedSeq, lastArrivalWalkedReady)
+			: (newestSeq > lastArrivalWalkedSeq || convertedReadyCount > lastArrivalWalkedReady));
+		const bool shouldWalk = motionShouldWalk || ledShouldWalk;
 		if (!shouldWalk)
 			return false;
 		lastArrivalWalkedSeq = newestSeq;

@@ -40,16 +40,26 @@ namespace VpFrameAnalysis
 		// A13: exact P1 tap shifts for the 8-bit engine view:
 		//   - shift 6 (10-bit taps, codes << 6): P1 = (a+b+c+d) << 4, top byte = (a+b+c+d) >> 4 = FinishEngine8(sum)
 		//   - shift 4 (12-bit DV tunnel taps, codes << 4): P1 = (a+b+c+d) << 2, top byte = (a+b+c+d) >> 6 (mean 12-bit code / 16)
+		//   - kStreamExactTapMsbShift (0xFF): derive each frame's exact expected shift from source.format rather than
+		//     hardcoding 6 for a mixed/unknown stream or silently allowlisting {4, 6} across mismatched callers.
 		static constexpr uint8_t kExactP1TapMsbShift = 6;
 		static constexpr uint8_t kExactP1Dv12TapMsbShift = 4;
-		static constexpr bool IsExactP1TapMsbShift(uint8_t shift)
+		static constexpr uint8_t kStreamExactTapMsbShift = 0xFF;
+		static constexpr bool IsExactP1TapMsbShiftFor(uint8_t shift, bool dv12Tunnel)
 		{
-			return shift == kExactP1TapMsbShift || shift == kExactP1Dv12TapMsbShift;
+			return shift == (dv12Tunnel ? kExactP1Dv12TapMsbShift : kExactP1TapMsbShift);
+		}
+		static inline uint8_t ExpectedTapMsbShiftFor(const VpvAnalysisLumaSource& source)
+		{
+			return source.format == Vpv::AnalysisLuma::kPackedDolbyVision422
+				? kExactP1Dv12TapMsbShift
+				: kExactP1TapMsbShift;
 		}
 
-		// `p1TapMsbShift`: the msbShift of the tap view the P1 behind `acquire` is built from (6 for 10-bit taps,
-		// 4 for 12-bit DV tunnel taps). Any other shift refuses every read before Acquire (counted OwnDecode).
-		explicit P1AcquireSource(AcquireFn acquire = AcquireFn(), uint8_t p1TapMsbShift = kExactP1TapMsbShift,
+		// `p1TapMsbShift`: the exact msbShift of the tap view the P1 behind `acquire` is built from (6 for non-DV 10-bit
+		// taps, 4 for packed DV 12-bit tunnel taps, or kStreamExactTapMsbShift to validate each frame against its true
+		// stream format law). Any mismatch or unsupported shift refuses the read before Acquire (counted OwnDecode).
+		explicit P1AcquireSource(AcquireFn acquire = AcquireFn(), uint8_t p1TapMsbShift = kStreamExactTapMsbShift,
 			OfferFn offer = OfferFn())
 			: m_acquire(std::move(acquire)), m_p1TapMsbShift(p1TapMsbShift), m_offer(std::move(offer)) {}
 		P1AcquireSource(const P1AcquireSource&) = delete;
@@ -75,7 +85,10 @@ namespace VpFrameAnalysis
 			how = VpSkeleton::P1ReadKind::None;
 			if (!m_acquire || source.width <= 0 || source.height <= 0)
 				return false;
-			if (!IsExactP1TapMsbShift(m_p1TapMsbShift))
+			const bool isDv12 = (source.format == Vpv::AnalysisLuma::kPackedDolbyVision422);
+			const uint8_t expectedShift = ExpectedTapMsbShiftFor(source);
+			const uint8_t declaredShift = (m_p1TapMsbShift == kStreamExactTapMsbShift) ? expectedShift : m_p1TapMsbShift;
+			if (!IsExactP1TapMsbShiftFor(declaredShift, isDv12))
 			{
 				m_ownDecode.fetch_add(1, std::memory_order_relaxed);
 				return false;
@@ -148,7 +161,7 @@ namespace VpFrameAnalysis
 
 	private:
 		AcquireFn m_acquire;
-		uint8_t m_p1TapMsbShift = kExactP1TapMsbShift;
+		uint8_t m_p1TapMsbShift = kStreamExactTapMsbShift;
 		OfferFn m_offer;
 		std::atomic<uint64_t> m_acquired{ 0 }, m_unread{ 0 }, m_ownDecode{ 0 }, m_filledAtRead{ 0 }, m_memoReused{ 0 }, m_released{ 0 };
 	};

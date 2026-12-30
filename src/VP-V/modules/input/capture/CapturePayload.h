@@ -182,10 +182,29 @@ namespace Vpv
 			EarlyPoolFullLatchResult result;
 			if (noSlot < lastSeen)
 			{
-				// Pool restarted externally: reset baseline safely without swallowing new faults.
+				// Pool restarted externally: reset baseline and immediately emit clear or new fault.
+				const uint64_t wasShown = shown;
 				lastSeen = noSlot;
-				lastIncMs = (noSlot > 0u) ? nowMs : 0u;
-				shown = 0u;
+				if (noSlot > 0u)
+				{
+					lastIncMs = nowMs;
+					shown = noSlot;
+					shownAtMs = nowMs;
+					result.emit = true;
+					result.publishedCount = noSlot;
+				}
+				else
+				{
+					lastIncMs = 0u;
+					shown = 0u;
+					if (wasShown != 0u)
+					{
+						shownAtMs = nowMs;
+						result.emit = true;
+						result.publishedCount = 0u;
+					}
+				}
+				return result;
 			}
 			if (noSlot > lastSeen)
 			{

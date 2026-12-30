@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace MotionAhead
 {
@@ -80,6 +81,7 @@ namespace MotionAhead
 			bool gapBefore = false;
 			bool forceBreakBefore = false;
 			bool queueGapBarrier = false;   // set by OnQueueEvent(Gap); never cleared by OnArrival dedup
+			uint64_t queueGapSeq = 0;       // gap frame seq this entry waits for (cleared once lastTakenSeq_ >= queueGapSeq)
 			bool steadySubRateGap = false;
 			bool filmUpdate = false;
 			bool pendingEpochBoundary = false;
@@ -243,9 +245,10 @@ namespace MotionAhead
 		std::atomic<uint64_t> onP1PublishedExceptions_{ 0 };
 
 		std::deque<Entry> entries_;
+		std::vector<uint64_t> pendingGapSeqs_;   // active QueueEvent::Gap seqs (> lastTakenSeq_) waiting for OnTaken
 
 		// Small ring for P1-published timestamps that arrive slightly ahead of MotionFeed::OnArrival.
-		struct EarlyP1Stamp { uint64_t seq = 0; int64_t qpc = 0; };
+		struct EarlyP1Stamp { uint64_t seq = 0; uint64_t gen = 0; int64_t qpc = 0; };
 		static constexpr size_t kEarlyP1Ring = 32;
 		std::array<EarlyP1Stamp, kEarlyP1Ring> earlyP1_{};
 

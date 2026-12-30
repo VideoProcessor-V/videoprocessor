@@ -8,6 +8,7 @@
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #if defined(_WIN64)
 #include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include "SourceUnpackGpu.h"
 #endif
 
@@ -262,10 +263,14 @@ namespace Vpv
 			std::shared_ptr<const SourcePlaneSet> set = SourcePlanes::Find(host, seq);
 			if (!set)
 				set = SourcePlanes::FindSlotKept(host, seq, SourcePlanes::CurrentGeneration(host));
-			// Reuse a slot-kept matcher offer (VectorEngine::kMatcherOfferGeneration == -1) rather than
-			// falling through to Case (ii) SourceRing GPU unpack and creating a duplicate texture for the same seq.
+			// Reuse a slot-kept matcher offer (SourcePlanes::kMatcherOfferGeneration == VectorEngine::kMatcherOfferGeneration)
+			// rather than falling through to Case (ii) SourceRing GPU unpack and creating a duplicate texture for the same seq.
+#if defined(_WIN64)
+			static_assert(SourcePlanes::kMatcherOfferGeneration == VpMotion::VectorEngine::kMatcherOfferGeneration,
+				"SourcePlanes::kMatcherOfferGeneration must match VectorEngine::kMatcherOfferGeneration");
+#endif
 			if (!set)
-				set = SourcePlanes::FindSlotKept(host, seq, int64_t(-1));
+				set = SourcePlanes::FindSlotKept(host, seq, SourcePlanes::kMatcherOfferGeneration);
 			if (set)
 			{
 				if (plane == 0 && set->rgb)

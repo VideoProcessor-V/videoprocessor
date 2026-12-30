@@ -568,13 +568,39 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             // Off-render-thread CPU read raced with an active AnalysisLane worker writing this slot
             // (Claimed/Writing): wait briefly unlocked (up to DelayBudget::kProcessingAllowanceMs = 8 ms,
             // matching P1CpuFill.cpp) so the caller adopts the published bytes with zero duplicate compute
-            // and zero spurious LanePending skips. Exit immediately if epoch/Clear advances mid-wait.
-            const auto deadline = std::chrono::steady_clock::now() +
-                std::chrono::microseconds(static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
+            // and zero spurious LanePending skips. Exit immediately if epoch/Clear advances or seq is dropped.
+            const auto waitAllowance = std::chrono::microseconds(
+                static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
+            const auto deadline = std::chrono::steady_clock::now() + waitAllowance;
+            // Progressive backoff derived from DelayBudget::kProcessingAllowanceMs (8 ms):
+            // 16 yields, then doubling sleep steps from allowance/32 (250 us) to allowance/4 (2 ms).
+            const auto initSleepStep = waitAllowance / 32;
+            const auto maxSleepStep = waitAllowance / 4;
+            constexpr uint32_t kMaxYieldIters = 16u;
+            auto sleepStep = initSleepStep;
+            uint32_t waitIter = 0u;
             while (s == LaneSlotSource::State::Pending
-                && epochAtomic_.load(std::memory_order_acquire) == waitEpoch
-                && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::yield();
+                && epochAtomic_.load(std::memory_order_acquire) == waitEpoch) {
+                if (seq != 0) {
+                    std::lock_guard<std::mutex> dg(mutex_);
+                    if (droppedSeqs_.count(seq) != 0)
+                        break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    break;
+                if (waitIter < kMaxYieldIters) {
+                    std::this_thread::yield();
+                } else {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+                    if (remaining.count() <= 0)
+                        break;
+                    const auto step = (sleepStep < remaining) ? sleepStep : remaining;
+                    std::this_thread::sleep_for(step);
+                    const auto doubled = sleepStep * 2;
+                    sleepStep = (doubled < maxSleepStep) ? doubled : maxSleepStep;
+                }
+                ++waitIter;
                 copy->clear();
                 s = fn(id, seq, copy.get());
             }
@@ -590,7 +616,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             r.cpu = copy->data();
             r.cpuBytes = copy->size();
             r.pin = copy;
-            Served(id);
+            ServedIfAtOrAfter(id, seq);
             return r;
         }
         const auto curIt = memo_.find(key);
@@ -617,7 +643,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             r.cpuBytes = rd.cpuBytes;
             r.gpu = rd.gpu;
             r.pin = rd.pin;
-            Served(id);
+            ServedIfAtOrAfter(id, seq);
             return r;
         }
         if (v.IsDefault() && s == LaneSlotSource::State::Pending)
@@ -664,7 +690,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                     ++c.aheadReused;   // an ahead fill reused once its frame renders (or later): the same spot
                     e->aheadReuseCounted = true;
                 }
-                Served(id);   // POD1-H6: clear stale lastCause_ on G2(b) cache hit so FallbackCatalog releases cleanly
+                ServedIfAtOrAfter(id, seq);   // POD1-H6: clear stale lastCause_ on G2(b) cache hit only when seq >= failed seq
                 return ResultOf(e, AcquireStatus::Reused);
             }
             // Declined for this frame: the same cause, the owner is not asked twice for one frame.
@@ -727,7 +753,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                 r.cpu = rd.cpu;
                 r.cpuBytes = rd.cpuBytes;
                 r.pin = rd.pin;
-                Served(id);
+                ServedIfAtOrAfter(id, seq);
                 return r;
             }
             return Fail(c, id, seq, AcquireCause::LanePending);   // told Ran but the slot is not readable yet: visible, retried
@@ -1036,7 +1062,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         ++c2.invalidatedRecompute;   // the frame was computed before the invalidation: counted apart
     cv_.notify_all();
     fillingGuard.Disarm();
-    Served(id);
+    ServedIfAtOrAfter(id, seq);
     if (!acquireUnitName.empty() && NoteThisFillLocked(key, zeroWorkView, viewedResource, e->epoch))
         NoteAcquireFill(acquireUnitName, seq, form, v, acquireCaller);   // compute-once detector 2 (B1 fold-in): recorded only when filled
     return ResultOf(e, AcquireStatus::FilledAtRead);

@@ -191,6 +191,16 @@ namespace Vpv
 					SyncRegistration(demand);
 				}
 
+				void NoteDv12Fallback()
+				{
+					dv12Fallbacks_.fetch_add(1, std::memory_order_relaxed);
+				}
+
+				uint64_t Dv12Fallbacks() const
+				{
+					return dv12Fallbacks_.load(std::memory_order_relaxed);
+				}
+
 				bool HasActiveDemand(const void* host) const
 				{
 					if (host == nullptr || shutdown_.load(std::memory_order_acquire))
@@ -340,21 +350,37 @@ namespace Vpv
 						}
 						// A13: ONE law for packed Dolby Vision tunnel P1 (12-bit ShareViewOf12, msbShift == 4),
 						// matching the analysis lane's tap view byte-for-byte for both limited and full range.
+						const bool isDv12 = (src.format == Vpv::AnalysisLuma::kPackedDolbyVision422);
 						VpSkeleton::SourceFrameView view;
 						bool haveView = false;
-						if (src.format == Vpv::AnalysisLuma::kPackedDolbyVision422)
+						bool dv12Fallback = false;
+						if (isDv12)
 						{
 							haveView = VpFrameAnalysis::ShareViewOf12(req.seq, src, view, req.host);
+							if (!haveView)
+							{
+								dv12Fallback = true;
+								self->NoteDv12Fallback();
+							}
 						}
 						if (!haveView)
 						{
 							VpFrameAnalysis::DecodeSharedLuma(src);
 							haveView = VpFrameAnalysis::SourceViewOf(src, view);
 						}
-						if (!haveView || !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShift(view.msbShift))
+						const bool dv12View = isDv12 && !dv12Fallback;
+						if (!haveView || !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShiftFor(view.msbShift, dv12View))
 						{
-							out.declineReason = "p1_cpu: source view unavailable";
+							out.declineReason = dv12Fallback
+								? "p1_cpu: dv12 ShareViewOf12 fell back to 10-bit DecodeSharedLuma; source view unavailable"
+								: "p1_cpu: source view unavailable";
 							return false;
+						}
+						if (dv12Fallback)
+						{
+							// Record the per-fill fallback reason on out as well as P1CpuState's OnStatus(Fallbacks) counter.
+							// Note: SourceViewOf12 already increments VpFrameAnalysis::DvTapRefusals() on refusal.
+							out.declineReason = "p1_cpu: dv12 ShareViewOf12 fell back to 10-bit DecodeSharedLuma";
 						}
 						const VpSkeleton::Dims dims{ view.width, view.height };
 						const size_t halfBytes = VpLaneProducts::HalfLumaBytes(dims);
@@ -457,6 +483,8 @@ namespace Vpv
 									out.bytes.clear();
 								}
 								bool waitTimedOut = false;
+								VpSkeleton::SlotWord wDiag = w;
+								uint64_t diagSeq = slotSeq;
 								if (slotSeq == req.seq &&
 									(w.state == VpSkeleton::SlotState::Claimed ||
 									 w.state == VpSkeleton::SlotState::Writing) &&
@@ -471,8 +499,18 @@ namespace Vpv
 									// immediately breaks the AB-BA cycle and publishes the slot.
 									const auto laneWait = memo.EnterLaneWait(
 										VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::Cpu);
-									const auto waitDeadline = std::chrono::steady_clock::now() +
-										std::chrono::microseconds(static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
+									const auto waitAllowance = std::chrono::microseconds(
+										static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
+									const auto waitDeadline = std::chrono::steady_clock::now() + waitAllowance;
+									// Progressive backoff derived from DelayBudget::kProcessingAllowanceMs (8 ms):
+									// yield briefly without OS timer overshoot (16 yields), then sleep with doubling
+									// steps from allowance/32 (250 us) up to allowance/4 (2 ms), clamped to remaining time.
+									const auto initSleepStep = waitAllowance / 32;
+									const auto maxSleepStep = waitAllowance / 4;
+									constexpr uint32_t kMaxYieldIters = 16u;
+									auto sleepStep = initSleepStep;
+									uint32_t waitIter = 0u;
+									bool waitExitedByBreak = false;
 									while (std::chrono::steady_clock::now() < waitDeadline)
 									{
 										if (lease.indicator != nullptr && lease.indicator->HandedOver())
@@ -484,8 +522,13 @@ namespace Vpv
 										}
 										const VpSkeleton::SlotWord wWait = set->WordFor(req.seq);
 										const uint64_t waitSeq = set->FrameOf(wWait);
+										wDiag = wWait;
+										diagSeq = waitSeq;
 										if (waitSeq != req.seq)
+										{
+											waitExitedByBreak = true;
 											break;
+										}
 										if (wWait.state == VpSkeleton::SlotState::Published ||
 											wWait.state == VpSkeleton::SlotState::Sealed ||
 											wWait.state == VpSkeleton::SlotState::Live ||
@@ -506,28 +549,62 @@ namespace Vpv
 											if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
 												return true;
 											out.bytes.clear();
+											waitExitedByBreak = true;
 											break;
 										}
 										if (wWait.state != VpSkeleton::SlotState::Claimed &&
 											wWait.state != VpSkeleton::SlotState::Writing)
 										{
+											waitExitedByBreak = true;
 											break;
 										}
-										SwitchToThread();
+										const auto now = std::chrono::steady_clock::now();
+										if (now >= waitDeadline)
+											break;
+										if (waitIter < kMaxYieldIters)
+										{
+											SwitchToThread();
+										}
+										else
+										{
+											const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(waitDeadline - now);
+											if (remaining.count() <= 0)
+												break;
+											std::this_thread::sleep_for(sleepStep < remaining ? sleepStep : remaining);
+											if (sleepStep < maxSleepStep)
+												sleepStep = (sleepStep * 2 < maxSleepStep) ? (sleepStep * 2) : maxSleepStep;
+										}
+										++waitIter;
 									}
-									if (std::chrono::steady_clock::now() >= waitDeadline)
-										waitTimedOut = true;
+									if (!waitExitedByBreak)
+									{
+										// Refresh snapshot after deadline exit so failure diagnostics never reflect stale pre-wait state.
+										wDiag = set->WordFor(req.seq);
+										diagSeq = set->FrameOf(wDiag);
+										if (diagSeq == req.seq &&
+											(wDiag.state == VpSkeleton::SlotState::Claimed ||
+											 wDiag.state == VpSkeleton::SlotState::Writing))
+										{
+											waitTimedOut = true;
+										}
+									}
 								}
-								if (slotSeq == req.seq &&
-									(w.state == VpSkeleton::SlotState::Claimed ||
-									 w.state == VpSkeleton::SlotState::Writing ||
-									 w.state == VpSkeleton::SlotState::Rejected ||
-									 w.state == VpSkeleton::SlotState::RejectedLaneOwned))
+								if (diagSeq == req.seq &&
+									(wDiag.state == VpSkeleton::SlotState::Claimed ||
+									 wDiag.state == VpSkeleton::SlotState::Writing))
 								{
 									out.lanePending = true;
 									out.declineReason = waitTimedOut
 										? "p1_cpu: lane wait timed out"
 										: "p1_cpu: lane writing slot";
+									return false;
+								}
+								if (diagSeq == req.seq &&
+									(wDiag.state == VpSkeleton::SlotState::Rejected ||
+									 wDiag.state == VpSkeleton::SlotState::RejectedLaneOwned))
+								{
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane slot rejected";
 									return false;
 								}
 								out.lanePending = true;
@@ -810,6 +887,7 @@ namespace Vpv
 				}
 
 				std::atomic<bool> shutdown_{ false };
+				std::atomic<uint64_t> dv12Fallbacks_{ 0 };
 
 				mutable std::mutex mutex_;   // leaf mutex: protects hosts_ and desiredDepth_ only
 				std::vector<HostEntry> hosts_;
@@ -871,6 +949,21 @@ namespace Vpv
 						return false;
 					state_->OnEntrance(c.host);
 					return false;
+				}
+
+				void OnStatus(const RE::Context& ctx, RE::StatusKind kind, std::vector<std::string>& lines,
+					const char*, const char*) override
+				{
+					if (kind != RE::StatusKind::Fallbacks || !state_)
+						return;
+					if (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
+						return;
+					const uint64_t n = state_->Dv12Fallbacks();
+					if (n != 0)
+					{
+						lines.push_back("p1_cpu: DV 12-bit ShareViewOf12 fell back to 10-bit DecodeSharedLuma ("
+							+ std::to_string(n) + " fill(s))");
+					}
 				}
 
 			private:

@@ -280,7 +280,7 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		s.dejudder->SetSkeletonMemo(realMemo.get(), 2u);
 		if (!s.dejudder->Estimate(makePlanes(1u), makePlanes(2u))) { out->errStep = 9; return -10; }
 		++s.vectorEngine.WorkCounters().matcherEstimates;
-		VpvHostAccess::OnEntrance(&hostTag, renderImage, target, image, 1u, 24.0, state, &emptyPayload, frame,
+		VpvHostAccess::OnEntrance(&hostTag, renderImage, target, image, 1u, 24.0, state, &emptyPayload, frame, // GENERAL-REF: synthetic grain-pin test export fixture rate
 			VideoConversionOverride::VIDEOCONVERSION_NONE);
 		VpvHostAccess::AfterRender(&hostTag, 1u, 1u, true, false, 0u);
 		s.vpvSettings.temporalDetail = "on";
@@ -325,7 +325,7 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 		for (uint64_t t = 2u; t < 2u + kMultiFramesWanted; ++t)
 		{
 			renderImage.planes[0].texture = lumaTex[t % 3u];
-			VpvHostAccess::OnEntrance(&hostTag, renderImage, target, image, t, 24.0, state, &emptyPayload, frame,
+			VpvHostAccess::OnEntrance(&hostTag, renderImage, target, image, t, 24.0, state, &emptyPayload, frame, // GENERAL-REF: synthetic grain-pin test export fixture rate
 				VideoConversionOverride::VIDEOCONVERSION_NONE);
 			offerSource(t);
 
@@ -352,7 +352,7 @@ int VpvHostAccess::RendererState::RunGrainPinHostForTest(void* outVoid, size_t o
 			}
 
 			GrainSplit::LevelGpu::TemporalFrameOffer offer;
-			offer.sourceHz = 24.0;
+			offer.sourceHz = 24.0; // GENERAL-REF: synthetic grain-pin test export fixture rate
 			offer.sourcePeriodMs = 1000.0 / 24.0;
 			offer.nowMs = static_cast<double>(t) * offer.sourcePeriodMs;
 			offer.queueAhead = 0;

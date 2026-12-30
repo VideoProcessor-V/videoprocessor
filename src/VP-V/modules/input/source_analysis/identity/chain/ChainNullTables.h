@@ -105,9 +105,10 @@ namespace SourceIdentity
 				return 0.5 * z0 * z0 - 0.5 * z1 * z1 + std::log(nul[c].sd / alt[c].sd);
 			}
 
-			// H3: exact analytic vertex x_min(c) where the convex two-Gaussian LLR parabola attains its global minimum.
-			// When s0 == s1 (denom <= 1e-12), the LLR is linear rather than convex-parabolic; returning nul[c].mean keeps
-			// MonotoneLogLikelihoodRatio finite, monotone non-increasing, and strictly negative on the positive tail.
+			// H3: exact analytic vertex x_min(c) where the convex two-Gaussian LLR parabola (s0 < s1, denom > 0) attains its global minimum.
+			// When s0 == s1 (linear, denom == 0) or s0 > s1 (concave downward, denom < 0, where the vertex would be a global maximum rather
+			// than a minimum) — or if denom is NaN — returning nul[c].mean keeps MonotoneLogLikelihoodRatio finite, monotone non-increasing,
+			// and strictly negative on the positive tail.
 			double StatAtMinimum(int c) const
 			{
 				if (c < 0 || c >= kNullClassCount)
@@ -117,7 +118,7 @@ namespace SourceIdentity
 				const double inv0 = 1.0 / (s0 * s0);
 				const double inv1 = 1.0 / (s1 * s1);
 				const double denom = inv0 - inv1;
-				if (denom <= 1e-12)
+				if (!(denom > 1e-12))
 					return nul[c].mean;
 				return (nul[c].mean * inv0 - alt[c].mean * inv1) / denom;
 			}

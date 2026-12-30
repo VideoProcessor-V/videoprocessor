@@ -42,6 +42,18 @@ namespace SourceIdentity
 			// whereas genuine 1/4 upscales collapse below 0.10 in the stopband above f_N(1/4).
 			constexpr double kHarmonicRollOffThreshold = 0.10;
 
+			// Caller-owned FFT/window cache for MeasureSubHarmonicHfBandRatio (guarded by procMutex; zero static/thread_local state).
+			struct HarmonicFftCache
+			{
+				int winLen = 0;
+				double winEnergy = 0.0;
+				VpCore::Radix2Fft::Plan plan;
+				std::vector<double> win;
+				std::vector<double> re;
+				std::vector<double> im;
+				std::vector<double> psd;
+			};
+
 			// SID-11: measures excess Hann-windowed segment PSD ratio between [1.05*f_N(nLo), 0.90*f_N(nHi)] and
 			// [0.15*f_N(nLo), 0.90*f_N(nLo)] using the shared U28 Radix2Fft (same normalization as InterlacedForensics.h:668).
 			// Returns 0.0 when the HF band fails the lineGateFactor^2 noise-floor gate or baseband energy is below floorP/16.
@@ -51,7 +63,7 @@ namespace SourceIdentity
 				int nHi,
 				double floorCodes,
 				double lineGateFactor,
-				std::vector<double>& scratch)
+				HarmonicFftCache& cache)
 			{
 				if (ls.count < 1 || ls.length < 64 || ls.axisLen < 64 ||
 					nLo <= 0 || nHi <= nLo || nHi >= ls.axisLen ||
@@ -82,27 +94,38 @@ namespace SourceIdentity
 				const int winLen = (std::min)(ls.length, fftN);
 				const size_t n = static_cast<size_t>(fftN);
 				const size_t psdLen = static_cast<size_t>(half + 1);
-				scratch.assign(5u * n + psdLen, 0.0);
-				double* win = scratch.data();
-				double* twRe = win + n;
-				double* twIm = twRe + n;
-				double* re = twIm + n;
-				double* im = re + n;
-				double* psd = im + n;
-
-				double winEnergy = 0.0;
-				for (int i = 0; i < winLen; ++i)
+				if (!cache.plan.Ensure(n))
+					return 0.0;
+				if (cache.re.size() != n)
 				{
-					const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(winLen));
-					win[static_cast<size_t>(i)] = w;
-					winEnergy += w * w;
+					cache.re.resize(n);
+					cache.im.resize(n);
 				}
-				if (!(winEnergy > 0.0))
+				cache.psd.assign(psdLen, 0.0);
+
+				if (cache.winLen != winLen || cache.win.size() != static_cast<size_t>(winLen))
+				{
+					cache.win.resize(static_cast<size_t>(winLen));
+					double energy = 0.0;
+					for (int i = 0; i < winLen; ++i)
+					{
+						const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(winLen));
+						cache.win[static_cast<size_t>(i)] = w;
+						energy += w * w;
+					}
+					cache.winEnergy = energy;
+					cache.winLen = winLen;
+				}
+				if (!(cache.winEnergy > 0.0))
 					return 0.0;
 
-				size_t bitRev[kSegPx];
-				VpCore::Radix2Fft::BuildBitReverse(n, bitRev);
-				VpCore::Radix2Fft::BuildStageTwiddles(n, twRe, twIm);
+				double* win = cache.win.data();
+				double* re = cache.re.data();
+				double* im = cache.im.data();
+				double* psd = cache.psd.data();
+				const size_t* bitRev = cache.plan.bitRev.data();
+				const double* twRe = cache.plan.twRe.data();
+				const double* twIm = cache.plan.twIm.data();
 
 				int totalSegs = 0;
 				for (int li = 0; li < ls.count; ++li)
@@ -133,7 +156,7 @@ namespace SourceIdentity
 				if (totalSegs <= 0)
 					return 0.0;
 
-				const double norm = winEnergy * static_cast<double>(totalSegs);
+				const double norm = cache.winEnergy * static_cast<double>(totalSegs);
 				double baseSum = 0.0;
 				for (int k = baseLo; k <= baseHi; ++k)
 					baseSum += psd[static_cast<size_t>(k)];
@@ -393,7 +416,7 @@ namespace SourceIdentity
 			StaticPatchWorkspace staticRankWs[2];
 			EwaJincWorkspace ewaJincWs;
 			std::vector<double> ewaPatchBuf;
-			std::vector<double> harmonicScratch;      // SID-11: hoisted FFT scratch for chain-alone sub-harmonic roll-off check
+			HarmonicFftCache harmonicFftCache;        // SID-11: cached FFT plan/twiddles/Hann window for sub-harmonic roll-off check
 			Governor gov;
 			EvidenceLog log;
 			Geometry::HeldState held;
@@ -3914,9 +3937,9 @@ namespace SourceIdentity
 							if (candN <= curN)
 								continue;
 							const double hfRatio = MeasureSubHarmonicHfBandRatio(
-								run[a].ls, curN, candN, floorCodes, cfg.evidence.lineGateFactor, harmonicScratch);
+								run[a].ls, curN, candN, floorCodes, cfg.evidence.lineGateFactor, harmonicFftCache);
 							uint32_t stepBits = 0u;
-							const int picked = DisambiguateSubHarmonicRollOff(nLo, candN, hfRatio, kHarmonicRollOffThreshold, stepBits);
+							const int picked = DisambiguateSubHarmonicRollOff(curN, candN, hfRatio, kHarmonicRollOffThreshold, stepBits);
 							if (picked == candN)
 							{
 								curN = candN;

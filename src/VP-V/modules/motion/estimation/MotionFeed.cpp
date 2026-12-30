@@ -77,6 +77,7 @@ namespace MotionAhead
 		earlyP1_.fill(EarlyP1Stamp{});
 		submittedRing_.fill(SubmittedStamp{});
 		submittedRingHead_ = 0;
+		pendingGapSeqs_.clear();
 	}
 
 	void MotionFeed::Attach(const void* host, std::shared_ptr<Producer> producer)
@@ -174,6 +175,8 @@ namespace MotionAhead
 			std::lock_guard<std::mutex> lock(mutex_);
 			const uint64_t prevGen = cfg_.generation;
 			cfg_ = cfg;
+			if (prevGen != 0 && (cfg_.generation == 0 || cfg_.generation < prevGen))
+				cfg_.generation = prevGen;   // never erase or roll stream generation backwards from a stale SyncConfig
 			configSynced_ = true;
 			if (cfg_.queueCapacity < 4)
 				cfg_.queueCapacity = 4;
@@ -268,8 +271,25 @@ namespace MotionAhead
 					{
 						// Pick up any early P1-published timestamp recorded before OnArrival entered.
 						const EarlyP1Stamp& stamp = earlyP1_[entry.seq % kEarlyP1Ring];
-						if (stamp.seq == entry.seq && stamp.qpc > 0 && entry.p1PublishedQpc == 0)
+						if (stamp.seq == entry.seq && (stamp.gen == 0 || stamp.gen == entry.generation) &&
+							stamp.qpc > 0 && entry.p1PublishedQpc == 0)
 							entry.p1PublishedQpc = stamp.qpc;
+
+						// Apply any active QueueEvent::Gap barrier whose gap frame has not yet been taken.
+						uint64_t matchGapSeq = 0;
+						for (uint64_t g : pendingGapSeqs_)
+						{
+							if (g > lastTakenSeq_ && g <= entry.seq && g > matchGapSeq)
+								matchGapSeq = g;
+						}
+						if (matchGapSeq > 0)
+						{
+							entry.queueGapBarrier = true;
+							if (matchGapSeq > entry.queueGapSeq)
+								entry.queueGapSeq = matchGapSeq;
+							if (entry.seq == matchGapSeq)
+								entry.gapBefore = true;
+						}
 
 						// Keep entries_ sorted strictly ascending by seq (oldest first).
 						if (entries_.empty() || entries_.back().seq < entry.seq)
@@ -313,16 +333,17 @@ namespace MotionAhead
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
 				++stats_.p1Signals;
-				earlyP1_[seq % kEarlyP1Ring] = EarlyP1Stamp{ seq, nowQpc };
+				earlyP1_[seq % kEarlyP1Ring] = EarlyP1Stamp{ seq, cfg_.generation, nowQpc };
 				if (closed_ || !producer_)
 					return;
 				for (Entry& e : entries_)
 				{
-					if (e.seq == seq && e.p1PublishedQpc == 0)
-					{
-						e.p1PublishedQpc = nowQpc;
-						break;
-					}
+					if (e.seq != seq || e.p1PublishedQpc != 0)
+						continue;
+					if (cfg_.generation != 0 && e.generation != cfg_.generation)
+						continue;
+					e.p1PublishedQpc = nowQpc;
+					break;
 				}
 				shouldPump = true;
 			}
@@ -370,6 +391,8 @@ namespace MotionAhead
 		bool shouldPump = false;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
+			if (generation != 0 && cfg_.generation != 0 && generation < cfg_.generation)
+				return;   // ignore delayed OnTaken for an older generation so stream state never rolls backwards
 			if (generation != 0 && cfg_.generation != generation)
 			{
 				cfg_.generation = generation;
@@ -379,6 +402,17 @@ namespace MotionAhead
 			else if (seq > lastTakenSeq_)
 			{
 				lastTakenSeq_ = seq;
+			}
+			bool clearedGap = false;
+			if (!pendingGapSeqs_.empty() && lastTakenSeq_ > 0)
+			{
+				const size_t before = pendingGapSeqs_.size();
+				pendingGapSeqs_.erase(
+					std::remove_if(pendingGapSeqs_.begin(), pendingGapSeqs_.end(),
+						[this](uint64_t g) { return g <= lastTakenSeq_; }),
+					pendingGapSeqs_.end());
+				if (pendingGapSeqs_.size() != before)
+					clearedGap = true;
 			}
 			while (!entries_.empty())
 			{
@@ -395,7 +429,7 @@ namespace MotionAhead
 				{
 					// Shown before it was handed over: the one drop for lateness before Submit.
 					++stats_.late;
-					if (front.waitedForP1)
+					if (front.waitedForP1 && !front.queueGapBarrier)
 					{
 						++stats_.p1LateDrops;
 						stats_.lastP1LateSeq = front.seq;
@@ -407,6 +441,20 @@ namespace MotionAhead
 					continue;
 				}
 				break;
+			}
+			for (Entry& e : entries_)
+			{
+				if (e.queueGapBarrier && e.queueGapSeq > 0 && e.queueGapSeq <= lastTakenSeq_)
+				{
+					e.queueGapBarrier = false;
+					e.queueGapSeq = 0;
+					clearedGap = true;
+				}
+			}
+			if (clearedGap)
+			{
+				prevKnown_ = false;
+				pendingForceBreak_ = true;
 			}
 			shouldPump = (!closed_ && producer_ != nullptr);
 			stats_.waiting = entries_.size();
@@ -435,14 +483,33 @@ namespace MotionAhead
 						entries_.pop_front();
 						++stats_.queueDropped;
 					}
+					if (!pendingGapSeqs_.empty())
+					{
+						pendingGapSeqs_.erase(
+							std::remove_if(pendingGapSeqs_.begin(), pendingGapSeqs_.end(),
+								[survivor](uint64_t g) { return g < survivor; }),
+							pendingGapSeqs_.end());
+					}
+					bool markedSurvivor = false;
 					for (Entry& e : entries_)
 					{
+						if (e.queueGapBarrier && e.queueGapSeq > 0 && e.queueGapSeq < survivor)
+						{
+							e.queueGapBarrier = false;
+							e.queueGapSeq = 0;
+						}
 						if (e.seq == survivor)
 						{
 							e.forceBreakBefore = true;
-							break;
+							markedSurvivor = true;
 						}
 					}
+					if (!markedSurvivor)
+						pendingForceBreak_ = true;
+				}
+				else
+				{
+					pendingForceBreak_ = true;
 				}
 				prevKnown_ = false;
 				break;
@@ -481,15 +548,32 @@ namespace MotionAhead
 				if (f.seq > 0)
 				{
 					const uint64_t gapSeq = static_cast<uint64_t>(f.seq);
-					for (Entry& e : entries_)
+					if (lastTakenSeq_ > 0 && gapSeq <= lastTakenSeq_)
 					{
-						if (e.seq >= gapSeq)
+						// Gap frame was already taken: never install a barrier that cannot be released.
+						if (lastSubmittedGen_ == cfg_.generation && gapSeq > lastSubmittedSeq_)
 						{
-							e.pendingEpochBoundary = true;
-							e.queueGapBarrier = true;
+							prevKnown_ = false;
+							pendingForceBreak_ = true;
 						}
-						if (e.seq == gapSeq)
-							e.gapBefore = true;
+					}
+					else
+					{
+						if (std::find(pendingGapSeqs_.begin(), pendingGapSeqs_.end(), gapSeq) == pendingGapSeqs_.end())
+							pendingGapSeqs_.push_back(gapSeq);
+						for (Entry& e : entries_)
+						{
+							if (cfg_.generation != 0 && e.generation != cfg_.generation)
+								continue;
+							if (e.seq >= gapSeq)
+							{
+								e.queueGapBarrier = true;
+								if (gapSeq > e.queueGapSeq)
+									e.queueGapSeq = gapSeq;
+							}
+							if (e.seq == gapSeq)
+								e.gapBefore = true;
+						}
 					}
 				}
 				else
@@ -725,7 +809,7 @@ namespace MotionAhead
 			if (lastTakenSeq_ > 0 && front.seq <= lastTakenSeq_)
 			{
 				++stats_.late;
-				if (front.waitedForP1)
+				if (front.waitedForP1 && !front.queueGapBarrier)
 				{
 					++stats_.p1LateDrops;
 					stats_.lastP1LateSeq = front.seq;
@@ -736,8 +820,26 @@ namespace MotionAhead
 				entries_.pop_front();
 				continue;
 			}
+			// Duplicate-submit guard & monotonicity accounting (T3 / T2 invariants) BEFORE popping.
+			bool inSubmittedRing = false;
+			for (const SubmittedStamp& s : submittedRing_)
+			{
+				if (s.seq == front.seq && s.gen == front.generation)
+				{
+					inSubmittedRing = true;
+					break;
+				}
+			}
+			if (inSubmittedRing)
+			{
+				++stats_.duplicateSubmits;
+				releasedOut.push_back(std::move(entries_.front()));
+				entries_.pop_front();
+				continue;
+			}
 			if (lastSubmittedGen_ == front.generation && front.seq <= lastSubmittedSeq_)
 			{
+				++stats_.nonMonotonicSubmits;
 				releasedOut.push_back(std::move(entries_.front()));
 				entries_.pop_front();
 				continue;
@@ -777,18 +879,6 @@ namespace MotionAhead
 					break;   // Unlock, run OfferP1CpuSource outside mutex_, mark Offered, then re-pump cleanly.
 				}
 			}
-
-			// Duplicate-submit guard & monotonicity accounting (T3 / T2 invariants).
-			for (const SubmittedStamp& s : submittedRing_)
-			{
-				if (s.seq == front.seq && s.gen == front.generation)
-				{
-					++stats_.duplicateSubmits;
-					break;
-				}
-			}
-			if (lastSubmittedGen_ == front.generation && front.seq <= lastSubmittedSeq_)
-				++stats_.nonMonotonicSubmits;
 
 			const bool havePrev = prevKnown_ && prevGen_ == front.generation;
 			const bool pendingBreak = pendingForceBreak_;

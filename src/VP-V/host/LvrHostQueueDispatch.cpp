@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -605,10 +606,13 @@ void VpvHostAccess::OnFrameDequeued(
 				true);
 			emittedOverflowGap = true;
 		}
-		if (!pendingDrops.empty())
+		if (!emittedOverflowGap && !pendingDrops.empty())
 		{
+			// Pending drops record only never-dequeued queue evictions (!dequeuedOnce), whereas Bill's
+			// m_sceneCorrectionDropCount increments after OnFrameDequeued on an already-dequeued frame.
+			// Never subtract driftDropDelta as a suffix from pendingDrops or adjacent queue drops are lost.
 			const std::vector<Vpv::QueueFlight::PendingDropChunk> chunks =
-				Vpv::QueueFlight::BuildPendingDropChunks(std::move(pendingDrops), sourceSequence, driftDropDelta);
+				Vpv::QueueFlight::BuildPendingDropChunks(std::move(pendingDrops), sourceSequence, 0u);
 			for (const Vpv::QueueFlight::PendingDropChunk& chunk : chunks)
 			{
 				RendererExtension::NotifyQueue(
@@ -620,12 +624,18 @@ void VpvHostAccess::OnFrameDequeued(
 					0u);
 			}
 		}
-		if (driftDropDelta > 0 && sourceSequence > 0)
+		if (!emittedOverflowGap && driftDropDelta > 0 && sourceSequence > 0)
 		{
+			const uint64_t driftSurvivor = (driftDropDelta == 1u &&
+				prevFrameGeneration == frameGeneration &&
+				prevSourceSequence > 0u &&
+				prevSourceSequence < sourceSequence)
+				? (prevSourceSequence + 1u)
+				: sourceSequence;
 			RendererExtension::NotifyQueue(
 				RendererExtension::QueueEvent::Drop,
 				s,
-				static_cast<int64_t>(sourceSequence),
+				static_cast<int64_t>(driftSurvivor),
 				0,
 				static_cast<uint32_t>((std::min<uint64_t>)(driftDropDelta, (std::numeric_limits<uint32_t>::max)())),
 				Vpv::Resync::kDropDriftDrop);
@@ -676,13 +686,27 @@ void VpvHostAccess::OnFrameDequeued(
 		s->vectorEngine.OnMotionFeedTaken(sourceSequence, s->motionValidity.StreamGeneration());
 		{
 			// Test seam (Part D1 T1): hold render thread per frame to prove P1-to-Submit runs independently off-thread.
-			char holdBuf[16] = {};
-			if (GetEnvironmentVariableA("VP_TEST_RENDER_HOLD_MS", holdBuf, sizeof(holdBuf)) > 0)
+			// Cache once per renderer instance/generation so steady-state Release playback performs zero env lookups.
+			static thread_local const ImplState* tl_holdImpl = nullptr;
+			static thread_local uint64_t tl_holdGen = 0;
+			static thread_local DWORD tl_holdMs = 0;
+			if (tl_holdImpl != s || tl_holdGen != frameGeneration ||
+				sourceSequence < prevSourceSequence ||
+				(sourceSequence <= 1u && !isRepeatDequeueOfSameFrame))
 			{
-				const int holdMs = std::atoi(holdBuf);
-				if (holdMs > 0 && holdMs <= 100)
-					Sleep(static_cast<DWORD>(holdMs));
+				tl_holdImpl = s;
+				tl_holdGen = frameGeneration;
+				tl_holdMs = 0;
+				char holdBuf[16] = {};
+				if (GetEnvironmentVariableA("VP_TEST_RENDER_HOLD_MS", holdBuf, sizeof(holdBuf)) > 0)
+				{
+					const int parsed = std::atoi(holdBuf);
+					if (parsed > 0 && parsed <= 100)
+						tl_holdMs = static_cast<DWORD>(parsed);
+				}
 			}
+			if (tl_holdMs > 0)
+				Sleep(tl_holdMs);
 		}
 		// S4: On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. Games target_frames = 2),
 		// if the pre-Begin preview-ahead walk could not submit frame N+1 because the skeleton lane's
@@ -728,6 +752,8 @@ void VpvHostAccess::OnFrameDequeued(
 					{
 						size_t nonRepeatValidCount = 0;
 						size_t nonRepeatGapCount = 0;
+						uint32_t commonGapFrames = 0;
+						bool uniformSubRateGap = true;
 						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 						{
 							const auto& q = r.m_frameQueue[index];
@@ -735,10 +761,29 @@ void VpvHostAccess::OnFrameDequeued(
 								continue;
 							++nonRepeatValidCount;
 							const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
-							if (metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore)
-								++nonRepeatGapCount;
+							if (metaIt == rs.m_queueFlight.frameMeta.end() || !metaIt->second.gapBefore)
+							{
+								uniformSubRateGap = false;
+								continue;
+							}
+							const auto& m = metaIt->second;
+							const bool isMissedFrameGap = m.gapFrames > 0u &&
+								m.gapCause != nullptr &&
+								std::strcmp(m.gapCause, "missed frames") == 0;
+							if (!isMissedFrameGap)
+							{
+								uniformSubRateGap = false;
+								continue;
+							}
+							if (commonGapFrames == 0u)
+								commonGapFrames = m.gapFrames;
+							else if (m.gapFrames != commonGapFrames)
+								uniformSubRateGap = false;
+							++nonRepeatGapCount;
 						}
-						retrySteadySubRate = (nonRepeatValidCount >= 2u && nonRepeatGapCount == nonRepeatValidCount);
+						retrySteadySubRate = (uniformSubRateGap &&
+							nonRepeatValidCount >= 3u &&
+							nonRepeatGapCount == nonRepeatValidCount);
 						VideoStateComPtr prevState = state;
 						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 						{
@@ -1994,7 +2039,7 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 			const int64_t nowQpc = PerformanceCounterNow();
 			if (nowQpc <= 0)
 				return -1;
-			vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>((budgetMs + 4.0 * periodMs + 50.0) * freqPerMs + 0.5);
+			vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>((budgetMs + 4.0 * periodMs + 50.0) * freqPerMs + 0.5); // GENERAL-REF: synthetic stale-backlog test margin above budget + 4*T
 			rs.m_queueFlight.dequeuedRenderInFlight = true;
 			rs.m_queueFlight.dequeuedCadenceRepeatInFlight = false;
 			rs.m_queueFlight.dequeuedMeasuredRateHz = hz;
@@ -2018,7 +2063,7 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 			const int64_t nowQpc = PerformanceCounterNow();
 			if (nowQpc <= 0)
 				return -1;
-			vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>((budgetMs + 4.0 * periodMs + 50.0) * freqPerMs + 0.5);
+			vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>((budgetMs + 4.0 * periodMs + 50.0) * freqPerMs + 0.5); // GENERAL-REF: synthetic stale-backlog test margin above budget + 4*T
 			rs.m_queueFlight.dequeuedRenderInFlight = true;
 			rs.m_queueFlight.dequeuedCadenceRepeatInFlight = false;
 			rs.m_queueFlight.dequeuedMeasuredRateHz = hz;
@@ -2150,11 +2195,11 @@ int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) 
 				runDequeueGap(hz, 15.0, false, 0u, skipWithDraw, gapWithDraw);
 				runDequeueGap(hz, 0.0, false, 0u, skipZeroDraw, gapZeroDraw);
 				// Closing R2 follow-up: 23.976 Hz (measured rate) must also allow a 3-frame gap (MaxSpanFrames == 4).
-				runDequeueGap(23.976, 0.0, false, 0u, skipAt23976, gapAt23976);
+				runDequeueGap(23.976, 0.0, false, 0u, skipAt23976, gapAt23976); // GENERAL-REF: NTSC film test fixture rate for F43 export
 				// Closing R2 follow-up: active time-delay hold overrides configured m_frameQueueDesiredDepth=3:
 				// hold target 4 allows gap=3 + 15 ms draw (budget 4*T), while hold target 2 skips gap=3 even at 0 ms draw.
-				runDequeueGap(23.976, 15.0, true, 4u, skipHold4, gapHold4);
-				runDequeueGap(23.976, 0.0, true, 2u, skipHold2, gapHold2);
+				runDequeueGap(23.976, 15.0, true, 4u, skipHold4, gapHold4); // GENERAL-REF: NTSC film test fixture rate for F43 export
+				runDequeueGap(23.976, 0.0, true, 2u, skipHold2, gapHold2); // GENERAL-REF: NTSC film test fixture rate for F43 export
 				{
 					std::lock_guard<std::mutex> hg(rs.m_queueHoldMutex);
 					rs.m_queueHold = QueueHold{};
