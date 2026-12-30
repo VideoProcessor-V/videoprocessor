@@ -1348,12 +1348,19 @@ if (q.x < size.x && q.y < size.y) {
 			motion.field && motion.frameTrust && !motion.nls.valid &&
 			motion.sourceCrop.x1 > motion.sourceCrop.x0 && motion.sourceCrop.y1 > motion.sourceCrop.y0;
 		halfFloatPicture = false;
+		const bool taFixedArm = (testArm == AdaptiveDownscale::TestArm::FixedShrink) && !upscale.on;
+		const bool taEnlargeArm = (testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid ||
+			testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure) && upscale.on;
+		const bool taEnlargePureMode = (testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure) && upscale.on;
+		const bool useTestArm = taFixedArm || taEnlargeArm;
+		const bool skipEdgeAlloc = oneAxisUpscale || taEnlargePureMode;
+		const bool skipStateAlloc = (oneAxisUpscale && !oneAxisStabilise) || taEnlargePureMode;
 		const bool hadValidState = (state != nullptr && state->params.w == 1 && state->params.h == 1 &&
 			state->params.storable && state->params.sampleable &&
 			state->params.format != nullptr && state->params.format->num_components == 4 &&
 			state->params.format->component_depth[0] >= 32);
-		if ((!oneAxisUpscale && !Ensure(gpu, edge, w, h, 1, 16, false, true)) ||
-			((!oneAxisUpscale || oneAxisStabilise) && !Ensure(gpu, state, 1, 1, 4, 32, false, false)))
+		if ((!skipEdgeAlloc && !Ensure(gpu, edge, w, h, 1, 16, false, true)) ||
+			(!skipStateAlloc && !Ensure(gpu, state, 1, 1, 4, 32, false, false)))
 		{
 			++failures;
 			return unchanged;
@@ -1363,10 +1370,6 @@ if (q.x < size.x && q.y < size.y) {
 		const pl_color_system lumaSystem = p->orig_repr ? p->orig_repr->sys : p->repr.sys;
 		const pl_color_primaries lumaPrimaries = p->orig_color ? p->orig_color->primaries : p->color.primaries;
 		domain = MeasureDomainFor(p->color, lumaSystem, lumaPrimaries);
-		const bool taFixedArm = (testArm == AdaptiveDownscale::TestArm::FixedShrink) && !upscale.on;
-		const bool taEnlargeArm = (testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargeHybrid ||
-			testArm == AdaptiveDownscale::TestArm::Kaiser8EnlargePure) && upscale.on;
-		const bool useTestArm = taFixedArm || taEnlargeArm;
 		const double ratioX = (sx1 - sx0) / (std::max)(1, dw), ratioY = (sy1 - sy0) / (std::max)(1, dh);
 		const bool unequal = (std::max)(ratioX, ratioY) > 1.1 * (std::max)(1e-6, (std::min)(ratioX, ratioY));
 		if (useTestArm)
@@ -1530,12 +1533,18 @@ if (q.x < size.x && q.y < size.y) {
 					stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 				}
 				// 4. 8-3: the temporal grain map (downscale only; reads state.a > 1.5 cut flag).
-				if (!upscale.on && !UpdateMap(p->dispatch, doAdvance))
+				// Test-build-only hybrid scaler arms strictly forbid motion vectors (UpdateMap advects along grainField.field).
+				if (!upscale.on && !useTestArm && !UpdateMap(p->dispatch, doAdvance))
 					++failures;
 				// The motion-adapted factor map (reads state.a > 1.5 cut flag).
 				// Test-build-only hybrid scaler arms strictly force motion strength to 0 (no vectors).
 				if (!useTestArm && !UpdateMotionMap(p->dispatch, doAdvance))
 					++failures;
+				if (useTestArm)
+				{
+					mapState = MapState::Off;
+					motionState = MotionState::Off;
+				}
 			}
 		}
 
@@ -2617,12 +2626,9 @@ if (q.x < size.x && q.y < size.y) {
 				rsx0, rsy0, rsx1, rsy1, dw, dh, 1, 2.0, 1.0, 1.0, 0.0,
 				HybridScalerArm::kEnlargeAntiring))
 				return false;
+			// Area box resampling for BTB/WTW carry (matches model.py:116 carry(o, x) and FixedShrink).
 			if (!TaOrtho2DPass(gpu, p->dispatch, taSrcCarry, taTmp, taCarryOut, 0, 0, w, h,
-				rsx0, rsy0, rsx1, rsy1, dw, dh, pure ? 2 : 1,
-				pure ? static_cast<double>(HybridScalerArm::kKaiser8Radius) : 2.0, 1.0,
-				pure ? HybridScalerArm::kKaiser8Cut : 1.0,
-				pure ? HybridScalerArm::kKaiser8Beta : 0.0,
-				HybridScalerArm::kEnlargeAntiring))
+				rsx0, rsy0, rsx1, rsy1, dw, dh, 3, 0.5, 1.0, 1.0, 0.0, 0.0))
 				return false;
 		}
 		else
@@ -2666,7 +2672,8 @@ if (q.x < size.x && q.y < size.y) {
 		const float gdMode = (p->color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f : (domain.mode >= 0.5f ? 2.0f : 0.0f);
 		const bool grainPublished = !taEnlargePure && grainLevel.level != nullptr;
 		const bool grainHasOrigin = grainPublished && (grainLevel.originPx[0] != 0 || grainLevel.originPx[1] != 0);
-		const bool useMap = taFixedMode && mapState == MapState::Used && mapReady && mapSequence == sequence;
+		// Order B test-build arms strictly forbid motion vectors; never bind the vector-advected temporal grain map.
+		const bool useMap = false;
 		const bool useMapNls = useMap && mapNls.valid;
 		const bool useGrainLevelNls = grainPublished && grainLevel.nls.valid;
 		const bool anyNlsHelper = useMapNls || useGrainLevelNls;

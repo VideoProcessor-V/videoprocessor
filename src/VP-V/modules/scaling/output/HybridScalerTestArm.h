@@ -24,6 +24,14 @@
 //   ST 2084 PQ maps code [0, 1] <-> linear [0, 1] where 1.0 = 10000 nits.
 //   libplacebo PL_COLOR_TRC_LINEAR maps 203 nits (ITU-R BT.2408 diffuse white) <-> 1.0.
 //   Scaling factor: kPqRefWhiteScale = 203.0 / 10000.0 (exact, matches HybridBlend.h & AdaptiveDownscale.cpp).
+//
+// Test-build transfer & domain notes:
+//   - Transfer assumption: test-build arms explicitly handle SDR sRGB and HDR ST 2084 PQ only; any other
+//     input transfer (e.g. HLG, BT.1886, linear-camera) is treated as sRGB in this test-build harness.
+//   - Linear-mode Kaiser8Enlarge* asymmetry: code-space ringing is evaluated in [0, 1] (with out-of-range
+//     BTB/WTW carried separately via exact area resampling matching model.py:116), and hs_lin_val clamps
+//     negative code-space ringing at 0.0 when converting back to linear light. Signal/gamma mode runs
+//     directly on unclipped code values and therefore keeps negative ringing unclamped for BTB.
 #pragma once
 
 #include <VP-V/modules/scaling/shared/KernelTable.h>
@@ -139,7 +147,7 @@ namespace AdaptiveDownscale
 			i1 = static_cast<int>(std::floor(c + r - 1e-6));
 			if (i1 < i0)
 			{
-				const int mid = static_cast<int>(std::llround(c));
+				const int mid = static_cast<int>(std::floor(c + 0.5));
 				i0 = mid;
 				i1 = mid;
 			}
