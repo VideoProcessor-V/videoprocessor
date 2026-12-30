@@ -467,7 +467,9 @@ namespace SourceResolutionRaiseConfirmTestsNs
 				return r;
 			};
 
-			const SourceResolution::FrameReading probe = makeSpecReading(0.800, 100, 0.70);
+			// Knee at 0.86 (bin 55 of 64): sits inside DetailAbove's above-band [50..62] for 0.667,
+			// but below the above-band [56..62] for 0.750 and [59..62] for 0.800.
+			const SourceResolution::FrameReading probe = makeSpecReading(0.800, 100, 0.86);
 			const double dAt0667 = SourceResolution::DetailAbove(probe, 0.667);
 			const double dAt0750 = SourceResolution::DetailAbove(probe, 0.750);
 			const double dAt0800 = SourceResolution::DetailAbove(probe, 0.800);
@@ -485,11 +487,11 @@ namespace SourceResolutionRaiseConfirmTestsNs
 			double now = 0.0;
 			EstablishDeclared(t, 0.5, idx, now);
 
-			t.Update(makeSpecReading(0.667, idx++, 0.70), now);
+			t.Update(makeSpecReading(0.667, idx++, 0.86), now);
 			now += 0.5;
-			t.Update(makeSpecReading(0.750, idx++, 0.70), now);
+			t.Update(makeSpecReading(0.750, idx++, 0.86), now);
 			now += 0.5;
-			t.Update(makeSpecReading(0.800, idx++, 0.70), now);
+			t.Update(makeSpecReading(0.800, idx++, 0.86), now);
 			Assert::AreEqual(0.667, t.Ratio(), 1e-6,
 				L"L5: 0.667 -> 0.750 -> 0.800 confirms cleanly at conservative lower bound 0.667");
 			// H1/L5 discriminating assertions: pre-fix stored raw ratio (0.800) and raw DetailAbove(0.800),

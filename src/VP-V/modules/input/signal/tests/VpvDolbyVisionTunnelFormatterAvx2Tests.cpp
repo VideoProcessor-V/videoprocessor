@@ -799,10 +799,22 @@ namespace Tests
 			Assert::IsFalse(lockedMd.allowSdrFallback, L"F82 locked Cue 2 precondition: locked DV blocks SDR fallback");
 
 			// 2. Feed header-less tunnel black across > 2 s (61 source pictures > 48-frame SDR exit window):
-			//    Cue 2 remains active while m_tunnelConfirmed is true, holding black and preventing SDR exit.
-			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
+			//    Frame 2 is still inside the 24-frame DM packet-loss retention window (AnalyzeFrame returns PICTURE
+			//    with reusedPreviousDm=true while GetVpvDolbyVisionMetadata() sets requiresBlackFrame=true and
+			//    blocks SDR fallback); by frame 62 (> 24 frames lost), expired DM returns BLACK while Cue 2 holds
+			//    requiresBlackFrame and blocks SDR exit as long as m_tunnelConfirmed is true.
+			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE),
 				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 2u, 0, nullptr))),
-				L"F82 locked Cue 2: header-less tunnel black frame 2 must return BLACK");
+				L"F82 locked Cue 2: header-less frame 2 inside 24-frame DM retention window returns PICTURE");
+			const VpvDolbyVisionMetadata frame2Md = fmt.GetVpvDolbyVisionMetadata();
+			Assert::IsTrue(frame2Md.valid,
+				L"F82 locked Cue 2: frame 2 inside 24-frame retention window keeps retained DM valid");
+			Assert::IsTrue(frame2Md.reusedPreviousDm,
+				L"F82 locked Cue 2: frame 2 without header must report reusedPreviousDm");
+			Assert::IsTrue(frame2Md.requiresBlackFrame,
+				L"F82 locked Cue 2: header-less frame 2 must still set requiresBlackFrame=true");
+			Assert::IsFalse(frame2Md.allowSdrFallback,
+				L"F82 locked Cue 2: locked tunnel frame 2 must block SDR fallback");
 			Assert::AreEqual(static_cast<int>(VpvDolbyVisionTunnelFormatter::FrameResult::BLACK),
 				static_cast<int>(fmt.AnalyzeFrame(VideoFrame(tunnelBlack.data(), 62u, 0, nullptr))),
 				L"F82 locked Cue 2: header-less tunnel black frame 62 must return BLACK");

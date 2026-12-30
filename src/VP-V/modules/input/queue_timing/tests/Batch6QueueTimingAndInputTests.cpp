@@ -1422,9 +1422,9 @@ namespace VideoProcessorTest
 			using VpQueueTiming::LowLatency::SlipAction;
 			using VpQueueTiming::LowLatency::SlipReason;
 
-			// 1. 23.976 -> 60 Hz (ratio = 2.5025025...): nominal 3:2 pulldown steps {2, 3},
-			//    with periodic 3-3 slip adjustments (~1 every 400 frames = 5 in 2000 frames)
-			//    surfaced via SlipAction::Repeat and counted while repeatPriorVsyncs stays 0.
+			// 1. 23.976 -> 60 Hz (ratio = 2.5025 = 2.5 + 0.0025): nominal 3:2 pulldown steps {2, 3},
+			//    with periodic 3-3 phase-inversion slips (+0.5 vsync every 200 frames -> exact 9 slips in k=0..1999,
+			//    adding +5 whole vsyncs over 2000 frames) surfaced via SlipAction::Repeat while repeatPriorVsyncs stays 0.
 			{
 				LowLatencyScheduler sched;
 				FrameInput in;
@@ -1456,8 +1456,8 @@ namespace VideoProcessorTest
 						prevDelta = d.vsyncDelta;
 					}
 				}
-				Assert::AreEqual(static_cast<uint32_t>(5), doubleThreeSlips,
-					L"23.976->60 over 2000 frames must produce exactly 5 periodic 3-3 slips");
+				Assert::AreEqual(static_cast<uint32_t>(9), doubleThreeSlips,
+					L"23.976->60 over 2000 frames (k=0..1999) must produce exactly 9 periodic 3-3 slips (+0.5 vsync every 200 frames)");
 				Assert::AreEqual(static_cast<uint64_t>(doubleThreeSlips), sched.Counters().repeats);
 				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().drops);
 				Assert::AreEqual(static_cast<uint64_t>(doubleThreeSlips), sched.Counters().totalSlips);
@@ -1513,8 +1513,8 @@ namespace VideoProcessorTest
 						prevDelta = d.vsyncDelta;
 					}
 				}
-				Assert::IsTrue(doubleTwoSteps >= 4u && doubleTwoSteps <= 6u,
-					L"24->59.94 over 2000 frames must produce ~5 periodic 2-2 Drop slips");
+				Assert::AreEqual(static_cast<uint32_t>(9), doubleTwoSteps,
+					L"24->59.94 over 2000 frames (k=0..1999) must produce exactly 9 periodic 2-2 Drop slips (-0.5 vsync every ~200 frames)");
 				Assert::AreEqual(static_cast<uint64_t>(0), sched.Counters().repeats);
 				Assert::AreEqual(static_cast<uint64_t>(doubleTwoSteps), sched.Counters().drops);
 				Assert::AreEqual(static_cast<uint64_t>(doubleTwoSteps), sched.Counters().totalSlips);

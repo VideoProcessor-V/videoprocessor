@@ -461,7 +461,7 @@ namespace QueueWindowTestsNs
 			p10Fill.aheadDepth = 4;
 			p10Fill.historyFrames = 0;
 			p10Fill.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
-			memo.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill);
+			Assert::IsTrue(memo.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill) == SkeletonMemo::Registration::Registered);
 
 			OwnerFill p10dFill;
 			p10dFill.reserveBytes = kDPlaneR32f;
@@ -471,7 +471,7 @@ namespace QueueWindowTestsNs
 			p10dFill.aheadDepth = 4;
 			p10dFill.historyFrames = 8;
 			p10dFill.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
-			memo.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split_d", p10dFill);
+			Assert::IsTrue(memo.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split", p10dFill) == SkeletonMemo::Registration::Registered);
 
 			// Compute exact budget for 2 ahead frames at Compact + D (above 0-ahead base).
 			const uint64_t baseBackBytes = uint64_t(w.back) * (kRenderSplitFull2x + kDPlaneR32f);
@@ -519,8 +519,8 @@ namespace QueueWindowTestsNs
 			// under the exact same grantBytes.
 			SkeletonMemo uncompacted;
 			p10Fill.aheadReserveBytes = 0u;
-			uncompacted.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill);
-			uncompacted.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split_d", p10dFill);
+			Assert::IsTrue(uncompacted.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, "repair/grain_split", p10Fill) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(uncompacted.RegisterOwnerFill(kP10dSingleSplitD, AcquireForm::Gpu, "repair/grain_split", p10dFill) == SkeletonMemo::Registration::Registered);
 			uncompacted.SetGpuBudget(true, grantFor2Ahead);
 			const AheadPlan negPlan = PlanAheadLadder(uncompacted.MakeAheadNeed(w, QueueMode::Normal, nullptr));
 			uint16_t negP10Depth = 99u;

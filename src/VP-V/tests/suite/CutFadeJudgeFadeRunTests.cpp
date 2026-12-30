@@ -3868,8 +3868,11 @@ namespace CutFadeJudgeFadeRunTestsNs
 			constexpr uint32_t kActiveY1 = kH - kBarRows;
 			constexpr uint32_t kActiveH = kActiveY1 - kActiveY0;
 
+			// Realistic slightly elevated static letterbox bar matte (does not fade with active picture) so an
+			// unmasked run sees 40% non-fading bar cells while the bar-masked active rect matches active-only.
+			constexpr uint16_t kStaticBarMatte = static_cast<uint16_t>(kBlack + 2560);
 			auto makeLetterboxRecord = [&](double gain, uint32_t k, bool setBarRect) -> Record {
-				std::vector<uint16_t> half(size_t(kW) * kH, static_cast<uint16_t>(kBlack));
+				std::vector<uint16_t> half(size_t(kW) * kH, kStaticBarMatte);
 				for (uint32_t y = kActiveY0; y < kActiveY1; ++y)
 				{
 					for (uint32_t x = 0; x < kW; ++x)
@@ -3970,7 +3973,7 @@ namespace CutFadeJudgeFadeRunTestsNs
 			Assert::IsTrue(diffMasked > diffUnmasked * 1.35,
 				L"H2 negative control: unmasked 40% black bars must measurably dilute MeanCellDifference vs masked active rect");
 			Assert::IsTrue(unmaskedHits < maskedHits,
-				L"H3: unmasked 40% static black bars must degrade fade detection inside Play() vs bar-masked active rect");
+				L"H3: unmasked 40% static elevated-matte bars must degrade fade detection inside Play() vs bar-masked active rect");
 		}
 	};
 }

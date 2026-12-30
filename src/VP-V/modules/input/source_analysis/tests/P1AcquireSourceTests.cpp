@@ -1941,7 +1941,7 @@ namespace P1AcquireSourceTestsNs
 				bool sawDv12Fallback = false;
 				for (const std::string& line : statusLines)
 				{
-					if (line.find("DV 12-bit ShareViewOf12 refused; declined fill") != std::string::npos)
+					if (line.find("DV 12-bit tap refused (ShareViewOf12 failed or msbShift mismatch); declined fill") != std::string::npos)
 						sawDv12Fallback = true;
 				}
 				Assert::IsTrue(sawDv12Fallback,
