@@ -638,15 +638,20 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	self.earlyGuardBlocked.store(!decision.early, std::memory_order_release);
 	if (!decision.early)
 	{
-		self.earlyOpenAllowed.store(false, std::memory_order_release);
-		VpvDrainEarlyUploadWorker(&self);
-		self.earlyOpenPending.store(false, std::memory_order_release);
-		self.earlyOpenFailedAsync.store(false, std::memory_order_release);
-		self.earlyOpenSyncFallbackNeeded.store(false, std::memory_order_release);
-		self.earlyUpload->Close();
-		const std::string why = decision.FallbackReason();
-		if (!why.empty())
-			self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
+		EarlyUploadPolicy::HandleEarlyUploadDisallowed(
+			decision,
+			self.earlyOpenAllowed,
+			self.earlyOpenPending,
+			self.earlyOpenFailedAsync,
+			self.earlyOpenSyncFallbackNeeded,
+			[&self]() { VpvDrainEarlyUploadWorker(&self); },
+			[&self]() { self.earlyUpload->Close(); },
+			[&self](const std::string& why) {
+				self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
+			},
+			[&self]() {
+				self.earlyOpenFailed = true;
+			});
 		return;
 	}
 	if (self.earlyOpenPending.load(std::memory_order_acquire))

@@ -522,6 +522,7 @@ namespace MotionAhead
 					released.assign(std::make_move_iterator(entries_.begin()),
 						std::make_move_iterator(entries_.end()));
 					entries_.clear();
+					pendingGapSeqs_.clear();
 					stats_.queueDropped += released.size();
 					prevKnown_ = false;
 					pendingForceBreak_ = true;
@@ -560,7 +561,19 @@ namespace MotionAhead
 					else
 					{
 						if (std::find(pendingGapSeqs_.begin(), pendingGapSeqs_.end(), gapSeq) == pendingGapSeqs_.end())
+						{
+							const size_t maxPendingGaps = (std::max<size_t>)(1u, cfg_.queueCapacity);
+							if (pendingGapSeqs_.size() >= maxPendingGaps)
+							{
+								std::sort(pendingGapSeqs_.begin(), pendingGapSeqs_.end());
+								pendingGapSeqs_.erase(pendingGapSeqs_.begin(),
+									pendingGapSeqs_.begin() + (pendingGapSeqs_.size() - maxPendingGaps + 1u));
+								// Collapse evicted older barrier(s) into a forced break on the next submitted pair.
+								prevKnown_ = false;
+								pendingForceBreak_ = true;
+							}
 							pendingGapSeqs_.push_back(gapSeq);
+						}
 						for (Entry& e : entries_)
 						{
 							if (cfg_.generation != 0 && e.generation != cfg_.generation)
@@ -1047,7 +1060,7 @@ namespace MotionAhead
 	std::string MotionFeed::StatusSegment() const
 	{
 		const Stats s = SnapshotStats();
-		if (s.handedOver == 0 && s.late == 0 && s.waiting == 0 &&
+		if (s.handedOver == 0 && s.late == 0 && s.waiting == 0 && s.duplicateSubmits == 0 &&
 			s.noLaneOffers == 0 && s.p1LateDrops == 0 && s.overflowDropped == 0 &&
 			s.nonMonotonicSubmits == 0 && s.onP1PublishedExceptions == 0)
 			return std::string();

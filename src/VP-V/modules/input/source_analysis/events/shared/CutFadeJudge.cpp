@@ -191,7 +191,7 @@ void AlignGrid(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW
                     continue;
                 double a = 0.0, c = 0.0, sxx = 0.0, corr = 0.0;
                 EvalIntShiftCorr(ref, curStats, sy, sx, &a, &c, &sxx, &corr);
-                if (sxx <= 1e-6 || !(corr > bestCorr))
+                if (!(sxx > 1e-6) || !(corr > bestCorr))
                     continue;
                 const double eFade = EvalIntShiftEFade(ref, cur, sy, sx, a, c);
                 // Only depart from stationary (0, 0) if the shift genuinely improves the affine fit
@@ -232,7 +232,7 @@ void AlignGrid(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW
     for (int iter = 0; iter < kAlignMaxIters; ++iter) {
         const double a = curA;
         const double c = curC;
-        if (curSxx <= 1e-6 || !(a > 1e-6))
+        if (!(curSxx > 1e-6) || !(a > 1e-6))
             break;
 
         const double hfy = 0.5 * fy;
@@ -358,7 +358,7 @@ GridFadeFit FitGridFadeAligned(const double refAligned[kGridH][kGridW], const do
             sxx += dx * dx;
             sxy += dx * (curAligned[y][x] - my);
         }
-    if (sxx <= 1e-6)
+    if (!(sxx > 1e-6))
         return fit;
 
     const double A = sxy / sxx;
@@ -464,7 +464,7 @@ GridFadeFit FitMotionTolerantFade(const double refAligned[kGridH][kGridW], const
         sxx += dx * dx;
         sxy += dx * (cSorted[k] - my);
     }
-    if (sxx <= 1e-6)
+    if (!(sxx > 1e-6))
         return fit;
 
     const double A = sxy / sxx;
@@ -759,6 +759,89 @@ static bool FootprintPreserved(const double refAligned[kGridH][kGridW], const do
     return checkedCells > 0 && double(uniformCells) >= kFadeSpatialConsensus * double(checkedCells);
 }
 
+// H2: Forward declarations for active-cell (black-bar) masking helpers defined later in this TU.
+static ActiveCellRect UnionActiveCells(const Grid& a, const Grid& b);
+static bool IsFullGrid(const ActiveCellRect& r);
+static void CountCellStepSignsInRect(const uint32_t* prevCells, const uint32_t* curCells,
+                                     const ActiveCellRect& rect, int* outBrightened, int* outDarkened);
+static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW],
+                            int searchRadius, const ActiveCellRect& rect,
+                            double refAligned[kGridH][kGridW], double curAligned[kGridH][kGridW],
+                            double* outVx, double* outVy);
+static void AlignGridGuardedInRect(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW],
+                                   int searchRadius, const ActiveCellRect& rect,
+                                   double refAligned[kGridH][kGridW], double curAligned[kGridH][kGridW],
+                                   double* outVx, double* outVy);
+static GridFadeFit FitGridFadeAlignedInRect(const double refAligned[kGridH][kGridW],
+                                            const double curAligned[kGridH][kGridW],
+                                            double vx, double vy,
+                                            const ActiveCellRect& rect);
+
+static bool FootprintPreservedInRect(const double refAligned[kGridH][kGridW],
+                                     const double curAligned[kGridH][kGridW],
+                                     const GridFadeFit& fit,
+                                     const ActiveCellRect& rect)
+{
+    if (IsFullGrid(rect))
+        return FootprintPreserved(refAligned, curAligned, fit);
+    if (!fit.valid || !(fit.gain > 0.0) || fit.dir == 0)
+        return false;
+    if (fit.litCells >= kFadeMinLitCells)
+        return true;
+    constexpr int R = kLocalRadius;
+    const int y0 = rect.y0 + R;
+    const int y1 = rect.y1 - R;
+    const int x0 = rect.x0 + R;
+    const int x1 = rect.x1 - R;
+    if (y1 <= y0 || x1 <= x0)
+        return false;
+    const double c = fit.black * (1.0 - fit.gain);
+    double minCell = double(kFadeNoBlack);
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double m = (std::min)(refAligned[y][x], curAligned[y][x]);
+            if (m < minCell)
+                minCell = m;
+        }
+    const double litFloor = (std::max)(fit.black, minCell);
+    const double litBar = litFloor + double(kFadeMinSpread);
+    const double predBar = litFloor + 2.0 * double(kFadeMinSpread);
+    int collapsed = 0;
+    if (fit.dir < 0) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double rv = refAligned[y][x];
+                if (rv > litBar && (fit.gain * rv + c) > predBar && curAligned[y][x] <= litBar)
+                    ++collapsed;
+            }
+    } else {
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const double cv = curAligned[y][x];
+                if (cv > litBar && ((cv - c) / fit.gain) > predBar && refAligned[y][x] <= litBar)
+                    ++collapsed;
+            }
+    }
+    if (collapsed != 0)
+        return false;
+    if (!(fit.eFade * fit.eFade < (1.0 - kFadeSpatialConsensus) * fit.eId * fit.eId))
+        return false;
+    int checkedCells = 0, uniformCells = 0;
+    const double refBar = fit.black + double(kFadeMinSpread);
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double rv = refAligned[y][x];
+            const double cv = curAligned[y][x];
+            if (rv > refBar && (std::max)(rv, cv) > litBar) {
+                ++checkedCells;
+                const double pred = fit.gain * rv + c;
+                if (std::fabs(cv - pred) <= kFadeResidualReduction * std::fabs(pred - rv))
+                    ++uniformCells;
+            }
+        }
+    return checkedCells > 0 && double(uniformCells) >= kFadeSpatialConsensus * double(checkedCells);
+}
+
 GridFadeFit FitGridFadeGrid(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW], int searchRadius)
 {
     double refAligned[kGridH][kGridW], curAligned[kGridH][kGridW];
@@ -817,36 +900,43 @@ EventSignals ClassifyEvents(const SourceStats::Record& prev, const SourceStats::
             GridOf(prev, &gp);
             GridOf(cur, &gc);
             if (Flatness(gp) >= kFlatF && Flatness(gc) >= kFlatF) {
-                auto AlignedMeanStep = [](const double a[kGridH][kGridW], const double b[kGridH][kGridW]) -> double {
-                    constexpr int kIntN = (kGridH - 2 * kLocalRadius) * (kGridW - 2 * kLocalRadius);
+                const ActiveCellRect activeRect = UnionActiveCells(gp, gc);
+                const int ry0 = activeRect.y0 + kLocalRadius;
+                const int ry1 = activeRect.y1 - kLocalRadius;
+                const int rx0 = activeRect.x0 + kLocalRadius;
+                const int rx1 = activeRect.x1 - kLocalRadius;
+                const int nInt = (ry1 - ry0) * (rx1 - rx0);
+                auto AlignedMeanStep = [&](const double a[kGridH][kGridW], const double b[kGridH][kGridW]) -> double {
+                    if (nInt <= 0)
+                        return 0.0;
                     double s = 0.0;
-                    for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
-                        for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x)
+                    for (int y = ry0; y < ry1; ++y)
+                        for (int x = rx0; x < rx1; ++x)
                             s += b[y][x] - a[y][x];
-                    return s / double(kIntN);
+                    return s / double(nInt);
                 };
                 if (outCache) {
-                    AlignGridGuarded(gp.g, gc.g, kShiftRadius, outCache->prevAligned, outCache->curAligned,
-                                     &outCache->vx, &outCache->vy);
-                    outCache->adjFit = FitGridFadeAligned(outCache->prevAligned, outCache->curAligned,
-                                                          outCache->vx, outCache->vy);
+                    AlignGridGuardedInRect(gp.g, gc.g, kShiftRadius, activeRect, outCache->prevAligned, outCache->curAligned,
+                                           &outCache->vx, &outCache->vy);
+                    outCache->adjFit = FitGridFadeAlignedInRect(outCache->prevAligned, outCache->curAligned,
+                                                                outCache->vx, outCache->vy, activeRect);
                     outCache->valid = true;
                     outCache->adjFitValid = true;
                     const double stepMean = AlignedMeanStep(outCache->prevAligned, outCache->curAligned);
                     e.fade = outCache->adjFit.valid &&
                         stepMean * double(outCache->adjFit.dir) > 0.0 &&
-                        FootprintPreserved(outCache->prevAligned, outCache->curAligned, outCache->adjFit) &&
+                        FootprintPreservedInRect(outCache->prevAligned, outCache->curAligned, outCache->adjFit, activeRect) &&
                         std::fabs(1.0 - outCache->adjFit.gain) < 1.0 / double(kFadeMaxDiv) &&
                         HighlightScalingConsistent(prev.p99, cur.p99, outCache->adjFit.gain, outCache->adjFit.black,
                                                    outCache->adjFit.dir, kFadeResidualReduction / double(kFadeMaxDiv));
                 } else {
                     double prevA[kGridH][kGridW], curA[kGridH][kGridW];
                     double vx = 0.0, vy = 0.0;
-                    AlignGridGuarded(gp.g, gc.g, kShiftRadius, prevA, curA, &vx, &vy);
-                    const GridFadeFit fit = FitGridFadeAligned(prevA, curA, vx, vy);
+                    AlignGridGuardedInRect(gp.g, gc.g, kShiftRadius, activeRect, prevA, curA, &vx, &vy);
+                    const GridFadeFit fit = FitGridFadeAlignedInRect(prevA, curA, vx, vy, activeRect);
                     const double stepMean = AlignedMeanStep(prevA, curA);
                     e.fade = fit.valid && stepMean * double(fit.dir) > 0.0 &&
-                        FootprintPreserved(prevA, curA, fit) &&
+                        FootprintPreservedInRect(prevA, curA, fit, activeRect) &&
                         std::fabs(1.0 - fit.gain) < 1.0 / double(kFadeMaxDiv) &&
                         HighlightScalingConsistent(prev.p99, cur.p99, fit.gain, fit.black, fit.dir,
                                                    kFadeResidualReduction / double(kFadeMaxDiv));
@@ -897,15 +987,27 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
         return false;
     }
 
+    // H2: compute validated matching black-bar active cell rect once per pair (full grid when absent/mismatched).
+    Grid foldGp, foldGc;
+    ActiveCellRect activeRect;
+    if (hasGrid) {
+        GridOf(prev, &foldGp);
+        GridOf(cur, &foldGc);
+        activeRect = UnionActiveCells(foldGp, foldGc);
+    }
+    const int ry0 = activeRect.y0 + kLocalRadius;
+    const int ry1 = activeRect.y1 - kLocalRadius;
+    const int rx0 = activeRect.x0 + kLocalRadius;
+    const int rx1 = activeRect.x1 - kLocalRadius;
+
     // Helper: check spatial brightening consensus from flat-black origin cells -> cur cells.
     auto BlackOriginBrightening = [&]() -> bool {
         if (!hasGrid)
             return dirP99 > 0 && dSpread > 0;
-        constexpr int R = kLocalRadius;
         const double b0 = double(run.blackBaseMean) * kGridScale;
         int litCells = 0, sameSign = 0, oppSign = 0;
-        for (int y = R; y < kGridH - R; ++y)
-            for (int x = R; x < kGridW - R; ++x) {
+        for (int y = ry0; y < ry1; ++y)
+            for (int x = rx0; x < rx1; ++x) {
                 const double r0 = double(run.blackBaseCells[y * kGridW + x]) * kGridScale;
                 const double c0 = double(cur.cells[y * kGridW + x]) * kGridScale;
                 if ((std::max)(r0, c0) > b0 + double(kFadeMinSpread)) {
@@ -925,18 +1027,17 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
     // Helper: check that prev -> cur is genuinely brightening across lit cells (rejects static 50/50 noise on dim shots
     // after a black->dim hard cut while still accepting sub-0.5-code fade-in steps from black).
     auto StepBrightening = [&](const double prevA[kGridH][kGridW], const double curA[kGridH][kGridW]) -> bool {
-        constexpr int R = kLocalRadius;
         double minC = double(kFadeNoBlack);
-        for (int y = R; y < kGridH - R; ++y)
-            for (int x = R; x < kGridW - R; ++x) {
+        for (int y = ry0; y < ry1; ++y)
+            for (int x = rx0; x < rx1; ++x) {
                 const double m = (std::min)(prevA[y][x], curA[y][x]);
                 if (m < minC)
                     minC = m;
             }
         const double floor = (std::max)(double(run.blackBaseMean) * kGridScale, minC);
         int brightEps = 0, darkEps = 0, brightZero = 0, darkZero = 0;
-        for (int y = R; y < kGridH - R; ++y)
-            for (int x = R; x < kGridW - R; ++x) {
+        for (int y = ry0; y < ry1; ++y)
+            for (int x = rx0; x < rx1; ++x) {
                 if ((std::max)(prevA[y][x], curA[y][x]) > floor + double(kFadeMinSpread)) {
                     const double delta = curA[y][x] - prevA[y][x];
                     if (delta > kFadeCellStepEps)
@@ -959,11 +1060,10 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
     auto CollapseToBlackOk = [&]() -> bool {
         if (!hasGrid)
             return spreadPrev > kBlackSpreadP4;
-        constexpr int R = kLocalRadius;
         const double bCur = double(cur.mean) * kGridScale;
         int litPrev = 0, darkZero = 0, brightEps = 0;
-        for (int y = R; y < kGridH - R; ++y)
-            for (int x = R; x < kGridW - R; ++x) {
+        for (int y = ry0; y < ry1; ++y)
+            for (int x = rx0; x < rx1; ++x) {
                 const double p0 = double(prev.cells[y * kGridW + x]) * kGridScale;
                 const double c0 = double(cur.cells[y * kGridW + x]) * kGridScale;
                 const double delta = c0 - p0;
@@ -981,7 +1081,7 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
     if (e.cut) {
         int brightened = 0, darkened = 0;
         if (hasGrid)
-            CountCellStepSigns(prev.cells, cur.cells, &brightened, &darkened);
+            CountCellStepSignsInRect(prev.cells, cur.cells, activeRect, &brightened, &darkened);
 
         // (1) Active fade-out collapsing into flat/near-flat black, or continuing across near-black histogram quantization
         // (time-reversal symmetry with black-origin fade-in below; never triggers on a hard cut to a different dark shot).
@@ -1008,7 +1108,16 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                 GridFadeFit fadeOutFit;
                 bool fromBase = false;
                 if (run.baseGridValid) {
-                    fadeOutFit = FitGridFade(run.baseCells, cur.cells, kLocalRadius);
+                    if (IsFullGrid(activeRect)) {
+                        fadeOutFit = FitGridFade(run.baseCells, cur.cells, kLocalRadius);
+                    } else {
+                        double baseG[kGridH][kGridW], curG[kGridH][kGridW], bA[kGridH][kGridW], cA[kGridH][kGridW];
+                        double bvx = 0.0, bvy = 0.0;
+                        LoadGridCodes(run.baseCells, baseG);
+                        LoadGridCodes(cur.cells, curG);
+                        AlignGridInRect(baseG, curG, kLocalRadius, activeRect, bA, cA, &bvx, &bvy);
+                        fadeOutFit = FitGridFadeAlignedInRect(bA, cA, bvx, bvy, activeRect);
+                    }
                     if (fadeOutFit.valid && fadeOutFit.dir < 0 &&
                         HighlightScalingConsistent(run.baseP99, cur.p99, fadeOutFit.gain, fadeOutFit.black, fadeOutFit.dir))
                         fromBase = true;
@@ -1029,11 +1138,11 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                         double prevG[kGridH][kGridW], curG[kGridH][kGridW];
                         LoadGridCodes(prev.cells, prevG);
                         LoadGridCodes(cur.cells, curG);
-                        AlignGrid(prevG, curG, kShiftRadius, prevABuf, curABuf, &svx, &svy);
+                        AlignGridInRect(prevG, curG, kShiftRadius, activeRect, prevABuf, curABuf, &svx, &svy);
                     }
                     const GridFadeFit adjOut = (preAligned != nullptr && preAligned->adjFitValid)
                         ? preAligned->adjFit
-                        : FitGridFadeAligned(prevA, curA, svx, svy);
+                        : FitGridFadeAlignedInRect(prevA, curA, svx, svy, activeRect);
                     if (adjOut.valid && adjOut.dir < 0 &&
                         HighlightScalingConsistent(prev.p99, cur.p99, adjOut.gain, adjOut.black, adjOut.dir))
                         fadeOutFit = adjOut;
@@ -1073,7 +1182,7 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                     double prevG[kGridH][kGridW], curG[kGridH][kGridW];
                     LoadGridCodes(prev.cells, prevG);
                     LoadGridCodes(cur.cells, curG);
-                    AlignGrid(prevG, curG, kShiftRadius, prevABuf, curABuf, &svx, &svy);
+                    AlignGridInRect(prevG, curG, kShiftRadius, activeRect, prevABuf, curABuf, &svx, &svy);
                 }
                 const bool stepUp = StepBrightening(prevA, curA);
                 if (!run.baseGridValid && spreadPrev > kBlackSpreadP4) {
@@ -1086,12 +1195,22 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                     run.cumVy = 0.0;
                     run.anchorKeep = run.keep;
                 }
-                if (run.baseGridValid)
-                    blackFit = FitGridFade(run.baseCells, cur.cells, kLocalRadius);
+                if (run.baseGridValid) {
+                    if (IsFullGrid(activeRect)) {
+                        blackFit = FitGridFade(run.baseCells, cur.cells, kLocalRadius);
+                    } else {
+                        double baseG[kGridH][kGridW], curG[kGridH][kGridW], bA[kGridH][kGridW], cA[kGridH][kGridW];
+                        double bvx = 0.0, bvy = 0.0;
+                        LoadGridCodes(run.baseCells, baseG);
+                        LoadGridCodes(cur.cells, curG);
+                        AlignGridInRect(baseG, curG, kLocalRadius, activeRect, bA, cA, &bvx, &bvy);
+                        blackFit = FitGridFadeAlignedInRect(bA, cA, bvx, bvy, activeRect);
+                    }
+                }
                 if (!blackFit.valid && spreadPrev > kBlackSpreadP4) {
                     blackFit = (preAligned != nullptr && preAligned->adjFitValid)
                         ? preAligned->adjFit
-                        : FitGridFadeAligned(prevA, curA, svx, svy);
+                        : FitGridFadeAlignedInRect(prevA, curA, svx, svy, activeRect);
                 }
 
                 Grid gp, gc;
@@ -1161,8 +1280,8 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
 
     // ---- Grid path: 576-cell spatial affine fade law ----------------------------------------------------------------------
     if (hasGrid) {
-        constexpr int R = kLocalRadius;
-        constexpr double kN = double((kGridH - 2 * R) * (kGridW - 2 * R));
+        const int nInt = (ry1 - ry0) * (rx1 - rx0);
+        const double kN = nInt > 0 ? double(nInt) : 1.0;
 
         // Motion-compensated adjacent step (prev -> cur) for run tracking and post-fade plateau detection.
         double prevAlignedBuf[kGridH][kGridW], curAlignedBuf[kGridH][kGridW];
@@ -1178,11 +1297,11 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             double prevG[kGridH][kGridW], curG[kGridH][kGridW];
             LoadGridCodes(prev.cells, prevG);
             LoadGridCodes(cur.cells, curG);
-            AlignGridGuarded(prevG, curG, kShiftRadius, prevAlignedBuf, curAlignedBuf, &stepVx, &stepVy);
+            AlignGridGuardedInRect(prevG, curG, kShiftRadius, activeRect, prevAlignedBuf, curAlignedBuf, &stepVx, &stepVy);
         }
         double stepSum = 0.0;
-        for (int y = R; y < kGridH - R; ++y)
-            for (int x = R; x < kGridW - R; ++x)
+        for (int y = ry0; y < ry1; ++y)
+            for (int x = rx0; x < rx1; ++x)
                 stepSum += curAligned[y][x] - prevAligned[y][x];
         const double stepMean = stepSum / kN;
         const int32_t stepDir = stepMean > 0.0 ? 1 : (stepMean < 0.0 ? -1 : (dMean > 0 ? 1 : (dMean < 0 ? -1 : 0)));
@@ -1192,25 +1311,26 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
         constexpr int kIntN = (kGridH - 2 * kLocalRadius) * (kGridW - 2 * kLocalRadius);
         double pSorted[kIntN], cSorted[kIntN];
         int sIdx = 0;
-        for (int y = R; y < kGridH - R; ++y)
-            for (int x = R; x < kGridW - R; ++x) {
+        for (int y = ry0; y < ry1; ++y)
+            for (int x = rx0; x < rx1; ++x) {
                 pSorted[sIdx] = prevAligned[y][x];
                 cSorted[sIdx] = curAligned[y][x];
                 ++sIdx;
             }
-        std::sort(pSorted, pSorted + kIntN);
-        std::sort(cSorted, cSorted + kIntN);
+        std::sort(pSorted, pSorted + sIdx);
+        std::sort(cSorted, cSorted + sIdx);
         // Exclude a pinned ITU-R BT.709-6 studio-peak-white ceiling plateau (>= 235 - 1 code, prev & cur max
         // within kFadeCellStepEps) from stepAQ: when midtones darken while hard-clipped peak white stays pinned
         // at ceiling, the ceiling lever arm can otherwise force Cov(p, c) > Var(p) -> stepAQ > 1.0 despite every
         // unclipped pixel darkening. Unclipped flat-top scenes (< 234 codes) are never stripped.
-        const bool topPinned = pSorted[kIntN - 1] >= kStudioPeakWhiteCodes - double(kFadeMinSpread) &&
-            cSorted[kIntN - 1] >= kStudioPeakWhiteCodes - double(kFadeMinSpread) &&
-            std::fabs(pSorted[kIntN - 1] - cSorted[kIntN - 1]) <= kFadeCellStepEps;
-        int kEnd = kIntN;
+        const bool topPinned = sIdx > 0 &&
+            pSorted[sIdx - 1] >= kStudioPeakWhiteCodes - double(kFadeMinSpread) &&
+            cSorted[sIdx - 1] >= kStudioPeakWhiteCodes - double(kFadeMinSpread) &&
+            std::fabs(pSorted[sIdx - 1] - cSorted[sIdx - 1]) <= kFadeCellStepEps;
+        int kEnd = sIdx;
         if (topPinned) {
-            const double pCeil = pSorted[kIntN - 1] - double(kFadeMinSpread);
-            const double cCeil = cSorted[kIntN - 1] - double(kFadeMinSpread);
+            const double pCeil = pSorted[sIdx - 1] - double(kFadeMinSpread);
+            const double cCeil = cSorted[sIdx - 1] - double(kFadeMinSpread);
             while (kEnd > 2 && pSorted[kEnd - 1] >= pCeil && cSorted[kEnd - 1] >= cCeil)
                 --kEnd;
         }
@@ -1359,8 +1479,8 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
                 return false;
 
             double minC = double(kFadeNoBlack);
-            for (int y = R; y < kGridH - R; ++y)
-                for (int x = R; x < kGridW - R; ++x) {
+            for (int y = ry0; y < ry1; ++y)
+                for (int x = rx0; x < rx1; ++x) {
                     const double m = (std::min)(prevAligned[y][x], curAligned[y][x]);
                     if (m < minC)
                         minC = m;
@@ -1368,8 +1488,8 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             const double floor = (std::max)(black, minC);
             int sSameEps = 0, sOppEps = 0;
             int sSameZero = 0, sOppZero = 0;
-            for (int y = R; y < kGridH - R; ++y)
-                for (int x = R; x < kGridW - R; ++x) {
+            for (int y = ry0; y < ry1; ++y)
+                for (int x = rx0; x < rx1; ++x) {
                     if ((std::max)(prevAligned[y][x], curAligned[y][x]) > floor + double(kFadeMinSpread)) {
                         const double delta = curAligned[y][x] - prevAligned[y][x];
                         if (double(run.direction) * delta > kFadeCellStepEps)
@@ -1387,10 +1507,10 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             if ((std::fabs(stepMean) <= kFadeCellStepEps || sSameEps + sOppEps == 0) && !(sSameZero > sOppZero))
                 return false;
 
-            // Fix #4: Exact 4x2 (7x7) macro-tile step consensus scoped to near-stationary holds
+            // Fix #4: Exact 4x2 (7x7) macro-tile step consensus scoped to near-stationary full-grid holds
             // (|stepMean| <= kFadeCellStepEps AND |stepAQ - 1| <= kFadeScaleEps): cancels internal motion dipoles
             // during constant-gain holds while never blocking genuine multi-percent scaling steps.
-            if (std::fabs(stepMean) <= kFadeCellStepEps && std::fabs(stepAQ - 1.0) <= double(kFadeScaleEps)) {
+            if (IsFullGrid(activeRect) && std::fabs(stepMean) <= kFadeCellStepEps && std::fabs(stepAQ - 1.0) <= double(kFadeScaleEps)) {
                 constexpr int kTileCols = 4;
                 constexpr int kTileRows = 2;
                 constexpr int kTileSize = 7;
@@ -1439,10 +1559,10 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
             LoadGridCodes(run.baseCells, baseG);
             LoadGridCodes(cur.cells, curG);
             double cumFitVx = 0.0, cumFitVy = 0.0;
-            AlignGridGuarded(baseG, curG, kLocalRadius, baseAligned, curBaseAligned, &cumFitVx, &cumFitVy);
-            const GridFadeFit rigidFit = FitGridFadeAligned(baseAligned, curBaseAligned, cumFitVx, cumFitVy);
+            AlignGridGuardedInRect(baseG, curG, kLocalRadius, activeRect, baseAligned, curBaseAligned, &cumFitVx, &cumFitVy);
+            const GridFadeFit rigidFit = FitGridFadeAlignedInRect(baseAligned, curBaseAligned, cumFitVx, cumFitVy, activeRect);
             const bool rigidValidDir = rigidFit.valid && rigidFit.dir == run.direction;
-            const bool rigidFootprintOk = rigidValidDir && FootprintPreserved(baseAligned, curBaseAligned, rigidFit);
+            const bool rigidFootprintOk = rigidValidDir && FootprintPreservedInRect(baseAligned, curBaseAligned, rigidFit, activeRect);
             cumFootprintRejected = rigidValidDir && !rigidFootprintOk;
 
             auto TryAcceptCumFit = [&](const GridFadeFit& candidate) -> bool {
@@ -1479,9 +1599,9 @@ bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur
         if (!cumFootprintRejected) {
             const GridFadeFit rigidAdj = (preAligned != nullptr && preAligned->adjFitValid)
                 ? preAligned->adjFit
-                : FitGridFadeAligned(prevAligned, curAligned, stepVx, stepVy);
+                : FitGridFadeAlignedInRect(prevAligned, curAligned, stepVx, stepVy, activeRect);
             const bool adjValidDir = rigidAdj.valid && rigidAdj.dir == run.direction;
-            const bool adjFootprintOk = adjValidDir && FootprintPreserved(prevAligned, curAligned, rigidAdj);
+            const bool adjFootprintOk = adjValidDir && FootprintPreservedInRect(prevAligned, curAligned, rigidAdj, activeRect);
             const bool adjFootprintRejected = adjValidDir && !adjFootprintOk;
             GridFadeFit adjFit = rigidAdj;
             bool adjOk = adjFootprintOk;
@@ -1957,6 +2077,31 @@ double BilinearGrid(const double g[kGridH][kGridW], double y, double x)
     return top * (1.0 - fy) + bot * fy;
 }
 
+static void CountCellStepSignsInRect(const uint32_t* prevCells, const uint32_t* curCells,
+                                     const ActiveCellRect& rect, int* outBrightened, int* outDarkened)
+{
+    if (IsFullGrid(rect)) {
+        CountCellStepSigns(prevCells, curCells, outBrightened, outDarkened);
+        return;
+    }
+    constexpr int R = kLocalRadius;
+    const int y0 = rect.y0 + R;
+    const int y1 = rect.y1 - R;
+    const int x0 = rect.x0 + R;
+    const int x1 = rect.x1 - R;
+    int brightened = 0, darkened = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double delta = (double(curCells[y * kGridW + x]) - double(prevCells[y * kGridW + x])) * kGridScale;
+            if (delta > kFadeCellStepEps)
+                ++brightened;
+            else if (delta < -kFadeCellStepEps)
+                ++darkened;
+        }
+    *outBrightened = brightened;
+    *outDarkened = darkened;
+}
+
 void CountCellStepSigns(const uint32_t* prevCells, const uint32_t* curCells, int* outBrightened, int* outDarkened)
 {
     constexpr int R = kLocalRadius;
@@ -2223,7 +2368,7 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
                     continue;
                 double a = 0.0, c = 0.0, sxx = 0.0, corr = 0.0;
                 evalShift(sy, sx, &a, &c, &sxx, &corr);
-                if (sxx <= 1e-6 || !(corr > bestCorr))
+                if (!(sxx > 1e-6) || !(corr > bestCorr))
                     continue;
                 const double eFade = evalEFade(sy, sx, a, c);
                 if (eFade < eFade0 - kFadeCellStepEps || eFade < kFadeResidualReduction * eFade0 ||
@@ -2252,7 +2397,7 @@ static void AlignGridInRect(const double ref[kGridH][kGridW], const double cur[k
     for (int iter = 0; iter < kAlignMaxIters; ++iter) {
         const double a = curA;
         const double c = curC;
-        if (curSxx <= 1e-6 || !(a > 1e-6))
+        if (!(curSxx > 1e-6) || !(a > 1e-6))
             break;
         const double hfy = 0.5 * fy;
         const double hfx = 0.5 * fx;
@@ -2439,7 +2584,7 @@ static GridFadeFit FitGridFadeAlignedInRect(const double refAligned[kGridH][kGri
             sxx += dx * dx;
             sxy += dx * (curAligned[y][x] - my);
         }
-    if (sxx <= 1e-6)
+    if (!(sxx > 1e-6))
         return fit;
 
     const double A = sxy / sxx;

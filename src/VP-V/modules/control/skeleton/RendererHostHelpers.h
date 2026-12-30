@@ -140,6 +140,19 @@ namespace Vpv
 			std::string& cachedKey,
 			std::string& missingReason);
 
+		// M10 runtime seam: single routing gate deciding whether the NLS hook passes through
+		// untouched (Original pathway) or resolves VP-V's active-range substitute (VP-V pathway).
+		template <typename ResolveFn>
+		const struct pl_hook* RouteNlsHookForPathway(
+			bool originalPathway,
+			const struct pl_hook* submittedNls,
+			ResolveFn&& resolveVpNls)
+		{
+			if (originalPathway || submittedNls == nullptr)
+				return submittedNls;
+			return resolveVpNls();
+		}
+
 		void ReleaseVpNlsHook(const struct pl_hook*& cachedHook, std::string& cachedKey, std::string& missingReason);
 
 		// F-03: per-host VP-V NLS safe-fit latch, failed-signature reset, and PrepareNlsPipeline warm-up staging.

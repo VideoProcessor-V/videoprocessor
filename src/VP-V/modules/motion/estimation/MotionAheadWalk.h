@@ -657,6 +657,17 @@ namespace MotionAhead
 		StageOnDemandIfHosted(impl, queue);
 	}
 
+	// M11 runtime seam (S4): On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. Games
+	// target_frames = 2), retry strictly-ahead unsubmitted queued frames immediately after FramePhase::Begin
+	// advances lastSeal_. Never run on deep queues where the background lane worker produces P1 ahead.
+	inline bool ShouldRetryOneAheadAfterBegin(
+		int queueAheadCapacity,
+		int p1DeferStreak,
+		bool feedHasWaitingAfterSource) noexcept
+	{
+		return queueAheadCapacity == 1 && (p1DeferStreak > 0 || feedHasWaitingAfterSource);
+	}
+
 	template <class Impl, class Queued, class Clock>
 	void RunQueueWalk(AheadView<Impl, Queued, Clock>& view)
 	{

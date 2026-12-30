@@ -22,6 +22,11 @@ namespace LowLatency
 		// 1e-4 (100 ppm = 1/10 of the 1000 ppm 1001/1000 near-match beat ratio) ignores sub-ppm QPC EWMA
 		// jitter on a steady display while rebasing cleanly on genuine refresh-rate transitions.
 		constexpr double kPeriodRebaseRelativeEps = 1.0e-4;
+		// M4: upper relative drift band for near-half-integer fractional pulldown (10x the 1000 ppm
+		// NTSC 1001/1000 beat ratio = 1% = 0.01): captures 23.976->60 (+1000 ppm, 3-3 repeat slip)
+		// and 24.0->59.94 (-1000 ppm, 2-2 drop slip) while excluding distinct cadences such as
+		// 25->60 (-40,000 ppm) and 24->70 (+166,667 ppm).
+		constexpr double kNearHalfPulldownMaxRelDrift = 100.0 * kPeriodRebaseRelativeEps;
 
 		struct InitialAnchor
 		{
@@ -479,18 +484,30 @@ namespace LowLatency
 					const int64_t maxNominalStep = (!nearIntegerCadence && rateRatio >= (1.0 + kHalfRefreshBoundary))
 						? static_cast<int64_t>(std::ceil(rateRatio - 1e-9))
 						: nominalStep;
-					// For near-half-integer fractional pulldown (e.g. 23.976->60 ratio=2.5025, nominal alternating
-					// 3:2 steps of {2, 3}), drift above N + 0.5 forces two consecutive maxNominalStep holds (a 3-3
-					// adjustment every ~200 frames). Surface and count that 1-refresh cadence slip while keeping
-					// repeatPriorVsyncs = 0 because vsyncDelta already holds the scheduled 3-refresh pulldown step.
+					// M4: compare dimensionless relative offset (rateRatio - (N + 0.5)) / (N + 0.5) against
+					// the relative tolerance band [kPeriodRebaseRelativeEps, kNearHalfPulldownMaxRelDrift]
+					// (100 ppm .. 10,000 ppm around N + 0.5, capturing 1000 ppm 1001/1000 beats symmetrically):
+					//  - 23.976->60 (ratio 2.5025, rel +0.001): two consecutive maxNominalStep holds (3-3)
+					//    record a 1-refresh Repeat slip (repeatPriorVsyncs = 0).
+					//  - 24.0->59.94 (ratio 2.4975, rel -0.001): two consecutive baseFloorStep holds (2-2)
+					//    record a 1-refresh Drop slip (repeatPriorVsyncs = 0).
+					// Exact half-integer cadences (24->60, 23.976->59.94), integer cadences (30->60), and
+					// non-near-half cadences (24->70, rel +0.167) emit zero spurious slips.
 					const int64_t baseFloorStep = static_cast<int64_t>(std::floor(rateRatio));
-					const double halfExcess = rateRatio - (static_cast<double>(baseFloorStep) + kHalfRefreshBoundary);
+					const double baseHalf = static_cast<double>(baseFloorStep) + kHalfRefreshBoundary;
+					const double relHalfExcess = (baseHalf > 0.0) ? ((rateRatio - baseHalf) / baseHalf) : 0.0;
 					const bool fractionalPulldownRepeatSlip = !nearIntegerCadence &&
 						baseFloorStep >= 1 &&
-						halfExcess > kPeriodRebaseRelativeEps &&
-						halfExcess < kSlipHysteresisRefreshes &&
+						relHalfExcess > kPeriodRebaseRelativeEps &&
+						relHalfExcess < kNearHalfPulldownMaxRelDrift &&
 						vsyncDelta == maxNominalStep &&
 						prevVsyncDelta == maxNominalStep;
+					const bool fractionalPulldownDropSlip = !nearIntegerCadence &&
+						baseFloorStep >= 1 &&
+						relHalfExcess < -kPeriodRebaseRelativeEps &&
+						relHalfExcess > -kNearHalfPulldownMaxRelDrift &&
+						vsyncDelta == baseFloorStep &&
+						prevVsyncDelta == baseFloorStep;
 					if (vsyncDelta <= maxNominalStep)
 					{
 						out.repeatPriorVsyncs = 0;
@@ -499,6 +516,15 @@ namespace LowLatency
 							out.slip = slipPolicy_.Record(
 								SlipAction::Repeat,
 								SlipReason::SourceSlowerThanDisplay,
+								1u,
+								phi1to1);
+							out.diagnosticNote = FormatSlipReason(slipPolicy_.Counters());
+						}
+						else if (fractionalPulldownDropSlip)
+						{
+							out.slip = slipPolicy_.Record(
+								SlipAction::Drop,
+								SlipReason::SourceFasterThanDisplay,
 								1u,
 								phi1to1);
 							out.diagnosticNote = FormatSlipReason(slipPolicy_.Counters());

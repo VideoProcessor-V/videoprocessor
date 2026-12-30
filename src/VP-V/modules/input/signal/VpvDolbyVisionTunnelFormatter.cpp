@@ -895,6 +895,8 @@ void VpvDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 		m_metadataExtension->OnSignal(m_frameRate, kSdrFallbackSeconds);
 	m_unconfirmedTunnelHold = false;
 	m_unconfirmedTunnelStartCounter = 0;
+	m_unconfirmedLastCounter = 0;
+	m_hasUnconfirmedCounter = false;
 	m_unconfirmedTunnelPictures = 0;
 	m_unconfirmedNonTunnelPictures = 0;
 	m_unconfirmedTunnelReleased = false;
@@ -1099,6 +1101,8 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		m_tunnelConfirmed = false;
 		m_unconfirmedTunnelHold = false;
 		m_unconfirmedTunnelStartCounter = 0;
+		m_unconfirmedLastCounter = 0;
+		m_hasUnconfirmedCounter = false;
 		m_unconfirmedTunnelPictures = 0;
 		m_unconfirmedNonTunnelPictures = 0;
 		m_unconfirmedTunnelReleased = false;
@@ -1256,6 +1260,8 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		m_tunnelConfirmed = true;
 		m_unconfirmedTunnelHold = false;
 		m_unconfirmedTunnelStartCounter = 0;
+		m_unconfirmedLastCounter = 0;
+		m_hasUnconfirmedCounter = false;
 		m_unconfirmedTunnelPictures = 0;
 		m_unconfirmedNonTunnelPictures = 0;
 		m_unconfirmedTunnelReleased = false;
@@ -1487,7 +1493,10 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 	bool currentLooksLikeTunnel = rawLooksLikeTunnel;
 	if (!m_tunnelConfirmed)
 	{
-		if (counter < m_unconfirmedTunnelStartCounter)
+		// M6: detect backward counter jumps against BOTH the previous observed counter (fixes 0-based
+		// loop-back where counter=0 < startCounter=0 was false) and the hold start counter.
+		if ((m_hasUnconfirmedCounter && counter < m_unconfirmedLastCounter) ||
+			counter < m_unconfirmedTunnelStartCounter)
 		{
 			// Counter moved backwards (stream loop / source reset without OnVideoState):
 			// re-arm the pre-lock hold state so a released SDR passthrough does not stick.
@@ -1497,6 +1506,8 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 			m_unconfirmedNonTunnelPictures = 0;
 			m_unconfirmedTunnelReleased = false;
 		}
+		m_unconfirmedLastCounter = counter;
+		m_hasUnconfirmedCounter = true;
 		if (!rawLooksLikeTunnel)
 		{
 			m_unconfirmedTunnelHold = false;
@@ -1647,6 +1658,8 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 			m_tunnelConfirmed = false;
 			m_unconfirmedTunnelHold = false;
 			m_unconfirmedTunnelStartCounter = 0;
+			m_unconfirmedLastCounter = 0;
+			m_hasUnconfirmedCounter = false;
 			m_unconfirmedTunnelPictures = 0;
 			m_unconfirmedNonTunnelPictures = 0;
 			m_unconfirmedTunnelReleased = false;

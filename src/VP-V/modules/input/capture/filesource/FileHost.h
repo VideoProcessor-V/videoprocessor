@@ -154,6 +154,8 @@ namespace FileSource
 		bool UseBetaLibplacebo() const { return useBetaLibplacebo.load(std::memory_order_acquire); }
 		std::shared_ptr<const UnifiedProfileRuntime::Snapshot> Snapshot() const;
 		std::wstring ConfigurationPath() const;
+		// L7: non-empty when the most recent Start() succeeded on VP-V defaults because sibling vpv.cfg was rejected.
+		std::string LastSidecarWarning() const;
 		// The rules' values as FileHost answers them (source=file); tests.
 		DisplayRuleExpression::ValueLookup RuleLookup() const;
 
@@ -176,6 +178,7 @@ namespace FileSource
 		FileHostSettings settings;
 		VideoStateComPtr videoState;
 		std::string rendererName;
+		std::string lastSidecarWarning;
 		double actualRefreshHz = 0.0;
 		IVideoRenderer* renderer = nullptr;
 		uint64_t lastAppliedGeneration = 0;   // under applyMutex

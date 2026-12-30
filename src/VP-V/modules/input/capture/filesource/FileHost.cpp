@@ -193,6 +193,7 @@ namespace FileSource
 				vpvConfigIdentity = sidecarOk ? vpvConfig.GetContentIdentity() : 0;
 				if (sidecarOk)
 				{
+					lastSidecarWarning.clear();
 					TakeSettingsLocked(config, vpvConfig);
 				}
 				else
@@ -202,6 +203,7 @@ namespace FileSource
 					const std::string reason = sidecarError.empty() ? "failed to load vpv.cfg" : sidecarError;
 					sidecarWarning = "sidecar vpv.cfg rejected; pathway=vp-v; fallback=defaults; file=" +
 						sidecarPath + "; reason=" + reason;
+					lastSidecarWarning = sidecarWarning;
 					DebugLog::Log("File host: %s", sidecarWarning.c_str());
 					settings = FileHostSettings();
 					ApplyPluginFlavorSettings(config, settings);
@@ -216,11 +218,10 @@ namespace FileSource
 					snapshot = runtime.GetSnapshot();
 			}
 		}
-		if (!sidecarWarning.empty())
+		// L7: keep `error` strictly for false returns; expose warnings on true returns via LastSidecarWarning().
+		if (!initialized && !sidecarWarning.empty())
 		{
-			if (initialized)
-				error = sidecarWarning;
-			else if (error.empty())
+			if (error.empty())
 				error = sidecarWarning;
 			else
 				error += "; " + sidecarWarning;
@@ -393,6 +394,12 @@ namespace FileSource
 	{
 		std::lock_guard<std::mutex> guard(mutex);
 		return configPath;
+	}
+
+	std::string FileHost::LastSidecarWarning() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return lastSidecarWarning;
 	}
 
 

@@ -269,6 +269,7 @@ namespace FallbackPlainText
 			{ "fast objects async", "Fast-object tracking fell behind or its shared analysis host is unavailable" },
 			// Wave B (T-B2): VP-V NLS substitute, output-depth auto-match, and HDR10+ dynamic display mapping fallback IDs.
 			{ "vp_nls_shader", "VP-V's active-range NLS shader could not be loaded; using the standard NLS shader instead" },
+			{ "dv12_tap_fallback", "Dolby Vision 12-bit luma tap could not be acquired; skipped tap delivery to avoid mixing 10-bit shift-6 data into a 12-bit shift-4 stream" },
 			{ "output_depth_mismatch", "The chosen output bit depth does not match the display HDMI link or swapchain container" },
 			{ "output_depth_query", "The display HDMI link bit depth could not be queried; following the swapchain bit depth" },
 			{ "HDR10+ metadata", "HDR10+ dynamic scene metadata was invalid or out of range and fell back to safe mapping" },

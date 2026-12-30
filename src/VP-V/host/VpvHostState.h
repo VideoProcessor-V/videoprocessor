@@ -1192,6 +1192,12 @@ struct VpvHostAccess::ImplState
 	std::atomic<int64_t> dequeuedTimingTimestamp{ 0 };
 	std::atomic<bool> hasDequeuedTimingTimestamp{ false };
 	std::atomic<double> vpvExitLatencyMs{ -1.0 };
+	// M7: count DV 12-bit ShareViewOf12 refusals on the render-entrance tap path (mirrors P1CpuFill).
+	std::atomic<uint64_t> dv12TapFallbacks{ 0 };
+	// M8: per-instance cache for VP_TEST_RENDER_HOLD_MS (replaces static thread_local globals).
+	bool testRenderHoldLoaded = false;
+	uint64_t testRenderHoldGen = 0;
+	uint32_t testRenderHoldMs = 0;
 	std::function<bool()> dejudderNextFrameArrived;
 
 	// ---- Adapters & bindings (destroyed in reverse order BEFORE the members above!) ----

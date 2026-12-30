@@ -940,6 +940,7 @@ namespace SourceResolutionMonitor
 		// Render thread updates pending config under suspiciousClipsMutex with zero disk I/O; worker thread owns all saver disk I/O.
 		std::atomic<bool> saveSuspiciousClipsRequested{ false };
 		std::atomic<bool> saveSuspiciousClipsApplied{ false };
+		std::atomic<bool> suspiciousClipsHadExplicitDir{ false };
 		std::atomic<uint64_t> suspiciousConfigGen{ 0 };
 		mutable std::mutex suspiciousClipsMutex;
 		std::string suspiciousClipsDir;

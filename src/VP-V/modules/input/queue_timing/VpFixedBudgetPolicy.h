@@ -128,6 +128,95 @@ namespace VpQueueTiming
 		return timeLeftMicros > requiredMicros;
 	}
 
+	// H6 / L4 runtime seam: shared arrival-walk margin & trigger decision used directly by
+	// WaitForDequeueLocked (QueueDelayHold.inl) and unit tests. Sums only active-walk means and
+	// applies the cold-start 1000 us floor independently per active unmeasured subsystem so an
+	// already-measured motion walk never hides an unmeasured LED walk (or vice versa).
+	struct ArrivalWalkMarginInput
+	{
+		int64_t timeLeftMicros = 0;
+		bool requireMargin = true;
+		bool motionRunning = false;
+		uint64_t motionWalkCount = 0;
+		double motionWalkTotalMs = 0.0;
+		bool ledWanted = false;
+		uint64_t ledWalkCount = 0;
+		double ledWalkTotalMs = 0.0;
+		uint64_t newestSeq = 0;
+		uint64_t producerLastSubmitted = 0;
+		size_t convertedReadyCount = 0;
+		uint64_t lastArrivalWalkedSeq = 0;
+		size_t lastArrivalWalkedReady = 0;
+	};
+
+	struct ArrivalWalkDecision
+	{
+		bool allowedByMargin = false;
+		bool motionShouldWalk = false;
+		bool ledShouldWalk = false;
+		bool shouldWalk = false;
+		int64_t requiredMicros = 0;
+	};
+
+	inline ArrivalWalkDecision EvaluateArrivalWalk(const ArrivalWalkMarginInput& in)
+	{
+		ArrivalWalkDecision out;
+		if (!in.motionRunning && !in.ledWanted)
+			return out;
+		if (in.requireMargin)
+		{
+			if (in.timeLeftMicros <= 0)
+				return out;
+			constexpr int64_t kColdStartFloorUs = 1000;
+			auto subsystemRequiredUs = [](uint64_t count, double totalMs) -> int64_t {
+				if (count == 0)
+					return kColdStartFloorUs;
+				const double meanMs = totalMs / static_cast<double>(count);
+				if (!std::isfinite(meanMs) || meanMs < 0.0)
+					return kColdStartFloorUs;
+				const double scaled = meanMs * 1000.0;
+				if (scaled >= static_cast<double>((std::numeric_limits<int64_t>::max)()))
+					return (std::numeric_limits<int64_t>::max)();
+				return (std::max)(int64_t{ 1 }, static_cast<int64_t>(std::ceil(scaled)));
+			};
+			int64_t requiredUs = 0;
+			if (in.motionRunning)
+			{
+				const int64_t m = subsystemRequiredUs(in.motionWalkCount, in.motionWalkTotalMs);
+				requiredUs = (m >= (std::numeric_limits<int64_t>::max)() - requiredUs)
+					? (std::numeric_limits<int64_t>::max)()
+					: (requiredUs + m);
+			}
+			if (in.ledWanted)
+			{
+				const int64_t l = subsystemRequiredUs(in.ledWalkCount, in.ledWalkTotalMs);
+				requiredUs = (l >= (std::numeric_limits<int64_t>::max)() - requiredUs)
+					? (std::numeric_limits<int64_t>::max)()
+					: (requiredUs + l);
+			}
+			out.requiredMicros = requiredUs;
+			out.allowedByMargin = (in.timeLeftMicros > requiredUs);
+			if (!out.allowedByMargin)
+				return out;
+		}
+		else
+		{
+			out.allowedByMargin = true;
+		}
+		out.motionShouldWalk = in.motionRunning && (in.requireMargin
+			? VpQueueRules::ShouldTriggerArrivalMotionWalk(
+				in.newestSeq, in.producerLastSubmitted, in.convertedReadyCount,
+				in.lastArrivalWalkedSeq, in.lastArrivalWalkedReady)
+			: (in.newestSeq > in.lastArrivalWalkedSeq || in.convertedReadyCount > in.lastArrivalWalkedReady));
+		out.ledShouldWalk = in.ledWanted && (in.requireMargin
+			? VpQueueRules::ShouldTriggerArrivalMotionWalk(
+				in.newestSeq, 0u, in.convertedReadyCount,
+				in.lastArrivalWalkedSeq, in.lastArrivalWalkedReady)
+			: (in.newestSeq > in.lastArrivalWalkedSeq || in.convertedReadyCount > in.lastArrivalWalkedReady));
+		out.shouldWalk = out.motionShouldWalk || out.ledShouldWalk;
+		return out;
+	}
+
 	// D-S5 (F45): bounded cut-or-1s deferral gate for non-stall held-backlog drops.
 	// Single timer owner (driftDropCutWaitStartQpc) when the timed delay hold is active; never blocks.
 	struct HeldBacklogCutHideOutcome

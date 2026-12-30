@@ -3245,9 +3245,14 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::SetSaveSuspiciousClips(bool enabled, const std::string& localDir)
 	{
 		const bool effective = enabled && !originalPathway.load(std::memory_order_acquire);
-		// Hardening: lock-free fast path on the per-frame render-thread call when off and already off.
-		// When effective is true and localDir is empty, always re-resolve env dir so clearing a prior explicit dir reverts cleanly.
-		if (!effective && !saveSuspiciousClipsApplied.load(std::memory_order_acquire))
+		const bool applied = saveSuspiciousClipsApplied.load(std::memory_order_acquire);
+		// H3: lock-free fast path on the per-frame render-thread call when:
+		//  - off and already off, OR
+		//  - on and already on with empty localDir and no prior explicit dir (env dir already resolved).
+		// Transitioning from an explicit dir back to empty still re-resolves env dir once and clears the flag.
+		if (!effective && !applied)
+			return;
+		if (effective && applied && localDir.empty() && !suspiciousClipsHadExplicitDir.load(std::memory_order_acquire))
 			return;
 		if (!effective)
 		{
@@ -3257,11 +3262,13 @@ if (tile < int(tiles) && g.y < ts) {
 				suspiciousClipsPendingDir.clear();
 				suspiciousConfigGen.fetch_add(1u, std::memory_order_acq_rel);
 			}
+			suspiciousClipsHadExplicitDir.store(false, std::memory_order_release);
 			saveSuspiciousClipsRequested.store(false, std::memory_order_release);
 			saveSuspiciousClipsApplied.store(false, std::memory_order_release);
 			return;
 		}
 		std::string dir = localDir;
+		const bool hadExplicitDir = !localDir.empty();
 		if (dir.empty())
 		{
 #ifdef _MSC_VER
@@ -3293,6 +3300,7 @@ if (tile < int(tiles) && g.y < ts) {
 				suspiciousConfigGen.fetch_add(1u, std::memory_order_acq_rel);
 			}
 		}
+		suspiciousClipsHadExplicitDir.store(hadExplicitDir, std::memory_order_release);
 		saveSuspiciousClipsRequested.store(true, std::memory_order_release);
 		saveSuspiciousClipsApplied.store(true, std::memory_order_release);
 	}

@@ -1899,9 +1899,14 @@ namespace SourceResolution
 			}
 			if (raiseAgreeCount > 0 && std::fabs(ratio - raisePendingRatio) <= settings.tolerance)
 			{
-				window.push_back({ seconds, ratio, shot, step, detail });
+				const double confirmed = (std::max)(declared, (std::min)(ratio, raisePendingRatio));
+				// L5: compute DetailAbove at the confirmed lower-bound ratio when it differs from the raw reading.
+				const double confirmedDetail = (confirmed != ratio)
+					? (confirmed < 1.0 ? DetailAbove(frame, confirmed) : std::numeric_limits<double>::infinity())
+					: detail;
+				window.push_back({ seconds, confirmed, shot, step, confirmedDetail });
 				evidence += step;
-				declared = (std::max)(declared, (std::min)(ratio, raisePendingRatio));
+				declared = confirmed;
 				renditionMode = false;
 				declaredByRendition = false;
 				raiseAgreeCount = 0;
@@ -1913,7 +1918,11 @@ namespace SourceResolution
 				// Alternating higher non-native readings (e.g. 0.67 -> 0.75 -> 0.80): 3 consecutive
 				// readings above declared + tolerance confirm the conservative lower bound without stalling.
 				const double confirmed = (std::max)(declared, (std::min)(ratio, raisePendingRatio));
-				window.push_back({ seconds, confirmed, shot, step, detail });
+				// L5: compute DetailAbove at the confirmed lower-bound ratio when it differs from the raw reading.
+				const double confirmedDetail = (confirmed != ratio)
+					? (confirmed < 1.0 ? DetailAbove(frame, confirmed) : std::numeric_limits<double>::infinity())
+					: detail;
+				window.push_back({ seconds, confirmed, shot, step, confirmedDetail });
 				evidence += step;
 				declared = confirmed;
 				renditionMode = false;
@@ -1922,6 +1931,8 @@ namespace SourceResolution
 				raisePendingRatio = 0.0;
 				return;
 			}
+			// L5: intentionally drop unconfirmed step dt (not pushed into window/evidence) so isolated
+			// transient spikes never inflate the evidence window or trigger premature downward switches.
 			if (raiseAgreeCount == 0)
 				raisePendingRatio = ratio;
 			else

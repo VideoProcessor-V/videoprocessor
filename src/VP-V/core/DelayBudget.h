@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 // The queue as a TOTAL-DELAY BUDGET (design freeze 2026-10-24; ADR-0003; barrier scan B2).
 //
@@ -42,6 +43,14 @@ namespace DelayBudget
 	constexpr double kProcessingAllowanceMs = 8.0;
 	// Floating-point slack so an exact fit (e.g. 4 x 41.6667 ms) is not lost to rounding.
 	constexpr double kExactFitTolerance = 1e-9;
+	// Minimum OS sleep granularity (1 ms standard multimedia/Windows timer resolution): wait loops
+	// yield instead of calling sleep_for when remaining time falls below this floor to avoid oversleeping.
+	constexpr int64_t kOsTimerMinSleepUs = 1000;
+	// Derived progressive wait backoff ratios over kProcessingAllowanceMs (8 ms):
+	// start at allowance / 32 (250 us) and double up to allowance / 4 (2 ms), after 16 yields.
+	constexpr int64_t kWaitBackoffInitDivisor = 32;
+	constexpr int64_t kWaitBackoffMaxDivisor = 4;
+	constexpr uint32_t kWaitMaxYieldIters = 16u;
 
 	struct Inputs
 	{

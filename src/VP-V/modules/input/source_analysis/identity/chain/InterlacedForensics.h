@@ -160,7 +160,8 @@ namespace SourceIdentity
 			double horizMidBandPower = 0.0; // Optional precomputed SNR in [0.55*rH, 0.90*rH] / floorCodes^2 (used when lsH == nullptr and > 0)
 		};
 
-		// Caller-owned bounded temporal parity state and FFT scratch (Rule 2: zero static/thread_local mutable state).
+		// Caller-owned bounded temporal parity state and FFT plan/window/scratch cache
+		// (Rule 2: zero static/thread_local mutable state; L10: hoist Radix2Fft::Plan & Hann window).
 		struct InterlacedWorkspace
 		{
 			static constexpr int kParityHistory = 4;
@@ -168,6 +169,10 @@ namespace SourceIdentity
 			double phaseHistory[kParityHistory] = { 0.0, 0.0, 0.0, 0.0 };
 			uint64_t seqHistory[kParityHistory] = { 0u, 0u, 0u, 0u };
 			int count = 0;
+			VpCore::Radix2Fft::Plan fftPlan;
+			std::vector<double> hannWin;
+			int hannWinLen = 0;
+			double hannWinEnergy = 0.0;
 			std::vector<double> scratch;
 
 			void Reset()
@@ -178,6 +183,10 @@ namespace SourceIdentity
 					seqHistory[i] = 0u;
 				}
 				count = 0;
+				fftPlan.Clear();
+				hannWin.clear();
+				hannWinLen = 0;
+				hannWinEnergy = 0.0;
 				scratch.clear();
 			}
 		};
@@ -572,12 +581,16 @@ namespace SourceIdentity
 		// Part B helper — Hann-windowed segment FFT (up to 256-pt) measuring mean per-bin horizontal power in
 		// Nyquist-normalized [0.55 * rH, 0.90 * rH] (strictly above rV = 0.5 * rH Nyquist and below rH Nyquist),
 		// divided by floorCodes^2. White noise of std `floorCodes` yields ~1.0; genuine detail above rV yields >> 2.25.
-		// All working buffers live inside caller-owned `scratch`.
+		// All working buffers live inside caller-owned `scratch` (and optional hoisted plan/window cache).
 		inline double MeasureHorizBandwidthAboveHalf(
 			const LineSet& lsH,
 			double rH,
 			double floorCodes,
-			std::vector<double>& scratch)
+			std::vector<double>& scratch,
+			VpCore::Radix2Fft::Plan* cachedPlan = nullptr,
+			std::vector<double>* cachedWin = nullptr,
+			int* cachedWinLen = nullptr,
+			double* cachedWinEnergy = nullptr)
 		{
 			if (!detail_interlaced::IsValidLineSet(lsH) ||
 				!std::isfinite(rH) || !(rH > 0.0) || rH > 1.0 ||
@@ -602,29 +615,42 @@ namespace SourceIdentity
 			const int winLen = (std::min)(lsH.length, fftN);
 			const size_t n = static_cast<size_t>(fftN);
 			const size_t psdLen = static_cast<size_t>(half + 1);
-			scratch.assign(5u * n + psdLen, 0.0);
 
-			double* win = scratch.data();
-			double* twRe = win + n;
-			double* twIm = twRe + n;
-			double* re = twIm + n;
-			double* im = re + n;
-			double* psd = im + n;
+			VpCore::Radix2Fft::Plan localPlan;
+			VpCore::Radix2Fft::Plan& plan = cachedPlan ? *cachedPlan : localPlan;
+			if (!plan.Ensure(n))
+				return 0.0;
 
-			double winEnergy = 0.0;
-			for (int i = 0; i < winLen; ++i)
+			std::vector<double> localWin;
+			std::vector<double>& winVec = cachedWin ? *cachedWin : localWin;
+			int localWinLen = 0;
+			double localWinEnergy = 0.0;
+			int& winLenRef = cachedWinLen ? *cachedWinLen : localWinLen;
+			double& winEnergy = cachedWinEnergy ? *cachedWinEnergy : localWinEnergy;
+			if (winLenRef != winLen || winVec.size() != static_cast<size_t>(winLen))
 			{
-				const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(winLen));
-				win[static_cast<size_t>(i)] = w;
-				winEnergy += w * w;
+				winVec.resize(static_cast<size_t>(winLen));
+				double energy = 0.0;
+				for (int i = 0; i < winLen; ++i)
+				{
+					const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(winLen));
+					winVec[static_cast<size_t>(i)] = w;
+					energy += w * w;
+				}
+				winEnergy = energy;
+				winLenRef = winLen;
 			}
 			if (!(winEnergy > 0.0))
 				return 0.0;
 
-			size_t bitRev[kSegPx];
-			// SID fix M4: the shared U28 unit (core/Radix2Fft.h) builds the tables and runs the transform.
-			VpCore::Radix2Fft::BuildBitReverse(n, bitRev);
-			VpCore::Radix2Fft::BuildStageTwiddles(n, twRe, twIm);
+			scratch.assign(2u * n + psdLen, 0.0);
+			double* re = scratch.data();
+			double* im = re + n;
+			double* psd = im + n;
+			const double* win = winVec.data();
+			const size_t* bitRev = plan.bitRev.data();
+			const double* twRe = plan.twRe.data();
+			const double* twIm = plan.twIm.data();
 
 			int totalSegs = 0;
 			for (int li = 0; li < lsH.count; ++li)
@@ -752,7 +778,9 @@ namespace SourceIdentity
 			bool horizCorroborated = true;
 			if (lsH != nullptr)
 			{
-				res.horizAboveHalfSnr = MeasureHorizBandwidthAboveHalf(*lsH, rH, floorCodes, ws.scratch);
+				res.horizAboveHalfSnr = MeasureHorizBandwidthAboveHalf(
+					*lsH, rH, floorCodes, ws.scratch,
+					&ws.fftPlan, &ws.hannWin, &ws.hannWinLen, &ws.hannWinEnergy);
 				horizCorroborated = res.horizAboveHalfSnr > powerGate;
 			}
 			else if (in.horizMidBandPower > 0.0)

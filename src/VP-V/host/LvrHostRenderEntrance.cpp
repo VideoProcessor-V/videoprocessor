@@ -34,6 +34,7 @@
 #include <libplacebo/dispatch.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
@@ -375,19 +376,35 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 				::ComputeOnce::FrameScope tapScope(static_cast<int64_t>(sourceSequence), "frame-analysis", 0);
 				VpSkeleton::SourceFrameView view;
 				bool haveView = false;
-				if (vpvSource.format == Vpv::AnalysisLuma::kPackedDolbyVision422)
+				const bool isDv12 = (vpvSource.format == Vpv::AnalysisLuma::kPackedDolbyVision422);
+				if (isDv12)
 				{
 					haveView = VpFrameAnalysis::ShareViewOf12(sourceSequence, vpvSource, view, s);
 					if (!haveView)
 					{
-						VpFrameAnalysis::DecodeSharedLuma(vpvSource);
-						haveView = VpFrameAnalysis::SourceViewOf(vpvSource, view);
+						// M7: mirror P1CpuFill.cpp — count the DV12 refusal, surface via Fallbacks,
+						// and decline rather than delivering 10-bit shift-6 data under a shift-4 contract.
+						const uint64_t n = s->dv12TapFallbacks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+						s->SyncFallback(FallbackCatalog::Engaged(
+							"dv12_tap_fallback",
+							"DV 12-bit ShareViewOf12 refused; skipped render-entrance tap (" + std::to_string(n) + " frame(s))"));
 					}
 				}
 				else
 				{
 					VpFrameAnalysis::DecodeSharedLuma(vpvSource);
 					haveView = VpFrameAnalysis::TapViewOf(vpvSource, view);
+				}
+				if (haveView && !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShiftFor(view.msbShift, isDv12))
+				{
+					haveView = false;
+					if (isDv12)
+					{
+						const uint64_t n = s->dv12TapFallbacks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+						s->SyncFallback(FallbackCatalog::Engaged(
+							"dv12_tap_fallback",
+							"DV 12-bit tap msbShift mismatch; skipped render-entrance tap (" + std::to_string(n) + " frame(s))"));
+					}
 				}
 				if (haveView)
 				{

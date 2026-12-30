@@ -572,11 +572,13 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             const auto waitAllowance = std::chrono::microseconds(
                 static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
             const auto deadline = std::chrono::steady_clock::now() + waitAllowance;
-            // Progressive backoff derived from DelayBudget::kProcessingAllowanceMs (8 ms):
-            // 16 yields, then doubling sleep steps from allowance/32 (250 us) to allowance/4 (2 ms).
-            const auto initSleepStep = waitAllowance / 32;
-            const auto maxSleepStep = waitAllowance / 4;
-            constexpr uint32_t kMaxYieldIters = 16u;
+            // L2: progressive backoff derived from DelayBudget::kProcessingAllowanceMs (8 ms):
+            // yield kWaitMaxYieldIters (16) times, then double from allowance/32 (250 us) up to
+            // allowance/4 (2 ms). Skip sleep_for when remaining < kOsTimerMinSleepUs (1 ms) so the
+            // OS timer never oversleeps past deadline.
+            const auto initSleepStep = waitAllowance / DelayBudget::kWaitBackoffInitDivisor;
+            const auto maxSleepStep = waitAllowance / DelayBudget::kWaitBackoffMaxDivisor;
+            const auto minSleep = std::chrono::microseconds(DelayBudget::kOsTimerMinSleepUs);
             auto sleepStep = initSleepStep;
             uint32_t waitIter = 0u;
             while (s == LaneSlotSource::State::Pending
@@ -589,12 +591,12 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline)
                     break;
-                if (waitIter < kMaxYieldIters) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+                if (remaining.count() <= 0)
+                    break;
+                if (waitIter < DelayBudget::kWaitMaxYieldIters || remaining < minSleep) {
                     std::this_thread::yield();
                 } else {
-                    const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
-                    if (remaining.count() <= 0)
-                        break;
                     const auto step = (sleepStep < remaining) ? sleepStep : remaining;
                     std::this_thread::sleep_for(step);
                     const auto doubled = sleepStep * 2;

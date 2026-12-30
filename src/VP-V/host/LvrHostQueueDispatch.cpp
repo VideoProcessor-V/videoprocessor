@@ -582,7 +582,6 @@ void VpvHostAccess::OnFrameDequeued(
 		// resize purge, display-refresh drop) that are outside the cadence drift-drop suffix [driftStart, sourceSequence).
 		// Chunk contiguous runs at <= 16 frames (SkeletonModule::kMaxDropsPerEvent) so dropsLost stays 0 and
 		// SkeletonModule / AnalysisLane / SkeletonMemo / MotionFeed never wedge P1/P4 slots.
-		bool emittedOverflowGap = false;
 		if (pendingDropOverflowCount > 0u)
 		{
 			DebugLog::Log(
@@ -590,55 +589,48 @@ void VpvHostAccess::OnFrameDequeued(
 				static_cast<unsigned long long>(pendingDropOverflowCount),
 				static_cast<unsigned long long>(sourceSequence),
 				VpvHostAccess::RendererState::QueueFlightState::kMaxPendingDropSeqs);
-			// M1: Emit QueueEvent::Gap with explicit dropListOverflow=true before FramePhase::Begin
-			// so SkeletonModule resets the AnalysisLane slot ring and NextExpectedRetire ONLY when
-			// pendingDropSeqs actually overflowed (never on ordinary gaps).
-			RendererExtension::NotifyQueue(
-				RendererExtension::QueueEvent::Gap,
-				s,
-				-1,
-				0,
-				0,
-				0,
-				(dequeuedMeta.gapBefore && dequeuedMeta.gapCause != nullptr)
-					? dequeuedMeta.gapCause
-					: "queue drop tracker overflow",
-				true);
-			emittedOverflowGap = true;
 		}
-		if (!emittedOverflowGap && !pendingDrops.empty())
+		bool emittedOverflowGap = false;
+		const std::vector<Vpv::QueueFlight::DequeueDropAction> dropActions =
+			Vpv::QueueFlight::BuildDequeueDropActions(
+				std::move(pendingDrops),
+				pendingDropOverflowCount,
+				driftDropDelta,
+				sourceSequence,
+				prevSourceSequence,
+				frameGeneration,
+				prevFrameGeneration,
+				dequeuedMeta.gapBefore,
+				dequeuedMeta.gapCause,
+				Vpv::Resync::kDropDriftDrop);
+		for (const Vpv::QueueFlight::DequeueDropAction& act : dropActions)
 		{
-			// Pending drops record only never-dequeued queue evictions (!dequeuedOnce), whereas Bill's
-			// m_sceneCorrectionDropCount increments after OnFrameDequeued on an already-dequeued frame.
-			// Never subtract driftDropDelta as a suffix from pendingDrops or adjacent queue drops are lost.
-			const std::vector<Vpv::QueueFlight::PendingDropChunk> chunks =
-				Vpv::QueueFlight::BuildPendingDropChunks(std::move(pendingDrops), sourceSequence, 0u);
-			for (const Vpv::QueueFlight::PendingDropChunk& chunk : chunks)
+			if (act.kind == Vpv::QueueFlight::DequeueDropAction::Kind::OverflowGap)
+			{
+				// M1: Emit QueueEvent::Gap with explicit dropListOverflow=true before FramePhase::Begin
+				// so SkeletonModule resets the AnalysisLane slot ring and NextExpectedRetire ONLY when
+				// pendingDropSeqs actually overflowed (never on ordinary gaps).
+				RendererExtension::NotifyQueue(
+					RendererExtension::QueueEvent::Gap,
+					s,
+					-1,
+					0,
+					0,
+					0,
+					act.gapCause,
+					act.dropListOverflow);
+				emittedOverflowGap = true;
+			}
+			else
 			{
 				RendererExtension::NotifyQueue(
 					RendererExtension::QueueEvent::Drop,
 					s,
-					static_cast<int64_t>(chunk.survivorSeq),
+					static_cast<int64_t>(act.survivorSeq),
 					0,
-					chunk.count,
-					0u);
+					act.count,
+					act.flags);
 			}
-		}
-		if (!emittedOverflowGap && driftDropDelta > 0 && sourceSequence > 0)
-		{
-			const uint64_t driftSurvivor = (driftDropDelta == 1u &&
-				prevFrameGeneration == frameGeneration &&
-				prevSourceSequence > 0u &&
-				prevSourceSequence < sourceSequence)
-				? (prevSourceSequence + 1u)
-				: sourceSequence;
-			RendererExtension::NotifyQueue(
-				RendererExtension::QueueEvent::Drop,
-				s,
-				static_cast<int64_t>(driftSurvivor),
-				0,
-				static_cast<uint32_t>((std::min<uint64_t>)(driftDropDelta, (std::numeric_limits<uint32_t>::max)())),
-				Vpv::Resync::kDropDriftDrop);
 		}
 		if (dequeuedMeta.gapBefore && !emittedOverflowGap)
 		{
@@ -685,28 +677,25 @@ void VpvHostAccess::OnFrameDequeued(
 		// and Begin just sealed it. Drops entries <= sourceSequence (counting late) and pumps; never waits.
 		s->vectorEngine.OnMotionFeedTaken(sourceSequence, s->motionValidity.StreamGeneration());
 		{
-			// Test seam (Part D1 T1): hold render thread per frame to prove P1-to-Submit runs independently off-thread.
-			// Cache once per renderer instance/generation so steady-state Release playback performs zero env lookups.
-			static thread_local const ImplState* tl_holdImpl = nullptr;
-			static thread_local uint64_t tl_holdGen = 0;
-			static thread_local DWORD tl_holdMs = 0;
-			if (tl_holdImpl != s || tl_holdGen != frameGeneration ||
+			// M8: Test seam (Part D1 T1): hold render thread per frame to prove P1-to-Submit runs independently
+			// off-thread. Cached per ImplState instance/generation (no static thread_local globals).
+			if (!s->testRenderHoldLoaded || s->testRenderHoldGen != frameGeneration ||
 				sourceSequence < prevSourceSequence ||
 				(sourceSequence <= 1u && !isRepeatDequeueOfSameFrame))
 			{
-				tl_holdImpl = s;
-				tl_holdGen = frameGeneration;
-				tl_holdMs = 0;
+				s->testRenderHoldLoaded = true;
+				s->testRenderHoldGen = frameGeneration;
+				s->testRenderHoldMs = 0;
 				char holdBuf[16] = {};
 				if (GetEnvironmentVariableA("VP_TEST_RENDER_HOLD_MS", holdBuf, sizeof(holdBuf)) > 0)
 				{
 					const int parsed = std::atoi(holdBuf);
 					if (parsed > 0 && parsed <= 100)
-						tl_holdMs = static_cast<DWORD>(parsed);
+						s->testRenderHoldMs = static_cast<uint32_t>(parsed);
 				}
 			}
-			if (tl_holdMs > 0)
-				Sleep(tl_holdMs);
+			if (s->testRenderHoldMs > 0)
+				Sleep(static_cast<DWORD>(s->testRenderHoldMs));
 		}
 		// S4: On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. Games target_frames = 2),
 		// if the pre-Begin preview-ahead walk could not submit frame N+1 because the skeleton lane's
@@ -717,9 +706,10 @@ void VpvHostAccess::OnFrameDequeued(
 		// (queueAheadCapacity > 1) where the background lane worker produces P1 ahead of dequeue.
 		const auto retryFeed = s->vectorEngine.MotionFeedPtr();
 		const uint64_t retryGen = s->motionValidity.StreamGeneration();
-		if (s->queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
-			(s->vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0 ||
-			 (retryFeed && retryFeed->HasWaitingAfter(sourceSequence, retryGen))))
+		if (MotionAhead::ShouldRetryOneAheadAfterBegin(
+			s->queueAheadCapacity.load(std::memory_order_acquire),
+			s->vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire),
+			retryFeed && retryFeed->HasWaitingAfter(sourceSequence, retryGen)))
 		{
 			const auto retryProducer = std::atomic_load(&s->vectorEngine.motionProducer);
 			const int retryDepth = s->vectorEngine.motionAheadDepth.load(std::memory_order_acquire);
@@ -750,40 +740,7 @@ void VpvHostAccess::OnFrameDequeued(
 					uint64_t retryBoundarySeq = 0;
 					bool retrySteadySubRate = false;
 					{
-						size_t nonRepeatValidCount = 0;
-						size_t nonRepeatGapCount = 0;
-						uint32_t commonGapFrames = 0;
-						bool uniformSubRateGap = true;
-						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
-						{
-							const auto& q = r.m_frameQueue[index];
-							if (q.cadenceRepeat || !q.state)
-								continue;
-							++nonRepeatValidCount;
-							const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
-							if (metaIt == rs.m_queueFlight.frameMeta.end() || !metaIt->second.gapBefore)
-							{
-								uniformSubRateGap = false;
-								continue;
-							}
-							const auto& m = metaIt->second;
-							const bool isMissedFrameGap = m.gapFrames > 0u &&
-								m.gapCause != nullptr &&
-								std::strcmp(m.gapCause, "missed frames") == 0;
-							if (!isMissedFrameGap)
-							{
-								uniformSubRateGap = false;
-								continue;
-							}
-							if (commonGapFrames == 0u)
-								commonGapFrames = m.gapFrames;
-							else if (m.gapFrames != commonGapFrames)
-								uniformSubRateGap = false;
-							++nonRepeatGapCount;
-						}
-						retrySteadySubRate = (uniformSubRateGap &&
-							nonRepeatValidCount >= 3u &&
-							nonRepeatGapCount == nonRepeatValidCount);
+						retrySteadySubRate = Vpv::QueueFlight::IsSteadySubRateStream(r.m_frameQueue, rs.m_queueFlight.frameMeta);
 						VideoStateComPtr prevState = state;
 						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 						{

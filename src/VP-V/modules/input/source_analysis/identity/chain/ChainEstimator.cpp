@@ -3936,6 +3936,11 @@ namespace SourceIdentity
 							const double candLlr = superCands[i].second;
 							if (candN <= curN)
 								continue;
+							// H1: stop ascending on the first intermediate candidate failing IsSubHarmonicRatio(curN, candN)
+							// (e.g. after 960 -> 1440, 1440/1920 = 0.75 fails): continuing would jump over 1920 to 2880
+							// (1440/2880 = 0.50) and attribute 1920's HF band energy to 2880.
+							if (!IsSubHarmonicRatio(curN, candN))
+								break;
 							const double hfRatio = MeasureSubHarmonicHfBandRatio(
 								run[a].ls, curN, candN, floorCodes, cfg.evidence.lineGateFactor, harmonicFftCache);
 							uint32_t stepBits = 0u;

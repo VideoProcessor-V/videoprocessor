@@ -58,6 +58,7 @@ namespace Vpv
 				void Shutdown()
 				{
 					shutdown_.store(true, std::memory_order_release);
+					forceDv12FallbackForTest_.store(false, std::memory_order_release);
 					std::vector<VpvAnalysisLumaSource> dropped;   // destroyed AFTER locks unlock
 					{
 						std::lock_guard<std::mutex> regLock(regMutex_);
@@ -199,6 +200,16 @@ namespace Vpv
 				uint64_t Dv12Fallbacks() const
 				{
 					return dv12Fallbacks_.load(std::memory_order_relaxed);
+				}
+
+				void SetForceDv12FallbackForTesting(bool force)
+				{
+					forceDv12FallbackForTest_.store(force, std::memory_order_release);
+				}
+
+				bool ForceDv12FallbackForTesting() const
+				{
+					return forceDv12FallbackForTest_.load(std::memory_order_acquire);
 				}
 
 				bool HasActiveDemand(const void* host) const
@@ -348,39 +359,37 @@ namespace Vpv
 							out.declineReason = "p1_cpu: no source offered for frame";
 							return false;
 						}
-						// A13: ONE law for packed Dolby Vision tunnel P1 (12-bit ShareViewOf12, msbShift == 4),
+						// A13 / M1 / L1: ONE law for packed Dolby Vision tunnel P1 (12-bit ShareViewOf12, msbShift == 4),
 						// matching the analysis lane's tap view byte-for-byte for both limited and full range.
+						// When ShareViewOf12 fails on a DV12 source, count the fallback and decline rather than
+						// storing 10-bit shift-6 bytes under a 12-bit shift-4 contract.
 						const bool isDv12 = (src.format == Vpv::AnalysisLuma::kPackedDolbyVision422);
 						VpSkeleton::SourceFrameView view;
 						bool haveView = false;
-						bool dv12Fallback = false;
 						if (isDv12)
 						{
-							haveView = VpFrameAnalysis::ShareViewOf12(req.seq, src, view, req.host);
+							const bool forced = self->ForceDv12FallbackForTesting();
+							haveView = !forced && VpFrameAnalysis::ShareViewOf12(req.seq, src, view, req.host);
 							if (!haveView)
 							{
-								dv12Fallback = true;
 								self->NoteDv12Fallback();
+								out.declineReason = forced
+									? "p1_cpu: test forced dv12 fallback"
+									: "p1_cpu: dv12 ShareViewOf12 failed; refusing 10-bit shift-6 fallback under 12-bit shift-4 contract";
+								return false;
 							}
 						}
-						if (!haveView)
+						else
 						{
 							VpFrameAnalysis::DecodeSharedLuma(src);
 							haveView = VpFrameAnalysis::SourceViewOf(src, view);
 						}
-						const bool dv12View = isDv12 && !dv12Fallback;
-						if (!haveView || !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShiftFor(view.msbShift, dv12View))
+						if (!haveView || !VpFrameAnalysis::P1AcquireSource::IsExactP1TapMsbShiftFor(view.msbShift, isDv12))
 						{
-							out.declineReason = dv12Fallback
-								? "p1_cpu: dv12 ShareViewOf12 fell back to 10-bit DecodeSharedLuma; source view unavailable"
+							out.declineReason = isDv12
+								? "p1_cpu: dv12 tap msbShift mismatch"
 								: "p1_cpu: source view unavailable";
 							return false;
-						}
-						if (dv12Fallback)
-						{
-							// Record the per-fill fallback reason on out as well as P1CpuState's OnStatus(Fallbacks) counter.
-							// Note: SourceViewOf12 already increments VpFrameAnalysis::DvTapRefusals() on refusal.
-							out.declineReason = "p1_cpu: dv12 ShareViewOf12 fell back to 10-bit DecodeSharedLuma";
 						}
 						const VpSkeleton::Dims dims{ view.width, view.height };
 						const size_t halfBytes = VpLaneProducts::HalfLumaBytes(dims);
@@ -502,12 +511,13 @@ namespace Vpv
 									const auto waitAllowance = std::chrono::microseconds(
 										static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
 									const auto waitDeadline = std::chrono::steady_clock::now() + waitAllowance;
-									// Progressive backoff derived from DelayBudget::kProcessingAllowanceMs (8 ms):
-									// yield briefly without OS timer overshoot (16 yields), then sleep with doubling
-									// steps from allowance/32 (250 us) up to allowance/4 (2 ms), clamped to remaining time.
-									const auto initSleepStep = waitAllowance / 32;
-									const auto maxSleepStep = waitAllowance / 4;
-									constexpr uint32_t kMaxYieldIters = 16u;
+									// L2: progressive backoff derived from DelayBudget::kProcessingAllowanceMs (8 ms):
+									// yield kWaitMaxYieldIters (16) times, then sleep with doubling steps from
+									// allowance/32 (250 us) up to allowance/4 (2 ms). Skip sleep_for when
+									// remaining < kOsTimerMinSleepUs (1 ms) to avoid OS timer overshoot past deadline.
+									const auto initSleepStep = waitAllowance / DelayBudget::kWaitBackoffInitDivisor;
+									const auto maxSleepStep = waitAllowance / DelayBudget::kWaitBackoffMaxDivisor;
+									const auto minSleep = std::chrono::microseconds(DelayBudget::kOsTimerMinSleepUs);
 									auto sleepStep = initSleepStep;
 									uint32_t waitIter = 0u;
 									bool waitExitedByBreak = false;
@@ -561,15 +571,15 @@ namespace Vpv
 										const auto now = std::chrono::steady_clock::now();
 										if (now >= waitDeadline)
 											break;
-										if (waitIter < kMaxYieldIters)
+										const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(waitDeadline - now);
+										if (remaining.count() <= 0)
+											break;
+										if (waitIter < DelayBudget::kWaitMaxYieldIters || remaining < minSleep)
 										{
 											SwitchToThread();
 										}
 										else
 										{
-											const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(waitDeadline - now);
-											if (remaining.count() <= 0)
-												break;
 											std::this_thread::sleep_for(sleepStep < remaining ? sleepStep : remaining);
 											if (sleepStep < maxSleepStep)
 												sleepStep = (sleepStep * 2 < maxSleepStep) ? (sleepStep * 2) : maxSleepStep;
@@ -581,6 +591,30 @@ namespace Vpv
 										// Refresh snapshot after deadline exit so failure diagnostics never reflect stale pre-wait state.
 										wDiag = set->WordFor(req.seq);
 										diagSeq = set->FrameOf(wDiag);
+										// M2: if the writer published right as the deadline expired, attempt one final read
+										// (matching SkeletonAcquire.cpp) before declining as timed out / recycled.
+										if (diagSeq == req.seq &&
+											(wDiag.state == VpSkeleton::SlotState::Published ||
+											 wDiag.state == VpSkeleton::SlotState::Sealed ||
+											 wDiag.state == VpSkeleton::SlotState::Live ||
+											 wDiag.state == VpSkeleton::SlotState::LiveLaneOwned))
+										{
+											out.bytes.clear();
+											pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP1HalfLuma, req.seq, halfBytes,
+												[&out](const uint8_t* bytes, size_t n) {
+													out.bytes.assign(bytes, bytes + n);
+												});
+											if (lease.indicator != nullptr && lease.indicator->HandedOver())
+											{
+												out.bytes.clear();
+												out.lanePending = true;
+												out.declineReason = "p1_cpu: lane discontinuity handover";
+												return false;
+											}
+											if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
+												return true;
+											out.bytes.clear();
+										}
 										if (diagSeq == req.seq &&
 											(wDiag.state == VpSkeleton::SlotState::Claimed ||
 											 wDiag.state == VpSkeleton::SlotState::Writing))
@@ -888,6 +922,7 @@ namespace Vpv
 
 				std::atomic<bool> shutdown_{ false };
 				std::atomic<uint64_t> dv12Fallbacks_{ 0 };
+				std::atomic<bool> forceDv12FallbackForTest_{ false };
 
 				mutable std::mutex mutex_;   // leaf mutex: protects hosts_ and desiredDepth_ only
 				std::vector<HostEntry> hosts_;
@@ -997,6 +1032,14 @@ namespace Vpv
 			if (!state || host == nullptr)
 				return;
 			state->OfferSource(host, seq, source);
+		}
+
+		void SetForceDv12FallbackForTesting(bool force)
+		{
+			const std::shared_ptr<P1CpuState> state = SnapshotP1CpuState();
+			if (!state)
+				return;
+			state->SetForceDv12FallbackForTesting(force);
 		}
 	}
 }

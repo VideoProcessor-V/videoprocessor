@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -397,6 +399,135 @@ inline std::vector<PendingDropChunk> BuildPendingDropChunks(
         chunks.push_back(chunk);
     }
     return chunks;
+}
+
+// H5 / M3 runtime seam: pure-CPU drop-notification assembly shared by
+// LvrHostQueueDispatch::OnFrameDequeued and unit tests.
+// Uses sourceSequence as driftSurvivor whenever prevSourceSequence + 1u is in pendingDrops
+// (so a dead evicted frame is never emitted as the drift survivor).
+struct DequeueDropAction
+{
+    enum class Kind : uint8_t { OverflowGap, PendingDropChunk, DriftDrop };
+    Kind kind = Kind::PendingDropChunk;
+    uint64_t survivorSeq = 0u;
+    uint32_t count = 0u;
+    uint32_t flags = 0u;
+    const char* gapCause = nullptr;
+    bool dropListOverflow = false;
+};
+
+inline std::vector<DequeueDropAction> BuildDequeueDropActions(
+    std::vector<uint64_t> pendingDrops,
+    uint64_t pendingDropOverflowCount,
+    uint64_t driftDropDelta,
+    uint64_t sourceSequence,
+    uint64_t prevSourceSequence,
+    uint64_t frameGeneration,
+    uint64_t prevFrameGeneration,
+    bool gapBefore,
+    const char* gapCause,
+    uint32_t driftDropFlag = 0u,
+    uint64_t maxChunk = 16u)
+{
+    std::vector<DequeueDropAction> actions;
+    if (pendingDropOverflowCount > 0u)
+    {
+        DequeueDropAction ov;
+        ov.kind = DequeueDropAction::Kind::OverflowGap;
+        ov.gapCause = (gapBefore && gapCause != nullptr)
+            ? gapCause
+            : "queue drop tracker overflow";
+        ov.dropListOverflow = true;
+        actions.push_back(ov);
+        return actions;
+    }
+
+    const uint64_t candidateDriftSurvivor = prevSourceSequence + 1u;
+    const bool candidateSurvivorEvicted =
+        (driftDropDelta == 1u && prevSourceSequence > 0u &&
+         std::find(pendingDrops.begin(), pendingDrops.end(), candidateDriftSurvivor) != pendingDrops.end());
+
+    if (!pendingDrops.empty())
+    {
+        // Pending drops record only never-dequeued queue evictions (!dequeuedOnce), whereas Bill's
+        // m_sceneCorrectionDropCount increments after OnFrameDequeued on an already-dequeued frame.
+        // Never subtract driftDropDelta as a suffix from pendingDrops or adjacent queue drops are lost.
+        const std::vector<PendingDropChunk> chunks =
+            BuildPendingDropChunks(std::move(pendingDrops), sourceSequence, 0u, maxChunk);
+        for (const PendingDropChunk& chunk : chunks)
+        {
+            DequeueDropAction a;
+            a.kind = DequeueDropAction::Kind::PendingDropChunk;
+            a.survivorSeq = chunk.survivorSeq;
+            a.count = chunk.count;
+            a.flags = 0u;
+            actions.push_back(a);
+        }
+    }
+
+    if (driftDropDelta > 0u && sourceSequence > 0u)
+    {
+        const uint64_t driftSurvivor = (driftDropDelta == 1u &&
+            prevFrameGeneration == frameGeneration &&
+            prevSourceSequence > 0u &&
+            prevSourceSequence < sourceSequence &&
+            !candidateSurvivorEvicted)
+            ? candidateDriftSurvivor
+            : sourceSequence;
+        DequeueDropAction d;
+        d.kind = DequeueDropAction::Kind::DriftDrop;
+        d.survivorSeq = driftSurvivor;
+        d.count = static_cast<uint32_t>((std::min<uint64_t>)(driftDropDelta, (std::numeric_limits<uint32_t>::max)()));
+        d.flags = driftDropFlag;
+        actions.push_back(d);
+    }
+    return actions;
+}
+
+// L3: shared steady sub-rate capture detector used by both LvrHostIngressAndQueue and
+// LvrHostQueueDispatch. Steady sub-rate capture (e.g. 6/12 fps inside a 24p signal mode)
+// stamps uniform gapFrames > 0 with gapCause == "missed frames" on every consecutive queued frame.
+// Require >= kMinSteadySubRateFrames (3) consecutive non-repeat frames so 2 consecutive real
+// overflow/glitch gaps on a shallow 2-frame queue never suppress epoch boundaries.
+constexpr size_t kMinSteadySubRateFrames = 3u;
+
+template <typename QueueT, typename MetaMapT>
+inline bool IsSteadySubRateStream(const QueueT& queue, const MetaMapT& frameMeta)
+{
+    size_t nonRepeatValidCount = 0;
+    size_t nonRepeatGapCount = 0;
+    uint32_t commonGapFrames = 0;
+    bool uniformSubRateGap = true;
+    for (size_t index = 0; index < queue.size(); ++index)
+    {
+        const auto& q = queue[index];
+        if (q.cadenceRepeat || !q.state)
+            continue;
+        ++nonRepeatValidCount;
+        const auto metaIt = frameMeta.find(q.sourceSequence);
+        if (metaIt == frameMeta.end() || !metaIt->second.gapBefore)
+        {
+            uniformSubRateGap = false;
+            continue;
+        }
+        const auto& m = metaIt->second;
+        const bool isMissedFrameGap = m.gapFrames > 0u &&
+            m.gapCause != nullptr &&
+            std::strcmp(m.gapCause, "missed frames") == 0;
+        if (!isMissedFrameGap)
+        {
+            uniformSubRateGap = false;
+            continue;
+        }
+        if (commonGapFrames == 0u)
+            commonGapFrames = m.gapFrames;
+        else if (m.gapFrames != commonGapFrames)
+            uniformSubRateGap = false;
+        ++nonRepeatGapCount;
+    }
+    return uniformSubRateGap &&
+        nonRepeatValidCount >= kMinSteadySubRateFrames &&
+        nonRepeatGapCount == nonRepeatValidCount;
 }
 
 }  // namespace QueueFlight

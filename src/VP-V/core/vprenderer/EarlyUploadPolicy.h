@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -194,5 +195,42 @@ namespace EarlyUploadPolicy
 		d.early = true;
 		d.reason = Reason::Active;
 		return d;
+	}
+
+	// M9 / L6 runtime seam: drain the async early-upload worker when early upload is disallowed,
+	// re-check earlyOpenFailedAsync immediately AFTER drain completes (preserving any worker failure
+	// that landed during drain instead of clearing it silently), reset pending flags, and close the pool.
+	// Returns true when an async worker failure was observed during drain.
+	template <typename DrainFn, typename CloseFn, typename SyncFallbackFn, typename OnAsyncFailureFn>
+	inline bool HandleEarlyUploadDisallowed(
+		const Decision& decision,
+		std::atomic<bool>& earlyOpenAllowed,
+		std::atomic<bool>& earlyOpenPending,
+		std::atomic<bool>& earlyOpenFailedAsync,
+		std::atomic<bool>& earlyOpenSyncFallbackNeeded,
+		DrainFn&& drainWorker,
+		CloseFn&& closePool,
+		SyncFallbackFn&& syncFallback,
+		OnAsyncFailureFn&& onAsyncFailure)
+	{
+		earlyOpenAllowed.store(false, std::memory_order_release);
+		drainWorker();
+		earlyOpenPending.store(false, std::memory_order_release);
+		const bool failedDuringDrain = earlyOpenFailedAsync.exchange(false, std::memory_order_acq_rel);
+		earlyOpenSyncFallbackNeeded.store(false, std::memory_order_release);
+		closePool();
+		if (failedDuringDrain)
+		{
+			onAsyncFailure();
+			const std::string why = decision.FallbackReason();
+			syncFallback(why.empty()
+				? std::string("the second upload device could not be opened")
+				: why);
+			return true;
+		}
+		const std::string why = decision.FallbackReason();
+		if (!why.empty())
+			syncFallback(why);
+		return false;
 	}
 }

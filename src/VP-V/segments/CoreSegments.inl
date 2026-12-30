@@ -1425,10 +1425,15 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         // (Original pathway returns early above and runs Bill's untouched NLS.glsl bit-identically).
         const pl_hook* prevVpNlsHook = h.vpNlsHook;
         const std::map<std::string, std::string> nlsFixed = h.bill.FixedNlsParameters(h.nlsRule);
-        effectiveNls = Vpv::RendererHost::ResolveVpNlsHook(
-            submittedNls, h.nlsRule, nlsFixed, hookTemplates, h.d3d11,
-            &VpvHostInternal::ReadUserShader,
-            h.vpNlsHook, h.vpNlsHookKey, h.vpNlsMissingReason);
+        effectiveNls = Vpv::RendererHost::RouteNlsHookForPathway(
+            OriginalPathwayOf(hostImpl),
+            submittedNls,
+            [&]() {
+                return Vpv::RendererHost::ResolveVpNlsHook(
+                    submittedNls, h.nlsRule, nlsFixed, hookTemplates, h.d3d11,
+                    &VpvHostInternal::ReadUserShader,
+                    h.vpNlsHook, h.vpNlsHookKey, h.vpNlsMissingReason);
+            });
         if (h.vpNlsHook != prevVpNlsHook)
         {
             if (Vpv::RendererHost::HasFailedVpNlsSignature(&h))

@@ -213,6 +213,8 @@ private:
 	uint64_t m_unconfirmedHoldFrames = m_packetLossLimit; // S1/S2: max(2, m_packetLossLimit) before unconfirmed tunnel-like picture releases to SDR
 	bool m_unconfirmedTunnelHold = false;
 	uint64_t m_unconfirmedTunnelStartCounter = 0;
+	uint64_t m_unconfirmedLastCounter = 0;
+	bool m_hasUnconfirmedCounter = false;
 	uint64_t m_unconfirmedTunnelPictures = 0;
 	uint64_t m_unconfirmedNonTunnelPictures = 0;
 	bool m_unconfirmedTunnelReleased = false;

@@ -18,5 +18,9 @@ namespace Vpv
 		void RegisterP1CpuModule();
 		void NoteP1CpuDemand(const void* host, bool active);
 		void OfferP1CpuSource(const void* host, uint64_t seq, const VpvAnalysisLumaSource& source);
+		// Test-only fault-injection hook (M12): forces the DV 12-bit ShareViewOf12 refusal path so
+		// tests verify dv12Fallbacks_ accounting, shift-4 contract enforcement, and OnStatus(Fallbacks).
+		// Defaults to false; zero production impact.
+		void SetForceDv12FallbackForTesting(bool force);
 	}
 }

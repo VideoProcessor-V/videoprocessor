@@ -1473,44 +1473,7 @@ void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool rec
 	uint64_t firstPendingEpochBoundarySeq = 0;
 	bool steadySubRateStream = false;
 	{
-		size_t nonRepeatValidCount = 0;
-		size_t nonRepeatGapCount = 0;
-		uint32_t commonGapFrames = 0;
-		bool uniformSubRateGap = true;
-		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
-		{
-			const auto& q = r.m_frameQueue[index];
-			if (q.cadenceRepeat || !q.state)
-				continue;
-			++nonRepeatValidCount;
-			const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
-			if (metaIt == rs.m_queueFlight.frameMeta.end() || !metaIt->second.gapBefore)
-			{
-				uniformSubRateGap = false;
-				continue;
-			}
-			const auto& m = metaIt->second;
-			const bool isMissedFrameGap = m.gapFrames > 0u &&
-				m.gapCause != nullptr &&
-				std::strcmp(m.gapCause, "missed frames") == 0;
-			if (!isMissedFrameGap)
-			{
-				uniformSubRateGap = false;
-				continue;
-			}
-			if (commonGapFrames == 0u)
-				commonGapFrames = m.gapFrames;
-			else if (m.gapFrames != commonGapFrames)
-				uniformSubRateGap = false;
-			++nonRepeatGapCount;
-		}
-		// Steady sub-rate capture (e.g. 6/12 fps delivered inside a 24p signal mode) stamps uniform
-		// gapFrames > 0 with gapCause == "missed frames" on every consecutive queued frame.
-		// Require >= 3 consecutive non-repeat frames so 2 consecutive real overflow/glitch gaps on a
-		// shallow 2-frame queue (or mismatched gapFrames / gapCause) never suppress epoch boundaries.
-		steadySubRateStream = (uniformSubRateGap &&
-			nonRepeatValidCount >= 3u &&
-			nonRepeatGapCount == nonRepeatValidCount);
+		steadySubRateStream = Vpv::QueueFlight::IsSteadySubRateStream(r.m_frameQueue, rs.m_queueFlight.frameMeta);
 		VideoStateComPtr prevState = rs.m_motionLastState;
 		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 		{
