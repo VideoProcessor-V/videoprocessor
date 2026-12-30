@@ -1049,5 +1049,154 @@ class AuditRemediationRegressionTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0)
 
 
+class Bh2RegressionTests(unittest.TestCase):
+    """BH2 #1, #2, #3, #4, #6, #7 regression tests."""
+
+    def test_bh2_1_leading_late_frame_anchored_and_drain_measured(self):
+        qpc_freq = 10_000_000
+        fps_num, fps_den = 30, 1
+        period_ms = 1000.0 / 30.0
+        period_qpc = int(round(qpc_freq * fps_den / fps_num))
+        w, h = 640, 360
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "clean.vpvseq")
+            stamp_live.write_stamped_vpvseq(
+                seq_path, width=w, height=h, fps_num=fps_num, fps_den=fps_den,
+                frame_count=30, fault_mode="clean", loop_hint=False,
+            )
+            _, raw_frames = _read_vpvseq_as_captured_frames(seq_path, fps=fps_num, qpc_freq=qpc_freq)
+            # Slot 0 (frame_id=0) starts +200 ms late, draining at 0.5*period back to 0 by frame 12.
+            late_delay_ms = 200.0
+            late_ticks = int(round(late_delay_ms * qpc_freq / 1000.0))
+            min_gap = max(1, period_qpc // 2)
+            base = 1_000_000_000
+            prev = None
+            timed = []
+            for i, fr in enumerate(raw_frames):
+                nom = base + i * period_qpc
+                t = nom + late_ticks if i == 0 else max(nom, prev + min_gap)
+                prev = t
+                timed.append(dataclasses.replace(fr, present_qpc=t))
+            summary = stamp_live.check_captured_output_sequence(
+                qpc_freq, timed, expected_fps=30.0, src_width=w, src_height=h,
+            )
+            ok, errs, detail = lifecycle.verify_fault_leg_exact_frames(
+                "neg_late_frame", summary, [0], late_delay_ms=late_delay_ms, expected_fps=30.0,
+            )
+            self.assertTrue(ok, f"Leading late frame must be caught and pass: {errs}")
+            self.assertEqual(detail["matched_injected_ids"], [0])
+            self.assertIsNotNone(detail["measured_drain_ms_per_frame"])
+            self.assertGreater(detail["measured_drain_ms_per_frame"], 0.4 * period_ms)
+
+    def test_bh2_2_trailing_unbracketed_mixed_frame_inferred(self):
+        qpc_freq = 10_000_000
+        fps_num, fps_den = 30, 1
+        w, h = 640, 360
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "mix_tail.vpvseq")
+            stamp_live.write_stamped_vpvseq(
+                seq_path, width=w, height=h, fps_num=fps_num, fps_den=fps_den,
+                frame_count=14, fault_mode="mixed", fault_every_n=12, mix_alpha=0.30, loop_hint=False,
+            )
+            _, frames = _read_vpvseq_as_captured_frames(seq_path, fps=fps_num, qpc_freq=qpc_freq)
+            frames = frames[:13]  # end capture right on the injected Mixed frame 12 (trailing/unbracketed)
+            summary = stamp_live.check_captured_output_sequence(
+                qpc_freq, frames, expected_fps=30.0, src_width=w, src_height=h, min_decoded=5,
+            )
+            mixed_faults = [f for f in summary["faults_all"] if f["kind"] == "MixedFrame"]
+            self.assertEqual(len(mixed_faults), 1)
+            self.assertEqual(mixed_faults[0]["inferred_frame_id"], 12)
+            self.assertTrue(mixed_faults[0]["trailing_inferred"])
+            ok, errs, _ = lifecycle.verify_fault_leg_exact_frames("neg_mixed_frame", summary, [12])
+            self.assertTrue(ok, f"Trailing injected Mixed frame must pass: {errs}")
+            ok_neg, _, _ = lifecycle.verify_fault_leg_exact_frames("neg_mixed_frame", summary, [6])
+            self.assertFalse(ok_neg, "Trailing Mixed at non-injected ID must still fail")
+
+    def test_bh2_3_scrgb_pq_oetf_separates_hdr_stamp_and_mix_blend(self):
+        # Exact mirror of SoakOutputCapture.h BH2 #3 ST 2084 PQ OETF for R16G16B16A16_FLOAT.
+        def scrgb_to_pq10(lin):
+            y_norm = max(0.0, min(1.0, (lin * 80.0) / 10000.0))
+            m1 = 2610.0 / 16384.0
+            m2 = (2523.0 / 4096.0) * 128.0
+            c1 = 3424.0 / 4096.0
+            c2 = (2413.0 / 4096.0) * 32.0
+            c3 = (2392.0 / 4096.0) * 32.0
+            p = y_norm ** m1
+            pq = ((c1 + c2 * p) / (1.0 + c3 * p)) ** m2
+            return max(0, min(1023, int(round(pq * 1023.0))))
+
+        hi_151 = scrgb_to_pq10(1.8875)      # 151 nits PQ stamp high rail
+        mix_30 = scrgb_to_pq10(1.331)       # mix_alpha=0.30 blend
+        sdr_80 = scrgb_to_pq10(1.0)         # 80 nits SDR peak white
+        self.assertLess(hi_151, 1023, "151 nits scRGB must NOT saturate to 1023")
+        self.assertGreater(hi_151 - mix_30, 15, "mix_alpha=0.30 blend must stay clearly separated from hi rail")
+        self.assertGreater(sdr_80 / 1023.0, 0.2125, "80 nits SDR must cleanly clear min_contrast=0.2125")
+
+    def test_bh2_4_frozen_leading_tail_not_false_fail(self):
+        qpc_freq = 10_000_000
+        fps_num, fps_den = 30, 1
+        w, h = 640, 360
+        with tempfile.TemporaryDirectory() as td:
+            seq_path = os.path.join(td, "frz_lead.vpvseq")
+            stamp_live.write_stamped_vpvseq(
+                seq_path, width=w, height=h, fps_num=fps_num, fps_den=fps_den,
+                frame_count=45, fault_mode="frozen", fault_every_n=18, freeze_repeat_count=3, loop_hint=False,
+            )
+            _, frames = _read_vpvseq_as_captured_frames(seq_path, fps=fps_num, qpc_freq=qpc_freq)
+            # Start capture at slot 21 (the 4th/last copy of freeze run for id=18) so lo_id=18.
+            sliced = frames[21:]
+            summary = stamp_live.check_captured_output_sequence(
+                qpc_freq, sliced, expected_fps=30.0, src_width=w, src_height=h,
+            )
+            ok, errs, detail = lifecycle.verify_fault_leg_exact_frames(
+                "neg_frozen_frame", summary, [18, 36], freeze_repeat_count=3,
+            )
+            self.assertNotIn(18, detail.get("expected_in_window", []))
+            self.assertIn(36, detail.get("expected_in_window", []))
+            self.assertTrue(
+                not any("missing expected Frozen frame(s) [18]" in e for e in errs),
+                f"Must not false-fail on incomplete leading freeze at lo_id=18: {errs}",
+            )
+
+    def test_bh2_6_read_vpvocap1_validates_dimensions_and_luma_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = os.path.join(td, "bad.vpvocap1")
+            file_hdr = stamp_live.VPVOCAP_FILE_HEADER_STRUCT.pack(
+                b"VPVOCAP1", 1, stamp_live.VPVOCAP_FILE_HEADER_STRUCT.size, 10_000_000
+            )
+            # Valid header but wrong luma_bytes (10 instead of 4*4*2=32)
+            bad_len_hdr = stamp_live.VPVOCAP_FRAME_HEADER_STRUCT.pack(
+                1000, 1, 1, 0, 4, 4, 0.0, 0.0, 4.0, 4.0, 4, 4, 10, 10, 0
+            )
+            with open(bad_path, "wb") as f:
+                f.write(file_hdr + bad_len_hdr + b"\x00" * 10)
+            with self.assertRaises(ValueError):
+                stamp_live.read_vpvocap1(bad_path)
+
+            # Zero width
+            zero_w_hdr = stamp_live.VPVOCAP_FRAME_HEADER_STRUCT.pack(
+                1000, 1, 1, 0, 0, 4, 0.0, 0.0, 0.0, 4.0, 0, 4, 10, 0, 0
+            )
+            with open(bad_path, "wb") as f:
+                f.write(file_hdr + zero_w_hdr)
+            with self.assertRaises(ValueError):
+                stamp_live.read_vpvocap1(bad_path)
+
+    def test_bh2_7_cold_cache_reports_ambiguous_compiles(self):
+        log_text = (
+            "12:00:00.000 Shader compile ambiguous (overlapped worker/gen change): +3 objects at source seq 1 (total ambiguous=3)\n"
+            "12:00:01.000 first live frame revealed\n"
+        )
+        ss = lifecycle.parse_startup_vs_steady_metrics(log_text, 1.0)
+        self.assertEqual(ss["startup"]["shader_compile_events"], 0)
+        self.assertEqual(ss["startup"]["ambiguous_compile_events"], 1)
+        res = _make_run_result(startup_steady=ss)
+        errs = lifecycle.check_startup_and_steady_health(res, require_cold_shader_compile=True)
+        self.assertTrue(
+            any("COLD CACHE AMBIGUOUS" in e and "ambiguous_compile_events=1" in e for e in errs),
+            f"Expected explicit ambiguous diagnostic, got: {errs}",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

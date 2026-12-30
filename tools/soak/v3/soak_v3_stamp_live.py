@@ -476,6 +476,16 @@ def read_vpvocap1(path: str) -> Tuple[int, List[CapturedOutputFrame]]:
             _reserved,
         ) = VPVOCAP_FRAME_HEADER_STRUCT.unpack_from(data, pos)
         pos += VPVOCAP_FRAME_HEADER_STRUCT.size
+        if width <= 0 or height <= 0:
+            raise ValueError(
+                f"Invalid VPVOCAP1 frame dimensions: width={width} height={height} at frame {len(frames)}"
+            )
+        expected_luma_bytes = int(width) * int(height) * 2
+        if int(luma_bytes) != expected_luma_bytes:
+            raise ValueError(
+                f"Invalid VPVOCAP1 luma_bytes={luma_bytes} (expected {expected_luma_bytes} "
+                f"for {width}x{height} uint16) at frame {len(frames)}"
+            )
         if pos + luma_bytes > total:
             break
         luma = array.array("H")
@@ -712,7 +722,9 @@ def decode_dual_stamp_from_output(
         off_y = 0.0
 
     # Derive min contrast from bit depth (exact match to SoakV3Stamp.h: 0.25 * 2^depth).
-    # Allow a 0.85x gamma-transfer factor for sRGB/G22 display transfer (0.20^1.09..0.55^1.09 = 0.348 >= 0.2125).
+    # Allow a 0.85x transfer factor for sRGB/G22 display transfer AND PQ-encoded scRGB FP16
+    # (SoakOutputCapture.h encodes FP16 scRGB via ST 2084 PQ OETF: 80 nits=0.489, 151 nits=0.542,
+    # keeping HDR PQ stamps and mix_alpha=0.30 blends separated instead of saturating to 1023).
     min_contrast = K_MIN_CONTRAST * float(1 << frame.luma_bits) * 0.85
     manifest = list(manifest_src_boxes) if manifest_src_boxes else []
 
@@ -839,12 +851,35 @@ def check_captured_output_sequence(
             "detail": f"{first_valid_idx} leading unreadable frames before first valid stamp",
         })
 
-    base_qpc = frames[first_valid_idx].present_qpc
     first_id = outcomes[first_valid_idx].resolved.frame_index  # type: ignore[union-attr]
+    # BH2 #1a: Anchor base_qpc against the nominal cadence when first_valid_idx itself lands
+    # on a late frame. Use ONLY the initial contiguous clean ID run (id[k] == id[k-1] + 1) so
+    # later dropped frames (which shift implied anchors negative) can never pull base_qpc early.
+    # For clean or permanently-drifting streams anchors[0] <= q10, so base_qpc stays
+    # frames[first_valid_idx].present_qpc (zero drift-detection weakening).
+    base_qpc = frames[first_valid_idx].present_qpc
+    period_qpc = period_sec * safe_freq
+    first_run_anchors: List[float] = []
+    prev_run_id: Optional[int] = None
+    for idx in range(first_valid_idx, len(frames)):
+        dec = outcomes[idx]
+        if dec.is_clean_valid() and dec.resolved is not None:
+            fid_c = dec.resolved.frame_index
+            if prev_run_id is not None and fid_c != prev_run_id + 1:
+                break
+            first_run_anchors.append(float(frames[idx].present_qpc) - float(fid_c - first_id) * period_qpc)
+            prev_run_id = fid_c
+    if len(first_run_anchors) >= 4:
+        sorted_anchors = sorted(first_run_anchors)
+        q10_anchor = sorted_anchors[len(sorted_anchors) // 10]
+        if first_run_anchors[0] > q10_anchor + 0.5 * period_qpc:
+            base_qpc = int(round(q10_anchor))
 
-    # R5: Pre-compute exact inferred frame_id for unreadable/Mixed slots that are cleanly
-    # bracketed by valid decoded frames (next_id - prev_id == run_len + 1).
+    # R5 / BH2 #2: Pre-compute exact inferred frame_id for unreadable/Mixed slots that are cleanly
+    # bracketed by valid decoded frames (next_id - prev_id == run_len + 1), AND infer trailing
+    # unbracketed slots after last_good_slot as last_good_id + (idx - last_good_slot).
     inferred_ids: Dict[int, int] = {}
+    trailing_inferred_slots: set = set()
     last_good_slot: Optional[int] = None
     last_good_id: Optional[int] = None
     for idx in range(first_valid_idx, len(frames)):
@@ -858,6 +893,10 @@ def check_captured_output_sequence(
                         inferred_ids[last_good_slot + j] = last_good_id + j
             last_good_slot = idx
             last_good_id = cur_id
+    if last_good_slot is not None and last_good_id is not None:
+        for idx in range(last_good_slot + 1, len(frames)):
+            inferred_ids[idx] = last_good_id + (idx - last_good_slot)
+            trailing_inferred_slots.add(idx)
 
     # Resolve occlusion flags for diagnostics (R4).
     layout_diag = make_stamp_layout(
@@ -921,6 +960,7 @@ def check_captured_output_sequence(
                 "kind": "MixedFrame",
                 "slot": idx,
                 "inferred_frame_id": inferred_ids.get(idx),
+                "trailing_inferred": idx in trailing_inferred_slots,
                 "copy_a_deadband": dec.copy_a.deadband_cells,
                 "copy_b_deadband": dec.copy_b.deadband_cells,
                 "copy_a_occluded": copy_a_occluded,

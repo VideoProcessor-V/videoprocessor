@@ -342,6 +342,10 @@ SHADER_COMPILE_RX = re.compile(
     r"\btranslating\s+(?:GLSL\s+to\s+SPIR-V|HLSL\s+to\s+DXBC)\b",
     re.IGNORECASE,
 )
+AMBIGUOUS_SHADER_COMPILE_RX = re.compile(
+    r"Shader compile ambiguous\b.*?\+([1-9]\d*)\s+objects",
+    re.IGNORECASE,
+)
 FATAL_ERROR_LOG_RX = re.compile(
     r"Fatal termination deferred through renderer stop/retirement state machine|"
     r"configuration has unknown section \[vpv\]",
@@ -1153,6 +1157,7 @@ def parse_startup_vs_steady_metrics(
         "held_backlog_shed_frames": 0,
         "drops": 0,
         "shader_compile_events": 0,
+        "ambiguous_compile_events": 0,
     }
     steady_stats = {
         "duration_sec": (
@@ -1166,6 +1171,7 @@ def parse_startup_vs_steady_metrics(
         "held_backlog_shed_frames": 0,
         "drops": 0,
         "shader_compile_events": 0,
+        "ambiguous_compile_events": 0,
     }
 
     for idx, line in enumerate(lines):
@@ -1192,6 +1198,8 @@ def parse_startup_vs_steady_metrics(
 
         if SHADER_COMPILE_RX.search(line):
             bucket["shader_compile_events"] += 1
+        if AMBIGUOUS_SHADER_COMPILE_RX.search(line):
+            bucket["ambiguous_compile_events"] += 1
 
     startup_stats["max_stall_ms"] = round(float(startup_stats["max_stall_ms"]), 3)
     steady_stats["max_stall_ms"] = round(float(steady_stats["max_stall_ms"]), 3)
@@ -2399,9 +2407,16 @@ def check_startup_and_steady_health(
     if startup_max_drops >= 0 and s_drops > startup_max_drops:
         errs.append(f"STARTUP FAILED: drops={s_drops} > limit {startup_max_drops}")
     if require_cold_shader_compile and int(startup.get("shader_compile_events", 0)) <= 0:
-        errs.append(
-            "COLD CACHE FAILED: expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
-        )
+        ambig = int(startup.get("ambiguous_compile_events", 0))
+        if ambig > 0:
+            errs.append(
+                f"COLD CACHE AMBIGUOUS: shader_compile_events=0 but ambiguous_compile_events={ambig} "
+                "(Frame 1 cache growth overlapped a worker job or generation change; see ShaderCompileCounter)"
+            )
+        else:
+            errs.append(
+                "COLD CACHE FAILED: expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
+            )
 
     # Steady play: require real reveal split & minimum steady duration when requested.
     st_dur = float(steady.get("duration_sec", 0.0))
@@ -3619,12 +3634,20 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
         allow_too_slow_classification=False,
     )
     failures.extend(drop_hard)
-    # MEDIUM #5: Verify empty VP_TEST_SHADER_CACHE_DIR truly forced a cold shader compile.
-    cold_compiles = int((res.startup_steady or {}).get("startup", {}).get("shader_compile_events", 0))
+    # MEDIUM #5 / BH2 #7: Verify empty VP_TEST_SHADER_CACHE_DIR truly forced a cold shader compile.
+    startup_bucket = (res.startup_steady or {}).get("startup", {})
+    cold_compiles = int(startup_bucket.get("shader_compile_events", 0))
+    ambig_compiles = int(startup_bucket.get("ambiguous_compile_events", 0))
     if cold_compiles <= 0:
-        failures.append(
-            "COLD CACHE FAILED (1d): expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
-        )
+        if ambig_compiles > 0:
+            failures.append(
+                f"COLD CACHE AMBIGUOUS (1d): shader_compile_events=0 but ambiguous_compile_events={ambig_compiles} "
+                "(Frame 1 cache growth overlapped a worker job or generation change; see ShaderCompileCounter)"
+            )
+        else:
+            failures.append(
+                "COLD CACHE FAILED (1d): expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
+            )
     if res.vc_ring_size != magewell_limit:
         failures.append(
             f"N9 FAILED: VirtualCaptureDevice logged ring_size={res.vc_ring_size} (expected {magewell_limit})"
@@ -3887,7 +3910,13 @@ def verify_fault_leg_exact_frames(
     lo_id = int(min(decoded_ids))
     hi_id = int(max(decoded_ids))
     injected_set = {int(i) for i in injected_frame_ids}
-    expected_in_window = sorted(i for i in injected_set if lo_id <= i <= hi_id)
+    # BH2 #4: For neg_frozen_frame, only require Frozen for injected IDs where lo_id < i <= hi_id
+    # (the transition into `i` was observed before the freeze run). If first_valid_idx lands on the
+    # tail of a freeze run at lo_id, do not falsely fail on an incomplete leading freeze.
+    if leg_name == "neg_frozen_frame":
+        expected_in_window = sorted(i for i in injected_set if lo_id < i <= hi_id)
+    else:
+        expected_in_window = sorted(i for i in injected_set if lo_id <= i <= hi_id)
     faults_all = list(check_summary.get("faults_all") or check_summary.get("faults") or [])
 
     expected_kind_map = {
@@ -3900,13 +3929,36 @@ def verify_fault_leg_exact_frames(
         return False, [f"R5 FAILED: unknown fault leg {leg_name!r}"], {}
     expected_kind = expected_kind_map[leg_name]
 
-    # M1/M3: Derive exact 2x catch-up recovery window (in source frames) from late_delay_ms & period_ms.
-    # VirtualCaptureDevice enforces minRecoveryGap = periodTicks / 2, draining delay by 0.5 * period_ms per frame.
+    # BH2 #1b: Derive expected 2x catch-up recovery window (in source frames) from late_delay_ms
+    # & period_ms, AND record measured drain rate from consecutive recovery-tail lateness_ms deltas
+    # so we never silently assume 60 Hz 2x drain without logging the real observed drain rate.
     period_ms = 1000.0 / max(1.0, float(expected_fps))
+    assumed_drain_ms_per_frame = 0.5 * period_ms
     recovery_frames = (
-        int(math.ceil(max(0.0, float(late_delay_ms)) / (0.5 * period_ms)))
+        int(math.ceil(max(0.0, float(late_delay_ms)) / assumed_drain_ms_per_frame))
         if (leg_name == "neg_late_frame" and late_delay_ms > 0.0)
         else 0
+    )
+    measured_drain_deltas: List[float] = []
+    if leg_name == "neg_late_frame":
+        cum_by_fid: Dict[int, float] = {}
+        for fl_probe in faults_all:
+            if (
+                str(fl_probe.get("kind", "")) == "LateFrame"
+                and fl_probe.get("late_kind") == "cumulative"
+                and isinstance(fl_probe.get("frame_id"), int)
+                and isinstance(fl_probe.get("lateness_ms"), (int, float))
+            ):
+                cum_by_fid[int(fl_probe["frame_id"])] = float(fl_probe["lateness_ms"])
+        for fid_k in sorted(cum_by_fid):
+            if (fid_k + 1) in cum_by_fid:
+                delta_drain = cum_by_fid[fid_k] - cum_by_fid[fid_k + 1]
+                if delta_drain > 0.0:
+                    measured_drain_deltas.append(delta_drain)
+    measured_drain_ms_per_frame: Optional[float] = (
+        round(sum(measured_drain_deltas) / len(measured_drain_deltas), 3)
+        if measured_drain_deltas
+        else None
     )
 
     matched_ids: Set[int] = set()
@@ -3999,7 +4051,7 @@ def verify_fault_leg_exact_frames(
             unexpected_cross_faults.append(fl)
 
     missing_expected = sorted(set(expected_in_window) - matched_ids)
-    if not expected_in_window:
+    if not expected_in_window and not (leg_name == "neg_mixed_frame" and matched_ids):
         errs.append(
             f"R5 FAILED ({leg_name}): no injected {expected_kind} source ID fell in decoded range [{lo_id}..{hi_id}]"
         )
@@ -4035,6 +4087,8 @@ def verify_fault_leg_exact_frames(
         "unexpected_cross_fault_count": len(unexpected_cross_faults),
         "recovery_tail_late_ids": sorted(recovery_tail_late_ids),
         "frozen_drop_matched_ids": frozen_drop_matched_ids,
+        "assumed_drain_ms_per_frame": round(assumed_drain_ms_per_frame, 3) if leg_name == "neg_late_frame" else None,
+        "measured_drain_ms_per_frame": measured_drain_ms_per_frame,
     }
     return len(errs) == 0, errs, detail
 
