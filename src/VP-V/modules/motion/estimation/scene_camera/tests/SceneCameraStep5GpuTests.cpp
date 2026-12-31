@@ -39,14 +39,7 @@
 //     without mark 8 and stays non-mark-1 on smooth-interior moving patch, kSceneCamera via SkeletonMemo
 //     serves accurate h/hInv, and next-pair raw Forward/Backward searches are 0.0 ULP bit-identical
 //     between CameraRule and None (proving next-pair search never reads back corrected field).
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-
-#include <windows.h>
+#include "pch.h"
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackPlainText.h>

@@ -39,14 +39,7 @@
 //      VpMotionWarmup::Contract / MatcherSignature sensitivity to sceneCamera.
 //
 // Pure CPU only: zero D3D11/DXGI/GPU calls, zero hardware dependencies.
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-
-#include <windows.h>
+#include "pch.h"
 
 #include <ConfigFile.h>
 #include <VP-V/core/FallbackCatalog.h>
