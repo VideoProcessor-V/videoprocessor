@@ -13572,7 +13572,7 @@ namespace Tests
 			};
 			for (const FormatCase& fc : formats)
 			{
-				const int repeats = fc.dv ? dvRepeats : 1;
+				const int repeats = dvRepeats;
 				std::vector<double> offShares, onShares;
 				std::vector<unsigned long long> offMissed, onMissed, offDrops, onDrops;
 				std::vector<int> offRtFb, onRtFb;
@@ -13752,7 +13752,7 @@ namespace Tests
 				plan.captureAtSeconds = panning ? 2.5 : 2.0;
 				plan.retryRefusedCapture = true;
 				if (panning)
-					plan.step = [](int n) { return FrameStep{ true, n, 0 }; };
+					plan.step = [](int n) { return FrameStep{ true, n < 24 ? n : 24, 0 }; };
 				else
 					plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
 				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", panning ? 5.0 : 4.0, true, extra, false, &plan);
@@ -13761,6 +13761,8 @@ namespace Tests
 
 				const std::wstring wLabel = HarnessWide(label);
 				Assert::IsTrue(r.created && r.presented, (wLabel + L": must create and present\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("vpv.cfg: parse warning") || r.Logged("vpv.cfg rejected"),
+					(wLabel + L": test config must parse cleanly without fail-closed vpv.cfg rejection\n" + r.Tail()).c_str());
 				if (outSawEstimated)
 					*outSawEstimated = r.Logged("De-judder: motion estimated");
 				Assert::IsFalse(r.captureMetadata.empty(), (wLabel + L": capture metadata missing\n" + r.Tail()).c_str());
@@ -13801,8 +13803,8 @@ namespace Tests
 			const std::string origCamOff = baseExact + "[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_model: off\n";
 			const std::string vpvCamOff = baseExact + "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model: off\n";
 			const std::string vpvCamOffLegacy = baseExact +
+				"fast_objects: on\n"
 				"[vpv]\npipeline_original_pathway: off\n"
-				"[vprenderer.Default]\nfast_objects: on\n"
 				"[vpv.camera]\ncamera_model: off\ncamera_use_dejudder: on\ncamera_use_drive: on\ncamera_model_overlay: labels\n";
 
 			int wOrigOn = 0, hOrigOn = 0, wOrigOff = 0, hOrigOff = 0;
@@ -13826,8 +13828,8 @@ namespace Tests
 			const std::string panOrigCamOff = panBaseExact + "[vpv]\npipeline_original_pathway: on\n[vpv.camera]\ncamera_model: off\n";
 			const std::string panVpvCamOff = panBaseExact + "[vpv]\npipeline_original_pathway: off\n[vpv.camera]\ncamera_model: off\n";
 			const std::string panVpvCamOffLegacy = panBaseExact +
+				"fast_objects: on\n"
 				"[vpv]\npipeline_original_pathway: off\n"
-				"[vprenderer.Default]\nfast_objects: on\n"
 				"[vpv.camera]\ncamera_model: off\ncamera_use_dejudder: on\ncamera_use_drive: on\ncamera_model_overlay: labels\n";
 
 			int wPanOrigOn = 0, hPanOrigOn = 0, wPanOrigOff = 0, hPanOrigOff = 0;

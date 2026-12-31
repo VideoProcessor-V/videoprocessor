@@ -4838,9 +4838,11 @@ namespace VideoProcessorTest
 			runPair(5); // pair 6->7 (same pinnedEra): MUST be silent pair 1 after history clear!
 			Assert::IsFalse(dejudder->SceneCameraRecordOf(7u, pinnedEra, rec),
 				L"pair 6->7 after ApplyMotionInvalidate(Full) must be silent (GPU temporal memory wiped)");
+			sealFrame(7);
 
-			// 2. Negative control (same wiring): steady frame with NO pending invalidation keeps camera active!
+			// 2. Negative control (same wiring): contiguous steady frames with NO pending invalidation keep camera active!
 			runPair(6); // pair 7->8 (lag = 2)
+			sealFrame(8);
 			runPair(7); // pair 8->9 (lag = 3 -> active)
 			Assert::IsTrue(dejudder->SceneCameraStatusText().rfind("on,", 0) == 0);
 			Assert::IsTrue(dejudder->SceneCameraRecordOf(9u, pinnedEra, rec) && rec.valid);
