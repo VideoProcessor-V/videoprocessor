@@ -1941,7 +1941,7 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(badCache.c);
 				pl_cache_obj badObj{};
 				badObj.key = cacheKey;
-				badObj.data = badRaw.data();
+				badObj.data = const_cast<uint8_t*>(badRaw.data());
 				badObj.size = badRaw.size();
 				badObj.free = nullptr;
 				Assert::IsTrue(pl_cache_try_set(badCache.c, &badObj),

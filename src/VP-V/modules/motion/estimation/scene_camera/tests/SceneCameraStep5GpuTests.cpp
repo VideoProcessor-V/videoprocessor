@@ -5310,7 +5310,7 @@ namespace VideoProcessorTest
 			// Build degenerate 1D horizontal-stripe half-luma + singular rank-1 flow collapsing all x -> 0, dy = 0.
 			constexpr int hw = VpSceneCamera::kHalfWidth;
 			constexpr int hh = VpSceneCamera::kHalfHeight;
-			auto makeStripeLuma = [](int phase) {
+			auto makeStripeLuma = [&](int phase) {
 				auto buf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(hw) * static_cast<size_t>(hh));
 				for (int y = 0; y < hh; ++y)
 				{
