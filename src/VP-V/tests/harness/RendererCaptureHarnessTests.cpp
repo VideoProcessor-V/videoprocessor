@@ -13518,7 +13518,7 @@ namespace Tests
 					if (!out.sceneCameraSummary.empty())
 					{
 						unsigned long long scTotal = 0, scAct = 0;
-						Assert::AreEqual(2, std::sscanf(out.sceneCameraSummary.c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct),
+						Assert::AreEqual(2, sscanf_s(out.sceneCameraSummary.c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct),
 							(wLabel + L": malformed SceneCamera summary line").c_str());
 						Assert::IsTrue(scAct > 0,
 							(wLabel + L": SceneCamera summary must record active pairs > 0 when camera_model: on: " + HarnessWide(summary) + L"\n" + r.Tail()).c_str());
@@ -13864,7 +13864,7 @@ namespace Tests
 					{
 						outSawActive = true;
 						int solid = 0, plane = 0, replaced = 0;
-						if (std::sscanf(line.c_str(), "on, solid %d %%, on the plane %d %%, replaced %d %%",
+						if (sscanf_s(line.c_str(), "on, solid %d %%, on the plane %d %%, replaced %d %%",
 							&solid, &plane, &replaced) == 3 && replaced > outReplacedPct)
 						{
 							outReplacedPct = replaced;
@@ -13913,7 +13913,7 @@ namespace Tests
 					if (pos != std::string::npos)
 					{
 						unsigned long long scTotal = 0, scAct = 0;
-						Assert::AreEqual(2, std::sscanf(it->substr(pos).c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct),
+						Assert::AreEqual(2, sscanf_s(it->substr(pos).c_str(), "SceneCamera: summary total=%llu active=%llu", &scTotal, &scAct),
 							L"M-03 negative control: malformed SceneCamera summary line");
 						outScActive = scAct;
 						break;
@@ -14116,7 +14116,7 @@ namespace Tests
 				if (pos != std::string::npos)
 				{
 					scSummaryLine = it->substr(pos);
-					std::sscanf(scSummaryLine.c_str(),
+					(void)sscanf_s(scSummaryLine.c_str(),
 						"SceneCamera: summary total=%llu active=%llu silent(warm=%llu repeat=%llu",
 						&scTotal, &scActive, &scWarm, &scRepeat);
 					break;
@@ -14153,7 +14153,7 @@ namespace Tests
 				if (stPos != std::string::npos)
 				{
 					double rate = 0.0;
-					if (std::sscanf(line.c_str() + stPos, "motion engine standing for de-judder: %lf pairs/s", &rate) == 1)
+					if (sscanf_s(line.c_str() + stPos, "motion engine standing for de-judder: %lf pairs/s", &rate) == 1)
 					{
 						++standingRateCount;
 						lastStandingPairsPerSec = rate;
@@ -14163,7 +14163,7 @@ namespace Tests
 				if (psPos != std::string::npos)
 				{
 					unsigned long long subs = 0, dups = 0;
-					if (std::sscanf(line.c_str() + psPos, "producer submits %llu, producer dups %llu", &subs, &dups) == 2)
+					if (sscanf_s(line.c_str() + psPos, "producer submits %llu, producer dups %llu", &subs, &dups) == 2)
 					{
 						sawProducerSubmits = true;
 						producerSubmits = subs;
