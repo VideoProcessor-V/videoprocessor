@@ -14,10 +14,7 @@
 // absent for the spanning pair; the guidance adapter's OnDiscontinuity (A3). Plus the no-engine status (MUST 2) and a deferred
 // request applied at unbind (SHOULD 5).
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "pch.h"
 #include "CppUnitTest.h"
 
 #include <VP-V/core/FrameAnalysisStore.h>
