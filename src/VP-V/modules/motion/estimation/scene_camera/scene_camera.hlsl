@@ -295,7 +295,7 @@ void solve(inout float M[9][10], int n) {
     float idm[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
     [loop] for (i = 0; i < 9; i++) { Hs[i] = idm[i]; Hs[20 + i] = idm[i]; Hs[50 + i] = idm[i]; }
     S[2*NB + 68] = 0.0;
-    Hs[64] = 0.0; Hs[65] = 0.0; Hs[66] = 0.0;
+    Hs[64] = S00*S00; Hs[65] = 0.0; Hs[66] = 0.0;
     Hs[124] = 0.0; Hs[125] = 0.0; Hs[126] = 0.0;
   }
 }
@@ -348,12 +348,12 @@ groupshared float g6[64][6];
 [numthreads(1,1,1)] void GlobEnd() {
   float s[6]; int i; [loop] for (i = 0; i < 6; i++) s[i] = Ps[2040*64 + i];
   if (P0i == 0) Hs[60 + P1i] = s[0]/max(s[1], 1e-6);
-  if (P0i == 1) { Hs[64] = S00*S00 + S0K*s[0]/max(s[1], 1e-6); Hs[65] = (s[2] + 5*PRI)/(s[3] + 5); }
+  if (P0i == 1) { float h64 = S00*S00 + S0K*s[0]/max(s[1], 1e-6); Hs[64] = (h64 > 0.0 && isfinite(h64)) ? h64 : (S00*S00); Hs[65] = (s[2] + 5*PRI)/(s[3] + 5); }
   if (P0i == 2) Hs[66] = (s[0] + 5)/(s[1] + 5);
 }
 [numthreads(8,8,1)] void Prior(int3 p : SV_DispatchThreadID) {
-  if (!inb(p.xy)) return; int b = id(p.xy); float a = (Hs[64] > 0.0 && isfinite(Hs[64])) ? (1/Hs[64]) : 0.0; float3 I = float3(a, 0, a); float2 mu = 0;
-  [loop] for (int k = 3; k >= 0; k--) { float4 r = Rg[k*NB + b]; float3 Ai = Pi[(NB*(k + 1) + b)*3].xyz; float v = KAP*r.z + NU*NU*(k + 1) + GLOB*Hs[60 + k]; float3 Ik = inv(Ai + float3(v, 0, v)); float x = .5*qf(inv(inv(Ik + float3(1e-6, 0, 1e-6)) + inv(I)), r.xy - mu); if (!isfinite(x)) x = 1.0; I /= pow(max(x, 1), SEQ); float3 N = I + Ik; mu = mv(inv(N), mv(I, mu) + mv(Ik, r.xy)); I = N; }
+  if (!inb(p.xy)) return; int b = id(p.xy); float a = 1/Hs[64]; float3 I = float3(a, 0, a); float2 mu = 0;
+  [loop] for (int k = 3; k >= 0; k--) { float4 r = Rg[k*NB + b]; float3 Ai = Pi[(NB*(k + 1) + b)*3].xyz; float v = KAP*r.z + NU*NU*(k + 1) + GLOB*Hs[60 + k]; float3 Ik = inv(Ai + float3(v, 0, v)); float x = .5*qf(inv(inv(Ik + float3(1e-6, 0, 1e-6)) + inv(I)), r.xy - mu); I /= pow(max(x, 1), SEQ); float3 N = I + Ik; mu = mv(inv(N), mv(I, mu) + mv(Ik, r.xy)); I = N; }
   float3 co = inv(I); float4 J = JR[2*b]; float3 Q = inv(J.xyz); float2 R = JR[2*b + 1].xy; float chi = qf(inv(Q + co), R - mu), w = 1 + chi/OWN; Pi[3*b + 2] = float4(1/(w*w), chi, 0, 0); Pi[3*b] = float4(co, 0); Pi[3*b + 1] = float4(mu, 0, 0); bool good = J.w < MQ*MQ; float in_ = good ? min(1/(J.w + .02), 25.) : 0; T[(NB*4 + b)*2] = float4(min(.5*chi, CCAP)*in_, in_, 0, 0);
 }
 
