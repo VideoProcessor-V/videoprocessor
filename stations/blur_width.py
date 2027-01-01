@@ -54,7 +54,7 @@ FOCUS_MIN_CONFIDENCE: float = 0.3  # FocusMap.h:60 (Params::minConfidence)
 RIM_ALPHA_97_Z: float = 1.8807936081512509  # Phi^-1(0.97), matching station6_drawing.py:213 [0.03, 0.97]
 MAX_RIM_HALF_WIDTH_PX: float = 16.0  # station6_drawing.py:191 (.clamp(max=16.0))
 BLUR_WIDTH_MIN_SIGMA_PX: float = 0.7  # Entry #35 lower synthetic specification bound
-BLUR_WIDTH_MAX_SIGMA_PX: float = 8.0  # Entry #35 upper synthetic specification bound
+BLUR_WIDTH_MAX_SIGMA_PX: float = float("inf")  # Change Log #63A: arbitrary upper cap withdrawn
 TD_CELL_PX: int = 16  # Entry #36 canonical 16-px cell grid for TD protect_focus
 
 
@@ -220,6 +220,204 @@ _C_DIFF_DET: Tuple[float, ...] = tuple(
     _calibrate_diff_var_gain(_SCALES[i], _SCALES[i + 2]) for i in _DET_SCALE_INDICES
 )
 
+# ==============================================================================
+# Change Log #63A: Unlimited Half-Octave Pyramid Scale Bank (L >= 3, D >= 8)
+# ==============================================================================
+
+class _DynamicScaleBank:
+    """Compact coarse pyramid gradient bank cached for Stage 2 step1_depth reuse."""
+    __slots__ = ("scales", "grads", "levels", "height", "width")
+
+    def __init__(
+        self,
+        scales: Tuple[float, ...],
+        grads: Dict[float, Tuple[np.ndarray, np.ndarray, float, int]],
+        levels: Tuple[int, ...],
+        height: int,
+        width: int,
+    ) -> None:
+        self.scales = scales
+        self.grads = grads
+        self.levels = levels
+        self.height = height
+        self.width = width
+
+
+def _build_box_pyramid_down(y32: np.ndarray) -> np.ndarray:
+    """Exact 2x2 box-average downsample (drops odd trailing row/col for exact variance / 4)."""
+    h, w = y32.shape
+    h2, w2 = h // 2, w // 2
+    if h2 < 1 or w2 < 1:
+        return np.empty((0, 0), dtype=np.float32)
+    yc = y32[: h2 * 2, : w2 * 2]
+    return (0.25 * (yc[0::2, 0::2] + yc[0::2, 1::2] + yc[1::2, 0::2] + yc[1::2, 1::2])).astype(np.float32)
+
+
+def _calibrate_coarse_kernel(level: int, s_tgt: float) -> Tuple[np.ndarray, np.ndarray, float, float, int, float]:
+    """Return (k0_f32, k1_corr_f32, c_d1_full, s_eff, r_ker, s_ker) for pyramid level L >= 1."""
+    d = float(1 << level)
+    # Exact discrete U{0..D-1} variance of a D-wide box average is (D^2 - 1) / 12 = (4^L - 1) / 12.
+    v_pre = (4.0 ** level - 1.0) / 12.0
+    s_ker_sq = s_tgt * s_tgt - v_pre / (d * d)
+    s_ker = math.sqrt(max(s_ker_sq, 0.04))
+    k0 = _gauss_1d(s_ker)
+    k1 = _gauss_d1_corr_1d(s_ker)
+    r_ker = len(k0) // 2
+    # White-noise variance divides by D^2 on box-downsample; gradient divides by D to restore full-res units:
+    c_d1_full = float(np.sum(k1 * k1) * np.sum(k0 * k0)) / (d ** 4)
+    s_eff = d * s_tgt
+    return k0.astype(np.float32), k1.astype(np.float32), c_d1_full, s_eff, r_ker, s_ker
+
+
+def _build_scale_bank_for_shape(h: int, w: int) -> List[Tuple[int, int, float, np.ndarray, np.ndarray, float, int]]:
+    """Build coarse pyramid scale entries starting at L=3 (s_eff = 22.6274 px) up to image bounds.
+
+    Returns list of (level, D, s_eff, k0_f32, k1_f32, c_d1_full, r_ker).
+    Indices map to full bank indices starting at len(_SCALES) == 9 (`22.6274 px`).
+    L=0 keeps entries 0..8 (`1.0 .. 16.0 px`) 100% identical to ce5eec4.
+    """
+    entries: List[Tuple[int, int, float, np.ndarray, np.ndarray, float, int]] = []
+    # L=3 (D=8): add 22.6274 px (s_tgt = 2*sqrt(2)) to bridge 16.0 -> 32.0 with exact 2.0x ratio
+    hl3, wl3 = h // 8, w // 8
+    if hl3 > 0 and wl3 > 0:
+        k0, k1, cd1, se, rk, _ = _calibrate_coarse_kernel(3, 2.0 * _SQRT2)
+        if min(hl3, wl3) >= 8 and max(hl3, wl3) >= rk + 4:
+            entries.append((3, 8, se, k0, k1, cd1, rk))
+    level = 4
+    while True:
+        d = 1 << level
+        hl, wl = h // d, w // d
+        if min(hl, wl) < 8:
+            break
+        added_any = False
+        for s_tgt in (2.0, 2.0 * _SQRT2):
+            k0, k1, cd1, se, rk, _ = _calibrate_coarse_kernel(level, s_tgt)
+            if min(hl, wl) < 8 or max(hl, wl) < rk + 4:
+                return entries
+            entries.append((level, d, se, k0, k1, cd1, rk))
+            added_any = True
+        if not added_any:
+            break
+        level += 1
+    return entries
+
+
+def _compute_coarse_grad(
+    img_l: np.ndarray,
+    k0: np.ndarray,
+    k1: np.ndarray,
+    d: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute separable Gaussian first derivative at level L scaled to full-res gradient units (1/D)."""
+    inv_d = np.float32(1.0 / float(d))
+    gx = cv2.sepFilter2D(img_l, cv2.CV_32F, k1, k0, borderType=cv2.BORDER_REFLECT_101) * inv_d
+    gy = cv2.sepFilter2D(img_l, cv2.CV_32F, k0, k1, borderType=cv2.BORDER_REFLECT_101) * inv_d
+    return gx, gy
+
+
+def _bilinear_at_pts(arr: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    """Fast vectorized bilinear sample at floating-point (ys, xs) with edge clamping."""
+    gh, gw = arr.shape
+    yc = np.clip(ys, 0.0, float(gh - 1))
+    xc = np.clip(xs, 0.0, float(gw - 1))
+    y0 = np.floor(yc).astype(np.intp)
+    x0 = np.floor(xc).astype(np.intp)
+    y1 = np.minimum(y0 + 1, gh - 1)
+    x1 = np.minimum(x0 + 1, gw - 1)
+    wy = yc - y0
+    wx = xc - x0
+    return (
+        arr[y0, x0] * (1.0 - wy) * (1.0 - wx)
+        + arr[y0, x1] * (1.0 - wy) * wx
+        + arr[y1, x0] * wy * (1.0 - wx)
+        + arr[y1, x1] * wy * wx
+    ).astype(np.float64)
+
+
+def _expand_coarse_1d_kernel(k: np.ndarray, d: int) -> np.ndarray:
+    """Expand a level-L 1D kernel (applied after D-wide box average / D^2) to exact full-res impulse response."""
+    box = np.full(d, 1.0 / float(d), dtype=np.float64)
+    up = np.zeros((len(k) - 1) * d + 1, dtype=np.float64)
+    up[::d] = k.astype(np.float64)
+    return np.convolve(up, box)
+
+
+def _bilinear_1d_kernel(k_full: np.ndarray, d: int, shift_px: float) -> np.ndarray:
+    """Resample a coarse-grid 1D kernel by bilinear interpolation evaluated at sub-pel offset `shift_px`."""
+    # Evaluate exact weighted sum of two adjacent grid points spaced d full-res pixels apart
+    u = float(shift_px) / float(d)
+    frac = u - math.floor(u)
+    if abs(frac) <= 1e-12:
+        return k_full
+    pad = np.pad(k_full, (d, d), mode="constant")
+    return (1.0 - frac) * pad[d:-d] + frac * pad[0 : len(k_full)]
+
+
+def _calibrate_coarse_diff_var_gain(
+    s1_full: float,
+    s2_full: float,
+    c1: float,
+    c2: float,
+    k0_1: Optional[np.ndarray] = None,
+    k1_1: Optional[np.ndarray] = None,
+    d1: Optional[int] = None,
+    k0_2: Optional[np.ndarray] = None,
+    k1_2: Optional[np.ndarray] = None,
+    d2: Optional[int] = None,
+) -> float:
+    """Exact discrete white-noise variance gain for (grad_{s1} - grad_{s2}).
+
+    When full kernel specs are supplied, computes the exact separable 1D discrete full-res
+    impulse difference variance taking the maximum over bilinear sub-pel phases when
+    d2 > d1 so empirical noise satisfies emp_var / pred_var <= 1.00 with zero magic multiplier.
+    """
+    if (
+        k0_1 is not None
+        and k1_1 is not None
+        and d1 is not None
+        and k0_2 is not None
+        and k1_2 is not None
+        and d2 is not None
+    ):
+        a0 = _expand_coarse_1d_kernel(k0_1, d1)
+        a1 = _expand_coarse_1d_kernel(k1_1, d1) / float(d1)
+        b0_base = _expand_coarse_1d_kernel(k0_2, d2)
+        b1_base = _expand_coarse_1d_kernel(k1_2, d2) / float(d2)
+        max_var = 0.0
+        shifts = (
+            (0.0,)
+            if d2 <= d1
+            else (-0.5 * float(d2), -0.25 * float(d2), 0.0, 0.25 * float(d2), 0.5 * float(d2))
+        )
+        # Separable cross-term = sum_y (a0[y] b0[y]) * sum_x (a1[x] b1[x]) after center alignment
+        for sy in shifts:
+            for sx in shifts:
+                b0 = _bilinear_1d_kernel(b0_base, d2, sy)
+                b1 = _bilinear_1d_kernel(b1_base, d2, sx)
+                # Align centers
+                la0, lb0 = len(a0), len(b0)
+                m0 = max(la0, lb0)
+                p0a = np.zeros(m0, dtype=np.float64)
+                p0b = np.zeros(m0, dtype=np.float64)
+                p0a[(m0 - la0) // 2 : (m0 - la0) // 2 + la0] = a0
+                p0b[(m0 - lb0) // 2 : (m0 - lb0) // 2 + lb0] = b0
+                la1, lb1 = len(a1), len(b1)
+                m1 = max(la1, lb1)
+                p1a = np.zeros(m1, dtype=np.float64)
+                p1b = np.zeros(m1, dtype=np.float64)
+                p1a[(m1 - la1) // 2 : (m1 - la1) // 2 + la1] = a1
+                p1b[(m1 - lb1) // 2 : (m1 - lb1) // 2 + lb1] = b1
+                v_a = float(np.sum(p0a * p0a) * np.sum(p1a * p1a))
+                v_b = float(np.sum(p0b * p0b) * np.sum(p1b * p1b))
+                cov = float(np.sum(p0a * p0b) * np.sum(p1a * p1b))
+                max_var = max(max_var, v_a + v_b - 2.0 * cov)
+        return max(max_var, 1e-18)
+    # Fallback: continuous Gaussian correlation cross-term
+    r_geo = (2.0 * s1_full * s2_full) / max(s1_full * s1_full + s2_full * s2_full, 1e-12)
+    cross = 2.0 * math.sqrt(max(c1 * c2, 0.0)) * (r_geo * r_geo)
+    return max(c1 + c2 - cross, 1e-18)
+
+
 
 # ==============================================================================
 # Public Dataclasses (100% Contract Match)
@@ -289,7 +487,7 @@ class BlurWidthConfig:
     min_confidence: float = FOCUS_MIN_CONFIDENCE
     spread_radius_px: Optional[float] = None
     outline_exclude_px: Optional[int] = None
-    max_width_px: float = 12.0
+    max_width_px: Optional[float] = float("inf")
 
 
 @dataclass(frozen=True)
@@ -1683,7 +1881,7 @@ def _invert_erf_ratio_vec(
     se2_sq = se2 * se2
     inv_2sqrt2 = 1.0 / (2.0 * _SQRT2)
 
-    for _ in range(24):
+    for _ in range(32):
         mid = 0.5 * (lo + hi)
         msq = mid * mid
         z1 = l_perp * inv_2sqrt2 / np.sqrt(msq + se1_sq)
@@ -2044,9 +2242,14 @@ def _compute_blur_width_impl(
     if not math.isfinite(min_conf) or min_conf < 0.0 or min_conf > 1.0:
         raise ValueError(f"config.min_confidence must be in [0, 1], got {cfg.min_confidence!r}")
 
-    max_width = float(cfg.max_width_px)
-    if not math.isfinite(max_width) or max_width < BLUR_WIDTH_MAX_SIGMA_PX:
-        raise ValueError(f"config.max_width_px must be finite and >= {BLUR_WIDTH_MAX_SIGMA_PX}, got {cfg.max_width_px!r}")
+    if cfg.max_width_px is None:
+        max_width = float("inf")
+    else:
+        if isinstance(cfg.max_width_px, bool) or not isinstance(cfg.max_width_px, (int, float, np.integer, np.floating)):
+            raise ValueError(f"config.max_width_px must be None, +inf, or a number >= {BLUR_WIDTH_MIN_SIGMA_PX}, got {cfg.max_width_px!r}")
+        max_width = float(cfg.max_width_px)
+        if math.isnan(max_width) or max_width < BLUR_WIDTH_MIN_SIGMA_PX:
+            raise ValueError(f"config.max_width_px must be None, +inf, or >= {BLUR_WIDTH_MIN_SIGMA_PX}, got {cfg.max_width_px!r}")
 
     if cfg.spread_radius_px is not None:
         sr_val = float(cfg.spread_radius_px)
@@ -2770,7 +2973,9 @@ def _compute_blur_width_impl(
         s_det_c = scales_arr[cand_sidx.astype(np.intp)]
         sig_mot_safe = np.where(np.isfinite(sig_mot_c), sig_mot_c, 0.0)
 
-        hi_bisect = max(2.0 * max_width, 24.0)
+        _max_l_perp = float(np.nanmax(l_perp_c)) if (has_motion and l_perp_c.size > 0 and np.any(np.isfinite(l_perp_c))) else 0.0
+        _hi_phys = max(8.0 * _SIGMA_EFF[-1], 4.0 * _max_l_perp, float(max(h, w)))
+        hi_bisect = min(max_width, _hi_phys) if math.isfinite(max_width) else _hi_phys
         inv_2sqrt2 = 1.0 / (2.0 * _SQRT2)
         s_floor = BLUR_WIDTH_MIN_SIGMA_PX
         s_floor_sq = s_floor * s_floor
@@ -3020,7 +3225,7 @@ def _compute_blur_width_impl(
                 xs_f = cand_x[st_i].astype(np.float64)
                 nx_s = cand_nx[st_i].astype(np.float64)
                 ny_s = cand_ny[st_i].astype(np.float64)
-                r_sm = np.clip(np.ceil(math.sqrt(3.0) * raw_s), 2.0, 8.0)
+                r_sm = np.clip(np.ceil(math.sqrt(3.0) * raw_s), 2.0, float(max(h, w) - 1))
                 max_lp_nb = np.zeros(st_i.shape, dtype=np.float64)
                 for step_d in (-1.0, 1.0, -2.0, 2.0, -4.0, 4.0):
                     yp = np.clip(np.rint(ys_f + step_d * ny_s).astype(np.intp), 0, h - 1)
@@ -3069,10 +3274,573 @@ def _compute_blur_width_impl(
             conf_map[yv, xv] = np.clip(best_opt_conf[passes_course], 0.0, 1.0).astype(np.float32)
             selected_scale_map[yv, xv] = best_opt_s1[passes_course].astype(np.float32)
             a_hat_valid_list = best_opt_ahat[passes_course]
+            _fine_yv = yv
+            _fine_xv = xv
+        else:
+            _fine_yv = np.empty(0, dtype=np.int32)
+            _fine_xv = np.empty(0, dtype=np.int32)
 
         # Record localization scale on candidate edges for outline exclusion width:
         no_sel = selected_scale_map[cand_y, cand_x] <= 0.0
         selected_scale_map[cand_y[no_sel], cand_x[no_sel]] = s_det_c[no_sel].astype(np.float32)
+    else:
+        _fine_yv = np.empty(0, dtype=np.int32)
+        _fine_xv = np.empty(0, dtype=np.int32)
+
+
+    # --------------------------------------------------------------------------
+    # Change Log #63A: Coarse Half-Octave Pyramid Pass (L >= 3, s_eff >= 16.0 px)
+    # --------------------------------------------------------------------------
+    # L=0 (above) is 100% identical to ce5eec4. Coarse levels resolve wide blur
+    # (20, 40, 75, 100, 200+ px) and boxpan smear (20..265+ px) without any cap.
+    _dyn_bank: Optional[_DynamicScaleBank] = None
+    if not sparse_mode and not tile_restricted and h >= 64 and w >= 64:
+        coarse_entries = _build_scale_bank_for_shape(h, w)
+        if coarse_entries:
+            # Build 2x box-average pyramid levels 1..max_lv
+            max_lv = max(e[0] for e in coarse_entries)
+            pyr_y: Dict[int, np.ndarray] = {0: y_work}
+            cur_y = y_work
+            for lv in range(1, max_lv + 1):
+                cur_y = _build_box_pyramid_down(cur_y)
+                if cur_y.size == 0:
+                    break
+                pyr_y[lv] = cur_y
+
+            # Compute coarse gradients (including s_idx=6 [8.0] & s_idx=8 [16.0] at L=3 for 3-tier DoG ownership)
+            # Full scale list: 0..8 from _SCALES (1.0..16.0), 9.. from coarse_entries (22.6274..)
+            all_scales: List[float] = list(_SCALES)
+            all_levels: List[int] = [0] * len(_SCALES)
+            c_grad_by_idx: Dict[int, Tuple[np.ndarray, np.ndarray, float, int]] = {}  # s_idx -> (gx, gy, c_d1, D)
+            c_kern_by_idx: Dict[int, Tuple[np.ndarray, np.ndarray, int]] = {}  # s_idx -> (k0, k1, D)
+            dyn_grads: Dict[float, Tuple[np.ndarray, np.ndarray, float, int]] = {}
+
+            # L=2 (D=4): add s_idx=7 (11.3137 px) to bridge (7, 9) = (11.3137, 22.6274) [F1-Low-5 / F2-Med-1]
+            if 2 in pyr_y and min(pyr_y[2].shape) >= 8:
+                y2 = pyr_y[2]
+                k0_4c, k1_4c, cd1_4c, _, rk_4c, _ = _calibrate_coarse_kernel(2, 1.0)
+                if min(y2.shape) >= 8 and max(y2.shape) >= rk_4c + 4:
+                    gx4c, gy4c = _compute_coarse_grad(y2, k0_4c, k1_4c, 4)
+                    dyn_grads[4.0] = (gx4c, gy4c, cd1_4c, 4)
+                k0_8c, k1_8c, cd1_8c, _, rk_8c, _ = _calibrate_coarse_kernel(2, 2.0)
+                if min(y2.shape) >= 8 and max(y2.shape) >= rk_8c + 4:
+                    gx8c, gy8c = _compute_coarse_grad(y2, k0_8c, k1_8c, 4)
+                    dyn_grads[8.0] = (gx8c, gy8c, cd1_8c, 4)
+                k0_11, k1_11, cd1_11, se_11, rk_11, _ = _calibrate_coarse_kernel(2, 2.0 * _SQRT2)
+                if min(y2.shape) >= 8 and max(y2.shape) >= rk_11 + 4:
+                    gx11, gy11 = _compute_coarse_grad(y2, k0_11, k1_11, 4)
+                    c_grad_by_idx[7] = (gx11, gy11, cd1_11, 4)
+                    c_kern_by_idx[7] = (k0_11, k1_11, 4)
+                    dyn_grads[se_11] = (gx11, gy11, cd1_11, 4)
+                k0_56, k1_56, cd1_56, _, rk_56, _ = _calibrate_coarse_kernel(2, _SQRT2)
+                if min(y2.shape) >= 8 and max(y2.shape) >= rk_56 + 4:
+                    gx56, gy56 = _compute_coarse_grad(y2, k0_56, k1_56, 4)
+                    c_grad_by_idx[5] = (gx56, gy56, cd1_56, 4)
+                    c_kern_by_idx[5] = (k0_56, k1_56, 4)
+
+            if 3 in pyr_y and min(pyr_y[3].shape) >= 8:
+                y3 = pyr_y[3]
+                # s_idx=6 (8.0 px) at L=3 solely for dog(16,32) > dog(8,16) lower-tier gate on s_idx=8
+                k0_8, k1_8, cd1_8, _, rk_8, _ = _calibrate_coarse_kernel(3, 1.0)
+                if min(y3.shape) >= 8 and max(y3.shape) >= rk_8 + 4:
+                    gx8, gy8 = _compute_coarse_grad(y3, k0_8, k1_8, 8)
+                    c_grad_by_idx[6] = (gx8, gy8, cd1_8, 8)
+                    c_kern_by_idx[6] = (k0_8, k1_8, 8)
+                # s_idx=8 (16.0 px) at L=3
+                k0_16, k1_16, cd1_16, se_16, rk_16, _ = _calibrate_coarse_kernel(3, 2.0)
+                if min(y3.shape) >= 8 and max(y3.shape) >= rk_16 + 4:
+                    gx16, gy16 = _compute_coarse_grad(y3, k0_16, k1_16, 8)
+                    c_grad_by_idx[8] = (gx16, gy16, cd1_16, 8)
+                    c_kern_by_idx[8] = (k0_16, k1_16, 8)
+                    dyn_grads[float(_SCALES[8])] = (gx16, gy16, cd1_16, 8)
+
+            for off_i, (lv, d, se, k0, k1, cd1, rk) in enumerate(coarse_entries):
+                if lv not in pyr_y:
+                    break
+                yl = pyr_y[lv]
+                if min(yl.shape) < 8 or max(yl.shape) < rk + 4:
+                    break
+                s_idx = len(_SCALES) + off_i
+                all_scales.append(se)
+                all_levels.append(lv)
+                gxl, gyl = _compute_coarse_grad(yl, k0, k1, d)
+                c_grad_by_idx[s_idx] = (gxl, gyl, cd1, d)
+                c_kern_by_idx[s_idx] = (k0, k1, d)
+                dyn_grads[se] = (gxl, gyl, cd1, d)
+
+            if 3 in pyr_y and 6 in c_grad_by_idx:
+                dyn_grads.setdefault(8.0, c_grad_by_idx[6])
+
+            n_all_scales = len(all_scales)
+            _dyn_bank = _DynamicScaleBank(
+                scales=tuple(all_scales),
+                grads=dyn_grads,
+                levels=tuple(all_levels),
+                height=h,
+                width=w,
+            )
+
+            # Coarse octave pairs starting at (7, 9) = (11.3137, 22.6274) when available [F1-Low-5 / F2-Med-1]
+            coarse_pairs: List[Tuple[int, int]] = []
+            for i1_c in range(7, n_all_scales - 2):
+                i2_c = i1_c + 2
+                if i1_c in c_grad_by_idx and i2_c in c_grad_by_idx:
+                    coarse_pairs.append((i1_c, i2_c))
+
+            if coarse_pairs:
+                # Snapshot L=0 fine state for overwrite guard & sharp-ghost suppression
+                fine_width_snap = width_map.copy()
+                fine_em_snap = edge_mask.copy()
+                fine_nx_snap = normal_x_map.copy()
+                fine_ny_snap = normal_y_map.copy()
+                fine_ahat_snap = np.zeros((h, w), dtype=np.float32)
+                if _fine_yv.size > 0 and a_hat_valid_list.size == _fine_yv.size:
+                    fine_ahat_snap[_fine_yv, _fine_xv] = a_hat_valid_list.astype(np.float32)
+                # Noise floor helper at coarse pixel coordinates (full-res y, x)
+                def _noise_at_full(yf_in: np.ndarray, xf_in: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                    if sig_n_scalar is not None:
+                        return (
+                            np.full(yf_in.shape, sig_n_scalar, dtype=np.float64),
+                            np.full(yf_in.shape, sig_n_eff_scalar, dtype=np.float64),
+                            np.ones(yf_in.shape, dtype=bool),
+                        )
+                    assert sig_n_map is not None and sig_n_eff_map is not None and noise_finite is not None
+                    yi_n = np.clip(np.rint(yf_in).astype(np.intp), 0, h - 1)
+                    xi_n = np.clip(np.rint(xf_in).astype(np.intp), 0, w - 1)
+                    return (
+                        sig_n_map[yi_n, xi_n].astype(np.float64),
+                        sig_n_eff_map[yi_n, xi_n].astype(np.float64),
+                        noise_finite[yi_n, xi_n],
+                    )
+
+                # Per-scale coarse candidate detection using exact DoG ownership + NMS + parabolic crest
+                # Precompute mag for each coarse scale
+                c_mag_by_idx: Dict[int, np.ndarray] = {}
+                for s_k, (gx_k, gy_k, _, _) in sorted(c_grad_by_idx.items()):
+                    c_mag_by_idx[s_k] = np.hypot(gx_k, gy_k).astype(np.float32)
+
+                coarse_cand_y: List[np.ndarray] = []
+                coarse_cand_x: List[np.ndarray] = []
+                coarse_cand_nx: List[np.ndarray] = []
+                coarse_cand_ny: List[np.ndarray] = []
+                coarse_cand_w: List[np.ndarray] = []
+                coarse_cand_rw: List[np.ndarray] = []
+                coarse_cand_c: List[np.ndarray] = []
+                coarse_cand_rc: List[np.ndarray] = []
+                coarse_cand_sens: List[np.ndarray] = []
+                coarse_cand_s1: List[np.ndarray] = []
+                coarse_cand_ah: List[np.ndarray] = []
+                coarse_cand_sw: List[np.ndarray] = []
+                coarse_cand_ms: List[np.ndarray] = []
+
+                sqrt_2pi_c = math.sqrt(2.0 * math.pi)
+                inv_2sqrt2_c = 1.0 / (2.0 * _SQRT2)
+                s_floor_sq_c = float(BLUR_WIDTH_MIN_SIGMA_PX * BLUR_WIDTH_MIN_SIGMA_PX)
+                sharp_guard_w = float(_SCALES[4] * _SQRT2)  # 4.0 * sqrt(2) = 5.6569 px [F3-Crit-3]
+                ghost_pol_min = 0.5  # cos(60 deg) [F3-Crit-3]
+                ghost_ah_min = 1.0 / _SQRT2  # -3 dB [F3-Crit-3]
+                n_cp = len(coarse_pairs)
+
+                for cp_pos, (i1_c, i2_c) in enumerate(coarse_pairs):
+                    gx1, gy1, c1, d1 = c_grad_by_idx[i1_c]
+                    gx2, gy2, c2, d2 = c_grad_by_idx[i2_c]
+                    k0_1c, k1_1c, d1_k = c_kern_by_idx[i1_c]
+                    k0_2c, k1_2c, d2_k = c_kern_by_idx[i2_c]
+                    m1 = c_mag_by_idx[i1_c]
+                    s1_val = float(all_scales[i1_c])
+                    s2_val = float(all_scales[i2_c])
+                    s1_sq = s1_val * s1_val
+                    s2_sq = s2_val * s2_val
+                    is_top_cp = (cp_pos == n_cp - 1)
+                    gh1, gw1 = gx1.shape
+
+                    # Pre-filter candidate pixels on level grid using Rayleigh noise gate
+                    if sig_n_scalar is not None:
+                        m_gate = float(_RAYLEIGH_Z_GATE * math.sqrt(c1) * sig_n_eff_scalar)
+                        pre_c = m1 >= np.float32(m_gate)
+                    else:
+                        yi_g = np.clip((np.arange(gh1) * d1 + d1 // 2), 0, h - 1)
+                        xi_g = np.clip((np.arange(gw1) * d1 + d1 // 2), 0, w - 1)
+                        assert sig_n_eff_map is not None
+                        pre_c = m1 >= (_RAYLEIGH_Z_GATE * math.sqrt(c1) * sig_n_eff_map[np.ix_(yi_g, xi_g)])
+                    if not np.any(pre_c):
+                        continue
+
+                    ys_l, xs_l = np.nonzero(pre_c)
+                    # Directional NMS on level grid
+                    m0_l = m1[ys_l, xs_l]
+                    inv_m_l = 1.0 / np.maximum(m0_l, np.float32(1e-12))
+                    nx_l = gx1[ys_l, xs_l] * inv_m_l
+                    ny_l = gy1[ys_l, xs_l] * inv_m_l
+                    yf_l = ys_l.astype(np.float64)
+                    xf_l = xs_l.astype(np.float64)
+                    m0_f64 = m0_l.astype(np.float64)
+                    mp_l = _bilinear_at_pts(m1, yf_l + ny_l, xf_l + nx_l)
+                    mm_l = _bilinear_at_pts(m1, yf_l - ny_l, xf_l - nx_l)
+                    tol_cr = 1e-6 * np.maximum(m0_f64, 1e-12)
+                    is_cr = (m0_f64 > mm_l + tol_cr) & (m0_f64 + tol_cr >= mp_l)
+                    if not np.any(is_cr):
+                        continue
+
+                    ys_l = ys_l[is_cr]
+                    xs_l = xs_l[is_cr]
+                    nx_l = nx_l[is_cr].astype(np.float64)
+                    ny_l = ny_l[is_cr].astype(np.float64)
+                    m0_l = m0_l[is_cr].astype(np.float64)
+                    yf_l = ys_l.astype(np.float64)
+                    xf_l = xs_l.astype(np.float64)
+
+                    # Parabolic sub-pixel crest offset in level coordinates
+                    gp_l = _bilinear_at_pts(gx1, yf_l + ny_l, xf_l + nx_l) * nx_l + _bilinear_at_pts(gy1, yf_l + ny_l, xf_l + nx_l) * ny_l
+                    gm_l = _bilinear_at_pts(gx1, yf_l - ny_l, xf_l - nx_l) * nx_l + _bilinear_at_pts(gy1, yf_l - ny_l, xf_l - nx_l) * ny_l
+                    den_l = gm_l - 2.0 * m0_l + gp_l
+                    vp_l = (den_l < -1e-12) & (m0_l > 0.0)
+                    du_l = np.where(vp_l, np.clip(0.5 * (gm_l - gp_l) / np.where(vp_l, den_l, -1.0), -0.5, 0.5), 0.0)
+
+                    # Full-res coordinates of crest centers (box-downsample cell center offset = (d1-1)/2)
+                    off_d1 = 0.5 * float(d1 - 1)
+                    yf_full = (yf_l + du_l * ny_l) * float(d1) + off_d1
+                    xf_full = (xf_l + du_l * nx_l) * float(d1) + off_d1
+                    in_img = (yf_full >= 0.0) & (yf_full <= float(h - 1)) & (xf_full >= 0.0) & (xf_full <= float(w - 1))
+                    if not np.any(in_img):
+                        continue
+
+                    yf_full = yf_full[in_img]
+                    xf_full = xf_full[in_img]
+                    nx_l = nx_l[in_img]
+                    ny_l = ny_l[in_img]
+                    m0_l = m0_l[in_img]
+                    sn_c, sne_c, nok_c = _noise_at_full(yf_full, xf_full)
+
+                    # Sample gx2, gy2 at full-res crest (scaled to level d2)
+                    off_d2 = 0.5 * float(d2 - 1)
+                    y2_c = (yf_full - off_d2) / float(d2)
+                    x2_c = (xf_full - off_d2) / float(d2)
+                    g2x = _bilinear_at_pts(gx2, y2_c, x2_c)
+                    g2y = _bilinear_at_pts(gy2, y2_c, x2_c)
+                    g1x = m0_l * nx_l
+                    g1y = m0_l * ny_l
+                    g1n = g1x * nx_l + g1y * ny_l
+                    g2n = g2x * nx_l + g2y * ny_l
+                    m2_c = np.hypot(g2x, g2y)
+
+                    # DoG response for this pair (exact discrete impulse difference variance [F1-Med-3])
+                    cdiff = _calibrate_coarse_diff_var_gain(
+                        s1_val, s2_val, c1, c2, k0_1c, k1_1c, d1_k, k0_2c, k1_2c, d2_k
+                    )
+                    d_raw = np.hypot(g1x - g2x, g1y - g2y)
+                    d_gate_c = _RAYLEIGH_Z_GATE * math.sqrt(cdiff) * sne_c
+                    no_cancel = (m2_c >= 0.5 * m0_l) & (g2n >= 0.0)
+                    d_clean = np.sqrt(np.maximum(d_raw * d_raw - 2.0 * cdiff * sn_c * sn_c, 0.0))
+                    dog_here = np.where((d_raw >= d_gate_c) & no_cancel, s1_val * d_clean, 0.0)
+
+                    # Lower-octave DoG check only (s1*DoG is monotonically increasing in s1 for a Gaussian step,
+                    # so dog_here > dog_lo is true for genuine wide blurs while dog_here >= dog_hi falsely
+                    # killed intermediate octaves 20/40 px).
+                    own_ok = dog_here > 0.0
+                    if (i1_c - 2) in c_grad_by_idx and i1_c in c_grad_by_idx:
+                        gxl_o, gyl_o, c_lo, d_lo = c_grad_by_idx[i1_c - 2]
+                        k0_lo, k1_lo, d_lo_k = c_kern_by_idx[i1_c - 2]
+                        off_lo = 0.5 * float(d_lo - 1)
+                        gx_lo = _bilinear_at_pts(gxl_o, (yf_full - off_lo) / float(d_lo), (xf_full - off_lo) / float(d_lo))
+                        gy_lo = _bilinear_at_pts(gyl_o, (yf_full - off_lo) / float(d_lo), (xf_full - off_lo) / float(d_lo))
+                        s_lo = float(all_scales[i1_c - 2])
+                        cdiff_lo = _calibrate_coarse_diff_var_gain(
+                            s_lo, s1_val, c_lo, c1, k0_lo, k1_lo, d_lo_k, k0_1c, k1_1c, d1_k
+                        )
+                        d_lo_c = np.sqrt(np.maximum((gx_lo - g1x) ** 2 + (gy_lo - g1y) ** 2 - 2.0 * cdiff_lo * sn_c * sn_c, 0.0))
+                        dog_lo = s_lo * d_lo_c
+                        own_ok &= (dog_here > dog_lo)
+
+                    if not np.any(own_ok):
+                        continue
+
+                    # Zhuo-Sim noise-debiased gradient-energy ratio using normal-projected g1n & g2n [F1-Low-6]
+                    e1_c = g1n * g1n - c1 * sn_c * sn_c
+                    e2_c = g2n * g2n - c2 * sn_c * sn_c
+                    snr1_c = np.sqrt(np.maximum(e1_c, 0.0)) / np.maximum(math.sqrt(c1) * sne_c, 1e-12)
+                    snr2_c = np.sqrt(np.maximum(e2_c, 0.0)) / np.maximum(math.sqrt(c2) * sne_c, 1e-12)
+                    r2_c = np.where((e2_c > 1e-12) & (e1_c > e2_c), e1_c / np.maximum(e2_c, 1e-12), 1.0)
+                    r2_max_c = (1.0 + _FOCUS_CHANGE_THRESHOLD) * (s2_sq / s1_sq)
+                    ok_pair = (
+                        own_ok
+                        & nok_c
+                        & (snr1_c >= _RAYLEIGH_Z_GATE)
+                        & (snr2_c >= _RAYLEIGH_Z_GATE)
+                        & (e2_c > 1e-12)
+                        & (e1_c > e2_c)
+                        & (r2_c <= r2_max_c)
+                        & (r2_c >= _OCTAVE_MIN_R2)
+                    )
+                    if not np.any(ok_pair):
+                        continue
+
+                    sig_raw_c = np.sqrt(np.maximum((s2_sq - r2_c * s1_sq) / np.maximum(r2_c - 1.0, 1e-12), 0.0))
+                    # Exact half-octave handoff: bridge pair i1_c==7 starts at s1; others span [s1/sqrt(2), 1.5*s1]
+                    sig_lo_c = s1_val if i1_c == 7 else (s1_val / _SQRT2)
+                    cond_ok = ok_pair & (sig_raw_c >= sig_lo_c) & (True if is_top_cp else (sig_raw_c <= 1.5 * s1_val))
+                    cond_ok &= (sig_raw_c <= max_width)
+                    if not np.any(cond_ok):
+                        continue
+
+                    # Step-contrast gate (grainSpan * sig_n_eff, 8.0)
+                    ahat_c = sqrt_2pi_c * np.sqrt(sig_raw_c * sig_raw_c + s2_sq) * np.sqrt(np.maximum(e2_c, 0.0))
+                    a_min_cc = np.maximum(_REGION_GRAIN_SPAN * sne_c, _MIN_STEP_CONTRAST_10BIT)
+                    cond_ok &= (ahat_c >= a_min_cc)
+                    if not np.any(cond_ok):
+                        continue
+
+                    # Smooth gradient course-termination gate at +-2*sqrt(2)*s1 (or max(s1, sig_raw_c) on top pair) [F2-High-1]
+                    idx_cc = np.nonzero(cond_ok)[0]
+                    yf_cc, xf_cc = yf_full[idx_cc], xf_full[idx_cc]
+                    nx_cc, ny_cc = nx_l[idx_cc], ny_l[idx_cc]
+                    u_pr = _GRADIENT_COURSE_PROBE_MULT * (
+                        np.maximum(s1_val, sig_raw_c[idx_cc]) if is_top_cp else s1_val
+                    )
+                    xp_cc, yp_cc = xf_cc + u_pr * nx_cc, yf_cc + u_pr * ny_cc
+                    xm_cc, ym_cc = xf_cc - u_pr * nx_cc, yf_cc - u_pr * ny_cc
+                    in_p_c = (xp_cc >= 0.0) & (xp_cc <= float(w - 1)) & (yp_cc >= 0.0) & (yp_cc <= float(h - 1))
+                    in_m_c = (xm_cc >= 0.0) & (xm_cc <= float(w - 1)) & (ym_cc >= 0.0) & (ym_cc <= float(h - 1))
+                    both_c = in_p_c & in_m_c
+                    gp_cc = (
+                        _bilinear_at_pts(gx1, (yp_cc - off_d1) / float(d1), (xp_cc - off_d1) / float(d1)) * nx_cc
+                        + _bilinear_at_pts(gy1, (yp_cc - off_d1) / float(d1), (xp_cc - off_d1) / float(d1)) * ny_cc
+                    )
+                    gm_cc = (
+                        _bilinear_at_pts(gx1, (ym_cc - off_d1) / float(d1), (xm_cc - off_d1) / float(d1)) * nx_cc
+                        + _bilinear_at_pts(gy1, (ym_cc - off_d1) / float(d1), (xm_cc - off_d1) / float(d1)) * ny_cc
+                    )
+                    outer_gc = np.where(both_c, 0.5 * (gp_cc + gm_cc), np.inf)
+                    outer_rc = outer_gc / np.maximum(m0_l[idx_cc], 1e-12)
+                    pass_cc = both_c & (outer_rc <= _GRADIENT_COURSE_MAX_OUTER_RATIO)
+                    if not np.any(pass_cc):
+                        continue
+
+                    idx_fin = idx_cc[pass_cc]
+                    raw_sig_fin = sig_raw_c[idx_fin]
+                    ssq_fin = np.maximum(raw_sig_fin * raw_sig_fin, 0.25)
+                    sens_fin = (ssq_fin * (s2_sq - s1_sq)) / ((ssq_fin + s1_sq) * (ssq_fin + s2_sq))
+                    snr_min_f = np.minimum(snr1_c[idx_fin], snr2_c[idx_fin])
+                    c_snr_f = snr_min_f / (snr_min_f + _RAYLEIGH_Z_GATE)
+                    d_r_rel = np.hypot(1.0 / np.maximum(snr1_c[idx_fin], 1e-12), 1.0 / np.maximum(snr2_c[idx_fin], 1e-12))
+                    raw_conf_fin = np.clip(c_snr_f * (1.0 / (1.0 + d_r_rel / np.maximum(sens_fin, 1e-12))), 0.0, 1.0)
+
+                    # Default optical estimate == raw estimate (overridden below when motion_xy is present)
+                    opt_sig_fin = raw_sig_fin.copy()
+                    opt_conf_fin = raw_conf_fin.copy()
+                    swamped_fin = np.zeros(idx_fin.shape, dtype=bool)
+                    msig_fin = np.zeros(idx_fin.shape, dtype=np.float64)
+                    ah_fin = ahat_c[idx_fin].copy()
+
+                    # [F1-Crit-1] Full Gauss*Box motion deconvolution in coarse pass (s_idx >= 7)
+                    yf_fin = yf_full[idx_fin]
+                    xf_fin = xf_full[idx_fin]
+                    nx_fin = nx_l[idx_fin]
+                    ny_fin = ny_l[idx_fin]
+                    if has_motion:
+                        assert vx_full is not None and vy_full is not None
+                        yi_m = np.clip(np.rint(yf_fin).astype(np.intp), 0, h - 1)
+                        xi_m = np.clip(np.rint(xf_fin).astype(np.intp), 0, w - 1)
+                        vx_m = vx_full[yi_m, xi_m].astype(np.float64)
+                        vy_m = vy_full[yi_m, xi_m].astype(np.float64)
+                        lp_m = eff_shutter * np.abs(vx_m * nx_fin + vy_m * ny_fin)
+                        m_trust_f = (
+                            np.isfinite(lp_m)
+                            & (lp_m >= _SUBPIXEL_MOTION_SMEAR_PX)
+                        )
+                        if motion_valid is not None:
+                            m_trust_f &= motion_valid[yi_m, xi_m]
+                        if np.any(m_trust_f):
+                            mi = np.nonzero(m_trust_f)[0]
+                            l_m = lp_m[mi]
+                            smot_m = l_m / BOX_PSF_STD_DIVISOR
+                            msig_fin[mi] = smot_m
+                            r_obs_m = np.sqrt(np.maximum(r2_c[idx_fin[mi]], 1e-12))
+                            z1_0 = l_m * inv_2sqrt2_c / s1_val
+                            z2_0 = l_m * inv_2sqrt2_c / s2_val
+                            r_zero = _erf_vec(z1_0) / np.maximum(_erf_vec(z2_0), 1e-12)
+                            f_opt_floor_m = s_floor_sq_c / np.maximum(s_floor_sq_c + smot_m * smot_m, 1e-12)
+                            can_hide_m = f_opt_floor_m < _MOTION_MIN_OPTICAL_VAR_FRAC
+
+                            ge_zero = r_obs_m >= r_zero
+                            swamp_z = ge_zero & can_hide_m
+                            if np.any(swamp_z):
+                                sz_i = mi[swamp_z]
+                                swamped_fin[sz_i] = True
+                                opt_sig_fin[sz_i] = np.nan
+                                opt_conf_fin[sz_i] = 0.0
+
+                            sharp_z = ge_zero & (~can_hide_m)
+                            if np.any(sharp_z):
+                                sh_i = mi[sharp_z]
+                                l_sh = l_m[sharp_z]
+                                f_sh = f_opt_floor_m[sharp_z]
+                                sens_sh = _erf_ratio_sens_vec(
+                                    np.full(sh_i.shape, s_floor_sq_c, dtype=np.float64), l_sh, s1_sq, s2_sq
+                                )
+                                eps_sh = d_r_rel[sh_i] / np.maximum(sens_sh, 1e-12)
+                                z2_sh = z2_0[sharp_z]
+                                ah_fin[sh_i] = (l_sh / np.maximum(_erf_vec(z2_sh), 1e-12)) * np.sqrt(np.maximum(e2_c[idx_fin[sh_i]], 0.0))
+                                opt_sig_fin[sh_i] = 0.0
+                                opt_conf_fin[sh_i] = np.clip(c_snr_f[sh_i] * f_sh * (1.0 / (1.0 + eps_sh)), 0.0, 1.0)
+
+                            inv_s = ~ge_zero
+                            if np.any(inv_s):
+                                iv_i = mi[inv_s]
+                                l_iv = l_m[inv_s]
+                                smot_iv = smot_m[inv_s]
+                                r_iv = r_obs_m[inv_s]
+                                hi_phys_c = max(8.0 * s2_val, 4.0 * float(np.nanmax(l_m)), float(max(h, w)))
+                                hi_b_c = min(float(max_width), hi_phys_c) if math.isfinite(max_width) else hi_phys_c
+                                sig_iv, _ = _invert_erf_ratio_vec(r_iv, l_iv, s1_val, s2_val, hi_b_c)
+                                ssq_iv = np.maximum(sig_iv * sig_iv, s_floor_sq_c)
+                                f_opt_iv = ssq_iv / np.maximum(ssq_iv + smot_iv * smot_iv, 1e-12)
+                                sens_iv = _erf_ratio_sens_vec(ssq_iv, l_iv, s1_sq, s2_sq)
+                                eps_iv = d_r_rel[iv_i] / np.maximum(sens_iv, 1e-12)
+                                sw_iv = (f_opt_iv < _MOTION_MIN_OPTICAL_VAR_FRAC) | (eps_iv > _MOTION_MAX_REL_UNCERTAINTY)
+                                if np.any(sw_iv):
+                                    sww = iv_i[sw_iv]
+                                    swamped_fin[sww] = True
+                                    opt_sig_fin[sww] = np.nan
+                                    opt_conf_fin[sww] = 0.0
+                                ok_iv = ~sw_iv
+                                if np.any(ok_iv):
+                                    okw = iv_i[ok_iv]
+                                    sig_v = sig_iv[ok_iv]
+                                    l_v = l_iv[ok_iv]
+                                    z2_v = l_v * inv_2sqrt2_c / np.sqrt(sig_v * sig_v + s2_sq)
+                                    ah_fin[okw] = (l_v / np.maximum(_erf_vec(z2_v), 1e-12)) * np.sqrt(np.maximum(e2_c[idx_fin[okw]], 0.0))
+                                    opt_sig_fin[okw] = sig_v
+                                    opt_conf_fin[okw] = np.clip(
+                                        c_snr_f[okw] * f_opt_iv[ok_iv] * (1.0 / (1.0 + eps_iv[ok_iv])), 0.0, 1.0
+                                    )
+
+                    # Sharp-ghost suppression along normal u_chk in [-d1, +d1]:
+                    # Skip coarse crests that are duplicate halos around sharp L=0 edges (<= 4.0*sqrt(2) px). [F3-Crit-3]
+                    u_chk = np.arange(-d1, d1 + 1, dtype=np.float64)
+                    uy = np.clip(np.rint(yf_fin[:, None] + ny_fin[:, None] * u_chk[None, :]).astype(np.int32), 0, h - 1)
+                    ux = np.clip(np.rint(xf_fin[:, None] + nx_fin[:, None] * u_chk[None, :]).astype(np.int32), 0, w - 1)
+                    pol_dot = fine_nx_snap[uy, ux] * nx_fin[:, None] + fine_ny_snap[uy, ux] * ny_fin[:, None]
+                    is_ghost = np.any(
+                        fine_em_snap[uy, ux]
+                        & np.isfinite(fine_width_snap[uy, ux])
+                        & (fine_width_snap[uy, ux] <= sharp_guard_w)
+                        & (pol_dot >= ghost_pol_min)
+                        & (fine_ahat_snap[uy, ux] >= (ghost_ah_min * ah_fin[:, None])),
+                        axis=1,
+                    )
+                    keep_ng = ~is_ghost
+                    if not np.any(keep_ng):
+                        continue
+                    yf_fin = yf_fin[keep_ng]
+                    xf_fin = xf_fin[keep_ng]
+                    nx_fin = nx_fin[keep_ng]
+                    ny_fin = ny_fin[keep_ng]
+                    opt_sig_fin = opt_sig_fin[keep_ng]
+                    raw_sig_fin = raw_sig_fin[keep_ng]
+                    opt_conf_fin = opt_conf_fin[keep_ng]
+                    raw_conf_fin = raw_conf_fin[keep_ng]
+                    sens_fin = sens_fin[keep_ng]
+                    swamped_fin = swamped_fin[keep_ng]
+                    msig_fin = msig_fin[keep_ng]
+                    ah_fin = ah_fin[keep_ng]
+
+                    # Expand each surviving coarse crest along its unit tangent (tx=-ny, ty=nx)
+                    # over a contiguous d1-pixel segment so side_integral_bank cnt_3x3 >= 2 passes.
+                    taus = np.arange(d1, dtype=np.float64) - 0.5 * float(d1 - 1)
+                    n_tau = int(taus.size)
+                    tx_fin = -ny_fin
+                    ty_fin = nx_fin
+                    fys = np.clip(np.floor(yf_fin[:, None] + ty_fin[:, None] * taus[None, :] + 0.5).astype(np.int32), 0, h - 1).ravel()
+                    fxs = np.clip(np.floor(xf_fin[:, None] + tx_fin[:, None] * taus[None, :] + 0.5).astype(np.int32), 0, w - 1).ravel()
+                    seg_ok = np.ones(fys.shape, dtype=bool)
+                    if active_tile_px_mask is not None:
+                        seg_ok &= active_tile_px_mask[fys, fxs]
+                    if has_bad_luma:
+                        seg_ok &= luma_finite[fys, fxs]
+                    if not np.any(seg_ok):
+                        continue
+                    rep_nx = np.repeat(nx_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_ny = np.repeat(ny_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_w = np.repeat(opt_sig_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_rw = np.repeat(raw_sig_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_c = np.repeat(opt_conf_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_rc = np.repeat(raw_conf_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_sens = np.repeat(sens_fin.astype(np.float32), n_tau)[seg_ok]
+                    rep_s1 = np.full(rep_w.shape, s1_val, dtype=np.float32)
+                    rep_ah = np.repeat(ah_fin.astype(np.float64), n_tau)[seg_ok]
+                    rep_sw = np.repeat(swamped_fin, n_tau)[seg_ok]
+                    rep_ms = np.repeat(msig_fin.astype(np.float32), n_tau)[seg_ok]
+                    coarse_cand_y.append(fys[seg_ok])
+                    coarse_cand_x.append(fxs[seg_ok])
+                    coarse_cand_nx.append(rep_nx)
+                    coarse_cand_ny.append(rep_ny)
+                    coarse_cand_w.append(rep_w)
+                    coarse_cand_rw.append(rep_rw)
+                    coarse_cand_c.append(rep_c)
+                    coarse_cand_rc.append(rep_rc)
+                    coarse_cand_sens.append(rep_sens)
+                    coarse_cand_s1.append(rep_s1)
+                    coarse_cand_ah.append(rep_ah)
+                    coarse_cand_sw.append(rep_sw)
+                    coarse_cand_ms.append(rep_ms)
+
+                if coarse_cand_y:
+                    cy_all = np.concatenate(coarse_cand_y)
+                    cx_all = np.concatenate(coarse_cand_x)
+                    cnx_all = np.concatenate(coarse_cand_nx)
+                    cny_all = np.concatenate(coarse_cand_ny)
+                    cw_all = np.concatenate(coarse_cand_w)
+                    crw_all = np.concatenate(coarse_cand_rw)
+                    cc_all = np.concatenate(coarse_cand_c)
+                    crc_all = np.concatenate(coarse_cand_rc)
+                    csens_all = np.concatenate(coarse_cand_sens)
+                    cs1_all = np.concatenate(coarse_cand_s1)
+                    cah_all = np.concatenate(coarse_cand_ah)
+                    csw_all = np.concatenate(coarse_cand_sw)
+                    cms_all = np.concatenate(coarse_cand_ms)
+
+                    # Protect sharp fine edges (L=0 <= 4.0*sqrt(2) px); overwrite empty or wide pixels [F3-Crit-3]
+                    existing_w = fine_width_snap[cy_all, cx_all]
+                    can_write = (~np.isfinite(existing_w)) | (existing_w > sharp_guard_w)
+                    if np.any(can_write):
+                        cy_w = cy_all[can_write]
+                        cx_w = cx_all[can_write]
+                        # Keep highest matched-octave Fisher-weighted confidence per pixel (ties favor non-swamped)
+                        sort_key = csens_all[can_write] * crc_all[can_write] + np.where(csw_all[can_write], 0.0, 1e-6)
+                        order_c = np.argsort(sort_key, kind="stable")
+                        cy_w = cy_w[order_c]
+                        cx_w = cx_w[order_c]
+                        cw_w = cw_all[can_write][order_c]
+                        crw_w = crw_all[can_write][order_c]
+                        cc_w = cc_all[can_write][order_c]
+                        crc_w = crc_all[can_write][order_c]
+                        csw_w = csw_all[can_write][order_c]
+                        cms_w = cms_all[can_write][order_c]
+                        cnx_w = cnx_all[can_write][order_c]
+                        cny_w = cny_all[can_write][order_c]
+                        cs1_w = cs1_all[can_write][order_c]
+                        cah_w = cah_all[can_write][order_c]
+
+                        candidate_edge_mask[cy_w, cx_w] = True
+                        normal_x_map[cy_w, cx_w] = cnx_w
+                        normal_y_map[cy_w, cx_w] = cny_w
+                        normal_angle_map[cy_w, cx_w] = np.arctan2(cny_w, cnx_w).astype(np.float32)
+                        raw_width_map[cy_w, cx_w] = crw_w
+                        raw_conf_map[cy_w, cx_w] = crc_w
+                        selected_scale_map[cy_w, cx_w] = cs1_w
+                        motion_sig_map[cy_w, cx_w] = np.where(cms_w > 0.0, cms_w, motion_sig_map[cy_w, cx_w])
+                        motion_swamped_map[cy_w, cx_w] = csw_w
+                        edge_mask[cy_w, cx_w] = ~csw_w
+                        width_map[cy_w, cx_w] = np.where(csw_w, np.nan, cw_w)
+                        conf_map[cy_w, cx_w] = np.where(csw_w, 0.0, cc_w)
+                        if np.any(~csw_w):
+                            a_hat_valid_list = (
+                                np.concatenate([a_hat_valid_list, cah_w[~csw_w]])
+                                if a_hat_valid_list.size > 0
+                                else cah_w[~csw_w]
+                            )
+                del fine_width_snap, fine_em_snap, fine_nx_snap, fine_ny_snap, fine_ahat_snap
 
     # Strict hard invariant on non-finite luma pixels: NEVER valid or finite width:
     if has_bad_luma:
@@ -3349,6 +4117,8 @@ def _compute_blur_width_impl(
     )
     if pl_arr is not None:
         result._piece_labels = pl_arr
+    if _dyn_bank is not None:
+        result._dyn_bank = _dyn_bank
     return result
 
 
