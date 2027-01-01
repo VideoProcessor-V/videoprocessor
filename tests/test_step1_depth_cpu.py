@@ -282,8 +282,10 @@ def _render_crossing_ramping_bars(
         240.0,
         440.0,
     ).astype(np.float32)
+    # Shift v1 phase by +8.0 px so checkerboard transitions stay >=6.0 px inside half_width=50.0
+    # (prevents the phase collision at (2000+48)%32==0 that merged a 2.0-px sliver into the silhouette).
     tex_front = np.where(
-        np.logical_xor(((u1 + 2000.0) % period_px) < (0.5 * period_px), ((v1 + 2000.0) % period_px) < (0.5 * period_px)),
+        np.logical_xor(((u1 + 2000.0) % period_px) < (0.5 * period_px), ((v1 + 2000.0 + 8.0) % period_px) < (0.5 * period_px)),
         600.0,
         840.0,
     ).astype(np.float32)

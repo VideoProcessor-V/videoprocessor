@@ -26,8 +26,8 @@ Physics & Design Laws (DEJUDDER-DESIGN.md points 8-31, Change Logs #54 & #55):
   3. Side (which side is in front):
      - "The outline is as sharp as the thing in front, whatever the blur comes from (lens or pan)."
      - Compares the outline's own total blur width `sigma_edge` at `(y_sub, x_sub)` against `sigma_side0`
-       and `sigma_side1` with the derived VP-V midpoint dead-zone (`EDGE_ORDER_AMBIGUITY_MARGIN = 0.20`)
-       and outer-consistency bound (`_EDGE_ORDER_OUTER_CONSISTENCY = 0.60`).
+       and `sigma_side1` using one-sided, spread-weighted evidence (Change Log #56): no fixed midpoint
+       dead-zone or symmetric outer width cap.
      - Groups sudden-step pixels into coherent 8-connected edge stretches (split at T-junctions/corners)
        with consistent normal orientation along each stretch.
   4. Silence is a normal answer:
@@ -62,8 +62,6 @@ try:
         BlurWidthResult,
         FOCUS_MIN_CONFIDENCE,
         compute_blur_width,
-        _EDGE_ORDER_AMBIGUITY_MARGIN,
-        _EDGE_ORDER_OUTER_CONSISTENCY,
         _MIN_CELL_EDGES_FOR_SPREAD,
         _MIN_OPTICAL_SIGMA_DIFF_PX,
         _MIN_OPTICAL_SIGMA_REL,
@@ -83,8 +81,6 @@ except ImportError:  # pragma: no cover
         BlurWidthResult,
         FOCUS_MIN_CONFIDENCE,
         compute_blur_width,
-        _EDGE_ORDER_AMBIGUITY_MARGIN,
-        _EDGE_ORDER_OUTER_CONSISTENCY,
         _MIN_CELL_EDGES_FOR_SPREAD,
         _MIN_OPTICAL_SIGMA_DIFF_PX,
         _MIN_OPTICAL_SIGMA_REL,
@@ -111,7 +107,7 @@ STEP1_DEFAULT_ROUGH_SEARCH_PX: int = STEP1_TILE_PX  # +-16 full-px = +-8 half-px
 STEP1_NATIVE_LOCAL_SEARCH_PX: int = 2  # +-2 full-px fine crest refinement around native NMS edges
 STEP1_MIN_CLEAR_PX: float = 3.0  # Minimum clearance from edge crest (> 3 * 1.0 px sharp derivative half-width)
 STEP1_MAX_CLEAR_PX: float = float(STEP1_SIDE_BOX_HALF_PX)  # 8.0 px cap (matches BLUR_WIDTH_MAX_SIGMA_PX)
-STEP1_CLEAR_SIGMA_MULT: float = 1.5  # Edge transition clearance 1.5 * sigma_edge (within +-2 sigma)
+STEP1_CLEAR_SIGMA_MULT: float = 2.0  # +-2 sigma clears 95.4% of a Gaussian edge transition
 STEP1_MIN_SIDE_EDGES: int = _MIN_CELL_EDGES_FOR_SPREAD  # 4 edges minimum for non-degenerate spread
 STEP1_MIN_STRETCH_PX: int = 3  # 2 pixels define a line, 3 pool a stretch (EDGE_ORDER_MIN_SEGMENT_PX)
 STEP1_MEAS_SPREAD_FLOOR_PX: float = _NYQUIST_HALF_PX / BOX_PSF_STD_DIVISOR  # 0.5 / sqrt(12) ~= 0.1443 px
@@ -119,9 +115,8 @@ STEP1_MEAS_SPREAD_FLOOR_PX: float = _NYQUIST_HALF_PX / BOX_PSF_STD_DIVISOR  # 0.
 STEP1_MIN_STEP_Z: float = 2.0
 STEP1_TANGENT_CLEAR_KERNEL: int = 9  # Exact 2 * _TANGENT_HALF_LEN + 1 = 9 from blur_width.py:92
 STEP1_TANGENT_HALF_LEN: int = (STEP1_TANGENT_CLEAR_KERNEL - 1) // 2  # 4 px half-length matching blur_width.py
-# Shorter longitudinal orthogonal-rejection kernel (5-tap, +-2 px along tangent, +-1 px normal):
-# preserves P=12..20 px checkerboard/plaid tile midpoints (1, 3, 5 surviving rows per edge) while
-# still rejecting L-corners and T-junctions sitting on the tangent line.
+# 5-tap (+-2 px) core support of the s1 = 1.0 px finest derivative filter:
+# preserves tile midpoints while rejecting L/T junctions sitting on the tangent line.
 STEP1_ORTH_CLEAR_KERNEL: int = 5
 STEP1_ORTH_CLEAR_HALF: int = (STEP1_ORTH_CLEAR_KERNEL - 1) // 2  # 2 px
 STEP1_NORMAL_BAND_HALF: float = 1.0  # 3-px normal ribbon (|n_proj| <= 1.0 px) tolerates 1-px raster jitter
@@ -139,8 +134,6 @@ STEP1_EDGE_NORMAL_ALIGN_COS_MIN: float = math.sqrt(3.0) / 2.0  # cos(30 deg) mat
 STEP1_SIDE_NORMAL_ALIGN_COS_MIN: float = STEP1_EDGE_NORMAL_ALIGN_COS_MIN
 STEP1_STRETCH_CORNER_COS_MIN: float = 0.5  # cos(60 deg): split stretch at sharp corners / T-junctions
 STEP1_ORIENT_BINS: int = 4  # 0 deg, 45 deg, 90 deg, 135 deg (+-22.5 deg orientation-matched total-blur channels)
-STEP1_AMBIGUITY_MARGIN: float = _EDGE_ORDER_AMBIGUITY_MARGIN  # 0.20 (within 10% of exact midpoint)
-STEP1_OUTER_CONSISTENCY: float = _EDGE_ORDER_OUTER_CONSISTENCY  # 0.60 from midpoint (= 0.10*gap past winning side)
 STEP1_MIDPOINT_FRAC: float = 0.5  # Exact symmetric midpoint fraction of gap_s
 STEP1_MIN_GAP_PX: float = _MIN_OPTICAL_SIGMA_DIFF_PX  # 0.5 px (Nyquist half-px floor)
 STEP1_MIN_GAP_REL: float = _MIN_OPTICAL_SIGMA_REL  # 1/3 (FocusMap.h changeThreshold = 0.25 -> 0.25/0.75)
@@ -822,8 +815,8 @@ def _build_side_integral_bank(bw: BlurWidthResult) -> _SideIntegralBank:
          so 0 deg and 90 deg (and 45 deg and 135 deg) NEVER mix!
       2. Orientation-aligned 9-tap (3-px normal ribbon) tangent kernel `k_tang_b` for edge majority,
          paired with a 5-tap (3-px normal ribbon) orthogonal-rejection kernel `k_orth_b`, so corners
-         and T-junctions on the tangent line are rejected while fine `period = 12..20 px` parallel
-         stripes and checkerboard/plaid tile midpoints survive cleanly!
+         and T-junctions on the tangent line are rejected while parallel stripes and tile midpoints
+         survive cleanly!
       3. Allows razor-sharp `rw >= 0.0` edges (matching blur_width.py's `[0.0, max_width]` output).
     """
     H, W = int(bw.height), int(bw.width)
@@ -884,7 +877,13 @@ def _build_side_integral_bank(bw: BlurWidthResult) -> _SideIntegralBank:
     s1_iso = cv2.integral(w1_all, sdepth=cv2.CV_64F)
     s2_iso = cv2.integral(w2_all, sdepth=cv2.CV_64F)
     c0_iso = cv2.integral(cnt_all, sdepth=cv2.CV_64F)
-    c0_raw = cv2.integral(valid_raw.astype(np.float64), sdepth=cv2.CV_64F)
+    extra_cm = getattr(ed, "candidate_edge_mask", None)
+    all_contours = valid_raw | (
+        np.asarray(extra_cm, dtype=bool)
+        if (extra_cm is not None and np.asarray(extra_cm).shape == (H, W))
+        else valid_raw
+    )
+    c0_raw = cv2.integral(all_contours.astype(np.float64), sdepth=cv2.CV_64F)
 
     s0_dir: List[np.ndarray] = []
     s1_dir: List[np.ndarray] = []
@@ -1183,9 +1182,7 @@ def _query_side_matched_far(
             if not np.any(sel):
                 continue
             si = np.flatnonzero(sel)
-            # Non-overlapping adjacent far box: step out by 2 * r_cur * l1_norm first (exact disjoint
-            # slope measurement); if out-of-bounds or empty on a narrow/slanted bar, fall back to
-            # 1.5 * r_cur * l1_norm so bar-border edges still measure the true smooth blur ramp!
+            # Strictly disjoint adjacent far probe (center step = 2 * r_cur * l1_norm).
             step_c = 2.0 * float(r_cur) * l1_norm[si]
             d_f = d_near_used[si] + step_c
             wf, _, _, vf = _query_side_box_stats(
@@ -1201,25 +1198,77 @@ def _query_side_matched_far(
                 w_far[gi] = wf[vf]
                 v_far[gi] = True
                 d_step[gi] = step_c[vf]
-            rem_f = ~vf
-            if np.any(rem_f):
-                si2 = si[rem_f]
-                step_c2 = 1.5 * float(r_cur) * l1_norm[si2]
-                d_f2 = d_near_used[si2] + step_c2
-                wf2, _, _, vf2 = _query_side_box_stats(
-                    bank,
-                    y64[si2] + side_sign * d_f2 * ny64[si2],
-                    x64[si2] + side_sign * d_f2 * nx64[si2],
-                    obins[si2],
-                    r_cur,
-                    allow_isotropic_fallback=iso_flag,
-                )
-                if np.any(vf2):
-                    gi2 = si2[vf2]
-                    w_far[gi2] = wf2[vf2]
-                    v_far[gi2] = True
-                    d_step[gi2] = step_c2[vf2]
     return w_far, v_far, d_step
+
+
+def _zhuosim_scale_spread_floor(
+    sigma_w: np.ndarray,
+    cnt_near: Optional[np.ndarray] = None,
+    *,
+    delta_r2: float = STEP1_MIN_GAP_REL,
+) -> np.ndarray:
+    """Analytical matched-octave Zhuo-Sim scale-sensitivity uncertainty floor (px).
+
+    In `blur_width.py`'s multi-scale octave pyramid (`s1 = max(1.0, w)`, `s2 = 2 * s1`),
+    the Gaussian derivative ratio `R^2 = (s2^2 + sigma^2) / (s1^2 + sigma^2)` has
+    matched-scale Jacobian:
+        |d(sigma) / d(R^2)| = (s1^2 + w^2)^2 / (2 * w * (s2^2 - s1^2)) = (2/3) * w  (w >= 1).
+    Combined with the frozen Stage 1 relative ratio uncertainty `delta_r2 = STEP1_MIN_GAP_REL` (1/3)
+    and correlated tangent-segment count `N_indep = max(1, cnt_near / STEP1_TANGENT_CLEAR_KERNEL)`,
+    this prevents single-segment pockets (`N_indep = 1`) from claiming artificially tiny standard
+    errors while preserving full sensitivity across multi-segment boundaries.
+    """
+    w = np.maximum(np.where(np.isfinite(sigma_w), sigma_w, 1.0), 1.0)
+    s1 = w
+    s2 = 2.0 * s1
+    jac = ((s1 * s1 + w * w) ** 2) / (2.0 * w * (s2 * s2 - s1 * s1))
+    if cnt_near is not None:
+        c_safe = np.maximum(np.where(np.isfinite(cnt_near), cnt_near, 0.0), 0.0)
+        n_indep = np.maximum(1.0, c_safe / float(STEP1_TANGENT_CLEAR_KERNEL))
+        scale_term = (jac * float(delta_r2)) / np.sqrt(n_indep)
+    else:
+        scale_term = jac * float(delta_r2)
+    return np.maximum(STEP1_MEAS_SPREAD_FLOOR_PX, scale_term)
+
+
+def _cauchy_crofton_spacing(
+    bank: _SideIntegralBank,
+    cy: np.ndarray,
+    cx: np.ndarray,
+    r_used: np.ndarray,
+) -> np.ndarray:
+    """Cauchy-Crofton mean inter-edge spacing ``D_spacing = A_box / max(L_raw, 1.0)`` (px)."""
+    H, W = bank.H, bank.W
+    cyi = np.clip(np.rint(cy).astype(np.intp), 0, H - 1)
+    cxi = np.clip(np.rint(cx).astype(np.intp), 0, W - 1)
+    ri = np.maximum(r_used.astype(np.intp), 0)
+    y0 = np.clip(cyi - ri, 0, H - 1)
+    y1 = np.clip(cyi + ri, 0, H - 1)
+    x0 = np.clip(cxi - ri, 0, W - 1)
+    x1 = np.clip(cxi + ri, 0, W - 1)
+    a_box = ((y1 - y0 + 1) * (x1 - x0 + 1)).astype(np.float64)
+    l_raw = _integral_box_sum(bank.c0_raw, y0, x0, y1, x1)
+    return np.maximum(a_box / np.maximum(l_raw, 1.0), 1.0)
+
+
+def _cauchy_crofton_crowding_floor(
+    bank: _SideIntegralBank,
+    cy: np.ndarray,
+    cx: np.ndarray,
+    r_used: np.ndarray,
+    sigma_w: np.ndarray,
+) -> np.ndarray:
+    """Cauchy-Crofton crowded-edge derivative interference floor (px).
+
+    By 2D integral geometry, mean inter-edge spacing inside the queried side box is
+    ``D_spacing = A_box / max(L_raw, 1.0)`` where ``L_raw`` is the summed raw edge
+    contour length from ``bank.c0_raw``. Neighboring edges interfere with the
+    Gaussian derivative kernel whenever ``sigma_w`` approaches ``D_spacing``, giving
+    the dimensionally exact crowding uncertainty ``sigma_crowd = w^2 / D_spacing`` (px).
+    """
+    d_spacing = _cauchy_crofton_spacing(bank, cy, cx, r_used)
+    w = np.maximum(np.where(np.isfinite(sigma_w), sigma_w, 0.0), 0.0)
+    return (w * w) / d_spacing
 
 
 def _eval_1d_normal_zhuosim(
@@ -1494,12 +1543,13 @@ def _suppress_parallel_step_echoes(
     delta_sudden: np.ndarray,
     sign_j: np.ndarray,
     rank_weight: Optional[np.ndarray] = None,
+    sig_edge: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Suppress interior echo steps running parallel to a stronger true depth-step boundary.
 
     Uses direct normal-ray competition against other `is_sudden` pixels with aligned normal and
-    matching step polarity within `+-STEP1_SIDE_BOX_HALF_PX` (`+-8 px`): if a strictly stronger
-    same-polarity sudden step sits along `n`, the weaker parallel echo is suppressed.
+    matching step polarity within the transition's own blur scale (`max(2, min(8, ceil(2*sig_edge)))`),
+    so a stronger same-polarity contour does not erase a distinct narrow object's seam outside the halo.
     """
     sud_idx = np.flatnonzero(is_sudden)
     if sud_idx.size == 0:
@@ -1527,10 +1577,18 @@ def _suppress_parallel_step_echoes(
     snx = nx[sud_idx].astype(np.float64)
     my_sign = sign_j[sud_idx].astype(np.float64)
     my_sc = rank_score
+    if sig_edge is not None:
+        se_sub = np.where(np.isfinite(sig_edge[sud_idx]), sig_edge[sud_idx], 1.0)
+        max_k_sub = np.clip(np.ceil(STEP1_CLEAR_SIGMA_MULT * se_sub).astype(np.int32), 2, STEP1_SIDE_BOX_HALF_PX)
+    else:
+        max_k_sub = np.full(sud_idx.size, STEP1_SIDE_BOX_HALF_PX, dtype=np.int32)
     suppressed_sub = np.zeros(sud_idx.size, dtype=bool)
 
-    # Check competing sudden-step pixels along the normal within +-8 px (excluding +-1 px same-crest neighbors)
+    # Check competing sudden-step pixels along the normal within +-max_k_sub (excluding +-1 px same-crest neighbors)
     for k in range(2, STEP1_SIDE_BOX_HALF_PX + 1):
+        k_active = max_k_sub >= k
+        if not np.any(k_active):
+            break
         for sign in (-1.0, 1.0):
             yk = np.clip(np.rint(sy + sign * float(k) * sny).astype(np.intp), 0, H - 1)
             xk = np.clip(np.rint(sx + sign * float(k) * snx).astype(np.intp), 0, W - 1)
@@ -1540,7 +1598,7 @@ def _suppress_parallel_step_echoes(
             # Polarity-aware dot product: invariant to canonical normal sign flip because sign_j flips too.
             dot_pol = (ny_grid[yk, xk] * sny + nx_grid[yk, xk] * snx) * (sign_grid[yk, xk] * my_sign)
             # Suppress strictly weaker parallel echo of the same step polarity
-            beat = (nb_sc > 0.0) & (dot_pol >= STEP1_NORMAL_ALIGN_COS_MIN) & (nb_sc > my_sc * (1.0 + 1e-6))
+            beat = k_active & (nb_sc > 0.0) & (dot_pol >= STEP1_NORMAL_ALIGN_COS_MIN) & (nb_sc > my_sc * (1.0 + 1e-6))
             suppressed_sub |= beat
 
     echo_mask = np.zeros(is_sudden.shape, dtype=bool)
@@ -2044,10 +2102,8 @@ def _group_and_orient_stretches(
 
         if (n_pos + n_neg) >= STEP1_MIN_STRETCH_PX and w_tot > _NUM_EPS:
             margin_s = (w_pos - w_neg) / w_tot
-            # Keep `>= 0.5` per-stretch majority-over-alternative gate rather than piece-level 0.95:
-            # on short 16-40 px stretches where n_eff < 3, the 3-hypothesis posterior cannot reach 0.95
-            # even with unanimous votes; piece-level aggregation enforces STEP1_CERTAINTY_DECIDE_PROB (0.95).
-            if abs(margin_s) >= STEP1_AMBIGUITY_MARGIN and cert_s.prob_right >= STEP1_STRETCH_DECIDE_PROB:
+            # Decide stretches strictly by Point 6 Bayesian posterior certainty (no legacy fixed 0.20 margin).
+            if margin_s != 0.0 and cert_s.prob_right >= STEP1_STRETCH_DECIDE_PROB:
                 sv = 1 if margin_s > 0.0 else -1
                 sconf = float(np.clip(cert_s.prob_right, 0.0, 1.0))
                 s_reason = int(Step1SilenceReason.NONE)
@@ -2329,16 +2385,24 @@ def run_step1_depth_frame(
             extra_only = extra_bool & (~base_cand) & np.isfinite(ed.normal_x) & np.isfinite(ed.normal_y)
             if np.any(extra_only):
                 gx1_c, gy1_c, c1_c = grads[1.0]
-                gx2_c, gy2_c, _ = grads[2.0]
+                gx2_c, gy2_c, c2_c = grads[2.0]
+                gx4_c, gy4_c, _ = grads[4.0]
                 ey_x, ex_x = np.nonzero(extra_only)
                 nx_x = ed.normal_x[ey_x, ex_x].astype(np.float64)
                 ny_x = ed.normal_y[ey_x, ex_x].astype(np.float64)
-                dog_n = np.abs(
+                dog12_n = np.abs(
                     (gx1_c[ey_x, ex_x].astype(np.float64) - gx2_c[ey_x, ex_x].astype(np.float64)) * nx_x
                     + (gy1_c[ey_x, ex_x].astype(np.float64) - gy2_c[ey_x, ex_x].astype(np.float64)) * ny_x
                 )
+                dog24_n = np.abs(
+                    (gx2_c[ey_x, ex_x].astype(np.float64) - gx4_c[ey_x, ex_x].astype(np.float64)) * nx_x
+                    + (gy2_c[ey_x, ex_x].astype(np.float64) - gy4_c[ey_x, ex_x].astype(np.float64)) * ny_x
+                )
                 sn_x = np.maximum(sigma_n_map[ey_x, ex_x].astype(np.float64), _QUANT_STD_10BIT)
-                keep_x = dog_n >= (STEP1_RAYLEIGH_Z * math.sqrt(c1_c) * sn_x)
+                keep_x = (
+                    (dog12_n >= (STEP1_RAYLEIGH_Z * math.sqrt(c1_c) * sn_x))
+                    | (dog24_n >= (STEP1_RAYLEIGH_Z * math.sqrt(c2_c) * sn_x))
+                )
                 if np.any(keep_x):
                     cand_mask[ey_x[keep_x], ex_x[keep_x]] = True
         cand_mask = cand_mask & np.isfinite(ed.normal_x) & np.isfinite(ed.normal_y)
@@ -2467,32 +2531,39 @@ def run_step1_depth_frame(
     #   m0 = s_J * (w0_near - w0_far) / d0_step
     #   m1 = s_J * (w1_far - w1_near) / d1_step
     # Exact asymmetric span between near probe centers is (d0_near + d1_near).
-    has_any_far = (v0_far & (d0_step > 0.0)) | (v1_far & (d1_step > 0.0))
     m0 = np.where(both_valid & v0_far & (d0_step > 0.0), sign_j * (w0_near - w0_far) / np.maximum(d0_step, 1.0), 0.0)
     m1 = np.where(both_valid & v1_far & (d1_step > 0.0), sign_j * (w1_far - w1_near) / np.maximum(d1_step, 1.0), 0.0)
     # Gradual-course extrapolation:
-    # - When BOTH sides ramp in the same direction (m0 > 0 and m1 > 0, e.g., a convex hyperbolic
-    #   slanted bar reaching through the focal plane), use the conservative upper slope max(m0, m1)
+    # - When BOTH sides have valid far probes ramping in the same direction (m0 > 0 and m1 > 0, e.g.
+    #   a convex hyperbolic slanted bar reaching through the focal plane), extrapolate max(m0, m1)
     #   across `(d0_near + d1_near)` so convex ramp acceleration never triggers false sudden steps.
-    # - When only ONE side ramps while the other is flat (m0 <= 0 or m1 <= 0, e.g., a flat sharp
-    #   foreground over a tilted blurred background), extrapolate each side across its OWN offset
-    #   `d0_near * max(0, m0) + d1_near * max(0, m1)` so the tilted background never erases the step!
+    # - Otherwise (including when only ONE side has a valid far probe), extrapolate each measured
+    #   positive slope strictly across its OWN offset `d0_near * max(0, m0) + d1_near * max(0, m1)`
+    #   so a single-sided slope never extrapolates noise across an unmeasured opposite side.
     both_far = v0_far & (d0_step > 0.0) & v1_far & (d1_step > 0.0)
     both_pos_slope = both_far & (m0 > 0.0) & (m1 > 0.0)
-    m_course_single = np.maximum(0.0, np.where(v0_far & (d0_step > 0.0), m0, m1))
     course_jump = np.where(
         both_pos_slope,
         (d0_near + d1_near) * np.maximum(m0, m1),
-        np.where(
-            both_far,
-            d0_near * np.maximum(0.0, m0) + d1_near * np.maximum(0.0, m1),
-            (d0_near + d1_near) * m_course_single,
-        ),
+        d0_near * np.maximum(0.0, m0) + d1_near * np.maximum(0.0, m1),
     )
     delta_sudden = np.where(both_valid, np.maximum(0.0, abs_jump - course_jump), 0.0)
 
-    se0 = np.maximum(np.where(v0_near, sp0_near, 0.0), STEP1_MEAS_SPREAD_FLOOR_PX)
-    se1 = np.maximum(np.where(v1_near, sp1_near, 0.0), STEP1_MEAS_SPREAD_FLOOR_PX)
+    # Floor measured side sample spread with the analytical matched-octave Zhuo-Sim
+    # scale-sensitivity floor and the strictly one-sided Cauchy-Crofton crowded-edge
+    # derivative interference floor (px) via a single continuous max-reduce law.
+    f0 = _zhuosim_scale_spread_floor(w0_near, cnt0_near)
+    f1 = _zhuosim_scale_spread_floor(w1_near, cnt1_near)
+    c0_crowd = _cauchy_crofton_crowding_floor(
+        bank, y64 - d0_near * ny64, x64 - d0_near * nx64, r0_used, w0_near
+    )
+    c1_crowd = _cauchy_crofton_crowding_floor(
+        bank, y64 + d1_near * ny64, x64 + d1_near * nx64, r1_used, w1_near
+    )
+    sp0_s = np.where(v0_near, sp0_near, 0.0)
+    sp1_s = np.where(v1_near, sp1_near, 0.0)
+    se0 = np.maximum.reduce([sp0_s, c0_crowd, f0])
+    se1 = np.maximum.reduce([sp1_s, c1_crowd, f1])
     spread_comb = np.sqrt(se0 * se0 + se1 * se1)
     step_z = np.where(both_valid, delta_sudden / np.maximum(spread_comb, _NUM_EPS), 0.0)
 
@@ -2508,93 +2579,35 @@ def run_step1_depth_frame(
         & ((delta_sudden / np.maximum(w_min, _NYQUIST_HALF_PX)) >= STEP1_MIN_GAP_REL)
     )
 
-    # Spike-sandwich guard: if the supposedly softer (wider) side has a valid far probe whose width
-    # immediately reverts back to the sharper side's width (e.g. 0.51 | 5.37 | 0.51 or 2.35 | 3.99 | 2.35),
-    # then the wide reading in `near` came from a single isolated silhouette/ridge embedded inside a
-    # uniform-sharpness region rather than a depth step separating two regions.
+    # Measured-only bystander hump guard with normal-ray region continuity:
+    # If the outline itself is closer to the sharper side (`~edge_closer_to_soft`) AND the
+    # matched adjacent far probe on the softer side drops sharply back below `w_soft_near`,
+    # then `w_soft_near` swallowed a blurred matte halo sitting between this sharp bystander
+    # edge and the softer interior.
+    # HOWEVER, if the normal ray between `d_near` and `d_far + r_used * l1_norm` crosses a
+    # sharp aligned boundary (width significantly below `w_soft_near`), the far box crossed
+    # out of a narrow blurred/smeared post into a separate sharp foreground object — never
+    # treat an across-boundary sharp object as an interior drop of the soft side.
     side1_softer = w1_near >= w0_near
     w_sharp_near = np.where(side1_softer, w0_near, w1_near)
     w_soft_near = np.where(side1_softer, w1_near, w0_near)
-    se_soft_near = np.where(side1_softer, se1, se0)
     v_soft_far = np.where(side1_softer, v1_far, v0_far)
-    d_soft_step = np.where(side1_softer, d1_step, d0_step)
-    w_soft_far = np.where(side1_softer, w1_far, w0_far)
-    spike_elig = both_valid & v_soft_far & np.isfinite(d_soft_step) & (d_soft_step > 0.0) & np.isfinite(w_sharp_near) & np.isfinite(w_soft_far)
-    w_sharp_safe = np.where(spike_elig, w_sharp_near, 0.0)
-    w_soft_far_safe = np.where(spike_elig, w_soft_far, 0.0)
-    far_back_diff = np.abs(w_soft_far_safe - w_sharp_safe)
-    # Guard (Defect 13): if the outline's own blur width is closer to the softer near side than
-    # the sharper near side, this is a genuine soft-foreground edge over a sharper background
-    # (not a thin ridge embedded inside a uniform-sharpness region).
+    w_soft_far_safe = np.where(v_soft_far, np.where(side1_softer, w1_far, w0_far), 0.0)
     edge_closer_to_soft = (
         np.isfinite(sig_edge_64)
         & np.isfinite(w_sharp_near)
         & np.isfinite(w_soft_near)
         & (np.abs(sig_edge_64 - w_soft_near) < np.abs(sig_edge_64 - w_sharp_near))
     )
-    is_spike_sandwich = spike_elig & (~edge_closer_to_soft) & (
-        (far_back_diff < STEP1_MIN_GAP_PX)
-        | ((far_back_diff / np.maximum(np.minimum(w_sharp_safe, w_soft_far_safe), _NYQUIST_HALF_PX)) < STEP1_MIN_GAP_REL)
-    )
-    # Extended clearance probe for wide isolated soft lines (e.g. 3.5 px silhouette line inside a
-    # uniform 3.5 px blurred checkerboard: 2.35 | 3.99 | 2.35 where `w_soft_far` still grazed the
-    # 3.5 px halo at 2*r): check strictly on remaining `raw_gap_sig & ~edge_closer_to_soft` points
-    # at `d_near + 2*r + clear_px` (fully past the wide halo!).
-    chk_ext = raw_gap_sig & (~is_spike_sandwich) & (~edge_closer_to_soft)
-    if np.any(chk_ext):
-        ei = np.flatnonzero(chk_ext)
-        s_sgn_e = np.where(side1_softer[ei], 1.0, -1.0)
-        r_sf_e = np.where(side1_softer[ei], r1_used[ei], r0_used[ei])
-        d_sf_n = np.where(side1_softer[ei], d1_near[ei], d0_near[ei])
-        iso_sf_e = np.where(side1_softer[ei], iso1[ei], iso0[ei])
-        # Step completely clear of a wide silhouette halo (2*r + 2*w_soft_near)
-        d_ext = d_sf_n + 2.0 * r_sf_e.astype(np.float64) * l1_norm[ei] + np.clip(2.0 * w_soft_near[ei], STEP1_MIN_CLEAR_PX, STEP1_MAX_CLEAR_PX)
-        w_ext = np.full(ei.size, np.nan, dtype=np.float64)
-        v_ext = np.zeros(ei.size, dtype=bool)
-        for r_cur in (STEP1_SIDE_BOX_HALF_PX, STEP1_SIDE_BOX_WIDE_HALF_PX, STEP1_SIDE_BOX_XL_HALF_PX):
-            for iso_fl in (False, True):
-                sel_e = (r_sf_e == r_cur) & (iso_sf_e == iso_fl)
-                if not np.any(sel_e):
-                    continue
-                sj = np.flatnonzero(sel_e)
-                eg = ei[sj]
-                we, _, _, ve = _query_side_box_stats(
-                    bank,
-                    y64[eg] + s_sgn_e[sj] * d_ext[sj] * ny64[eg],
-                    x64[eg] + s_sgn_e[sj] * d_ext[sj] * nx64[eg],
-                    obins[eg],
-                    r_cur,
-                    allow_isotropic_fallback=iso_fl,
-                )
-                w_ext[sj] = we
-                v_ext[sj] = ve
-        ok_ext = v_ext & np.isfinite(w_ext) & np.isfinite(w_sharp_near[ei])
-        if np.any(ok_ext):
-            ws_e = np.where(ok_ext, w_sharp_near[ei], 0.0)
-            we_e = np.where(ok_ext, w_ext, 0.0)
-            diff_e = np.abs(we_e - ws_e)
-            is_ext_spike = ok_ext & (
-                (diff_e < STEP1_MIN_GAP_PX)
-                | ((diff_e / np.maximum(np.minimum(ws_e, we_e), _NYQUIST_HALF_PX)) < STEP1_MIN_GAP_REL)
-            )
-            if np.any(is_ext_spike):
-                is_spike_sandwich[ei[is_ext_spike]] = True
-
-    # Hump-contaminated bystander guard (pure optics):
-    #   If `~edge_closer_to_soft` AND `w_soft_near` drops back by > max(2 * se_soft_near, STEP1_MIN_GAP_PX)
-    #   in `w_soft_far`, then `w_soft_near` swallowed a wider blurred silhouette sitting between this sharp
-    #   edge and the interior (e.g. a sharp BG stripe 5-6 px outside a wide blurred foreground matte).
-    #   When the exact-matched `r_used` far probe missed (`~v_soft_far`), escalate strictly non-overlapping
-    #   wider probes (`r_chk in (16, 24)`) past the near box outer edge so sparse-textured interiors (e.g.
-    #   period=40 blurred FG in Case 11A or period=32 BG in Test 2) still distinguish genuine blurred sides
-    #   from silhouette-hump bystanders without blindly dropping sparse diagonal motion-smeared backgrounds!
     w_soft_far_chk = w_soft_far_safe.copy()
     v_soft_far_chk = v_soft_far.copy()
-    miss_sf_far = raw_gap_sig & (~is_spike_sandwich) & (~edge_closer_to_soft) & (~v_soft_far_chk)
+    d_step_sf_chk = np.where(side1_softer, d1_step, d0_step)
+    r_sf_chk = np.where(side1_softer, r1_used, r0_used).astype(np.float64)
+    miss_sf_far = raw_gap_sig & (~edge_closer_to_soft) & (~v_soft_far_chk)
     if np.any(miss_sf_far):
         mi = np.flatnonzero(miss_sf_far)
         s_sgn_m = np.where(side1_softer[mi], 1.0, -1.0)
-        r_sf_m = np.where(side1_softer[mi], r1_used[mi], r0_used[mi]).astype(np.float64)
+        r_sf_m = r_sf_chk[mi]
         d_sf_nm = np.where(side1_softer[mi], d1_near[mi], d0_near[mi])
         found_m = np.zeros(mi.size, dtype=bool)
         for r_chk in (STEP1_SIDE_BOX_WIDE_HALF_PX, STEP1_SIDE_BOX_XL_HALF_PX):
@@ -2603,8 +2616,8 @@ def run_step1_depth_frame(
                 break
             sm = np.flatnonzero(rem_m)
             mg = mi[sm]
-            # Strictly non-overlapping past the near box outer edge: d_near + (r_near + r_chk) * l1_norm
-            d_chk = d_sf_nm[sm] + (r_sf_m[sm] + float(r_chk)) * l1_norm[mg]
+            d_step_m = (r_sf_m[sm] + float(r_chk)) * l1_norm[mg]
+            d_chk = d_sf_nm[sm] + d_step_m
             wc_m, _, _, vc_m = _query_side_box_stats(
                 bank,
                 y64[mg] + s_sgn_m[sm] * d_chk * ny64[mg],
@@ -2619,36 +2632,84 @@ def run_step1_depth_frame(
                 found_m[hit_s] = True
                 v_soft_far_chk[hit_g] = True
                 w_soft_far_chk[hit_g] = wc_m[vc_m]
-                # Re-check spike sandwich with escalated non-overlapping far reading
-                ws_m = w_sharp_near[hit_g]
-                wf_m = wc_m[vc_m]
-                diff_m = np.abs(wf_m - ws_m)
-                sp_m = (diff_m < STEP1_MIN_GAP_PX) | (
-                    (diff_m / np.maximum(np.minimum(ws_m, wf_m), _NYQUIST_HALF_PX)) < STEP1_MIN_GAP_REL
-                )
-                if np.any(sp_m):
-                    is_spike_sandwich[hit_g[sp_m]] = True
+                d_step_sf_chk[hit_g] = d_step_m[vc_m]
+                r_sf_chk[hit_g] = float(r_chk)
 
-    is_soft_hump = (
+    sp_soft_near_h = np.where(side1_softer, sp1_near, sp0_near)
+    se_soft_hump = np.maximum(np.where(both_valid, sp_soft_near_h, 0.0), STEP1_MEAS_SPREAD_FLOOR_PX)
+    hump_drop = w_soft_near - w_soft_far_chk
+    hump_cand = (
         both_valid
         & v_soft_far_chk
         & (~edge_closer_to_soft)
-        & ((w_soft_near - w_soft_far_chk) > np.maximum(STEP1_MIN_STEP_Z * se_soft_near, STEP1_MIN_GAP_PX))
+        & (hump_drop > np.maximum(STEP1_MIN_STEP_Z * se_soft_hump, STEP1_MIN_GAP_PX))
     )
-    is_unverified_soft_side = both_valid & raw_gap_sig & (~is_spike_sandwich) & (~v_soft_far_chk) & (~edge_closer_to_soft)
+    # Normal-ray sharp-boundary continuity check strictly on `hump_cand` indices.
+    crossed_sharp_bnd = np.zeros(N, dtype=bool)
+    if np.any(hump_cand):
+        hi = np.flatnonzero(hump_cand)
+        s_sgn_h = np.where(side1_softer[hi], 1.0, -1.0)
+        d_start_h = np.where(side1_softer[hi], d1_near[hi], d0_near[hi])
+        d_end_h = d_start_h + d_step_sf_chk[hi] + r_sf_chk[hi] * l1_norm[hi]
+        rw_grid = ed.raw_width_px
+        em_grid = ed.edge_mask
+        eny_grid = ed.normal_y
+        enx_grid = ed.normal_x
+        w_thr_h = w_sharp_near[hi] + STEP1_MIN_GAP_PX
+        max_span_h = int(np.ceil(np.max(d_end_h - d_start_h)))
+        hy0 = y64[hi]
+        hx0 = x64[hi]
+        hny = ny64[hi]
+        hnx = nx64[hi]
+        hit_h = np.zeros(hi.size, dtype=bool)
+        for off in range(1, max_span_h + 1):
+            t_cur = d_start_h + float(off)
+            act = (~hit_h) & (t_cur <= d_end_h)
+            if not np.any(act):
+                continue
+            yq = np.clip(np.rint(hy0[act] + s_sgn_h[act] * t_cur[act] * hny[act]).astype(np.intp), 0, H - 1)
+            xq = np.clip(np.rint(hx0[act] + s_sgn_h[act] * t_cur[act] * hnx[act]).astype(np.intp), 0, W - 1)
+            rw_q = rw_grid[yq, xq]
+            al_q = np.abs(eny_grid[yq, xq] * hny[act] + enx_grid[yq, xq] * hnx[act]) >= STEP1_NORMAL_ALIGN_COS_MIN
+            sharp_q = em_grid[yq, xq] & al_q & np.isfinite(rw_q) & (rw_q < w_thr_h[act])
+            if np.any(sharp_q):
+                act_idx = np.flatnonzero(act)
+                hit_h[act_idx[sharp_q]] = True
+        crossed_sharp_bnd[hi[hit_h]] = True
 
-    is_gradual = raw_gap_sig & (~is_spike_sandwich) & (~is_soft_hump) & (~is_unverified_soft_side) & (course_jump > STEP1_GRADUAL_COURSE_KEEP_FRAC * abs_jump) & (step_z < STEP1_MIN_STEP_Z)
-    # When neither far probe is valid, we cannot verify whether the blur jump is a sudden step or a
-    # gradual ramp: withhold `is_sudden_raw` without falsely claiming a measured `GRADUAL_COURSE` ramp.
-    is_sudden_raw = sudden_gap_sig & has_any_far & (~is_spike_sandwich) & (~is_soft_hump) & (~is_unverified_soft_side) & (step_z >= STEP1_MIN_STEP_Z) & (~is_gradual)
+    is_soft_hump = hump_cand & (~crossed_sharp_bnd)
 
-    # Normal-direction echo suppression (prevents interior texture edges 6-8 px inside an object
-    # from echoing a nearby depth boundary) — skipped only when explicit caller rough_edges were passed.
+    # Mixed-corner guard: if the sharp side's sample spread exceeds its own width (CV > 1.0),
+    # the box mixed a corner/shading edge with uniform interior and cannot confirm a depth step.
+    sp_sharp_near = np.where(side1_softer, sp0_near, sp1_near)
+    spread_unreliable = (
+        both_valid
+        & np.isfinite(sp_sharp_near)
+        & (np.maximum(np.where(both_valid, w_sharp_near, 0.0), _NYQUIST_HALF_PX) < sp_sharp_near)
+    )
+
+    is_gradual = raw_gap_sig & (~is_soft_hump) & (~spread_unreliable) & (course_jump > STEP1_GRADUAL_COURSE_KEEP_FRAC * abs_jump) & (step_z < STEP1_MIN_STEP_Z)
+    # Require `both_valid` (each side already holds >= STEP1_MIN_SIDE_EDGES measured interior edges)
+    # and a finite outline blur width `sig_edge_64` (unmeasurable outlines cannot confirm a step).
+    # Do NOT discard high-z sharp-foreground steps merely because a sparse/narrow far box had < 4 edges.
+    is_sudden_raw = (
+        sudden_gap_sig
+        & (~is_soft_hump)
+        & (~spread_unreliable)
+        & np.isfinite(sig_edge_64)
+        & (step_z >= STEP1_MIN_STEP_Z)
+        & (~is_gradual)
+    )
+
+    # Normal-direction 2D grid echo suppression bounded to each transition's own blur scale.
+    # Skipped when `rough_edges_yx` was supplied (`used_rough=True`), since caller query points
+    # are an independent 1D list rather than a dense 2D NMS edge map.
     if used_rough:
         echo_mask = np.zeros(N, dtype=bool)
     else:
         echo_mask = _suppress_parallel_step_echoes(
-            H, W, y_int, x_int, ny, nx, is_sudden_raw, step_z, delta_sudden, sign_j
+            H, W, y_int, x_int, ny, nx, is_sudden_raw, step_z, delta_sudden, sign_j,
+            sig_edge=sig_edge_64,
         )
     is_sudden = is_sudden_raw & (~echo_mask)
 
@@ -2661,19 +2722,14 @@ def run_step1_depth_frame(
     silence_reason[~loc_found] = int(Step1SilenceReason.LOW_CONTRAST)
     silence_reason[loc_found & (~both_valid)] = int(Step1SilenceReason.PLAIN_SIDE)
     silence_reason[both_valid & (~raw_gap_sig)] = int(Step1SilenceReason.EQUAL_SHARPNESS)
-    silence_reason[both_valid & raw_gap_sig & is_spike_sandwich] = int(Step1SilenceReason.EQUAL_SHARPNESS)
-    silence_reason[both_valid & raw_gap_sig & (~is_spike_sandwich) & is_unverified_soft_side] = int(Step1SilenceReason.PLAIN_SIDE)
-    silence_reason[both_valid & raw_gap_sig & (~is_spike_sandwich) & (~is_unverified_soft_side) & is_soft_hump] = int(Step1SilenceReason.ECHO_SUPPRESSED)
+    silence_reason[both_valid & raw_gap_sig & is_soft_hump] = int(Step1SilenceReason.ECHO_SUPPRESSED)
     silence_reason[is_gradual] = int(Step1SilenceReason.GRADUAL_COURSE)
-    silence_reason[both_valid & raw_gap_sig & (~is_gradual) & (~is_spike_sandwich) & (~is_soft_hump) & (~is_unverified_soft_side) & (~has_any_far)] = int(Step1SilenceReason.PLAIN_SIDE)
     is_partial_course = (
         both_valid
         & raw_gap_sig
-        & (~is_gradual)
-        & (~is_spike_sandwich)
         & (~is_soft_hump)
-        & (~is_unverified_soft_side)
-        & has_any_far
+        & (~spread_unreliable)
+        & (~is_gradual)
         & (~is_sudden_raw)
         & (course_jump > 0.0)
     )
@@ -2681,11 +2737,8 @@ def run_step1_depth_frame(
     silence_reason[
         both_valid
         & raw_gap_sig
-        & (~is_gradual)
-        & (~is_spike_sandwich)
         & (~is_soft_hump)
-        & (~is_unverified_soft_side)
-        & has_any_far
+        & (~is_gradual)
         & (~is_sudden_raw)
         & (~is_partial_course)
     ] = int(Step1SilenceReason.HIGH_SPREAD)
@@ -2711,8 +2764,10 @@ def run_step1_depth_frame(
         s1_soft = w1_near[si] >= w0_near[si]
         w_sh = np.where(s1_soft, w0_near[si], w1_near[si])
         w_sf = np.where(s1_soft, w1_near[si], w0_near[si])
-        se_sh = np.where(s1_soft, se0[si], se1[si])
-        se_sf = np.where(s1_soft, se1[si], se0[si])
+        se0_v = np.maximum(np.where(v0_near[si], sp0_near[si], 0.0), STEP1_MEAS_SPREAD_FLOOR_PX)
+        se1_v = np.maximum(np.where(v1_near[si], sp1_near[si], 0.0), STEP1_MEAS_SPREAD_FLOOR_PX)
+        se_sh = np.where(s1_soft, se0_v, se1_v)
+        se_sf = np.where(s1_soft, se1_v, se0_v)
         cnt_sf = np.where(s1_soft, cnt1_near[si], cnt0_near[si])
         v_sh_dir = np.where(s1_soft, 1, -1).astype(np.int8)
         v_sf_dir = (-v_sh_dir).astype(np.int8)
@@ -2816,14 +2871,23 @@ def run_step1_depth_frame(
     )
 
     # Prune isolated 1-2 px sudden flecks (`stretch_id == 0`, component size < STEP1_MIN_STRETCH_PX = 3)
-    # uniformly in both native and rough-edge modes (Defect 2): a genuine depth step is a coherent
-    # contour stretch, not a 1-2 px grain speck! (Echo suppression remains disabled for rough edges.)
-    isolated_fleck = is_sudden & (stretch_id == 0)
+    # and stretches with zero decided votes (`pos_votes == 0 and neg_votes == 0`, `prob_chance == 1.0`):
+    # a stretch where every pixel abstained carries zero depth-step confirmation evidence.
+    empty_sids = {int(st.stretch_id) for st in stretches if (st.pos_votes + st.neg_votes) == 0}
+    if empty_sids:
+        empty_mask = np.isin(stretch_id, list(empty_sids))
+        stretches = [st for st in stretches if int(st.stretch_id) not in empty_sids]
+    else:
+        empty_mask = np.zeros(is_sudden.shape, dtype=bool)
+    isolated_fleck = is_sudden & ((stretch_id == 0) | empty_mask)
     if np.any(isolated_fleck):
         is_sudden[isolated_fleck] = False
         vote[isolated_fleck] = 0
         confidence[isolated_fleck] = 0.0
         silence_reason[isolated_fleck] = int(Step1SilenceReason.INSUFFICIENT_STRETCH)
+        if np.any(empty_mask):
+            stretch_id[empty_mask] = 0
+            stretch_vote[empty_mask] = 0
 
     # 10. Update Optional Temporal State (STARTING HINT ONLY — NEVER A VOTE!)
     if temporal_state is not None:
